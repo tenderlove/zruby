@@ -353,7 +353,7 @@ pub const ObjectHeader = extern struct {
 
     class: Value = Value.absent,
 
-    pub const Bits = packed struct(u64) {
+    pub const Bits = bitpack struct(u64) {
         layout: Layout,
         /// Bit 0 `hash_from_address`, bit 1 `has_hash_field` — see `identityHash`.
         flags: u8 = 0,
@@ -361,15 +361,15 @@ pub const ObjectHeader = extern struct {
         shape: ShapeWord = .{ .id = .root, .layout = .none },
     };
 
-    pub const Payload = packed union {
+    pub const Payload = bitpack union {
         raw: u16,
-        string: packed struct(u16) { encoding: u8, coderange: CodeRange = .unknown, evacuated: u1 = 0, _rest: u5 = 0 },
-        fields: packed struct(u16) { cap: u8, _rest: u8 = 0 },
+        string: bitpack struct(u16) { encoding: u8, coderange: CodeRange = .unknown, evacuated: u1 = 0, _rest: u5 = 0 },
+        fields: bitpack struct(u16) { cap: u8, _rest: u8 = 0 },
         /// `enc` is what the compiled pattern was built for, which `prepare` can
         /// change; the source string keeps the literal's own encoding.
-        regexp: packed struct(u16) { options: u8, enc: u8 },
-        bignum: packed struct(u16) { negative: u1, _rest: u15 = 0 },
-        block: packed struct(u16) { lambda: u1 = 0, proc: u1 = 0, _rest: u14 = 0 },
+        regexp: bitpack struct(u16) { options: u8, enc: u8 },
+        bignum: bitpack struct(u16) { negative: u1, _rest: u15 = 0 },
+        block: bitpack struct(u16) { lambda: u1 = 0, proc: u1 = 0, _rest: u14 = 0 },
     };
 
     comptime {

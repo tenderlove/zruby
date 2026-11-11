@@ -26,7 +26,7 @@ const RMethodDef = method_mod.RMethodDef;
 pub const CatchKind = enum(u16) { rescue, ensure };
 
 /// One protected range and where a raise inside it goes. `end_pc` is exclusive.
-pub const CatchEntry = packed struct(u64) {
+pub const CatchEntry = bitpack struct(u64) {
     start_pc: u16,
     end_pc: u16,
     handler_pc: u16,
@@ -52,12 +52,12 @@ pub const Position = struct {
 /// Static, immutable metadata for one call site
 ///
 /// This is the decoded view.  We use tagged pointers like CRuby.
-pub const CallInfo = packed struct(u56) {
+pub const CallInfo = bitpack struct(u56) {
     name: SymbolId,
     argc: u16, // Argument count including the receiver
     flags: Flags,
 
-    pub const Flags = packed struct(u8) {
+    pub const Flags = bitpack struct(u8) {
         has_block: bool = false,
         self_call: bool = false,
         is_super: bool = false,

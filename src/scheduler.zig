@@ -302,7 +302,7 @@ pub const Scheduler = struct {
     /// threads that allocate, and a collection relocates objects. Hold Ruby values in a
     /// scope and re-derive raw pointers and slices after this returns.
     pub fn parkOnFd(self: *Scheduler, fd: i32, wants: Wants) !void {
-        if (FifoWait.applies(fd)) {
+        if (builtin.os.tag.isDarwin() and FifoWait.applies(fd)) {
             var job: FifoWait.SelectJob = .{ .fd = fd, .wants = wants };
             return self.runBlocking(&job.job);
         }
@@ -348,12 +348,7 @@ pub const Scheduler = struct {
                 );
             }
         };
-    } else struct {
-        fn applies(_: i32) bool {
-            return false;
-        }
-        const SelectJob = struct { job: blocking_mod.Job, fd: i32, wants: Wants };
-    };
+    } else struct {};
 
     /// Run `job` on a worker OS thread and park until it's done, so a syscall that
     /// blocks without an fd to wait on doesn't stop every other thread. With no other

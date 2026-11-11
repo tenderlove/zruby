@@ -29,7 +29,7 @@ pub const FieldLayout = enum(u2) {
     none,
 };
 
-pub const ShapeWord = packed struct(u32) {
+pub const ShapeWord = bitpack struct(u32) {
     id: ShapeId,
     frozen: bool = false,
     complex: bool = false,
@@ -77,7 +77,7 @@ pub const Shape = struct {
     field_count: u8,
 };
 
-const Edge = packed struct(u51) {
+const Edge = bitpack struct(u51) {
     parent: ShapeId,
     name: SymbolId,
 };

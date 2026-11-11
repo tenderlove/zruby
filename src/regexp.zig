@@ -28,7 +28,7 @@ const utf8_enc = &onig.OnigEncodingUTF_8;
 
 /// The literal's flags, in the bit positions `Regexp#options` reports. The low
 /// three are Onigmo's own; the upper two are Ruby's and never reach `onig_new`.
-pub const Options = packed struct(u8) {
+pub const Options = bitpack struct(u8) {
     ignorecase: bool = false,
     extended: bool = false,
     multiline: bool = false,
@@ -407,7 +407,7 @@ pub fn reverseMatch(rt: *Runtime, pattern: Value, subject: Value, want: MatchWan
 
 /// Which piece of `$~` a backref global names. `$1`..`$9` and `$&` are groups;
 /// the rest are the text around the match and the last group that matched.
-pub const Backref = packed struct(u16) {
+pub const Backref = bitpack struct(u16) {
     pub const Kind = enum(u8) { group, pre, post, last };
 
     kind: Kind,

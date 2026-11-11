@@ -57,10 +57,10 @@ pub const RMethodDef = struct {
         struct_aset,
     };
 
-    pub const Code = packed union {
+    pub const Code = bitpack union {
         iseq: Value,
         func: usize,
-        ivar: packed struct(u64) { id: SymbolId, _pad: u32 = 0 },
+        ivar: bitpack struct(u64) { id: SymbolId, _pad: u32 = 0 },
         index: u64,
         none: u64,
     };

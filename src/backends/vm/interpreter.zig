@@ -3718,7 +3718,7 @@ inline fn savedBefore(v: *const Views, pc: usize) u16 {
 /// The `ret_pc` header word: the call that pushed the frame, not just where to resume.
 /// The one place a callee can always find it — a non-spilling call leaves no word below
 /// `fp`, and `leave` restores `sp` to `fp`, so none can be grown for it.
-const FrameCall = packed struct(u64) {
+const FrameCall = bitpack struct(u64) {
     /// Where the caller resumes, plus one: `0` means no bytecode caller (a frame
     /// entered from a native, or the top of an `eval`), the test every frame walk
     /// stops on. A native's own frame records it too, for a walk that starts at the
@@ -3731,7 +3731,7 @@ const FrameCall = packed struct(u64) {
     flags: Flags = .{},
     callee_overflow: u8 = 0,
 
-    const Flags = packed struct(u8) {
+    const Flags = bitpack struct(u8) {
         /// The `*rest` Array was built at the call boundary and left in
         /// `ec.pending_rest`. What the dispatch did, not what the site says.
         rest_prebuilt: bool = false,
@@ -3915,12 +3915,12 @@ fn buildRegexp(rt: *Runtime, joined: Value, options: regexp.Options) RtError!Val
 /// the real opcodes.
 const op_count = @typeInfo(Op).@"enum".field_names.len;
 
-pub const Mov = packed struct(u64) { op: Op, dst: u8, src: u8, _pad: u40 = 0 };
-pub const CheckType = packed struct(u64) { op: Op, dst: u8, src: u8, types: object.TypeSet.Bits, _pad: @Int(.unsigned, 40 - @bitSizeOf(object.TypeSet.Bits)) = 0 };
-pub const CheckCmp = packed struct(u64) { op: Op, dst: u8, src: u8, lhs: u8, rhs: u8, _pad: u24 = 0 };
-pub const GuardType = packed struct(u64) { op: Op, dst: u8, src: u8, types: object.TypeSet.Bits, _pad: @Int(.unsigned, 40 - @bitSizeOf(object.TypeSet.Bits)) = 0 };
+pub const Mov = bitpack struct(u64) { op: Op, dst: u8, src: u8, _pad: u40 = 0 };
+pub const CheckType = bitpack struct(u64) { op: Op, dst: u8, src: u8, types: object.TypeSet.Bits, _pad: @Int(.unsigned, 40 - @bitSizeOf(object.TypeSet.Bits)) = 0 };
+pub const CheckCmp = bitpack struct(u64) { op: Op, dst: u8, src: u8, lhs: u8, rhs: u8, _pad: u24 = 0 };
+pub const GuardType = bitpack struct(u64) { op: Op, dst: u8, src: u8, types: object.TypeSet.Bits, _pad: @Int(.unsigned, 40 - @bitSizeOf(object.TypeSet.Bits)) = 0 };
 /// `class` is `no_class` when only atoms are accepted.
-pub const CheckDecl = packed struct(u64) {
+pub const CheckDecl = bitpack struct(u64) {
     op: Op,
     dst: u8,
     src: u8,
@@ -3989,22 +3989,22 @@ fn coerceTargetName(bits: object.TypeSet.Bits) []const u8 {
     if (set.isOnly(.fixnum)) return "Integer";
     return "the expected type";
 }
-pub const Dup = packed struct(u64) { op: Op, dst: u8, src: u8, layout: object.Layout, _pad: u32 = 0 };
-pub const SatAdd = packed struct(u64) { op: Op, dst: u8, src: u8, imm: i16, _pad: u24 = 0 };
+pub const Dup = bitpack struct(u64) { op: Op, dst: u8, src: u8, layout: object.Layout, _pad: u32 = 0 };
+pub const SatAdd = bitpack struct(u64) { op: Op, dst: u8, src: u8, imm: i16, _pad: u24 = 0 };
 /// Same bits as `Mov`, deliberately a different type: a push names two stack
 /// operands rather than a destination and a source, and a use site that reads
 /// `x.dst` off one of these has a bug the names should be able to catch.
-pub const RegMask = packed struct(u64) { op: Op, _pad: u40 = 0, mask: u16 };
-pub const Leave = packed struct(u64) { op: Op, src: u8, _pad: u48 = 0 };
+pub const RegMask = bitpack struct(u64) { op: Op, _pad: u40 = 0, mask: u16 };
+pub const Leave = bitpack struct(u64) { op: Op, src: u8, _pad: u48 = 0 };
 /// `ir.ThrowKind` flattened: `depth` is the `return`'s, unused for a `break`.
-pub const Throw = packed struct(u64) { op: Op, src: u8, depth: u16 = 0, is_break: bool = false, _pad: u31 = 0 };
-pub const Load = packed struct(u64) { op: Op, dst: u8, slot: u16, _pad: u32 = 0 };
-pub const Store = packed struct(u64) { op: Op, src: u8, slot: u16, _pad: u32 = 0 };
-pub const CrefLoad = packed struct(u64) { op: Op, dst: u8, _pad: u48 = 0 };
-pub const BlockLoad = packed struct(u64) { op: Op, dst: u8, maybe_bmethod: u1 = 0, _pad: u47 = 0 };
-pub const Const = packed struct(u64) { op: Op, dst: u8, k: u16, _pad: u32 = 0 };
+pub const Throw = bitpack struct(u64) { op: Op, src: u8, depth: u16 = 0, is_break: bool = false, _pad: u31 = 0 };
+pub const Load = bitpack struct(u64) { op: Op, dst: u8, slot: u16, _pad: u32 = 0 };
+pub const Store = bitpack struct(u64) { op: Op, src: u8, slot: u16, _pad: u32 = 0 };
+pub const CrefLoad = bitpack struct(u64) { op: Op, dst: u8, _pad: u48 = 0 };
+pub const BlockLoad = bitpack struct(u64) { op: Op, dst: u8, maybe_bmethod: u1 = 0, _pad: u47 = 0 };
+pub const Const = bitpack struct(u64) { op: Op, dst: u8, k: u16, _pad: u32 = 0 };
 /// An immediate whose word fits in the instruction, so loading it touches no pool.
-pub const LoadImm = packed struct(u64) {
+pub const LoadImm = bitpack struct(u64) {
     op: Op,
     dst: u8,
     raw: i48,
@@ -4020,41 +4020,41 @@ pub const LoadImm = packed struct(u64) {
 };
 /// Three registers: `str` is the `to_s` result being checked, `recv` the object it
 /// came from, needed only for the fallback.
-pub const AnyToString = packed struct(u64) { op: Op, dst: u8, recv: u8, str: u8, _pad: u32 = 0 };
-pub const ConcatString = packed struct(u64) { op: Op, dst: u8, lhs: u8, rhs: u8, _pad: u32 = 0 };
-pub const Eql = packed struct(u64) { op: Op, dst: u8, lhs: u8, rhs: u8, _pad: u32 = 0 };
-pub const GetBackref = packed struct(u64) { op: Op, dst: u8, which: regexp.Backref, _pad: u32 = 0 };
+pub const AnyToString = bitpack struct(u64) { op: Op, dst: u8, recv: u8, str: u8, _pad: u32 = 0 };
+pub const ConcatString = bitpack struct(u64) { op: Op, dst: u8, lhs: u8, rhs: u8, _pad: u32 = 0 };
+pub const Eql = bitpack struct(u64) { op: Op, dst: u8, lhs: u8, rhs: u8, _pad: u32 = 0 };
+pub const GetBackref = bitpack struct(u64) { op: Op, dst: u8, which: regexp.Backref, _pad: u32 = 0 };
 
-pub const ToRegexp = packed struct(u64) { op: Op, dst: u8, src: u8, options: regexp.Options, _pad: u32 = 0 };
+pub const ToRegexp = bitpack struct(u64) { op: Op, dst: u8, src: u8, options: regexp.Options, _pad: u32 = 0 };
 /// Same widths as `Str` and deliberately a different type: `sym` indexes the *symbol*
 /// pool, and a site that fed one of these to the literal pool would be a bug.
-pub const Sym = packed struct(u64) { op: Op, dst: u8, sym: u16, _pad: u32 = 0 };
-pub const GetGlobal = packed struct(u64) { op: Op, dst: u8, sym: u16, _pad: u32 = 0 };
-pub const SetGlobal = packed struct(u64) { op: Op, src: u8, sym: u16, _pad: u32 = 0 };
-pub const GetConstant = packed struct(u64) { op: Op, dst: u8, owner: u8, sym: u16, _pad: u24 = 0 };
-pub const Defined = packed struct(u64) { op: Op, dst: u8, on: u8, sym: u16, kind: ir.DefinedKind, caller: u8, _pad: u8 = 0 };
+pub const Sym = bitpack struct(u64) { op: Op, dst: u8, sym: u16, _pad: u32 = 0 };
+pub const GetGlobal = bitpack struct(u64) { op: Op, dst: u8, sym: u16, _pad: u32 = 0 };
+pub const SetGlobal = bitpack struct(u64) { op: Op, src: u8, sym: u16, _pad: u32 = 0 };
+pub const GetConstant = bitpack struct(u64) { op: Op, dst: u8, owner: u8, sym: u16, _pad: u24 = 0 };
+pub const Defined = bitpack struct(u64) { op: Op, dst: u8, on: u8, sym: u16, kind: ir.DefinedKind, caller: u8, _pad: u8 = 0 };
 /// Same three operand widths as `GetConstant` and deliberately a different type: the
 /// register here is read, not written, and a site that reads `x.dst` off one of these
 /// is a bug the names should catch.
-pub const SetConstant = packed struct(u64) { op: Op, owner: u8, src: u8, sym: u16, _pad: u24 = 0 };
-pub const CbaseGet = packed struct(u64) { op: Op, dst: u8, cref: u8, _pad: u40 = 0 };
+pub const SetConstant = bitpack struct(u64) { op: Op, owner: u8, src: u8, sym: u16, _pad: u24 = 0 };
+pub const CbaseGet = bitpack struct(u64) { op: Op, dst: u8, cref: u8, _pad: u40 = 0 };
 /// `sym`, here and in `Call`, indexes the ISeq's symbol pool: a method name is an id,
 /// resolved once at encode time rather than looked up per call.
-pub const Def = packed struct(u64) { op: Op, cref: u8, sym: u16, child: u16, _pad: u16 = 0 };
-pub const DefS = packed struct(u64) { op: Op, recv: u8, cref: u8, sym: u16, child: u16, _pad: u8 = 0 };
-pub const ParamLayout = packed struct(u64) { op: Op, dst: u8, _pad: u48 = 0 };
-pub const ParamGiven = packed struct(u64) { op: Op, dst: u8, src: u8, _pad: u40 = 0 };
-pub const GatherRest = packed struct(u64) { op: Op, dst: u8, layout: u8, first: u16, _pad: u24 = 0 };
-pub const DefModule = packed struct(u64) { op: Op, cbase: u8, cref: u8, sym: u16, child: u16, _pad: u8 = 0 };
-pub const DefClass = packed struct(u64) { op: Op, cbase: u8, cref: u8, super: u8, sym: u16, child: u16 };
-pub const DefSClass = packed struct(u64) { op: Op, recv: u8, cref: u8, child: u16, _pad: u24 = 0 };
-pub const MakeBlock = packed struct(u64) { op: Op, dst: u8, self: u8, cref: u8, ep: u8, child: u16, _pad: u8 = 0 };
-pub const EscapeEnv = packed struct(u64) { op: Op, dst: u8, cur: u8, _pad: u40 = 0 };
+pub const Def = bitpack struct(u64) { op: Op, cref: u8, sym: u16, child: u16, _pad: u16 = 0 };
+pub const DefS = bitpack struct(u64) { op: Op, recv: u8, cref: u8, sym: u16, child: u16, _pad: u8 = 0 };
+pub const ParamLayout = bitpack struct(u64) { op: Op, dst: u8, _pad: u48 = 0 };
+pub const ParamGiven = bitpack struct(u64) { op: Op, dst: u8, src: u8, _pad: u40 = 0 };
+pub const GatherRest = bitpack struct(u64) { op: Op, dst: u8, layout: u8, first: u16, _pad: u24 = 0 };
+pub const DefModule = bitpack struct(u64) { op: Op, cbase: u8, cref: u8, sym: u16, child: u16, _pad: u8 = 0 };
+pub const DefClass = bitpack struct(u64) { op: Op, cbase: u8, cref: u8, super: u8, sym: u16, child: u16 };
+pub const DefSClass = bitpack struct(u64) { op: Op, recv: u8, cref: u8, child: u16, _pad: u24 = 0 };
+pub const MakeBlock = bitpack struct(u64) { op: Op, dst: u8, self: u8, cref: u8, ep: u8, child: u16, _pad: u8 = 0 };
+pub const EscapeEnv = bitpack struct(u64) { op: Op, dst: u8, cur: u8, _pad: u40 = 0 };
 // `saved` is always the top 16 bits, where `leave` finds it: see `savedAt`.
-pub const InvokeBlock = packed struct(u64) { op: Op, argc: u8, pair: u1, splat: u1 = 0, kwsplat: u1 = 0, _pad: u29 = 0, saved: u16 = 0 };
+pub const InvokeBlock = bitpack struct(u64) { op: Op, argc: u8, pair: u1, splat: u1 = 0, kwsplat: u1 = 0, _pad: u29 = 0, saved: u16 = 0 };
 /// `k` is only read by `callstatic`: the `consts` index of its class, with the
 /// bound method in the slot after it.
-pub const Call = packed struct(u64) {
+pub const Call = bitpack struct(u64) {
     op: Op,
     ci: u16,
     k: u16 = 0,
@@ -4062,39 +4062,39 @@ pub const Call = packed struct(u64) {
     _pad: u7 = 0,
     saved: u16 = 0,
 };
-pub const FrameOp = packed struct(u64) { op: Op, _pad0: u8 = 0, slots: u16, _pad: u32 = 0 };
-pub const Jump = packed struct(u64) { op: Op, _pad0: u8 = 0, target: u16, _pad: u32 = 0 };
-pub const Brif = packed struct(u64) { op: Op, cond: u8, truthy: u16, falsy: u16, _pad: u16 = 0 };
-pub const BrCmp = packed struct(u64) { op: Op, lhs: u8, rhs: u8, _pad: u8 = 0, truthy: u16, falsy: u16 };
-pub const BrCmpImm = packed struct(u64) { op: Op, lhs: u8, imm: i16, truthy: u16, falsy: u16 };
-pub const ArithImm = packed struct(u64) { op: Op, dst: u8, src: u8, imm: i16, _pad: u24 = 0 };
-pub const GetEp = packed struct(u64) { op: Op, dst: u8, depth: u16, _pad: u32 = 0 };
-pub const GetLocal = packed struct(u64) { op: Op, dst: u8, ep: u8, offset: u16, _pad: u24 = 0 };
-pub const SetLocal = packed struct(u64) { op: Op, ep: u8, src: u8, offset: u16, _pad: u24 = 0 };
-pub const GetException = packed struct(u64) { op: Op, dst: u8, _pad: u48 = 0 };
-pub const SetException = packed struct(u64) { op: Op, src: u8, _pad: u48 = 0 };
-pub const NewHash = packed struct(u64) { op: Op, dst: u8, size: u8, _pad: u40 = 0 };
-pub const NewArray = packed struct(u64) { op: Op, dst: u8, size: u8, _pad: u40 = 0 };
-pub const NewRange = packed struct(u64) { op: Op, dst: u8, begin: u8, end: u8, exclude: u1, _pad: u31 = 0 };
-pub const Aset = packed struct(u64) { op: Op, recv: u8, key: u8, value: u8, _pad: u32 = 0 };
-pub const Aget = packed struct(u64) { op: Op, dst: u8, recv: u8, key: u8, _pad: u32 = 0 };
+pub const FrameOp = bitpack struct(u64) { op: Op, _pad0: u8 = 0, slots: u16, _pad: u32 = 0 };
+pub const Jump = bitpack struct(u64) { op: Op, _pad0: u8 = 0, target: u16, _pad: u32 = 0 };
+pub const Brif = bitpack struct(u64) { op: Op, cond: u8, truthy: u16, falsy: u16, _pad: u16 = 0 };
+pub const BrCmp = bitpack struct(u64) { op: Op, lhs: u8, rhs: u8, _pad: u8 = 0, truthy: u16, falsy: u16 };
+pub const BrCmpImm = bitpack struct(u64) { op: Op, lhs: u8, imm: i16, truthy: u16, falsy: u16 };
+pub const ArithImm = bitpack struct(u64) { op: Op, dst: u8, src: u8, imm: i16, _pad: u24 = 0 };
+pub const GetEp = bitpack struct(u64) { op: Op, dst: u8, depth: u16, _pad: u32 = 0 };
+pub const GetLocal = bitpack struct(u64) { op: Op, dst: u8, ep: u8, offset: u16, _pad: u24 = 0 };
+pub const SetLocal = bitpack struct(u64) { op: Op, ep: u8, src: u8, offset: u16, _pad: u24 = 0 };
+pub const GetException = bitpack struct(u64) { op: Op, dst: u8, _pad: u48 = 0 };
+pub const SetException = bitpack struct(u64) { op: Op, src: u8, _pad: u48 = 0 };
+pub const NewHash = bitpack struct(u64) { op: Op, dst: u8, size: u8, _pad: u40 = 0 };
+pub const NewArray = bitpack struct(u64) { op: Op, dst: u8, size: u8, _pad: u40 = 0 };
+pub const NewRange = bitpack struct(u64) { op: Op, dst: u8, begin: u8, end: u8, exclude: u1, _pad: u31 = 0 };
+pub const Aset = bitpack struct(u64) { op: Op, recv: u8, key: u8, value: u8, _pad: u32 = 0 };
+pub const Aget = bitpack struct(u64) { op: Op, dst: u8, recv: u8, key: u8, _pad: u32 = 0 };
 /// Answers in `ret`, the way a call does.
-pub const Hget = packed struct(u64) { op: Op, recv: u8, key: u8, _pad: u24 = 0, saved: u16 = 0 };
+pub const Hget = bitpack struct(u64) { op: Op, recv: u8, key: u8, _pad: u24 = 0, saved: u16 = 0 };
 /// `cget`/`cset`. `ci` and `saved` sit where `Call` has them, so the fallback runs
 /// the `call` handler on this same word.
-pub const Index = packed struct(u64) { op: Op, ci: u16, recv: u8, key: u8, value: u8 = 0, saved: u16 = 0 };
-pub const SetIvar = packed struct(u64) { op: Op, recv: u8, src: u8, sym: u16, _pad: u24 = 0 };
+pub const Index = bitpack struct(u64) { op: Op, ci: u16, recv: u8, key: u8, value: u8 = 0, saved: u16 = 0 };
+pub const SetIvar = bitpack struct(u64) { op: Op, recv: u8, src: u8, sym: u16, _pad: u24 = 0 };
 /// `sym` indexes the symbol pool, the same as `SetIvar`: `Runtime.ivarGet` looks the
 /// name up in the shape tree.
-pub const GetIvar = packed struct(u64) { op: Op, dst: u8, recv: u8, sym: u16, _pad: u24 = 0 };
+pub const GetIvar = bitpack struct(u64) { op: Op, dst: u8, recv: u8, sym: u16, _pad: u24 = 0 };
 /// `index` selects the native fn from `primitive.table`; `argc` counts `self`.
 /// No symbol-pool entry — the index is the resolution.
-pub const InvokeBuiltin = packed struct(u64) { op: Op, argc: u8, index: u16, _pad: u16 = 0, saved: u16 = 0 };
-pub const PushArg = packed struct(u64) { op: Op, src: u8, _pad: u48 = 0 };
-pub const PushCount = packed struct(u64) { op: Op, _pad0: u8 = 0, count: u16, _pad: u32 = 0 };
-pub const LoadIncoming = packed struct(u64) { op: Op, dst: u8, back: u16, _pad: u32 = 0 };
-pub const DropArgs = packed struct(u64) { op: Op, dynamic: bool, _pad0: u7 = 0, count: u16, _pad: u32 = 0 };
-pub const Alias = packed struct(u64) { op: Op, cref: u8, new_name: u8, old_name: u8, _pad: u32 = 0 };
+pub const InvokeBuiltin = bitpack struct(u64) { op: Op, argc: u8, index: u16, _pad: u16 = 0, saved: u16 = 0 };
+pub const PushArg = bitpack struct(u64) { op: Op, src: u8, _pad: u48 = 0 };
+pub const PushCount = bitpack struct(u64) { op: Op, _pad0: u8 = 0, count: u16, _pad: u32 = 0 };
+pub const LoadIncoming = bitpack struct(u64) { op: Op, dst: u8, back: u16, _pad: u32 = 0 };
+pub const DropArgs = bitpack struct(u64) { op: Op, dynamic: bool, _pad0: u7 = 0, count: u16, _pad: u32 = 0 };
+pub const Alias = bitpack struct(u64) { op: Op, cref: u8, new_name: u8, old_name: u8, _pad: u32 = 0 };
 
 pub const Encoded = union(Op) {
     alen: Mov,
