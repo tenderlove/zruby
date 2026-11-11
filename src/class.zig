@@ -568,6 +568,7 @@ pub const RClass = struct {
             const mt = c.resolveIClass().cast(RClass).method_table;
             if (mt.isHeapObject()) {
                 if (mt.cast(IdTable).get(id)) |mv| {
+                    if (mv == .qundef) return Value.qfalse;
                     if (mv.isHeapObject()) {
                         const visi = mv.cast(RMethod).visibility;
                         const ok = switch (filter) {
@@ -2362,4 +2363,33 @@ test "Class#dup and Module#dup copy superclass, constants, methods, and singleto
         \\].inspect
     );
     try testing.expectEqualStrings("[true, true, :m_const, :s_mod, true, true, true, :c_const, :s_class, :c, :m, :base]", v.cast(RString).slice());
+}
+
+test "Object#extend calls extend_object and extended in reverse argument order" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\log = []
+        \\m1 = Module.new do
+        \\  define_singleton_method(:extend_object) { |o| log << [:eo1, o]; super(o) }
+        \\  define_singleton_method(:extended) { |o| log << [:ex1, o] }
+        \\  def tag = :m1
+        \\end
+        \\m2 = Module.new do
+        \\  define_singleton_method(:extend_object) { |o| log << [:eo2, o]; super(o) }
+        \\  define_singleton_method(:extended) { |o| log << [:ex2, o] }
+        \\  def tag = :m2
+        \\end
+        \\obj = "x"
+        \\ret = obj.extend(m1, m2)
+        \\empty_err = begin; obj.extend; rescue ArgumentError => e; e.message; end
+        \\type_err = begin; obj.extend(String); rescue TypeError => e; e.message; end
+        \\sub = Class.new { undef_method :initialize_copy }
+        \\[ret.equal?(obj), obj.tag, log, empty_err, type_err, sub.private_method_defined?(:initialize_copy)].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[true, :m1, [[:eo2, "x"], [:ex2, "x"], [:eo1, "x"], [:ex1, "x"]], "wrong number of arguments (given 0, expected 1+)", "wrong argument type Class (expected Module)", false]
+    , v.cast(RString).slice());
 }

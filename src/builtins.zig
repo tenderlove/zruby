@@ -34,6 +34,7 @@ pub const Feature = struct {
 pub const core_features = [_]Feature{
     .{ .name = "object", .file = "<internal:object>", .source = @embedFile("builtin/object.rb") },
     .{ .name = "class", .file = "<internal:class>", .source = @embedFile("builtin/class.rb") },
+    .{ .name = "module", .file = "<internal:module>", .source = @embedFile("builtin/module.rb") },
     .{ .name = "exception", .file = "<internal:exception>", .source = @embedFile("builtin/exception.rb") },
     .{ .name = "numeric", .file = "<internal:numeric>", .source = @embedFile("builtin/numeric.rb") },
     .{ .name = "string", .file = "<internal:string>", .source = @embedFile("builtin/string.rb") },
@@ -61,7 +62,6 @@ pub const core_features = [_]Feature{
     .{ .name = "process", .file = "<internal:process>", .source = @embedFile("builtin/process.rb") },
     .{ .name = "time", .file = "<internal:time>", .source = @embedFile("builtin/time.rb") },
     .{ .name = "regexp", .file = "<internal:regexp>", .source = @embedFile("builtin/regexp.rb") },
-    .{ .name = "module", .file = "<internal:module>", .source = @embedFile("builtin/module.rb") },
     .{ .name = "struct", .file = "<internal:struct>", .source = @embedFile("builtin/struct.rb") },
     .{ .name = "gc", .file = "<internal:gc>", .source = @embedFile("builtin/gc.rb") },
     .{ .name = "math", .file = "<internal:math>", .source = @embedFile("builtin/math.rb") },

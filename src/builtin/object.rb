@@ -79,9 +79,23 @@ module Kernel
   end
 
   # @frozen
-  #: (*untyped) -> self
+  #: (*Module) -> self
   def extend *mods
-    singleton_class.include *mods
+    raise ArgumentError, "wrong number of arguments (given 0, expected 1+)" if mods.empty?
+    i = 0
+    while i < mods.length
+      m = mods[i]
+      if !m.is_a?(Module) || m.is_a?(Class)
+        raise TypeError, "wrong argument type #{m.class} (expected Module)"
+      end
+      i += 1
+    end
+    i = mods.length
+    while i > 0
+      i -= 1
+      Primitive.send mods[i], :extend_object, self
+      Primitive.send mods[i], :extended, self
+    end
     self
   end
 

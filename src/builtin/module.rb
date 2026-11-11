@@ -113,4 +113,19 @@ class Module
     Primitive.send d, :initialize_dup, self
     d
   end
+
+  private
+
+  # @frozen
+  #: (untyped) -> untyped
+  def extend_object obj
+    obj.singleton_class.include self
+    obj
+  end
+
+  # @frozen
+  #: (untyped) -> nil
+  def extended obj
+    nil
+  end
 end
