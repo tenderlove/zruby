@@ -551,12 +551,29 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
         status: u8 = 0,
         reported: bool = false,
 
-        fn print(self: *const @This(), syms: *SymbolTable, err: Value) void {
+        fn print(self: *const @This(), rt: *Runtime, err: Value) void {
+            var out: std.Io.Writer.Allocating = .init(rt.mem);
+            defer out.deinit();
+            showUncaught(&out.writer, err, &rt.symbols, self.label) catch {};
+            const text = out.written();
+
+            if (self.writeRuby(rt, text)) return;
             var ebuf: [512]u8 = undefined;
             var efw = std.Io.File.stderr().writerStreaming(self.io, &ebuf);
-            const ew = &efw.interface;
-            showUncaught(ew, err, syms, self.label) catch {};
-            ew.flush() catch {};
+            efw.interface.writeAll(text) catch {};
+            efw.interface.flush() catch {};
+        }
+
+        fn writeRuby(_: *const @This(), rt: *Runtime, text: []const u8) bool {
+            const scope = rt.newScope();
+            defer scope.release();
+            const saved = scope.holdRef(rt.errinfo);
+            defer rt.errinfo = saved.get();
+            const str = scope.holdRef(rt.newString(text) catch return false);
+            const target = rt.globalGet(rt.intern("$stderr") catch return false);
+            if (!target.isHeapObject()) return false;
+            _ = rt.callRuby(target, "write", &.{str.get()}) catch return false;
+            return true;
         }
 
         fn report(rt: *Runtime, raised: Value, this: Value) Error!Value {
@@ -567,7 +584,7 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
                 self.status = st;
                 return Value.qnil;
             }
-            self.print(&rt.symbols, err);
+            self.print(rt, err);
             self.status = 1;
             return Value.qnil;
         }
@@ -598,7 +615,7 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
         // A `SyntaxError`: nothing ran, so no `at_exit` handler is registered either.
         error.RubyException => {
             const rt = vm.runtime();
-            e.print(&rt.symbols, rt.errinfo);
+            e.print(rt, rt.errinfo);
             std.process.exit(1);
         },
         else => |other| return other,
@@ -641,7 +658,7 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
         if (res.args.out == null and res.args.open == 0) try printTop(io, profiler, res.args.top orelse 20);
     }
 
-    if (e.raised) e.print(&e.rt.?.symbols, failure.get());
+    if (e.raised) e.print(e.rt.?, failure.get());
     if (!handlers_ok and !e.reported) e.status = 1;
     // Last, since it serves until Ctrl-C ends the process.
     if (profile and res.args.open != 0) try openProfile(io, gpa, profiler);
