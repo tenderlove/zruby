@@ -1738,3 +1738,60 @@ test "Mutex#sleep and ConditionVariable release the lock while waiting and reloc
         \\[true, [[:wait, 0], [:wait, 1], [:wait, 2], [:woke, 0], [:woke, 1], [:woke, 2], [:ensure, true]], false, nil]
     , out.cast(RString).slice());
 }
+
+test "Monitor and MonitorMixin allow reentrant entry per fiber and coordinate through ConditionVariable" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\mon = Monitor.new
+        \\fib_try = nil
+        \\mon.synchronize do
+        \\  mon.synchronize do
+        \\    fib_try = Fiber.new { mon.try_enter }.resume
+        \\  end
+        \\end
+        \\
+        \\died = Thread.new { mon.enter; mon.enter; Thread.current.kill }.join
+        \\after_kill = [mon.mon_locked?, mon.try_enter, mon.mon_owned?]
+        \\mon.exit
+        \\
+        \\box = []
+        \\box.extend(MonitorMixin)
+        \\cond = box.new_cond
+        \\consumer = Thread.new do
+        \\  box.synchronize do
+        \\    box.synchronize do
+        \\      cond.wait_while { box.empty? }
+        \\      box.shift
+        \\    end
+        \\  end
+        \\end
+        \\Thread.pass until consumer.stop?
+        \\box.synchronize do
+        \\  box << :item
+        \\  cond.signal
+        \\end
+        \\
+        \\parent_cls = Class.new do
+        \\  attr_reader :x
+        \\  def initialize x:
+        \\    @x = x
+        \\  end
+        \\end
+        \\child_cls = Class.new(parent_cls) do
+        \\  include MonitorMixin
+        \\  def initialize
+        \\    @cond = new_cond
+        \\    super(x: 7)
+        \\  end
+        \\  def check = synchronize { [@x, mon_owned?, !@cond.nil?] }
+        \\end
+        \\[Monitor.equal?(Thread::Monitor), fib_try, after_kill, consumer.value,
+        \\ box.mon_locked?, child_cls.new.check].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[true, false, [false, true, true], :item, false, [7, true, true]]
+    , out.cast(RString).slice());
+}

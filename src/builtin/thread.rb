@@ -800,12 +800,244 @@ class Thread
       Primitive.rb_thread_wake(@wait_key, 0) + Primitive.rb_thread_wake(@push_key, 0)
     end
   end
+
+  class Monitor
+    class ConditionVariable
+      # @frozen
+      #: (Thread::Monitor) -> void
+      def initialize monitor
+        @monitor = monitor
+        @cond = Thread::ConditionVariable.new
+      end
+
+      # @frozen
+      #: (?Numeric?) -> bool
+      def wait timeout = nil
+        @monitor.mon_check_owner
+        @monitor.wait_for_cond(@cond, timeout)
+      end
+
+      # @frozen
+      #: () { () -> boolish } -> void
+      def wait_while
+        while yield
+          wait
+        end
+      end
+
+      # @frozen
+      #: () { () -> boolish } -> void
+      def wait_until
+        until yield
+          wait
+        end
+      end
+
+      # @frozen
+      #: () -> Thread::ConditionVariable
+      def signal
+        @monitor.mon_check_owner
+        @cond.signal
+      end
+
+      # @frozen
+      #: () -> Thread::ConditionVariable
+      def broadcast
+        @monitor.mon_check_owner
+        @cond.broadcast
+      end
+    end
+
+    # @frozen
+    #: () -> void
+    def initialize
+      @mutex = Mutex.new
+      @count = 0
+    end
+
+    # @frozen
+    #: () -> bool
+    def try_enter
+      m = mutex
+      unless m.owned?
+        return false unless m.try_lock
+        @count = 0
+      end
+      @count += 1
+      true
+    end
+    alias try_mon_enter try_enter
+    alias mon_try_enter try_enter
+
+    # @frozen
+    #: () -> nil
+    def enter
+      m = mutex
+      unless m.owned?
+        m.lock
+        @count = 0
+      end
+      @count += 1
+      nil
+    end
+    alias mon_enter enter
+
+    # @frozen
+    #: () -> nil
+    def exit
+      mon_check_owner
+      @count -= 1
+      @mutex.unlock if @count == 0
+      nil
+    end
+    alias mon_exit exit
+
+    # @frozen
+    #: [T] () { () -> T } -> T
+    def synchronize
+      raise LocalJumpError, "no block given" unless block_given?
+      enter
+      begin
+        yield
+      ensure
+        exit
+      end
+    end
+    alias mon_synchronize synchronize
+
+    # @frozen
+    #: () -> ConditionVariable
+    def new_cond
+      ConditionVariable.new(self)
+    end
+
+    # @frozen
+    #: () -> nil
+    def mon_check_owner
+      raise ThreadError, "current fiber not owner" unless mutex.owned?
+      nil
+    end
+
+    # @frozen
+    #: () -> bool
+    def mon_locked?
+      mutex.locked?
+    end
+
+    # @frozen
+    #: () -> bool
+    def mon_owned?
+      mutex.owned?
+    end
+
+    # @frozen
+    #: (Thread::ConditionVariable, Numeric?) -> bool
+    def wait_for_cond cond, timeout
+      cnt = @count
+      @count = 0
+      begin
+        !cond.wait(mutex, timeout).nil?
+      ensure
+        @count = cnt
+      end
+    end
+
+    private
+
+    # @frozen
+    #: () -> Thread::Mutex
+    def mutex
+      @mutex ||= begin
+        @count = 0
+        Mutex.new
+      end
+    end
+  end
 end
 
 Mutex = Thread::Mutex
 ConditionVariable = Thread::ConditionVariable
 Queue = Thread::Queue
 SizedQueue = Thread::SizedQueue
+Monitor = Thread::Monitor
+
+module MonitorMixin
+  ConditionVariable = Monitor::ConditionVariable
+
+  #: (untyped) -> void
+  def self.extend_object obj
+    super(obj)
+    obj.__send__(:mon_initialize)
+  end
+
+  #: () -> bool
+  def mon_try_enter
+    @mon_data.try_enter
+  end
+  alias try_mon_enter mon_try_enter
+
+  #: () -> nil
+  def mon_enter
+    @mon_data.enter
+  end
+
+  #: () -> nil
+  def mon_exit
+    mon_check_owner
+    @mon_data.exit
+  end
+
+  #: () -> bool
+  def mon_locked?
+    @mon_data.mon_locked?
+  end
+
+  #: () -> bool
+  def mon_owned?
+    @mon_data.mon_owned?
+  end
+
+  #: [T] () { () -> T } -> T
+  def mon_synchronize &b
+    @mon_data.synchronize(&b)
+  end
+  alias synchronize mon_synchronize
+
+  #: () -> ConditionVariable
+  def new_cond
+    unless defined?(@mon_data)
+      mon_initialize
+      @mon_initialized_by_new_cond = true
+    end
+    ConditionVariable.new(@mon_data)
+  end
+
+  private
+
+  #: (*untyped, **untyped) ?{ (*untyped) -> untyped } -> void
+  def initialize *args, **kwargs, &block
+    super(*args, **kwargs, &block)
+    mon_initialize
+  end
+
+  #: () -> void
+  def mon_initialize
+    if defined?(@mon_data)
+      if defined?(@mon_initialized_by_new_cond)
+        return
+      elsif @mon_data_owner_object_id == object_id
+        raise ThreadError, "already initialized"
+      end
+    end
+    @mon_data = ::Monitor.new
+    @mon_data_owner_object_id = object_id
+  end
+
+  #: () -> nil
+  def mon_check_owner
+    @mon_data.mon_check_owner
+  end
+end
 
 class ThreadGroup
   # @frozen
