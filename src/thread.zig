@@ -1820,3 +1820,28 @@ test "IO.pipe ends park in the reactor, so readers woken by one write run in a f
     );
     try testing.expectEqualStrings("[]", out.cast(RString).slice());
 }
+
+test "Thread#name is shown by inspect, and an enclosed ThreadGroup admits no thread" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\t = Thread.new { sleep }
+        \\Thread.pass until t.stop?
+        \\unnamed = t.name
+        \\t.name = "worker"
+        \\shown = t.inspect.end_with?(" worker sleep>")
+        \\bad = begin; t.name = 3; rescue TypeError => e; e.message; end
+        \\g = ThreadGroup.new
+        \\before = g.enclosed?
+        \\g.add(t).enclose
+        \\out_err = begin; ThreadGroup::Default.add(t); rescue ThreadError => e; e.message; end
+        \\in_err = begin; g.add(Thread.current); rescue ThreadError => e; e.message; end
+        \\t.kill
+        \\[unnamed, t.name, shown, bad, before, g.enclosed?, g.list == [t], out_err, in_err].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[nil, "worker", true, "no implicit conversion of Integer into String", false, true, true, "can't move from the enclosed thread group", "can't move to the enclosed thread group"]
+    , out.cast(RString).slice());
+}

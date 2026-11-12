@@ -152,6 +152,31 @@ class Thread
     @group || ThreadGroup::Default
   end
 
+  # @frozen
+  #: () -> String?
+  def name
+    @name
+  end
+
+  # @frozen
+  #: (String?) -> String?
+  def name= n
+    unless n.nil?
+      ::Kernel.raise TypeError, "no implicit conversion of #{n.class} into String" unless n.is_a?(String)
+      n = n.dup.freeze
+    end
+    @name = n
+  end
+
+  # @frozen
+  #: () -> String
+  def inspect
+    s = Primitive.rb_thread_status(self)
+    state = s.equal?(:run) ? "run" : s.equal?(:sleep) ? "sleep" : "dead"
+    "#<Thread:0x" + sprintf("%016x", Primitive.address_of(self)) + (@name ? " #{@name}" : "") + " #{state}>"
+  end
+  alias to_s inspect
+
   # These are fiber-locals: each fiber running on the thread has its own.
   #: (Symbol | String) -> untyped
   def [] key
@@ -1050,12 +1075,29 @@ class ThreadGroup
     Thread.list.select { |t| t.group.equal?(self) }
   end
 
-  # Moves `thread` here from whatever group it was in.
+  # Moves `thread` here from whatever group it was in. An enclosed group lets no
+  # thread in or out this way; threads a member spawns still join it.
   # @frozen
   #: (Thread) -> ThreadGroup
   def add thread
+    ::Kernel.raise TypeError, "wrong argument type #{thread.class} (expected VM/thread)" unless thread.is_a?(Thread)
+    ::Kernel.raise ThreadError, "can't move to the enclosed thread group" if @enclosed
+    ::Kernel.raise ThreadError, "can't move from the enclosed thread group" if thread.group.enclosed?
     Primitive.send(thread, :adopt_group, self)
     self
+  end
+
+  # @frozen
+  #: () -> ThreadGroup
+  def enclose
+    @enclosed = true
+    self
+  end
+
+  # @frozen
+  #: () -> bool
+  def enclosed?
+    @enclosed ? true : false
   end
 
   Default = new
