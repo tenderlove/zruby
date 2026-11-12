@@ -857,6 +857,11 @@ pub const VM = struct {
             return if (arg_slots > window) arg_slots - window else 0;
         }
 
+        /// Words `leave` pops under the frame when the call site has no `dropargs`.
+        inline fn calleeOverflow(self: CallConv) u8 {
+            return if (self.sp > self.base_sp) @intCast(@min(self.sp - self.base_sp - 1, 255)) else 0;
+        }
+
         /// Read 0-indexed argument `i` (`0` is `arg(1)`).
         inline fn get(self: CallConv, i: usize) Value {
             return if (i < window)
@@ -882,7 +887,7 @@ pub const VM = struct {
             while (i < reg_end) : (i += 1) {
                 self.vm.ec.regs[lir.arg(@intCast(1 + i))] = val;
             }
-            var s = @max(window, from);
+            var s: usize = @max(window, from);
             while (s < to) : (s += 1) {
                 self.vm.ec.stack[self.base_sp + (s - window)] = val;
             }
@@ -1519,11 +1524,11 @@ pub const VM = struct {
     /// method's, a proc's the forgiving way, one Array spread over its parameters and
     /// any missing ones nil. Shared by `yield` and `Proc#call`. It may allocate, so
     /// the caller reloads its views after.
-    fn bindBlockArgs(self: *VM, sp: usize, blk: Value, lambda: bool, given_in: usize, kwsplat: bool) RtError!CallConv {
+    fn bindBlockArgs(self: *VM, base_sp: usize, sp: usize, blk: Value, lambda: bool, given_in: usize, kwsplat: bool) RtError!CallConv {
         const regs = &self.ec.regs;
         const iseq = method_mod.codeIseq(blk).cast(RISeq);
         const ar = iseq.arity;
-        var cc = CallConv.init(self, sp, @intCast(given_in));
+        var cc: CallConv = .{ .vm = self, .base_sp = base_sp, .sp = sp, .given = @intCast(given_in) };
         if (hasKeywordTail(ar)) {
             if (lambda) {
                 const kw_count: usize = if (kwsplat) 1 else 0;
@@ -1559,21 +1564,16 @@ pub const VM = struct {
             if (!ar.acceptsPositional(cc.given)) return self.rt.raiseArityFor(ar, cc.given);
         } else if (cc.given == 1) {
             if (blockAutosplatLen(ar, regs[lir.arg(1)])) |n| {
-                if (n + 1 <= lir.max_args) {
-                    // The Array itself lives in `arg(1)`, the first slot written, so
-                    // read the elements out before any of them land.
-                    var staged: [lir.max_args]Value = undefined;
-                    for (regs[lir.arg(1)].cast(RArray).slice(), 0..) |elem, i| staged[i] = elem;
-                    for (staged[0..n], 0..) |elem, i| regs[lir.arg(@intCast(i + 1))] = elem;
-                    cc.given = @intCast(n);
-                } else if (!ar.has_rest) {
-                    // A rest-less block declares at most `max_args - 1` parameters,
-                    // and CRuby discards the tail, so nothing past the window binds.
-                    const window = lir.max_args - 1;
-                    var staged: [lir.max_args]Value = undefined;
-                    for (regs[lir.arg(1)].cast(RArray).slice()[0..window], 0..) |elem, i| staged[i] = elem;
-                    for (staged[0..window], 0..) |elem, i| regs[lir.arg(@intCast(i + 1))] = elem;
-                    cc.given = window;
+                if (n + 1 <= lir.max_args or !ar.has_rest) {
+                    // A rest-less block discards what it has no parameter for.
+                    const slots: usize = ar.argc() - 1;
+                    const m = if (n + 1 <= lir.max_args) n else @min(n, slots);
+                    if (slots > CallConv.window) try cc.setCalleeSlots(slots);
+                    // The Array itself lives in `arg(1)`, the first slot written;
+                    // nothing here allocates, so the pointer stays good.
+                    const arr = regs[lir.arg(1)].cast(RArray);
+                    for (0..m) |i| cc.set(i, arr.slice()[i]);
+                    cc.given = @intCast(m);
                 } else {
                     // Too wide to spread, but the tail has a rest to go into: build
                     // that Array here and let `gather_rest` claim it out of
@@ -1601,9 +1601,9 @@ pub const VM = struct {
             }
         }
 
-        // Nil fill missing params
-        const fill_to = @min(ar.required, lir.max_args - 1);
-        cc.fill(cc.given, fill_to, .qnil);
+        const callee_slots = ar.argc() - 1;
+        if (callee_slots > CallConv.window) try cc.setCalleeSlots(callee_slots);
+        cc.fill(cc.given, ar.required, .qnil);
         return cc;
     }
 
@@ -2717,18 +2717,23 @@ pub const VM = struct {
                         self.ec.sp = sp;
                         const b_lambda = regs[lir.arg(0)].cast(RBlock).isLambda();
                         const kwsplat = info.flags.has_kw or info.flags.has_kwsplat;
-                        const bound = self.bindBlockArgs(sp, regs[lir.arg(0)], b_lambda, given, kwsplat) catch |err| {
+                        const bound = self.bindBlockArgs(cc.base_sp, sp, regs[lir.arg(0)], b_lambda, given, kwsplat) catch |err| {
                             try self.intoHandler(err, cursor, entry_sp);
                             continue :vm v.step(publish, pc);
                         };
                         v.reload();
+                        sp = bound.sp;
                         const blk = regs[lir.arg(0)];
                         const b = blk.cast(RBlock);
                         const passed_blk = if (info.flags.has_block) regs[lir.blk_transfer] else .qnil;
                         const fc: FrameCall = .{
                             .pc = @intCast(pc + 1),
                             .argc = bound.given + 1,
-                            .flags = .{ .rest_prebuilt = bound.rest_prebuilt },
+                            .flags = .{
+                                .rest_prebuilt = bound.rest_prebuilt,
+                                .caller_has_dropargs = info.argc > lir.max_args or info.flags.has_splat,
+                            },
+                            .callee_overflow = bound.calleeOverflow(),
                         };
                         self.enterFrame(fc, blk, passed_blk, cursor) catch |err| {
                             try self.intoHandler(err, cursor, entry_sp);
@@ -3039,11 +3044,12 @@ pub const VM = struct {
                 }
 
                 self.ec.sp = sp;
-                const bound = self.bindBlockArgs(sp, regs[lir.blk_transfer], lambda, given, x.kwsplat == 1) catch |err| {
+                const bound = self.bindBlockArgs(sp, sp, regs[lir.blk_transfer], lambda, given, x.kwsplat == 1) catch |err| {
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.step(publish, pc);
                 };
                 v.reload();
+                sp = bound.sp;
 
                 // Entered like an iseq call. The frame's method slot carries the
                 // RBlock itself (Views, ldrcref, and yieldBlock read through it),
@@ -3053,6 +3059,7 @@ pub const VM = struct {
                     .pc = @intCast(pc + 1),
                     .argc = bound.given + 1,
                     .flags = .{ .rest_prebuilt = bound.rest_prebuilt },
+                    .callee_overflow = bound.calleeOverflow(),
                 };
                 self.enterFrame(fc, blk, .qnil, cursor) catch |err| {
                     try self.intoHandler(err, cursor, entry_sp);
@@ -3639,6 +3646,7 @@ pub const VM = struct {
             try cc.bindOptionalTail(ar, given);
         } else {
             try cc.fillAbsentParams(ar, given);
+            if (method.isLayout(.block)) cc.fill(CallConv.window, ar.required, .qnil);
         }
         if (callee_kw.len > 0 and !kw_tail) {
             try cc.bindKeywords(ar, given, &.{}, callee_kw);
@@ -7357,6 +7365,50 @@ test "yield spreads a splat and keywords together" {
     try testing.expectEqual(Value.fromInt(1), try evalSource(mem,
         \\ def f(a, **kw) = yield(a, **kw)
         \\ f(2) { |*args| args.length }
+    ));
+}
+
+test "a block binds parameters past the register window" {
+    const mem = testing.allocator;
+
+    try testing.expectEqual(Value.fromInt(1), try evalSource(mem,
+        \\ pr = proc { |a, b, c, d, e, f, g, h| h.nil? ? 1 : 0 }
+        \\ pr.call(1, 2, 3)
+    ));
+    try testing.expectEqual(Value.fromInt(8), try evalSource(mem,
+        \\ pr = proc { |a, b, c, d, e, f, g, h| h }
+        \\ pr.call(1, 2, 3, 4, 5, 6, 7, 8, 9)
+    ));
+    try testing.expectEqual(Value.fromInt(89), try evalSource(mem,
+        \\ pr = proc { |a, b, c, d, e, f, g, h, i| h * 10 + i }
+        \\ pr.call([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+    ));
+    try testing.expectEqual(Value.fromInt(102031), try evalSource(mem,
+        \\ def y7
+        \\   yield 1, 2, 3, 4, 5, 6, 7
+        \\ end
+        \\ def go
+        \\   x = 10
+        \\   y = 20
+        \\   z = 30
+        \\   r = y7 { |a, b, c, d, e, f, g, h, i| h.nil? && i.nil? ? 1 : 0 }
+        \\   x * 10000 + y * 100 + z + r
+        \\ end
+        \\ go
+    ));
+    try testing.expectEqual(Value.fromInt(102031), try evalSource(mem,
+        \\ def go
+        \\   x = 10
+        \\   y = 20
+        \\   z = 30
+        \\   pr = proc { |a, b, c, d, e, f, g, h, i| h.nil? && i.nil? ? 1 : 0 }
+        \\   r = pr.call(*[1, 2])
+        \\   x * 10000 + y * 100 + z + r
+        \\ end
+        \\ go
+    ));
+    try testing.expectEqual(Value.fromInt(1), try evalSource(mem,
+        \\ instance_exec(1, 2) { |a, b, c, d, e, f, g, h, i| h.nil? && i.nil? ? 1 : 0 }
     ));
 }
 
