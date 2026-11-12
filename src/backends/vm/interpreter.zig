@@ -1039,6 +1039,12 @@ pub const VM = struct {
                 self.set(j, self.get(j + 1));
             }
             self.given -= 1;
+            if (self.sp > self.base_sp) {
+                const over = overflowFor(self.given);
+                self.vm.ec.stack[self.base_sp + over] = Value.fromInt(@intCast(over));
+                self.sp = self.base_sp + over + 1;
+                self.vm.ec.sp = self.sp;
+            }
         }
 
         /// Prepend the missing method's symbol in front of the arguments for `method_missing`.
@@ -7351,6 +7357,36 @@ test "yield spreads a splat and keywords together" {
     try testing.expectEqual(Value.fromInt(1), try evalSource(mem,
         \\ def f(a, **kw) = yield(a, **kw)
         \\ f(2) { |*args| args.length }
+    ));
+}
+
+test "send passes arguments past the register window" {
+    const mem = testing.allocator;
+
+    try testing.expectEqual(Value.fromInt(123456789), try evalSource(mem,
+        \\ def r *a
+        \\   a.join.to_i
+        \\ end
+        \\ send(:r, 1, 2, 3, 4, 5, 6, 7, 8, 9)
+    ));
+    try testing.expectEqual(Value.fromInt(10203088), try evalSource(mem,
+        \\ def r *a
+        \\   a.sum
+        \\ end
+        \\ def go
+        \\   x = 10
+        \\   y = 20
+        \\   z = 30
+        \\   s = send(:r, 1, 2, 3, 4, 5, 6, 7, 8) + send(:send, :r, 1, 2, 3, 4, 5, 6, 7, 8, 9) + send(:r, 1, 2, 3, 4, 5, 6, 7)
+        \\   x * 1000000 + y * 10000 + z * 100 + (s - 21)
+        \\ end
+        \\ go
+    ));
+    try testing.expectEqual(Value.fromInt(9080), try evalSource(mem,
+        \\ def kwo a, b, c, d, e, f, g, h, k: 1, l: 2
+        \\   k * 100 + l
+        \\ end
+        \\ send(:kwo, 1, 2, 3, 4, 5, 6, 7, 8, k: 90, l: 80)
     ));
 }
 
