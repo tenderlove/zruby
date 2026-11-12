@@ -188,10 +188,12 @@ pub const TypeSet = struct {
     pub const Bits = @FieldType(@FieldType(Atoms, "bits"), "mask");
 
     pub fn initOne(atom: Atom) TypeSet {
+        if (@inComptime()) @setEvalBranchQuota(10_000);
         return .{ .atoms = .initOne(atom) };
     }
 
     pub fn initMany(atoms: []const Atom) TypeSet {
+        if (@inComptime()) @setEvalBranchQuota(10_000);
         return .{ .atoms = .initMany(atoms) };
     }
 

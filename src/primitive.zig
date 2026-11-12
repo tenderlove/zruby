@@ -12,6 +12,7 @@ const RNumeric = @import("numeric.zig").RNumeric;
 const regexp = @import("regexp.zig");
 const method = @import("method.zig");
 const io = @import("io.zig");
+const socket = @import("socket.zig");
 const errno = @import("errno.zig");
 const dir = @import("dir.zig");
 const compar = @import("compar.zig");
@@ -81,6 +82,32 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_io_isatty", io.builtinIoIsatty, .initMany(&.{ .true_, .false_ })),
     Builtin.of("rb_builtin_file_open", io.builtinFileOpen, .top),
     Builtin.of("rb_builtin_io_pipe", io.builtinIoPipe, .top),
+    Builtin.of("rb_socket_constants", socket.builtinSocketConstants, .initOne(.array)),
+    Builtin.of("rb_socket_for_fd", socket.builtinSocketForFd, .top),
+    Builtin.of("rb_socket_create", socket.builtinSocketCreate, .top),
+    Builtin.of("rb_socket_pair", socket.builtinSocketPair, .initOne(.array)),
+    Builtin.of("rb_socket_bind", socket.builtinSocketBind, .initOne(.fixnum)),
+    Builtin.of("rb_socket_listen", socket.builtinSocketListen, .initOne(.fixnum)),
+    Builtin.of("rb_socket_accept", socket.builtinSocketAccept, .top),
+    Builtin.of("rb_socket_connect", socket.builtinSocketConnect, .initOne(.fixnum)),
+    Builtin.of("rb_socket_tcp_connect", socket.builtinSocketTcpConnect, .top),
+    Builtin.of("rb_socket_tcp_server", socket.builtinSocketTcpServer, .top),
+    Builtin.of("rb_socket_unix_connect", socket.builtinSocketUnixConnect, .top),
+    Builtin.of("rb_socket_unix_server", socket.builtinSocketUnixServer, .top),
+    Builtin.of("rb_socket_shutdown", socket.builtinSocketShutdown, .initOne(.fixnum)),
+    Builtin.of("rb_socket_recv", socket.builtinSocketRecv, .top),
+    Builtin.of("rb_socket_send", socket.builtinSocketSend, .initOne(.fixnum)),
+    Builtin.of("rb_socket_udp_send", socket.builtinSocketUdpSend, .initOne(.fixnum)),
+    Builtin.of("rb_socket_udp_bind", socket.builtinSocketUdpBind, .initOne(.fixnum)),
+    Builtin.of("rb_socket_udp_connect", socket.builtinSocketUdpConnect, .initOne(.fixnum)),
+    Builtin.of("rb_socket_setsockopt", socket.builtinSocketSetsockopt, .initOne(.fixnum)),
+    Builtin.of("rb_socket_getsockopt", socket.builtinSocketGetsockopt, .initOne(.fixnum)),
+    Builtin.of("rb_socket_addr", socket.builtinSocketAddr, .initOne(.array)),
+    Builtin.of("rb_socket_unix_addr", socket.builtinSocketUnixAddr, .initOne(.array)),
+    Builtin.of("rb_socket_pack_sockaddr_in", socket.builtinSocketPackSockaddrIn, .initOne(.string)),
+    Builtin.of("rb_socket_unpack_sockaddr_in", socket.builtinSocketUnpackSockaddrIn, .initOne(.array)),
+    Builtin.of("rb_socket_pack_sockaddr_un", socket.builtinSocketPackSockaddrUn, .initOne(.string)),
+    Builtin.of("rb_socket_unpack_sockaddr_un", socket.builtinSocketUnpackSockaddrUn, .initOne(.string)),
     Builtin.of("rb_file_stat", io.builtinFileStat, .top),
     Builtin.of("rb_file_stat_mode", io.builtinFileStatMode, .top),
     Builtin.of("rb_file_realpath", io.builtinFileRealpath, .initOne(.string)),

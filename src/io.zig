@@ -715,7 +715,7 @@ pub fn builtinIoPipe(rt: *Runtime) Error!Value {
     return ary;
 }
 
-fn castIO(rt: *Runtime, v: Value) Error!*RIO {
+pub fn castIO(rt: *Runtime, v: Value) Error!*RIO {
     if (!v.isIO()) return rt.raisef(rt.eTypeError, "not an IO: {s}", .{rt.nameOfClassOf(v)});
     return v.cast(RIO);
 }

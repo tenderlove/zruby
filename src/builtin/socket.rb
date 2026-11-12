@@ -1,0 +1,351 @@
+# frozen_string_literal: true
+
+class SocketError < StandardError
+end
+
+class BasicSocket < IO
+  @do_not_reverse_lookup = true
+
+  # @frozen
+  #: () -> bool
+  def self.do_not_reverse_lookup
+    @do_not_reverse_lookup
+  end
+
+  # @frozen
+  #: (bool) -> bool
+  def self.do_not_reverse_lookup= val
+    @do_not_reverse_lookup = !!val
+  end
+
+  # @frozen
+  #: (Integer) -> BasicSocket
+  def self.for_fd fd
+    Primitive.rb_socket_for_fd self, fd
+  end
+
+  # @frozen
+  #: () -> bool
+  def do_not_reverse_lookup
+    if @do_not_reverse_lookup.nil?
+      BasicSocket.do_not_reverse_lookup
+    else
+      @do_not_reverse_lookup
+    end
+  end
+
+  # @frozen
+  #: (bool) -> bool
+  def do_not_reverse_lookup= val
+    @do_not_reverse_lookup = !!val
+  end
+
+  # @frozen
+  #: (?(Symbol | String | Integer)) -> Integer
+  def shutdown how = :RDWR
+    code = case how
+           when :RD, :SHUT_RD, "RD", "SHUT_RD", Socket::SHUT_RD
+             Socket::SHUT_RD
+           when :WR, :SHUT_WR, "WR", "SHUT_WR", Socket::SHUT_WR
+             Socket::SHUT_WR
+           when :RDWR, :SHUT_RDWR, "RDWR", "SHUT_RDWR", Socket::SHUT_RDWR
+             Socket::SHUT_RDWR
+           else
+             raise ArgumentError, "unknown shutdown argument: #{how.inspect}"
+           end
+    Primitive.rb_socket_shutdown self, code
+  end
+
+  # @frozen
+  #: () -> nil
+  def close_read
+    shutdown Socket::SHUT_RD
+    nil
+  end
+
+  # @frozen
+  #: () -> nil
+  def close_write
+    shutdown Socket::SHUT_WR
+    nil
+  end
+
+  # @frozen
+  #: (Integer, ?Integer) -> String
+  def recv maxlen, flags = 0
+    Primitive.rb_socket_recv self, maxlen, flags, false
+  end
+
+  # @frozen
+  #: (String, Integer, ?String?) -> Integer
+  def send mesg, flags, dest_sockaddr = nil
+    Primitive.rb_socket_send self, mesg, flags, dest_sockaddr
+  end
+
+  # @frozen
+  #: (Integer, Integer, (Integer | bool | String)) -> Integer
+  def setsockopt level, optname, optval
+    Primitive.rb_socket_setsockopt self, level, optname, optval
+  end
+
+  # @frozen
+  #: (Integer, Integer) -> Integer
+  def getsockopt level, optname
+    Primitive.rb_socket_getsockopt self, level, optname
+  end
+end
+
+class IPSocket < BasicSocket
+  # @frozen
+  #: (?bool?) -> [String, Integer, String, String]
+  def addr reverse_lookup = nil
+    rev = reverse_lookup.nil? ? !do_not_reverse_lookup : !!reverse_lookup
+    Primitive.rb_socket_addr self, false, rev
+  end
+
+  # @frozen
+  #: (?bool?) -> [String, Integer, String, String]
+  def peeraddr reverse_lookup = nil
+    rev = reverse_lookup.nil? ? !do_not_reverse_lookup : !!reverse_lookup
+    Primitive.rb_socket_addr self, true, rev
+  end
+
+  # @frozen
+  #: (Integer, ?Integer) -> [String, [String, Integer, String, String]]
+  def recvfrom maxlen, flags = 0
+    Primitive.rb_socket_recv self, maxlen, flags, true
+  end
+end
+
+class TCPSocket < IPSocket
+  # @frozen
+  #: (String?, (Integer | String), ?String?, ?(Integer | String)?) -> TCPSocket
+  def self.new remote_host, remote_port, local_host = nil, local_port = nil
+    Primitive.rb_socket_tcp_connect self, remote_host, remote_port, local_host, local_port
+  end
+
+  class << self
+    alias open new
+  end
+end
+
+class TCPServer < TCPSocket
+  # @frozen
+  #: ((String | Integer | nil), ?(Integer | String)?) -> TCPServer
+  def self.new hostname, port = nil
+    if port.nil? && (Integer === hostname || hostname.nil?)
+      port = hostname
+      hostname = nil
+    end
+    Primitive.rb_socket_tcp_server self, hostname, port
+  end
+
+  class << self
+    alias open new
+  end
+
+  # @frozen
+  #: () -> TCPSocket
+  def accept
+    Primitive.rb_socket_accept self, TCPSocket
+  end
+
+  # @frozen
+  #: (Integer) -> Integer
+  def listen backlog
+    Primitive.rb_socket_listen self, backlog
+  end
+end
+
+class UDPSocket < IPSocket
+  # @frozen
+  #: (?Integer) -> UDPSocket
+  def self.new address_family = Socket::AF_INET
+    Primitive.rb_socket_create self, address_family, Socket::SOCK_DGRAM, 0
+  end
+
+  class << self
+    alias open new
+  end
+
+  # @frozen
+  #: (String?, (Integer | String)) -> Integer
+  def bind host, port
+    Primitive.rb_socket_udp_bind self, host, port
+  end
+
+  # @frozen
+  #: (String?, (Integer | String)) -> Integer
+  def connect host, port
+    Primitive.rb_socket_udp_connect self, host, port
+  end
+
+  # @frozen
+  #: (String, Integer, ?String?, ?(Integer | String)?) -> Integer
+  def send mesg, flags, host = nil, port = nil
+    if host.nil? && port.nil?
+      Primitive.rb_socket_send self, mesg, flags, nil
+    else
+      Primitive.rb_socket_udp_send self, mesg, flags, host, port
+    end
+  end
+end
+
+class UNIXSocket < BasicSocket
+  # @frozen
+  #: (String) -> UNIXSocket
+  def self.new path
+    Primitive.rb_socket_unix_connect self, path
+  end
+
+  class << self
+    alias open new
+  end
+
+  # @frozen
+  #: (?Integer, ?Integer) -> [UNIXSocket, UNIXSocket]
+  def self.pair type = Socket::SOCK_STREAM, protocol = 0
+    Primitive.rb_socket_pair self, Socket::AF_UNIX, type, protocol
+  end
+
+  class << self
+    alias socketpair pair
+  end
+
+  # @frozen
+  #: () -> [String, String]
+  def addr
+    Primitive.rb_socket_unix_addr self, false
+  end
+
+  # @frozen
+  #: () -> [String, String]
+  def peeraddr
+    Primitive.rb_socket_unix_addr self, true
+  end
+
+  # @frozen
+  #: () -> String
+  def path
+    addr[1]
+  end
+end
+
+class UNIXServer < UNIXSocket
+  # @frozen
+  #: (String) -> UNIXServer
+  def self.new path
+    Primitive.rb_socket_unix_server self, path
+  end
+
+  class << self
+    alias open new
+  end
+
+  # @frozen
+  #: () -> UNIXSocket
+  def accept
+    Primitive.rb_socket_accept self, UNIXSocket
+  end
+
+  # @frozen
+  #: (Integer) -> Integer
+  def listen backlog
+    Primitive.rb_socket_listen self, backlog
+  end
+end
+
+class Socket < BasicSocket
+  module Constants
+    AF_UNSPEC, AF_UNIX, AF_INET, AF_INET6,
+    SOCK_STREAM, SOCK_DGRAM,
+    SOL_SOCKET, SO_REUSEADDR, SO_ERROR, SO_KEEPALIVE,
+    IPPROTO_IP, IPPROTO_TCP, IPPROTO_UDP, TCP_NODELAY,
+    SHUT_RD, SHUT_WR, SHUT_RDWR,
+    MSG_OOB, MSG_PEEK, MSG_DONTROUTE, MSG_DONTWAIT,
+    SOMAXCONN = Primitive.rb_socket_constants
+
+    PF_UNSPEC = AF_UNSPEC
+    PF_UNIX = AF_UNIX
+    PF_INET = AF_INET
+    PF_INET6 = AF_INET6
+  end
+
+  include Constants
+
+  # @frozen
+  #: (Integer, Integer, ?Integer) -> Socket
+  def self.new domain, socktype, protocol = 0
+    Primitive.rb_socket_create self, domain, socktype, protocol
+  end
+
+  class << self
+    alias open new
+  end
+
+  # @frozen
+  #: (Integer, Integer, ?Integer) -> [Socket, Socket]
+  def self.pair domain, type, protocol = 0
+    Primitive.rb_socket_pair self, domain, type, protocol
+  end
+
+  class << self
+    alias socketpair pair
+  end
+
+  # @frozen
+  #: ((Integer | String | nil), String?) -> String
+  def self.pack_sockaddr_in port, host
+    Primitive.rb_socket_pack_sockaddr_in port, host
+  end
+
+  class << self
+    alias sockaddr_in pack_sockaddr_in
+  end
+
+  # @frozen
+  #: (String) -> [Integer, String]
+  def self.unpack_sockaddr_in sockaddr
+    Primitive.rb_socket_unpack_sockaddr_in sockaddr
+  end
+
+  # @frozen
+  #: (String) -> String
+  def self.pack_sockaddr_un path
+    Primitive.rb_socket_pack_sockaddr_un path
+  end
+
+  class << self
+    alias sockaddr_un pack_sockaddr_un
+  end
+
+  # @frozen
+  #: (String) -> String
+  def self.unpack_sockaddr_un sockaddr
+    Primitive.rb_socket_unpack_sockaddr_un sockaddr
+  end
+
+  # @frozen
+  #: (String) -> Integer
+  def bind sockaddr
+    Primitive.rb_socket_bind self, sockaddr
+  end
+
+  # @frozen
+  #: (Integer) -> Integer
+  def listen backlog
+    Primitive.rb_socket_listen self, backlog
+  end
+
+  # @frozen
+  #: () -> Socket
+  def accept
+    Primitive.rb_socket_accept self, Socket
+  end
+
+  # @frozen
+  #: (String) -> Integer
+  def connect sockaddr
+    Primitive.rb_socket_connect self, sockaddr
+  end
+end

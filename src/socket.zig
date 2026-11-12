@@ -1,0 +1,1155 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const runtime = @import("runtime.zig");
+const Runtime = runtime.Runtime;
+const Error = runtime.Error;
+const Value = @import("value.zig").Value;
+const RString = @import("string.zig").RString;
+const RArray = @import("array.zig").RArray;
+const io = @import("io.zig");
+const RIO = io.RIO;
+const errno = @import("errno.zig");
+const Job = @import("blocking.zig").Job;
+const Scope = @import("gc.zig").Scope;
+
+const E = std.c.E;
+
+fn setCloexec(fd: i32) !void {
+    if (std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.posix.FD_CLOEXEC)) < 0) return error.FcntlFailed;
+}
+
+pub fn makeNonblockCloexec(fd: i32) !void {
+    try io.setNonblock(fd);
+    try setCloexec(fd);
+}
+
+fn createSocketFd(rt: *Runtime, domain: c_uint, sock_type: c_uint, protocol: c_uint) Error!i32 {
+    const extra: c_uint = if (builtin.os.tag == .linux) std.c.SOCK.NONBLOCK | std.c.SOCK.CLOEXEC else 0;
+    var attempt: u8 = 0;
+    while (true) {
+        const fd = std.c.socket(domain, sock_type | extra, protocol);
+        if (fd >= 0) {
+            if (builtin.os.tag != .linux) {
+                makeNonblockCloexec(fd) catch {
+                    _ = std.c.close(fd);
+                    return rt.raiseWith(rt.eIOError, "failed to configure socket");
+                };
+            }
+            return fd;
+        }
+        const e = errno.last();
+        if ((e == .MFILE or e == .NFILE) and attempt < 3) {
+            attempt += 1;
+            rt.gcForFd();
+            continue;
+        }
+        return errno.raise(rt, e, "socket(2)", null);
+    }
+}
+
+fn intArg(rt: *Runtime, v: Value) Error!i64 {
+    if (!v.isFixnum()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(v)});
+    return v.toInt();
+}
+
+fn cIntArg(rt: *Runtime, v: Value) Error!c_int {
+    const n = try intArg(rt, v);
+    return std.math.cast(c_int, n) orelse rt.raiseWith(rt.eRangeError, "integer out of range");
+}
+
+fn cUintArg(rt: *Runtime, v: Value) Error!c_uint {
+    const n = try intArg(rt, v);
+    return std.math.cast(c_uint, n) orelse rt.raiseWith(rt.eRangeError, "integer out of range");
+}
+
+fn portString(rt: *Runtime, port_val: Value, buf: *[32]u8) Error!?[*:0]const u8 {
+    if (port_val.isNil()) return null;
+    if (port_val.isFixnum()) {
+        const p = port_val.toInt();
+        if (p < 0 or p > 65535) return rt.raisef(rt.eArgumentError, "invalid port {d}", .{p});
+        const s = std.fmt.bufPrint(buf, "{d}\x00", .{p}) catch unreachable;
+        return @ptrCast(s.ptr);
+    }
+    if (port_val.isString()) {
+        const s = port_val.cast(RString).slice();
+        if (s.len >= buf.len) return rt.raiseWith(rt.eArgumentError, "service name too long");
+        @memcpy(buf[0..s.len], s);
+        buf[s.len] = 0;
+        return @ptrCast(buf);
+    }
+    return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(port_val)});
+}
+
+fn hostString(rt: *Runtime, host_val: Value, buf: *[256]u8) Error!?[*:0]const u8 {
+    if (host_val.isNil()) return null;
+    if (!host_val.isString()) {
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(host_val)});
+    }
+    const s = host_val.cast(RString).slice();
+    if (s.len == 0) return null;
+    if (s.len >= buf.len) return rt.raiseWith(rt.eArgumentError, "hostname too long");
+    @memcpy(buf[0..s.len], s);
+    buf[s.len] = 0;
+    return @ptrCast(buf);
+}
+
+const AddrInfoJob = struct {
+    job: Job = .{ .run = run },
+    node: ?[*:0]const u8,
+    service: ?[*:0]const u8,
+    hints: std.c.addrinfo,
+    res: ?*std.c.addrinfo = null,
+    err: std.c.EAI = @enumFromInt(0),
+
+    fn run(j: *Job) void {
+        const self: *AddrInfoJob = @fieldParentPtr("job", j);
+        self.err = std.c.getaddrinfo(self.node, self.service, &self.hints, &self.res);
+    }
+};
+
+fn resolveAddrInfo(
+    rt: *Runtime,
+    node: ?[*:0]const u8,
+    service: ?[*:0]const u8,
+    hints: std.c.addrinfo,
+) Error!*std.c.addrinfo {
+    var job: AddrInfoJob = .{
+        .node = node,
+        .service = service,
+        .hints = hints,
+    };
+    try rt.checkThreadInterrupt(true);
+    rt.scheduler.runBlocking(&job.job);
+    try rt.checkInterruptsBlocking();
+
+    if (@intFromEnum(job.err) != 0) {
+        if (job.res) |r| std.c.freeaddrinfo(r);
+        const msg = std.mem.span(std.c.gai_strerror(job.err));
+        return raiseSocketError(rt, msg);
+    }
+    return job.res orelse raiseSocketError(rt, "getaddrinfo returned no addresses");
+}
+
+fn raiseSocketError(rt: *Runtime, msg: []const u8) Error {
+    const scope = rt.newScope();
+    defer scope.release();
+    const cls = scope.holdRef(rt.cObject.cast(RClass).constGet(try rt.intern("SocketError")) orelse rt.eStandardError);
+    const s = try rt.newString(msg);
+    const exc = try rt.funcall(cls.get(), try rt.intern("new"), &.{s});
+    rt.errinfo = exc;
+    return error.RubyException;
+}
+
+const RClass = @import("class.zig").RClass;
+
+const NameInfoJob = struct {
+    job: Job = .{ .run = run },
+    addr: *const std.c.sockaddr,
+    addrlen: std.c.socklen_t,
+    host: *[1025]u8,
+    serv: *[32]u8,
+    flags: std.c.NI,
+    err: std.c.EAI = @enumFromInt(0),
+
+    fn run(j: *Job) void {
+        const self: *NameInfoJob = @fieldParentPtr("job", j);
+        self.err = std.c.getnameinfo(
+            self.addr,
+            self.addrlen,
+            self.host,
+            self.host.len,
+            self.serv,
+            self.serv.len,
+            self.flags,
+        );
+    }
+};
+
+fn formatIpAddrArray(
+    rt: *Runtime,
+    sa: *const std.c.sockaddr,
+    len: std.c.socklen_t,
+    reverse: bool,
+) Error!Value {
+    const family: c_int = @intCast(sa.family);
+    const af_name: []const u8 = switch (family) {
+        std.c.AF.INET => "AF_INET",
+        std.c.AF.INET6 => "AF_INET6",
+        std.c.AF.UNIX => return formatUnixAddrArray(rt, sa, len),
+        else => "AF_UNSPEC",
+    };
+
+    var ip_buf: [1025]u8 = undefined;
+    var serv_buf: [32]u8 = undefined;
+    var num_job: NameInfoJob = .{
+        .addr = sa,
+        .addrlen = len,
+        .host = &ip_buf,
+        .serv = &serv_buf,
+        .flags = .{ .NUMERICHOST = true, .NUMERICSERV = true },
+    };
+    NameInfoJob.run(&num_job.job);
+    if (@intFromEnum(num_job.err) != 0) {
+        return raiseSocketError(rt, std.mem.span(std.c.gai_strerror(num_job.err)));
+    }
+    const ip_slice = std.mem.sliceTo(&ip_buf, 0);
+    const serv_slice = std.mem.sliceTo(&serv_buf, 0);
+    const port_num = std.fmt.parseInt(i64, serv_slice, 10) catch 0;
+
+    var host_buf: [1025]u8 = undefined;
+    var host_slice: []const u8 = ip_slice;
+    if (reverse) {
+        var rev_serv: [32]u8 = undefined;
+        var rev_job: NameInfoJob = .{
+            .addr = sa,
+            .addrlen = len,
+            .host = &host_buf,
+            .serv = &rev_serv,
+            .flags = .{ .NUMERICSERV = true },
+        };
+        try rt.checkThreadInterrupt(true);
+        rt.scheduler.runBlocking(&rev_job.job);
+        try rt.checkInterruptsBlocking();
+        if (@intFromEnum(rev_job.err) == 0) {
+            host_slice = std.mem.sliceTo(&host_buf, 0);
+        }
+    }
+
+    const scope = rt.newScope();
+    defer scope.release();
+    const af_v = scope.holdRef(try rt.newString(af_name));
+    const host_v = scope.holdRef(try rt.newString(host_slice));
+    const ip_v = scope.holdRef(try rt.newString(ip_slice));
+    const ary = try rt.newArray(4);
+    const a = ary.cast(RArray);
+    a.pushPresized(rt.heap, af_v.get());
+    a.pushPresized(rt.heap, Value.fromInt(port_num));
+    a.pushPresized(rt.heap, host_v.get());
+    a.pushPresized(rt.heap, ip_v.get());
+    return ary;
+}
+
+fn formatUnixAddrArray(rt: *Runtime, sa: *const std.c.sockaddr, len: std.c.socklen_t) Error!Value {
+    const un: *const std.c.sockaddr.un = @ptrCast(@alignCast(sa));
+    const path_offset = @offsetOf(std.c.sockaddr.un, "path");
+    const max_len = if (len > path_offset) @min(@as(usize, @intCast(len)) - path_offset, un.path.len) else 0;
+    const path = std.mem.sliceTo(un.path[0..max_len], 0);
+
+    const scope = rt.newScope();
+    defer scope.release();
+    const af_v = scope.holdRef(try rt.newString("AF_UNIX"));
+    const path_v = scope.holdRef(try rt.newString(path));
+    const ary = try rt.newArray(2);
+    const a = ary.cast(RArray);
+    a.pushPresized(rt.heap, af_v.get());
+    a.pushPresized(rt.heap, path_v.get());
+    return ary;
+}
+
+fn connectFd(
+    rt: *Runtime,
+    io_h: anytype,
+    addr: *const std.c.sockaddr,
+    addrlen: std.c.socklen_t,
+) Error!void {
+    while (true) {
+        const rio = io_h.ptr();
+        if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+        const rc = std.c.connect(rio.fd, addr, addrlen);
+        if (rc == 0) return;
+
+        const e = errno.last();
+        switch (e) {
+            .INTR => {
+                try rt.checkInterruptsBlocking();
+                continue;
+            },
+            .ISCONN => return,
+            .INPROGRESS, .ALREADY => {
+                try rt.checkThreadInterrupt(true);
+                rt.scheduler.parkOnFd(rio.fd, .write, false) catch
+                    return rt.raiseWith(rt.eIOError, "socket connect failed");
+                try rt.checkInterruptsBlocking();
+
+                const rio2 = io_h.ptr();
+                if (rio2.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+                var so_err: c_int = 0;
+                var so_len: std.c.socklen_t = @sizeOf(c_int);
+                if (std.c.getsockopt(rio2.fd, std.c.SOL.SOCKET, std.c.SO.ERROR, &so_err, &so_len) < 0) {
+                    return errno.raise(rt, errno.last(), "getsockopt(2)", null);
+                }
+                if (so_err != 0) {
+                    return errno.raise(rt, @enumFromInt(so_err), "connect(2)", null);
+                }
+                return;
+            },
+            else => return errno.raise(rt, e, "connect(2)", null),
+        }
+    }
+}
+
+fn buildUnixSockaddr(rt: *Runtime, path_val: Value) Error!struct { addr: std.c.sockaddr.un, len: std.c.socklen_t } {
+    if (!path_val.isString()) {
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(path_val)});
+    }
+    const path = path_val.cast(RString).slice();
+    var un: std.c.sockaddr.un = .{
+        .family = std.c.AF.UNIX,
+        .path = @splat(0),
+    };
+    if (path.len >= un.path.len) {
+        return rt.raisef(rt.eArgumentError, "too long unix socket path ({d} bytes given but {d} bytes max)", .{ path.len, un.path.len });
+    }
+    @memcpy(un.path[0..path.len], path);
+    const len: std.c.socklen_t = @intCast(@offsetOf(std.c.sockaddr.un, "path") + path.len + 1);
+    if (@hasField(std.c.sockaddr.un, "len")) {
+        un.len = @intCast(len);
+    }
+    return .{ .addr = un, .len = len };
+}
+
+pub fn builtinSocketConstants(rt: *Runtime) Error!Value {
+    const vals = [_]i64{
+        std.c.AF.UNSPEC,
+        std.c.AF.UNIX,
+        std.c.AF.INET,
+        std.c.AF.INET6,
+        std.c.SOCK.STREAM,
+        std.c.SOCK.DGRAM,
+        std.c.SOL.SOCKET,
+        std.c.SO.REUSEADDR,
+        std.c.SO.ERROR,
+        std.c.SO.KEEPALIVE,
+        std.c.IPPROTO.IP,
+        std.c.IPPROTO.TCP,
+        std.c.IPPROTO.UDP,
+        std.c.TCP.NODELAY,
+        std.c.SHUT.RD,
+        std.c.SHUT.WR,
+        std.c.SHUT.RDWR,
+        std.c.MSG.OOB,
+        std.c.MSG.PEEK,
+        std.c.MSG.DONTROUTE,
+        std.c.MSG.DONTWAIT,
+        std.c.SOMAXCONN,
+    };
+    const ary = try rt.newArray(vals.len);
+    const a = ary.cast(RArray);
+    for (vals) |v| a.pushPresized(rt.heap, Value.fromInt(v));
+    return ary;
+}
+
+pub fn builtinSocketForFd(rt: *Runtime, cls: Value, fd_val: Value) Error!Value {
+    const fd = try cIntArg(rt, fd_val);
+    if (fd < 0) return rt.raiseWith(rt.eArgumentError, "invalid file descriptor");
+    makeNonblockCloexec(fd) catch return errno.raise(rt, errno.last(), "fcntl(2)", null);
+    return RIO.init(rt, cls, fd, true);
+}
+
+pub fn builtinSocketCreate(rt: *Runtime, cls: Value, domain_val: Value, type_val: Value, proto_val: Value) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const cls_h = scope.holdRef(cls);
+
+    const domain = try cUintArg(rt, domain_val);
+    const sock_type = try cUintArg(rt, type_val);
+    const proto = try cUintArg(rt, proto_val);
+    const fd = try createSocketFd(rt, domain, sock_type, proto);
+    errdefer _ = std.c.close(fd);
+    return RIO.init(rt, cls_h.get(), fd, true);
+}
+
+pub fn builtinSocketPair(rt: *Runtime, cls: Value, domain_val: Value, type_val: Value, proto_val: Value) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const cls_h = scope.holdRef(cls);
+
+    const domain = try cUintArg(rt, domain_val);
+    const sock_type = try cUintArg(rt, type_val);
+    const proto = try cUintArg(rt, proto_val);
+    const extra: c_uint = if (builtin.os.tag == .linux) std.c.SOCK.NONBLOCK | std.c.SOCK.CLOEXEC else 0;
+
+    var fds: [2]std.c.fd_t = undefined;
+    var attempt: u8 = 0;
+    while (true) {
+        if (std.c.socketpair(domain, sock_type | extra, proto, &fds) == 0) break;
+        const e = errno.last();
+        if ((e == .MFILE or e == .NFILE) and attempt < 3) {
+            attempt += 1;
+            rt.gcForFd();
+            continue;
+        }
+        return errno.raise(rt, e, "socketpair(2)", null);
+    }
+    errdefer {
+        _ = std.c.close(fds[0]);
+        _ = std.c.close(fds[1]);
+    }
+    if (builtin.os.tag != .linux) {
+        for (fds) |fd| {
+            makeNonblockCloexec(fd) catch return rt.raiseWith(rt.eIOError, "failed to configure socketpair");
+        }
+    }
+    const s0 = scope.holdRef(try RIO.init(rt, cls_h.get(), fds[0], true));
+    const s1 = scope.holdRef(try RIO.init(rt, cls_h.get(), fds[1], true));
+    const ary = try rt.newArray(2);
+    const a = ary.cast(RArray);
+    a.pushPresized(rt.heap, s0.get());
+    a.pushPresized(rt.heap, s1.get());
+    return ary;
+}
+
+pub fn builtinSocketBind(rt: *Runtime, recv: Value, addr_val: Value) Error!Value {
+    const rio = try io.castIO(rt, recv);
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    if (!addr_val.isString()) {
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(addr_val)});
+    }
+    const bytes = addr_val.cast(RString).slice();
+    if (bytes.len < @sizeOf(std.c.sockaddr)) return rt.raiseWith(rt.eArgumentError, "invalid sockaddr");
+    const sa: *const std.c.sockaddr = @ptrCast(@alignCast(bytes.ptr));
+    if (std.c.bind(rio.fd, sa, @intCast(bytes.len)) < 0) {
+        return errno.raise(rt, errno.last(), "bind(2)", null);
+    }
+    return Value.fromInt(0);
+}
+
+pub fn builtinSocketListen(rt: *Runtime, recv: Value, backlog_val: Value) Error!Value {
+    const rio = try io.castIO(rt, recv);
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    const backlog = try cUintArg(rt, backlog_val);
+    if (std.c.listen(rio.fd, backlog) < 0) {
+        return errno.raise(rt, errno.last(), "listen(2)", null);
+    }
+    return Value.fromInt(0);
+}
+
+pub fn builtinSocketAccept(rt: *Runtime, recv: Value, client_cls: Value) Error!Value {
+    _ = try io.castIO(rt, recv);
+
+    const scope = rt.newScope();
+    defer scope.release();
+    const io_h = scope.hold(RIO, recv);
+    const cls_h = scope.holdRef(client_cls);
+
+    var attempt: u8 = 0;
+    while (true) {
+        const rio = io_h.ptr();
+        if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+
+        const fd = std.c.accept(rio.fd, null, null);
+        if (fd >= 0) {
+            makeNonblockCloexec(fd) catch {
+                _ = std.c.close(fd);
+                return rt.raiseWith(rt.eIOError, "failed to configure accepted socket");
+            };
+            return RIO.init(rt, cls_h.get(), fd, true);
+        }
+
+        const e = errno.last();
+        switch (e) {
+            .AGAIN => {
+                try rt.checkThreadInterrupt(true);
+                rt.scheduler.parkOnFd(rio.fd, .read, false) catch
+                    return rt.raiseWith(rt.eIOError, "accept failed");
+                try rt.checkInterruptsBlocking();
+            },
+            .INTR => try rt.checkInterruptsBlocking(),
+            .MFILE, .NFILE => {
+                if (attempt >= 3) return errno.raise(rt, e, "accept(2)", null);
+                attempt += 1;
+                rt.gcForFd();
+            },
+            else => return errno.raise(rt, e, "accept(2)", null),
+        }
+    }
+}
+
+pub fn builtinSocketConnect(rt: *Runtime, recv: Value, addr_val: Value) Error!Value {
+    _ = try io.castIO(rt, recv);
+    if (!addr_val.isString()) {
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(addr_val)});
+    }
+
+    const scope = rt.newScope();
+    defer scope.release();
+    const io_h = scope.hold(RIO, recv);
+    const addr_h = scope.hold(RString, addr_val);
+
+    // Copy sockaddr into a stable buffer since `connectFd` can park and move `addr_h`.
+    var storage: std.c.sockaddr.storage = undefined;
+    const bytes = addr_h.ptr().slice();
+    if (bytes.len < @sizeOf(std.c.sockaddr) or bytes.len > @sizeOf(std.c.sockaddr.storage)) {
+        return rt.raiseWith(rt.eArgumentError, "invalid sockaddr");
+    }
+    const dst: [*]u8 = @ptrCast(&storage);
+    @memcpy(dst[0..bytes.len], bytes);
+    try connectFd(rt, io_h, @ptrCast(&storage), @intCast(bytes.len));
+    return Value.fromInt(0);
+}
+
+pub fn builtinSocketTcpConnect(
+    rt: *Runtime,
+    cls: Value,
+    host_val: Value,
+    port_val: Value,
+    local_host_val: Value,
+    local_port_val: Value,
+) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const cls_h = scope.holdRef(cls);
+
+    var host_buf: [256]u8 = undefined;
+    var port_buf: [32]u8 = undefined;
+    const node = try hostString(rt, host_val, &host_buf);
+    const service = try portString(rt, port_val, &port_buf);
+
+    var hints = std.mem.zeroes(std.c.addrinfo);
+    hints.family = std.c.AF.UNSPEC;
+    hints.socktype = std.c.SOCK.STREAM;
+    const res = try resolveAddrInfo(rt, node, service, hints);
+    defer std.c.freeaddrinfo(res);
+
+    var local_res: ?*std.c.addrinfo = null;
+    defer if (local_res) |lr| std.c.freeaddrinfo(lr);
+    if (!local_host_val.isNil() or !local_port_val.isNil()) {
+        var lh_buf: [256]u8 = undefined;
+        var lp_buf: [32]u8 = undefined;
+        const lnode = try hostString(rt, local_host_val, &lh_buf);
+        const lserv = try portString(rt, local_port_val, &lp_buf);
+        local_res = try resolveAddrInfo(rt, lnode, lserv, hints);
+    }
+
+    var last_err: ?E = null;
+    var cur: ?*std.c.addrinfo = res;
+    while (cur) |ai| : (cur = ai.next) {
+        const addr = ai.addr orelse continue;
+        const fd = createSocketFd(rt, @intCast(ai.family), @intCast(ai.socktype), @intCast(ai.protocol)) catch |e| {
+            if (e == error.RubyException) {
+                last_err = errno.last();
+                continue;
+            }
+            return e;
+        };
+        const sock_v = RIO.init(rt, cls_h.get(), fd, true) catch |e| {
+            _ = std.c.close(fd);
+            return e;
+        };
+        const sock_h = scope.hold(RIO, sock_v);
+
+        if (local_res) |lres| {
+            var lcur: ?*std.c.addrinfo = lres;
+            var bound = false;
+            while (lcur) |lai| : (lcur = lai.next) {
+                if (lai.family != ai.family) continue;
+                const laddr = lai.addr orelse continue;
+                if (std.c.bind(sock_h.ptr().fd, laddr, lai.addrlen) == 0) {
+                    bound = true;
+                    break;
+                }
+            }
+            if (!bound) {
+                last_err = errno.last();
+                sock_h.ptr().closeFd();
+                continue;
+            }
+        }
+
+        connectFd(rt, sock_h, addr, ai.addrlen) catch |e| {
+            if (e == error.RubyException and ai.next != null) {
+                sock_h.ptr().closeFd();
+                continue;
+            }
+            sock_h.ptr().closeFd();
+            return e;
+        };
+        return sock_h.get();
+    }
+
+    if (last_err) |e| return errno.raise(rt, e, "connect(2)", null);
+    return raiseSocketError(rt, "failed to connect");
+}
+
+pub fn builtinSocketTcpServer(rt: *Runtime, cls: Value, host_val: Value, port_val: Value) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const cls_h = scope.holdRef(cls);
+
+    var host_buf: [256]u8 = undefined;
+    var port_buf: [32]u8 = undefined;
+    const node = try hostString(rt, host_val, &host_buf);
+    const service = (try portString(rt, port_val, &port_buf)) orelse "0";
+
+    var hints = std.mem.zeroes(std.c.addrinfo);
+    hints.family = std.c.AF.UNSPEC;
+    hints.socktype = std.c.SOCK.STREAM;
+    hints.flags = .{ .PASSIVE = true };
+    const res = try resolveAddrInfo(rt, node, service, hints);
+    defer std.c.freeaddrinfo(res);
+
+    var last_err: E = .ADDRNOTAVAIL;
+    var cur: ?*std.c.addrinfo = res;
+    while (cur) |ai| : (cur = ai.next) {
+        const addr = ai.addr orelse continue;
+        const fd = createSocketFd(rt, @intCast(ai.family), @intCast(ai.socktype), @intCast(ai.protocol)) catch |e| {
+            if (e == error.RubyException) {
+                last_err = errno.last();
+                continue;
+            }
+            return e;
+        };
+
+        var yes: c_int = 1;
+        _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, std.c.SO.REUSEADDR, &yes, @sizeOf(c_int));
+
+        if (std.c.bind(fd, addr, ai.addrlen) < 0) {
+            last_err = errno.last();
+            _ = std.c.close(fd);
+            continue;
+        }
+        if (std.c.listen(fd, std.c.SOMAXCONN) < 0) {
+            last_err = errno.last();
+            _ = std.c.close(fd);
+            continue;
+        }
+        return RIO.init(rt, cls_h.get(), fd, true);
+    }
+
+    return errno.raise(rt, last_err, "bind(2)", null);
+}
+
+pub fn builtinSocketUnixConnect(rt: *Runtime, cls: Value, path_val: Value) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const cls_h = scope.holdRef(cls);
+    const un = try buildUnixSockaddr(rt, path_val);
+
+    const fd = try createSocketFd(rt, std.c.AF.UNIX, std.c.SOCK.STREAM, 0);
+    const sock_v = RIO.init(rt, cls_h.get(), fd, true) catch |e| {
+        _ = std.c.close(fd);
+        return e;
+    };
+    const sock_h = scope.hold(RIO, sock_v);
+    connectFd(rt, sock_h, @ptrCast(&un.addr), un.len) catch |e| {
+        sock_h.ptr().closeFd();
+        return e;
+    };
+    return sock_h.get();
+}
+
+pub fn builtinSocketUnixServer(rt: *Runtime, cls: Value, path_val: Value) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const cls_h = scope.holdRef(cls);
+    const un = try buildUnixSockaddr(rt, path_val);
+
+    const fd = try createSocketFd(rt, std.c.AF.UNIX, std.c.SOCK.STREAM, 0);
+    errdefer _ = std.c.close(fd);
+
+    if (std.c.bind(fd, @ptrCast(&un.addr), un.len) < 0) {
+        return errno.raise(rt, errno.last(), "bind(2)", null);
+    }
+    if (std.c.listen(fd, std.c.SOMAXCONN) < 0) {
+        return errno.raise(rt, errno.last(), "listen(2)", null);
+    }
+    return RIO.init(rt, cls_h.get(), fd, true);
+}
+
+pub fn builtinSocketShutdown(rt: *Runtime, recv: Value, how_val: Value) Error!Value {
+    const rio = try io.castIO(rt, recv);
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    const how = try cIntArg(rt, how_val);
+    if (std.c.shutdown(rio.fd, how) < 0) {
+        return errno.raise(rt, errno.last(), "shutdown(2)", null);
+    }
+    return Value.fromInt(0);
+}
+
+pub fn builtinSocketRecv(rt: *Runtime, recv: Value, maxlen_val: Value, flags_val: Value, with_addr_val: Value) Error!Value {
+    _ = try io.castIO(rt, recv);
+    const maxlen_i = try intArg(rt, maxlen_val);
+    if (maxlen_i < 0) return rt.raiseWith(rt.eArgumentError, "negative string size (or size too big)");
+    const maxlen: usize = @intCast(maxlen_i);
+    const flags = try cIntArg(rt, flags_val);
+    const with_addr = with_addr_val.isTruthy();
+
+    const scope = rt.newScope();
+    defer scope.release();
+    const io_h = scope.hold(RIO, recv);
+
+    var buf = try rt.mem.alloc(u8, @max(maxlen, 1));
+    defer rt.mem.free(buf);
+
+    while (true) {
+        const rio = io_h.ptr();
+        if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+
+        var storage: std.c.sockaddr.storage = undefined;
+        var addrlen: std.c.socklen_t = @sizeOf(std.c.sockaddr.storage);
+        const n = std.c.recvfrom(
+            rio.fd,
+            buf.ptr,
+            maxlen,
+            @intCast(flags),
+            if (with_addr) @ptrCast(&storage) else null,
+            if (with_addr) &addrlen else null,
+        );
+        if (n >= 0) {
+            const data = buf[0..@intCast(n)];
+            const str_v = scope.holdRef(try rt.newStringIn(data, .ascii_8bit));
+            if (!with_addr) return str_v.get();
+
+            const addr_v = scope.holdRef(if (addrlen > 0)
+                try formatIpAddrArray(rt, @ptrCast(&storage), addrlen, false)
+            else
+                Value.qnil);
+            const ary = try rt.newArray(2);
+            const a = ary.cast(RArray);
+            a.pushPresized(rt.heap, str_v.get());
+            a.pushPresized(rt.heap, addr_v.get());
+            return ary;
+        }
+
+        const e = errno.last();
+        switch (e) {
+            .AGAIN => {
+                try rt.checkThreadInterrupt(true);
+                rt.scheduler.parkOnFd(rio.fd, .read, false) catch
+                    return rt.raiseWith(rt.eIOError, "recv failed");
+                try rt.checkInterruptsBlocking();
+            },
+            .INTR => try rt.checkInterruptsBlocking(),
+            else => return errno.raise(rt, e, "recvfrom(2)", null),
+        }
+    }
+}
+
+pub fn builtinSocketSend(rt: *Runtime, recv: Value, mesg_val: Value, flags_val: Value, dest_val: Value) Error!Value {
+    _ = try io.castIO(rt, recv);
+    if (!mesg_val.isString()) {
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(mesg_val)});
+    }
+    const flags = try cIntArg(rt, flags_val);
+
+    var has_dest = false;
+    var storage: std.c.sockaddr.storage = undefined;
+    var dest_len: std.c.socklen_t = 0;
+    if (!dest_val.isNil()) {
+        if (!dest_val.isString()) {
+            return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(dest_val)});
+        }
+        const dbytes = dest_val.cast(RString).slice();
+        if (dbytes.len < @sizeOf(std.c.sockaddr) or dbytes.len > @sizeOf(std.c.sockaddr.storage)) {
+            return rt.raiseWith(rt.eArgumentError, "invalid sockaddr");
+        }
+        const dst: [*]u8 = @ptrCast(&storage);
+        @memcpy(dst[0..dbytes.len], dbytes);
+        dest_len = @intCast(dbytes.len);
+        has_dest = true;
+    }
+
+    const scope = rt.newScope();
+    defer scope.release();
+    const io_h = scope.hold(RIO, recv);
+    const msg_h = scope.hold(RString, mesg_val);
+
+    while (true) {
+        const rio = io_h.ptr();
+        if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+        const bytes = msg_h.ptr().slice();
+
+        const n = std.c.sendto(
+            rio.fd,
+            bytes.ptr,
+            bytes.len,
+            @intCast(flags),
+            if (has_dest) @ptrCast(&storage) else null,
+            dest_len,
+        );
+        if (n >= 0) return Value.fromInt(@intCast(n));
+
+        const e = errno.last();
+        switch (e) {
+            .AGAIN => {
+                try rt.checkThreadInterrupt(true);
+                rt.scheduler.parkOnFd(rio.fd, .write, false) catch
+                    return rt.raiseWith(rt.eIOError, "send failed");
+                try rt.checkInterruptsBlocking();
+            },
+            .INTR => try rt.checkInterruptsBlocking(),
+            else => return errno.raise(rt, e, "sendto(2)", null),
+        }
+    }
+}
+
+pub fn builtinSocketUdpSend(
+    rt: *Runtime,
+    recv: Value,
+    mesg_val: Value,
+    flags_val: Value,
+    host_val: Value,
+    port_val: Value,
+) Error!Value {
+    _ = try io.castIO(rt, recv);
+    if (!mesg_val.isString()) {
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(mesg_val)});
+    }
+    const flags = try cIntArg(rt, flags_val);
+
+    const scope = rt.newScope();
+    defer scope.release();
+    const io_h = scope.hold(RIO, recv);
+    const msg_h = scope.hold(RString, mesg_val);
+
+    var host_buf: [256]u8 = undefined;
+    var port_buf: [32]u8 = undefined;
+    const node = try hostString(rt, host_val, &host_buf);
+    const service = try portString(rt, port_val, &port_buf);
+
+    var hints = std.mem.zeroes(std.c.addrinfo);
+    hints.family = std.c.AF.UNSPEC;
+    hints.socktype = std.c.SOCK.DGRAM;
+    const res = try resolveAddrInfo(rt, node, service, hints);
+    defer std.c.freeaddrinfo(res);
+
+    const addr = res.addr orelse return raiseSocketError(rt, "no address found");
+    var storage: std.c.sockaddr.storage = undefined;
+    const dst: [*]u8 = @ptrCast(&storage);
+    const src: [*]const u8 = @ptrCast(addr);
+    @memcpy(dst[0..res.addrlen], src[0..res.addrlen]);
+    const dest_len = res.addrlen;
+
+    while (true) {
+        const rio = io_h.ptr();
+        if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+        const bytes = msg_h.ptr().slice();
+
+        const n = std.c.sendto(rio.fd, bytes.ptr, bytes.len, @intCast(flags), @ptrCast(&storage), dest_len);
+        if (n >= 0) return Value.fromInt(@intCast(n));
+
+        const e = errno.last();
+        switch (e) {
+            .AGAIN => {
+                try rt.checkThreadInterrupt(true);
+                rt.scheduler.parkOnFd(rio.fd, .write, false) catch
+                    return rt.raiseWith(rt.eIOError, "sendto failed");
+                try rt.checkInterruptsBlocking();
+            },
+            .INTR => try rt.checkInterruptsBlocking(),
+            else => return errno.raise(rt, e, "sendto(2)", null),
+        }
+    }
+}
+
+pub fn builtinSocketUdpBind(rt: *Runtime, recv: Value, host_val: Value, port_val: Value) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const io_h = scope.hold(RIO, recv);
+    _ = try io.castIO(rt, recv);
+
+    var host_buf: [256]u8 = undefined;
+    var port_buf: [32]u8 = undefined;
+    const node = try hostString(rt, host_val, &host_buf);
+    const service = (try portString(rt, port_val, &port_buf)) orelse "0";
+
+    var hints = std.mem.zeroes(std.c.addrinfo);
+    hints.family = std.c.AF.UNSPEC;
+    hints.socktype = std.c.SOCK.DGRAM;
+    hints.flags = .{ .PASSIVE = true };
+    const res = try resolveAddrInfo(rt, node, service, hints);
+    defer std.c.freeaddrinfo(res);
+
+    const rio = io_h.ptr();
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    var last_err: E = .ADDRNOTAVAIL;
+    var cur: ?*std.c.addrinfo = res;
+    while (cur) |ai| : (cur = ai.next) {
+        const addr = ai.addr orelse continue;
+        if (std.c.bind(rio.fd, addr, ai.addrlen) == 0) return Value.fromInt(0);
+        last_err = errno.last();
+    }
+    return errno.raise(rt, last_err, "bind(2)", null);
+}
+
+pub fn builtinSocketUdpConnect(rt: *Runtime, recv: Value, host_val: Value, port_val: Value) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const io_h = scope.hold(RIO, recv);
+    _ = try io.castIO(rt, recv);
+
+    var host_buf: [256]u8 = undefined;
+    var port_buf: [32]u8 = undefined;
+    const node = try hostString(rt, host_val, &host_buf);
+    const service = try portString(rt, port_val, &port_buf);
+
+    var hints = std.mem.zeroes(std.c.addrinfo);
+    hints.family = std.c.AF.UNSPEC;
+    hints.socktype = std.c.SOCK.DGRAM;
+    const res = try resolveAddrInfo(rt, node, service, hints);
+    defer std.c.freeaddrinfo(res);
+
+    const addr = res.addr orelse return raiseSocketError(rt, "no address found");
+    var storage: std.c.sockaddr.storage = undefined;
+    const dst: [*]u8 = @ptrCast(&storage);
+    const src: [*]const u8 = @ptrCast(addr);
+    @memcpy(dst[0..res.addrlen], src[0..res.addrlen]);
+    try connectFd(rt, io_h, @ptrCast(&storage), res.addrlen);
+    return Value.fromInt(0);
+}
+
+pub fn builtinSocketSetsockopt(rt: *Runtime, recv: Value, level_val: Value, optname_val: Value, optval: Value) Error!Value {
+    const rio = try io.castIO(rt, recv);
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    const level = try cIntArg(rt, level_val);
+    const optname = try cIntArg(rt, optname_val);
+
+    if (optval.isFixnum() or optval.isTrue() or optval.isFalse()) {
+        var v: c_int = if (optval.isTrue()) 1 else if (optval.isFalse()) 0 else try cIntArg(rt, optval);
+        if (std.c.setsockopt(rio.fd, level, @intCast(optname), &v, @sizeOf(c_int)) < 0) {
+            return errno.raise(rt, errno.last(), "setsockopt(2)", null);
+        }
+        return Value.fromInt(0);
+    }
+    if (optval.isString()) {
+        const s = optval.cast(RString).slice();
+        if (std.c.setsockopt(rio.fd, level, @intCast(optname), s.ptr, @intCast(s.len)) < 0) {
+            return errno.raise(rt, errno.last(), "setsockopt(2)", null);
+        }
+        return Value.fromInt(0);
+    }
+    return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(optval)});
+}
+
+pub fn builtinSocketGetsockopt(rt: *Runtime, recv: Value, level_val: Value, optname_val: Value) Error!Value {
+    const rio = try io.castIO(rt, recv);
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    const level = try cIntArg(rt, level_val);
+    const optname = try cIntArg(rt, optname_val);
+
+    var v: c_int = 0;
+    var len: std.c.socklen_t = @sizeOf(c_int);
+    if (std.c.getsockopt(rio.fd, level, @intCast(optname), &v, &len) < 0) {
+        return errno.raise(rt, errno.last(), "getsockopt(2)", null);
+    }
+    return Value.fromInt(v);
+}
+
+pub fn builtinSocketAddr(rt: *Runtime, recv: Value, peer_val: Value, reverse_val: Value) Error!Value {
+    const rio = try io.castIO(rt, recv);
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+
+    var storage: std.c.sockaddr.storage = undefined;
+    var len: std.c.socklen_t = @sizeOf(std.c.sockaddr.storage);
+    const rc = if (peer_val.isTruthy())
+        std.c.getpeername(rio.fd, @ptrCast(&storage), &len)
+    else
+        std.c.getsockname(rio.fd, @ptrCast(&storage), &len);
+    if (rc < 0) {
+        return errno.raise(rt, errno.last(), if (peer_val.isTruthy()) "getpeername(2)" else "getsockname(2)", null);
+    }
+    return formatIpAddrArray(rt, @ptrCast(&storage), len, reverse_val.isTruthy());
+}
+
+pub fn builtinSocketUnixAddr(rt: *Runtime, recv: Value, peer_val: Value) Error!Value {
+    const rio = try io.castIO(rt, recv);
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+
+    var storage: std.c.sockaddr.storage = undefined;
+    var len: std.c.socklen_t = @sizeOf(std.c.sockaddr.storage);
+    const rc = if (peer_val.isTruthy())
+        std.c.getpeername(rio.fd, @ptrCast(&storage), &len)
+    else
+        std.c.getsockname(rio.fd, @ptrCast(&storage), &len);
+    if (rc < 0) {
+        return errno.raise(rt, errno.last(), if (peer_val.isTruthy()) "getpeername(2)" else "getsockname(2)", null);
+    }
+    return formatUnixAddrArray(rt, @ptrCast(&storage), len);
+}
+
+pub fn builtinSocketPackSockaddrIn(rt: *Runtime, port_val: Value, host_val: Value) Error!Value {
+    var host_buf: [256]u8 = undefined;
+    var port_buf: [32]u8 = undefined;
+    const node = try hostString(rt, host_val, &host_buf);
+    const service = try portString(rt, port_val, &port_buf);
+
+    var hints = std.mem.zeroes(std.c.addrinfo);
+    hints.family = std.c.AF.UNSPEC;
+    hints.socktype = std.c.SOCK.STREAM;
+    const res = try resolveAddrInfo(rt, node, service, hints);
+    defer std.c.freeaddrinfo(res);
+
+    const addr = res.addr orelse return raiseSocketError(rt, "no address found");
+    const ptr: [*]const u8 = @ptrCast(addr);
+    return rt.newStringIn(ptr[0..res.addrlen], .ascii_8bit);
+}
+
+pub fn builtinSocketUnpackSockaddrIn(rt: *Runtime, addr_val: Value) Error!Value {
+    if (!addr_val.isString()) {
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(addr_val)});
+    }
+    const bytes = addr_val.cast(RString).slice();
+    if (bytes.len < @sizeOf(std.c.sockaddr)) return rt.raiseWith(rt.eArgumentError, "not an AF_INET/AF_INET6 sockaddr");
+
+    var storage: std.c.sockaddr.storage = undefined;
+    if (bytes.len > @sizeOf(std.c.sockaddr.storage)) return rt.raiseWith(rt.eArgumentError, "invalid sockaddr");
+    const dst: [*]u8 = @ptrCast(&storage);
+    @memcpy(dst[0..bytes.len], bytes);
+    const sa: *const std.c.sockaddr = @ptrCast(&storage);
+    if (sa.family != std.c.AF.INET and sa.family != std.c.AF.INET6) {
+        return rt.raiseWith(rt.eArgumentError, "not an AF_INET/AF_INET6 sockaddr");
+    }
+
+    var ip_buf: [1025]u8 = undefined;
+    var serv_buf: [32]u8 = undefined;
+    var job: NameInfoJob = .{
+        .addr = sa,
+        .addrlen = @intCast(bytes.len),
+        .host = &ip_buf,
+        .serv = &serv_buf,
+        .flags = .{ .NUMERICHOST = true, .NUMERICSERV = true },
+    };
+    NameInfoJob.run(&job.job);
+    if (@intFromEnum(job.err) != 0) {
+        return raiseSocketError(rt, std.mem.span(std.c.gai_strerror(job.err)));
+    }
+    const ip_slice = std.mem.sliceTo(&ip_buf, 0);
+    const serv_slice = std.mem.sliceTo(&serv_buf, 0);
+    const port_num = std.fmt.parseInt(i64, serv_slice, 10) catch 0;
+
+    const scope = rt.newScope();
+    defer scope.release();
+    const ip_v = scope.holdRef(try rt.newString(ip_slice));
+    const ary = try rt.newArray(2);
+    const a = ary.cast(RArray);
+    a.pushPresized(rt.heap, Value.fromInt(port_num));
+    a.pushPresized(rt.heap, ip_v.get());
+    return ary;
+}
+
+pub fn builtinSocketPackSockaddrUn(rt: *Runtime, path_val: Value) Error!Value {
+    const un = try buildUnixSockaddr(rt, path_val);
+    const ptr: [*]const u8 = @ptrCast(&un.addr);
+    return rt.newStringIn(ptr[0..un.len], .ascii_8bit);
+}
+
+pub fn builtinSocketUnpackSockaddrUn(rt: *Runtime, addr_val: Value) Error!Value {
+    if (!addr_val.isString()) {
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(addr_val)});
+    }
+    const bytes = addr_val.cast(RString).slice();
+    if (bytes.len < @sizeOf(std.c.sockaddr)) return rt.raiseWith(rt.eArgumentError, "not an AF_UNIX sockaddr");
+
+    var storage: std.c.sockaddr.storage = undefined;
+    if (bytes.len > @sizeOf(std.c.sockaddr.storage)) return rt.raiseWith(rt.eArgumentError, "invalid sockaddr");
+    const dst: [*]u8 = @ptrCast(&storage);
+    @memcpy(dst[0..bytes.len], bytes);
+    const sa: *const std.c.sockaddr = @ptrCast(&storage);
+    if (sa.family != std.c.AF.UNIX) {
+        return rt.raiseWith(rt.eArgumentError, "not an AF_UNIX sockaddr");
+    }
+    const un: *const std.c.sockaddr.un = @ptrCast(@alignCast(&storage));
+    const path_offset = @offsetOf(std.c.sockaddr.un, "path");
+    const max_len = if (bytes.len > path_offset) @min(bytes.len - path_offset, un.path.len) else 0;
+    const path = std.mem.sliceTo(un.path[0..max_len], 0);
+    return rt.newString(path);
+}
+
+const testing = std.testing;
+const Process = @import("process.zig").Process;
+
+test "TCPSocket and TCPServer exchange data across green threads" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\server = TCPServer.new("127.0.0.1", 0)
+        \\port = server.addr[1]
+        \\t = Thread.new do
+        \\  client = server.accept
+        \\  msg = client.recv(100)
+        \\  client.write("echo:" + msg)
+        \\  client.close
+        \\end
+        \\sock = TCPSocket.new("127.0.0.1", port)
+        \\sock.write("hello")
+        \\reply = sock.read
+        \\sock.close
+        \\t.join
+        \\server.close
+        \\[reply, sock.closed?, server.closed?].inspect
+    );
+    try testing.expectEqualStrings("[\"echo:hello\", true, true]", v.cast(RString).slice());
+}
+
+test "UNIXSocket.pair communicates across green threads using non-blocking fds" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\s1, s2 = UNIXSocket.pair
+        \\received = nil
+        \\t = Thread.new { received = s1.recv(64) }
+        \\Thread.pass
+        \\s2.send("ping", 0)
+        \\t.join
+        \\s1.close
+        \\s2.close
+        \\received.inspect
+    );
+    try testing.expectEqualStrings("\"ping\"", v.cast(RString).slice());
+}
+
+test "UDPSocket sends and receives datagrams" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\srv = UDPSocket.new
+        \\srv.bind("127.0.0.1", 0)
+        \\port = srv.addr[1]
+        \\cli = UDPSocket.new
+        \\cli.send("udp!", 0, "127.0.0.1", port)
+        \\data, from = srv.recvfrom(64)
+        \\srv.close
+        \\cli.close
+        \\[data, from[0], from[3]].inspect
+    );
+    try testing.expectEqualStrings("[\"udp!\", \"AF_INET\", \"127.0.0.1\"]", v.cast(RString).slice());
+}
+
+test "Socket.pack_sockaddr_in and unpack_sockaddr_in round-trip" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\packed = Socket.pack_sockaddr_in(8080, "127.0.0.1")
+        \\Socket.unpack_sockaddr_in(packed).inspect
+    );
+    try testing.expectEqualStrings("[8080, \"127.0.0.1\"]", v.cast(RString).slice());
+}
+
+test "sockets are always O_NONBLOCK and Thread#kill interrupts a blocked accept" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const srv = try vm.evalString(mem, "$srv = TCPServer.new('127.0.0.1', 0); $srv");
+    const flags = std.c.fcntl(srv.cast(RIO).fd, std.c.F.GETFL, @as(c_int, 0));
+    const nonblock: c_int = @intCast(@as(u32, @bitCast(std.c.O{ .NONBLOCK = true })));
+    try testing.expect((flags & nonblock) != 0);
+
+    const v = try vm.evalString(mem,
+        \\t = Thread.new { $srv.accept }
+        \\Thread.pass
+        \\t.kill
+        \\r = t.value
+        \\$srv.close
+        \\[r, t.status].inspect
+    );
+    try testing.expectEqualStrings("[nil, false]", v.cast(RString).slice());
+}

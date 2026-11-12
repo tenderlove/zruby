@@ -54,6 +54,7 @@ pub const core_features = [_]Feature{
     .{ .name = "io", .file = "<internal:io>", .source = @embedFile("builtin/io.rb") },
     .{ .name = "file", .file = "<internal:file>", .source = @embedFile("builtin/file.rb") },
     .{ .name = "dir", .file = "<internal:dir>", .source = @embedFile("builtin/dir.rb") },
+    .{ .name = "socket", .file = "<internal:socket>", .source = @embedFile("builtin/socket.rb") },
     .{ .name = "require", .file = "<internal:require>", .source = @embedFile("builtin/require.rb") },
     .{ .name = "ruby_vm/instruction_sequence", .file = "<internal:ruby_vm>", .source = @embedFile("builtin/ruby_vm/instruction_sequence.rb") },
     .{ .name = "thread", .file = "<internal:thread>", .source = @embedFile("builtin/thread.rb") },
