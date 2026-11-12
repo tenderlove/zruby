@@ -114,6 +114,22 @@ pub const RArray = struct {
         return last;
     }
 
+    /// Remove and return the element at `idx` (in bounds), shifting the rest down.
+    /// Moves existing references only, so no write barrier.
+    pub fn deleteAt(self: *const RArray, idx: usize) Value {
+        const buf = self.buffer();
+        const live = buf.slice();
+        const v = live[idx];
+        std.mem.copyForwards(Value, live[idx .. live.len - 1], live[idx + 1 ..]);
+        buf.truncate(live.len - 1);
+        return v;
+    }
+
+    /// Empty the array, keeping its capacity.
+    pub fn clear(self: *const RArray) void {
+        self.buffer().truncate(0);
+    }
+
     pub fn builtinArySetLen(rt: *Runtime, recv: Value, len_arg: Value) Error!Value {
         if (recv.isFrozen()) return rt.raiseFrozen(recv);
         const keep: usize = @intCast(len_arg.toInt());

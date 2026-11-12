@@ -129,6 +129,8 @@ pub const RThread = struct {
         const me = rt.scheduler.current;
         if (!me.interrupt_masks.isHeapObject()) me.interrupt_masks = try RArray.init(rt, 4, rt.cArray);
         try me.interrupt_masks.cast(RArray).push(rt, flat_h.get());
+        // Raising here is before the Ruby side's `begin`, so its `ensure` won't pop.
+        errdefer _ = me.interrupt_masks.cast(RArray).pop();
         try rt.checkThreadInterrupt(false);
         return Value.qnil;
     }
@@ -148,10 +150,11 @@ pub const RThread = struct {
     pub fn pendingInterruptPrimitive(rt: *Runtime, recv: Value, err: Value) Error!Value {
         const th = try castThread(rt, recv);
         const ts = th.state orelse return Value.qfalse;
-        if (ts.pending_kill) return Value.fromBool(err.isNil() or rt.isKindOf(Runtime.kill_token, err));
-        if (ts.pending_raise == Value.absent) return Value.qfalse;
-        if (err.isNil()) return Value.qtrue;
-        return Value.fromBool(rt.isKindOf(ts.pending_raise, err));
+        if (!ts.pending_interrupts.isHeapObject()) return Value.qfalse;
+        const queue = ts.pending_interrupts.cast(RArray).slice();
+        if (err.isNil()) return Value.fromBool(queue.len > 0);
+        for (queue) |x| if (rt.isKindOf(x, err)) return Value.qtrue;
+        return Value.qfalse;
     }
 
     /// `Thread#join`'s Primitive (`args = { thread, ns }`): block until the thread
@@ -222,9 +225,12 @@ pub const RThread = struct {
         if (th.done) return recv;
         const ts = th.state orelse return recv;
         if (ts == rt.scheduler.current) return rt.raiseKill();
-        ts.pending_kill = true;
+        const scope = rt.newScope();
+        defer scope.release();
+        const recv_h = scope.holdRef(recv);
+        try rt.queueInterrupt(ts, Runtime.kill_token);
         rt.scheduler.interruptThread(ts);
-        return recv;
+        return recv_h.get();
     }
 
     /// `Primitive.rb_thread_raise(thread, exc)`: raise `exc` in `thread`, at once for
@@ -235,7 +241,7 @@ pub const RThread = struct {
         const ts = th.state orelse return Value.qnil;
         // The current thread takes it at once too, unless a `handle_interrupt` holds
         // it back.
-        ts.pending_raise = exc;
+        try rt.queueInterrupt(ts, exc);
         if (ts == rt.scheduler.current) {
             try rt.checkThreadInterrupt(false);
             return Value.qnil;
@@ -428,10 +434,9 @@ pub const ThreadState = struct {
     /// A `.sleeping` thread's deadline on the monotonic clock, in nanoseconds.
     wake_at: u64 = 0,
     waiting_fd: i32 = -1,
-    /// Sent by `Thread#kill` and `Thread#raise`, taken at this thread's next
-    /// `checkInterrupts`. A kill wins over an exception.
-    pending_kill: bool = false,
-    pending_raise: Value = Value.absent,
+    /// What `Thread#kill` (as `Runtime.kill_token`) and `Thread#raise` sent, oldest
+    /// first, until `checkThreadInterrupt` takes it. An Array, absent until used.
+    pending_interrupts: Value = Value.absent,
     /// `Thread.handle_interrupt` masks in force, innermost last: an Array of flat
     /// `[Class, :immediate | :on_blocking | :never, ...]` Arrays. Absent until used.
     interrupt_masks: Value = Value.absent,
@@ -470,7 +475,7 @@ pub const ThreadState = struct {
     pub fn scanRoots(self: *ThreadState, ctx: anytype, comptime visit: fn (@TypeOf(ctx), *Value) void) void {
         self.root_fiber.ec.scanRoots(ctx, visit);
         if (self.fiber != self.root_fiber) self.fiber.ec.scanRoots(ctx, visit);
-        inline for (.{ &self.rthread, &self.body, &self.pending_raise, &self.interrupt_masks, &self.fiber_obj, &self.root_fiber_obj, &self.transfer }) |slot| {
+        inline for (.{ &self.rthread, &self.body, &self.pending_interrupts, &self.interrupt_masks, &self.fiber_obj, &self.root_fiber_obj, &self.transfer }) |slot| {
             if (slot.isHeapObject()) visit(ctx, slot);
         }
     }
@@ -1971,5 +1976,57 @@ test "Timeout.timeout interrupts a sleeping block through the stdlib's watcher t
     );
     try testing.expectEqualStrings(
         \\["execution expired", :fast, "slow"]
+    , out.cast(RString).slice());
+}
+
+test "Thread.handle_interrupt queues every raise, lets one past a held kill, and pops a mask that delivered" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\two = Thread.new do
+        \\  got = []
+        \\  begin
+        \\    Thread.handle_interrupt(RuntimeError => :never) { sleep 0.05 }
+        \\  rescue => e
+        \\    got << e.message
+        \\  end
+        \\  got << Thread.pending_interrupt?
+        \\  begin
+        \\    Thread.pass
+        \\  rescue => e
+        \\    got << e.message
+        \\  end
+        \\  got
+        \\end
+        \\Thread.pass until two.stop?
+        \\two.raise "one"
+        \\two.raise "two"
+        \\
+        \\held = Thread.new do
+        \\  Thread.handle_interrupt(Integer => :never) do
+        \\    begin; sleep 0.05; :slept; rescue => e; Thread.current[:got] = e.message; end
+        \\  end
+        \\  :not_killed
+        \\end
+        \\Thread.pass until held.stop?
+        \\held.kill
+        \\held.raise "boom"
+        \\
+        \\leak = Thread.new do
+        \\  Thread.handle_interrupt(RuntimeError => :never) do
+        \\    sleep 0.05
+        \\    begin; Thread.handle_interrupt(RuntimeError => :immediate) {}; rescue => e; e.message; end
+        \\  end
+        \\  begin; Thread.current.raise "after"; :held; rescue => e; e.message; end
+        \\end
+        \\Thread.pass until leak.stop?
+        \\leak.raise "first"
+        \\
+        \\[two.value, held.value, held[:got], leak.value].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[["one", true, "two"], nil, "boom", "after"]
     , out.cast(RString).slice());
 }

@@ -2039,58 +2039,65 @@ pub const Runtime = struct {
         try self.runPending(&signal.pending);
     }
 
-    /// Take the kill or exception another thread sent the current one. An exception
-    /// a `Thread.handle_interrupt` mask holds back stays pending.
+    /// Take the first kill or exception another thread sent the current one that the
+    /// `Thread.handle_interrupt` masks let through; the rest stay queued in order.
     pub fn checkThreadInterrupt(self: *Runtime, blocking: bool) Error!void {
         if (!self.scheduler.initialized) return;
         const ts = self.scheduler.current;
         if (ts.uninterruptible) return;
-        if (ts.pending_kill) {
-            // A kill is masked as the Integer 0 (what CRuby queues for it), so
-            // `Object => :never` holds it and `RuntimeError => :never` does not.
-            switch (try self.interruptTiming(ts.interrupt_masks, kill_token)) {
+        if (!ts.pending_interrupts.isHeapObject() or ts.pending_interrupts.cast(RArray).len() == 0) return;
+        const never = try self.intern("never");
+        const on_blocking = try self.intern("on_blocking");
+        // Nothing allocates from here until the interrupt is taken.
+        const queue = ts.pending_interrupts.cast(RArray);
+        for (queue.slice(), 0..) |x, i| {
+            switch (self.interruptTiming(ts.interrupt_masks, x, never, on_blocking)) {
                 .immediate => {},
-                .on_blocking => if (!blocking) return,
-                .never => return,
+                .on_blocking => if (!blocking) continue,
+                .never => continue,
             }
-            ts.pending_kill = false;
-            ts.pending_raise = Value.absent;
-            return self.raiseKill();
-        }
-        if (ts.pending_raise != Value.absent) {
-            switch (try self.interruptTiming(ts.interrupt_masks, ts.pending_raise)) {
-                .immediate => {},
-                .on_blocking => if (!blocking) return,
-                .never => return,
+            if (x == kill_token) {
+                queue.clear();
+                return self.raiseKill();
             }
-            self.errinfo = ts.pending_raise;
-            ts.pending_raise = Value.absent;
+            self.errinfo = queue.deleteAt(i);
             return error.RubyException;
         }
     }
 
     const InterruptTiming = enum { immediate, on_blocking, never };
+    /// What a kill is queued and masked as (CRuby's too), so `Object => :never` holds
+    /// it and `RuntimeError => :never` does not.
     pub const kill_token = Value.fromInt(0);
 
     /// What the innermost `handle_interrupt` mask naming `exc`'s class says about it;
     /// `:immediate` when none does.
-    fn interruptTiming(self: *Runtime, masks: Value, exc: Value) Error!InterruptTiming {
+    fn interruptTiming(self: *Runtime, masks: Value, exc: Value, never: SymbolId, on_blocking: SymbolId) InterruptTiming {
         if (!masks.isHeapObject()) return .immediate;
-        const stack = masks.cast(RArray);
-        var i = stack.len();
+        const stack = masks.cast(RArray).slice();
+        var i = stack.len;
         while (i > 0) {
             i -= 1;
-            const flat = (try stack.get(@intCast(i))).cast(RArray);
+            const flat = stack[i].cast(RArray).slice();
             var j: usize = 0;
-            while (j + 1 < flat.len()) : (j += 2) {
-                if (!self.isKindOf(exc, try flat.get(@intCast(j)))) continue;
-                const action = (try flat.get(@intCast(j + 1))).toSymbolId();
-                if (action == try self.intern("never")) return .never;
-                if (action == try self.intern("on_blocking")) return .on_blocking;
+            while (j + 1 < flat.len) : (j += 2) {
+                if (!self.isKindOf(exc, flat[j])) continue;
+                const action = flat[j + 1].toSymbolId();
+                if (action == never) return .never;
+                if (action == on_blocking) return .on_blocking;
                 return .immediate;
             }
         }
         return .immediate;
+    }
+
+    /// Queue a kill (`exc == kill_token`) or an exception for `ts` to take.
+    pub fn queueInterrupt(self: *Runtime, ts: *ThreadState, exc: Value) Error!void {
+        const scope = self.newScope();
+        defer scope.release();
+        const h = scope.holdRef(exc);
+        if (!ts.pending_interrupts.isHeapObject()) ts.pending_interrupts = try RArray.init(self, 2, self.cArray);
+        try ts.pending_interrupts.cast(RArray).push(self, h.get());
     }
 
     fn runPending(self: *Runtime, pending: []std.atomic.Value(u32)) Error!void {
