@@ -575,6 +575,15 @@ pub const VM = struct {
         return code.isLayout(.method) and code.cast(RMethod).body().kind == .bmethod;
     }
 
+    /// `instance_exec` and `Proc.new` run a copy of the block they were passed.
+    fn sameBlock(passed: Value, running: Value) bool {
+        if (passed == running) return true;
+        if (!passed.isLayout(.block) or !running.isLayout(.block)) return false;
+        const a = passed.cast(RBlock);
+        const b = running.cast(RBlock);
+        return a.iseq == b.iseq and a.ep == b.ep;
+    }
+
     fn breakTarget(self: *VM, from_fp: usize, blk: Value) ?usize {
         const ep = method_mod.codeEp(blk);
         const creator_base = if (ep.isFixnum()) @as(usize, @intCast(ep.toInt())) else self.liveEnvBase(ep, from_fp) orelse return null;
@@ -586,7 +595,7 @@ pub const VM = struct {
             const p: usize = @intCast(prev.toInt());
             // The block is gone from the frame that took it once that call returned,
             // even if the slots have been reused since.
-            if (p == creator) return if (self.ec.stack[f + frame_block] == blk) f else null;
+            if (p == creator) return if (sameBlock(self.ec.stack[f + frame_block], blk)) f else null;
             if (p < creator) return null;
             f = p;
         }
@@ -7365,6 +7374,26 @@ test "yield spreads a splat and keywords together" {
     try testing.expectEqual(Value.fromInt(1), try evalSource(mem,
         \\ def f(a, **kw) = yield(a, **kw)
         \\ f(2) { |*args| args.length }
+    ));
+}
+
+test "break leaves a block run by instance_eval and class bodies" {
+    const mem = testing.allocator;
+
+    try testing.expectEqual(Value.fromInt(5), try evalSource(mem,
+        \\ instance_eval { break 5 }
+    ));
+    try testing.expectEqual(Value.fromInt(3), try evalSource(mem,
+        \\ 1.instance_exec(2) { |v| break v + self }
+    ));
+    try testing.expectEqual(Value.fromInt(21), try evalSource(mem,
+        \\ Class.new { break 21 }
+    ));
+    try testing.expectEqual(Value.fromInt(24), try evalSource(mem,
+        \\ Object.class_eval { break 24 }
+    ));
+    try testing.expectEqual(Value.fromInt(9), try evalSource(mem,
+        \\ instance_eval { instance_eval { break 8 } + 1 }
     ));
 }
 
