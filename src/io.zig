@@ -126,9 +126,10 @@ pub fn builtinIoWrite(rt: *Runtime, recv: Value, str: Value) Error!Value {
         if (wrote) |n| {
             off += n;
         } else {
+            try rt.checkThreadInterrupt(true);
             rt.scheduler.parkOnFd(rio.fd, .write, rio.fifo) catch
                 return rt.raiseWith(rt.eIOError, "IO write failed");
-            try rt.checkInterrupts();
+            try rt.checkInterruptsBlocking();
         }
     }
     return Value.fromInt(@intCast(off));
@@ -172,9 +173,10 @@ pub fn builtinIoRead(rt: *Runtime, recv: Value, len_arg: Value) Error!Value {
             if (n == 0) break; // EOF
             len += n;
         } else {
+            try rt.checkThreadInterrupt(true);
             rt.scheduler.parkOnFd(rio.fd, .read, rio.fifo) catch
                 return rt.raiseWith(rt.eIOError, "IO read failed");
-            try rt.checkInterrupts();
+            try rt.checkInterruptsBlocking();
         }
     }
     if (want == null) return try rt.newString(buf[0..len]);
@@ -288,6 +290,7 @@ pub fn builtinFileOpen(rt: *Runtime, path_arg: Value, mode_arg: Value, perm_arg:
     while (true) {
         // A FIFO with no writer, or a slow filesystem, can block `open`.
         var job: OpenJob = .{ .path = @ptrCast(&pathbuf), .oflag = oflag, .perm = perm };
+        try rt.checkThreadInterrupt(true);
         rt.scheduler.runBlocking(&job.job);
         if (job.fd >= 0) {
             const kind = setNonblockUnlessRegular(job.fd);
@@ -298,7 +301,7 @@ pub fn builtinFileOpen(rt: *Runtime, path_arg: Value, mode_arg: Value, perm_arg:
 
         const e = job.err;
         if (e == .INTR) {
-            try rt.checkInterrupts();
+            try rt.checkInterruptsBlocking();
             continue;
         }
         if ((e == .MFILE or e == .NFILE) and attempt < 3) {

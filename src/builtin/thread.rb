@@ -264,6 +264,47 @@ class Thread
     Primitive.rb_thread_pass
   end
 
+  # While the block runs, an exception another thread sends this one through
+  # `Thread#raise` whose class matches a key is taken per its value: `:immediate` as
+  # usual, `:on_blocking` at the next sleep, join or IO wait, `:never` once the block
+  # is left. The innermost mask naming the class wins. New threads inherit the masks.
+  # @frozen
+  #: [T] (Hash[Module, Symbol]) { () -> T } -> T
+  def self.handle_interrupt hash
+    ::Kernel.raise ArgumentError, "block is needed." unless block_given?
+    ::Kernel.raise TypeError, "no implicit conversion of #{hash.class} into Hash" unless hash.is_a?(Hash)
+    flat = []
+    hash.each do |klass, action|
+      unless action.equal?(:immediate) || action.equal?(:on_blocking) || action.equal?(:never)
+        ::Kernel.raise ArgumentError, "unknown mask signature"
+      end
+      # A key that is no class or module can match nothing, and is let through.
+      flat << klass << action if klass.is_a?(Module)
+    end
+    Primitive.rb_thread_mask_push(flat)
+    begin
+      yield
+    ensure
+      Primitive.rb_thread_mask_pop
+    end
+  end
+
+  # @frozen
+  #: (?Module?) -> bool
+  def self.pending_interrupt? err = nil
+    Thread.current.pending_interrupt?(err)
+  end
+
+  # Is an exception (of `err`, when given) or a kill waiting for this thread to take it?
+  # @frozen
+  #: (?Module?) -> bool
+  def pending_interrupt? err = nil
+    unless err.nil? || err.is_a?(Module)
+      ::Kernel.raise TypeError, "class or module required for rescue clause"
+    end
+    Primitive.rb_thread_pending_interrupt(self, err)
+  end
+
   private
 
   # @frozen

@@ -105,7 +105,53 @@ pub const RThread = struct {
         const th = try castThread(rt, recv);
         const ts = rt.scheduler.spawn(rt.mem, rt, rt.vm, recv, body) catch return error.OutOfMemory;
         th.state = ts;
+        // A new thread starts with its parent's `handle_interrupt` masks. The stack is
+        // a fresh array (each thread pushes and pops its own); the masks are shared.
+        const parent = rt.scheduler.current.interrupt_masks;
+        if (parent.isHeapObject() and parent.cast(RArray).len() > 0) {
+            const n = parent.cast(RArray).len();
+            const copy = try RArray.init(rt, n, rt.cArray);
+            // `init` may have moved the parent's stack; re-read it.
+            const src = rt.scheduler.current.interrupt_masks.cast(RArray);
+            for (0..n) |i| copy.cast(RArray).pushPresized(rt.heap, try src.get(@intCast(i)));
+            ts.interrupt_masks = copy;
+        }
         return Value.qnil;
+    }
+
+    /// `Primitive.rb_thread_mask_push(flat)`: enter a `Thread.handle_interrupt` block.
+    /// `flat` is `[Class, :action, ...]`, validated by the Ruby side. A mask that makes
+    /// a deferred exception `:immediate` delivers it here.
+    pub fn maskPushPrimitive(rt: *Runtime, flat: Value) Error!Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const flat_h = scope.holdRef(flat);
+        const me = rt.scheduler.current;
+        if (!me.interrupt_masks.isHeapObject()) me.interrupt_masks = try RArray.init(rt, 4, rt.cArray);
+        try me.interrupt_masks.cast(RArray).push(rt, flat_h.get());
+        try rt.checkThreadInterrupt(false);
+        return Value.qnil;
+    }
+
+    /// `Primitive.rb_thread_mask_pop`: leave the block, and take whatever the mask held back.
+    pub fn maskPopPrimitive(rt: *Runtime) Error!Value {
+        const me = rt.scheduler.current;
+        if (me.interrupt_masks.isHeapObject() and me.interrupt_masks.cast(RArray).len() > 0) {
+            _ = me.interrupt_masks.cast(RArray).pop();
+        }
+        try rt.checkThreadInterrupt(false);
+        return Value.qnil;
+    }
+
+    /// `Primitive.rb_thread_pending_interrupt(thread, err)`: is a kill, or an exception
+    /// (of `err` when given) waiting for `thread` to take it?
+    pub fn pendingInterruptPrimitive(rt: *Runtime, recv: Value, err: Value) Error!Value {
+        const th = try castThread(rt, recv);
+        const ts = th.state orelse return Value.qfalse;
+        if (ts.pending_kill) return Value.fromBool(err.isNil() or rt.isKindOf(Runtime.kill_token, err));
+        if (ts.pending_raise == Value.absent) return Value.qfalse;
+        if (err.isNil()) return Value.qtrue;
+        return Value.fromBool(rt.isKindOf(ts.pending_raise, err));
     }
 
     /// `Thread#join`'s Primitive (`args = { thread, ns }`): block until the thread
@@ -122,8 +168,13 @@ pub const RThread = struct {
         // A trap wakes the main thread early; it runs the handler and waits again.
         while (th.ptr().state) |ts| {
             if (deadline) |d| if (Scheduler.monotonicNs() >= d) return Value.qnil;
+            // Before as well as after: an interrupt that came while this thread was
+            // running has nobody to unpark it once it waits. Only the thread's own
+            // interrupts, which never yield: `ts` must still be live, and nothing may
+            // run between a caller's condition check and its park.
+            try rt.checkThreadInterrupt(true);
             rt.scheduler.waitFor(ts, deadline);
-            try rt.checkInterrupts();
+            try rt.checkInterruptsBlocking();
         }
 
         const t = th.ptr();
@@ -182,11 +233,13 @@ pub const RThread = struct {
         const th = try castThread(rt, recv);
         if (th.done) return Value.qnil;
         const ts = th.state orelse return Value.qnil;
-        if (ts == rt.scheduler.current) {
-            rt.errinfo = exc;
-            return error.RubyException;
-        }
+        // The current thread takes it at once too, unless a `handle_interrupt` holds
+        // it back.
         ts.pending_raise = exc;
+        if (ts == rt.scheduler.current) {
+            try rt.checkThreadInterrupt(false);
+            return Value.qnil;
+        }
         rt.scheduler.interruptThread(ts);
         return Value.qnil;
     }
@@ -282,7 +335,7 @@ pub const RThread = struct {
         const me = rt.scheduler.current;
         if (key.isNil()) {
             me.uninterruptible = false;
-            if (deadline.isNil()) try rt.checkInterrupts();
+            if (deadline.isNil()) try rt.checkInterruptsBlocking();
             return Value.qtrue;
         }
         const k: u64 = @intCast(key.toInt());
@@ -293,9 +346,10 @@ pub const RThread = struct {
         }
         const d: ?u64 = if (deadline.isFixnum()) @intCast(deadline.toInt()) else null;
         if (d) |limit| if (Scheduler.monotonicNs() >= limit) return Value.qfalse;
+        try rt.checkThreadInterrupt(true);
         rt.scheduler.parkOnKey(k, d);
         errdefer _ = rt.scheduler.wakeKey(k, 1);
-        try rt.checkInterrupts();
+        try rt.checkInterruptsBlocking();
         return Value.fromBool(if (d) |limit| Scheduler.monotonicNs() < limit else true);
     }
 
@@ -325,8 +379,9 @@ pub const RThread = struct {
         const me = rt.scheduler.current;
         me.woken = false;
         while (true) {
+            try rt.checkThreadInterrupt(true);
             rt.scheduler.sleepUntil(deadline, deadly.isTruthy());
-            try rt.checkInterrupts();
+            try rt.checkInterruptsBlocking();
             if (me.woken) {
                 me.woken = false;
                 return Value.qtrue;
@@ -377,6 +432,9 @@ pub const ThreadState = struct {
     /// `checkInterrupts`. A kill wins over an exception.
     pending_kill: bool = false,
     pending_raise: Value = Value.absent,
+    /// `Thread.handle_interrupt` masks in force, innermost last: an Array of flat
+    /// `[Class, :immediate | :on_blocking | :never, ...]` Arrays. Absent until used.
+    interrupt_masks: Value = Value.absent,
     uninterruptible: bool = false,
     woken: bool = false,
     waiting_wants: Wants = .read,
@@ -412,7 +470,7 @@ pub const ThreadState = struct {
     pub fn scanRoots(self: *ThreadState, ctx: anytype, comptime visit: fn (@TypeOf(ctx), *Value) void) void {
         self.root_fiber.ec.scanRoots(ctx, visit);
         if (self.fiber != self.root_fiber) self.fiber.ec.scanRoots(ctx, visit);
-        inline for (.{ &self.rthread, &self.body, &self.pending_raise, &self.fiber_obj, &self.root_fiber_obj, &self.transfer }) |slot| {
+        inline for (.{ &self.rthread, &self.body, &self.pending_raise, &self.interrupt_masks, &self.fiber_obj, &self.root_fiber_obj, &self.transfer }) |slot| {
             if (slot.isHeapObject()) visit(ctx, slot);
         }
     }
@@ -1843,5 +1901,75 @@ test "Thread#name is shown by inspect, and an enclosed ThreadGroup admits no thr
     );
     try testing.expectEqualStrings(
         \\[nil, "worker", true, "no implicit conversion of Integer into String", false, true, true, "can't move from the enclosed thread group", "can't move to the enclosed thread group"]
+    , out.cast(RString).slice());
+}
+
+test "Thread.handle_interrupt defers a Thread#raise by class until the block ends, a park, or an inner mask" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\log = []
+        \\never = Thread.new do
+        \\  Thread.handle_interrupt(RuntimeError => :never) do
+        \\    sleep 0.01
+        \\    log << [:in_block, Thread.current.pending_interrupt?, Thread.current.pending_interrupt?(IOError)]
+        \\  end
+        \\  log << :after
+        \\end
+        \\Thread.pass until never.stop?
+        \\never.raise "deferred"
+        \\deferred = begin; never.join; :none; rescue RuntimeError => e; e.message; end
+        \\
+        \\on_blocking = Thread.new do
+        \\  Thread.handle_interrupt(RuntimeError => :on_blocking) do
+        \\    Thread.pass until Thread.current.pending_interrupt?
+        \\    log << :spun
+        \\    sleep
+        \\  end
+        \\end
+        \\Thread.pass
+        \\on_blocking.raise "blocking"
+        \\at_park = begin; on_blocking.join; :none; rescue RuntimeError => e; e.message; end
+        \\
+        \\inner = Thread.new { Thread.handle_interrupt(RuntimeError => :never) { Thread.handle_interrupt(RuntimeError => :immediate) { sleep } } }
+        \\Thread.pass until inner.stop?
+        \\inner.raise "inner"
+        \\innermost = begin; inner.join; :none; rescue RuntimeError => e; e.message; end
+        \\
+        \\inherited = Thread.handle_interrupt(RuntimeError => :never) { Thread.new { Thread.current.raise "self"; :survived }.value }
+        \\masked_self = Thread.handle_interrupt(RuntimeError => :never) { Thread.current.raise "me"; :deferred } rescue $!.message
+        \\
+        \\killable = Thread.new { Thread.handle_interrupt(Object => :never) { sleep 0.02; :survived } }
+        \\Thread.pass until killable.stop?
+        \\killable.kill
+        \\kill_held = [killable.pending_interrupt?(Integer), killable.pending_interrupt?(IOError), killable.value]
+        \\
+        \\no_block = begin; Thread.handle_interrupt(RuntimeError => :never); rescue ArgumentError => e; e.message; end
+        \\bad_action = begin; Thread.handle_interrupt(RuntimeError => :later) {}; rescue ArgumentError => e; e.message; end
+        \\[log, deferred, at_park, innermost, inherited, masked_self, kill_held, no_block, bad_action, Thread.pending_interrupt?].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[[[:in_block, true, false], :spun], "deferred", "blocking", "inner", :survived, "me", [true, false, nil], "block is needed.", "unknown mask signature", false]
+    , out.cast(RString).slice());
+}
+
+// The stdlib is read from the CRuby checkout: tests get no library directory.
+test "Timeout.timeout interrupts a sleeping block through the stdlib's watcher thread" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\$LOAD_PATH << "test/cruby/lib"
+        \\require "timeout"
+        \\fired = begin; Timeout.timeout(0.02) { sleep 1 }; :no; rescue Timeout::Error => e; e.message; end
+        \\passed = Timeout.timeout(1) { :fast }
+        \\custom = begin; Timeout.timeout(0.02, IOError, "slow") { Queue.new.pop }; rescue IOError => e; e.message; end
+        \\[fired, passed, custom].inspect
+    );
+    try testing.expectEqualStrings(
+        \\["execution expired", :fast, "slow"]
     , out.cast(RString).slice());
 }

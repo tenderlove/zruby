@@ -1997,15 +1997,25 @@ pub const Runtime = struct {
     }
 
     pub fn checkInterrupts(self: *Runtime) Error!void {
+        return self.checkInterruptsAt(false);
+    }
+
+    /// The check after a park (sleep, join, IO): where `handle_interrupt`'s
+    /// `:on_blocking` lets an exception through.
+    pub fn checkInterruptsBlocking(self: *Runtime) Error!void {
+        return self.checkInterruptsAt(true);
+    }
+
+    fn checkInterruptsAt(self: *Runtime, blocking: bool) Error!void {
         if (self.interrupt.load(.acquire) & Interrupt.timeslice != 0) {
             _ = self.interrupt.fetchAnd(~Interrupt.timeslice, .acq_rel);
             self.scheduler.pass();
         }
-        try self.checkThreadInterrupt();
+        try self.checkThreadInterrupt(blocking);
         if (!self.trapPending()) return;
         if (self.scheduler.current != self.scheduler.main) {
             self.scheduler.yieldForInterrupt();
-            return self.checkThreadInterrupt();
+            return self.checkThreadInterrupt(blocking);
         }
         if (self.interrupt.load(.acquire) & Interrupt.fatal != 0) {
             _ = self.interrupt.fetchAnd(~Interrupt.fatal, .acq_rel);
@@ -2029,21 +2039,58 @@ pub const Runtime = struct {
         try self.runPending(&signal.pending);
     }
 
-    /// Take the kill or exception another thread sent the current one.
-    pub fn checkThreadInterrupt(self: *Runtime) Error!void {
+    /// Take the kill or exception another thread sent the current one. An exception
+    /// a `Thread.handle_interrupt` mask holds back stays pending.
+    pub fn checkThreadInterrupt(self: *Runtime, blocking: bool) Error!void {
         if (!self.scheduler.initialized) return;
         const ts = self.scheduler.current;
         if (ts.uninterruptible) return;
         if (ts.pending_kill) {
+            // A kill is masked as the Integer 0 (what CRuby queues for it), so
+            // `Object => :never` holds it and `RuntimeError => :never` does not.
+            switch (try self.interruptTiming(ts.interrupt_masks, kill_token)) {
+                .immediate => {},
+                .on_blocking => if (!blocking) return,
+                .never => return,
+            }
             ts.pending_kill = false;
             ts.pending_raise = Value.absent;
             return self.raiseKill();
         }
         if (ts.pending_raise != Value.absent) {
+            switch (try self.interruptTiming(ts.interrupt_masks, ts.pending_raise)) {
+                .immediate => {},
+                .on_blocking => if (!blocking) return,
+                .never => return,
+            }
             self.errinfo = ts.pending_raise;
             ts.pending_raise = Value.absent;
             return error.RubyException;
         }
+    }
+
+    const InterruptTiming = enum { immediate, on_blocking, never };
+    pub const kill_token = Value.fromInt(0);
+
+    /// What the innermost `handle_interrupt` mask naming `exc`'s class says about it;
+    /// `:immediate` when none does.
+    fn interruptTiming(self: *Runtime, masks: Value, exc: Value) Error!InterruptTiming {
+        if (!masks.isHeapObject()) return .immediate;
+        const stack = masks.cast(RArray);
+        var i = stack.len();
+        while (i > 0) {
+            i -= 1;
+            const flat = (try stack.get(@intCast(i))).cast(RArray);
+            var j: usize = 0;
+            while (j + 1 < flat.len()) : (j += 2) {
+                if (!self.isKindOf(exc, try flat.get(@intCast(j)))) continue;
+                const action = (try flat.get(@intCast(j + 1))).toSymbolId();
+                if (action == try self.intern("never")) return .never;
+                if (action == try self.intern("on_blocking")) return .on_blocking;
+                return .immediate;
+            }
+        }
+        return .immediate;
     }
 
     fn runPending(self: *Runtime, pending: []std.atomic.Value(u32)) Error!void {

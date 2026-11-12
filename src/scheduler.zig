@@ -444,7 +444,7 @@ pub const Scheduler = struct {
 
     /// A thread killed or sent an exception before it first ran never starts its body.
     fn runBody(rt: *Runtime, ts: *ThreadState) Error!Value {
-        try rt.checkThreadInterrupt();
+        try rt.checkThreadInterrupt(false);
         return rt.callRuby(ts.body, "call", &.{});
     }
 
