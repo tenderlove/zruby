@@ -247,6 +247,7 @@ pub const Scheduler = struct {
             .blocked, .sleeping => if (!t.uninterruptible) self.unpark(t),
             .io_wait => if (t.interruptible) {
                 self.reactor.cancel(t.rt.mem, t);
+                self.clearDeadline(t);
                 t.setStatus(.runnable);
             } else if (t.blocking_job) |job| {
                 self.blocking.interrupt(job);
@@ -260,13 +261,17 @@ pub const Scheduler = struct {
         if (t.status == .sleeping or t.status == .blocked) self.unpark(t);
     }
 
-    /// Make a `.blocked` or `.sleeping` thread runnable, whatever it was waiting for.
-    fn unpark(self: *Scheduler, t: *ThreadState) void {
-        std.debug.assert(t.status == .blocked or t.status == .sleeping);
+    fn clearDeadline(self: *Scheduler, t: *ThreadState) void {
         if (t.wake_at != 0) {
             t.wake_at = 0;
             self.timed -= 1;
         }
+    }
+
+    /// Make a `.blocked`, `.sleeping`, or `.io_wait` thread runnable, whatever it was waiting for.
+    fn unpark(self: *Scheduler, t: *ThreadState) void {
+        std.debug.assert(t.status == .blocked or t.status == .sleeping or t.status == .io_wait);
+        self.clearDeadline(t);
         t.waiting_on = null;
         t.waiting_key = 0;
         t.setStatus(.runnable);
@@ -280,7 +285,15 @@ pub const Scheduler = struct {
         var it = self.iterator();
         while (it.next()) |t| {
             if (t.wake_at == 0) continue;
+            if (t.status == .runnable or t.status == .running) {
+                self.clearDeadline(t);
+                continue;
+            }
             if (t.wake_at <= now) {
+                if (t.status == .io_wait and t.interruptible) {
+                    self.reactor.cancel(t.rt.mem, t);
+                    t.timed_out = true;
+                }
                 self.unpark(t);
             } else if (t.wake_at != forever) {
                 nearest = if (nearest) |n| @min(n, t.wake_at) else t.wake_at;
@@ -310,6 +323,34 @@ pub const Scheduler = struct {
         if (!try self.reactor.register(me.vm.rt.mem, fd, wants, me)) return;
         me.setStatus(.io_wait);
         self.yieldToSched();
+    }
+
+    /// Like `parkOnFd`, but returns `false` if `deadline` on the monotonic clock expires first.
+    pub fn parkOnFdTimeout(self: *Scheduler, fd: i32, wants: Wants, fifo: bool, deadline: ?u64) !bool {
+        if (deadline == null or (fifo and builtin.os.tag.isDarwin() and FifoWait.applies(fd))) {
+            try self.parkOnFd(fd, wants, fifo);
+            return true;
+        }
+        const me = self.current;
+        me.timed_out = false;
+        if (!try self.reactor.register(me.vm.rt.mem, fd, wants, me)) return true;
+        self.armDeadline(me, deadline.?);
+        me.setStatus(.io_wait);
+        self.yieldToSched();
+        self.clearDeadline(me);
+        return !me.timed_out;
+    }
+
+    /// Park until any watch in `watches` is ready or `deadline` expires. Returns `false` on timeout.
+    pub fn parkOnMany(self: *Scheduler, watches: []const Reactor.Watch, deadline: ?u64) !bool {
+        const me = self.current;
+        me.timed_out = false;
+        if (!try self.reactor.registerMany(me.vm.rt.mem, watches, me)) return true;
+        if (deadline) |d| self.armDeadline(me, d);
+        me.setStatus(.io_wait);
+        self.yieldToSched();
+        self.clearDeadline(me);
+        return !me.timed_out;
     }
 
     /// Darwin's kqueue never reports a named FIFO's EOF to a watch armed before its
@@ -382,6 +423,7 @@ pub const Scheduler = struct {
         switch (main.status) {
             .io_wait => if (main.interruptible) {
                 self.reactor.cancel(main.rt.mem, main);
+                self.clearDeadline(main);
                 main.setStatus(.runnable);
             } else if (main.blocking_job) |job| {
                 self.blocking.interrupt(job);

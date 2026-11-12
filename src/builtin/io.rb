@@ -1,6 +1,45 @@
 # frozen_string_literal: true
 
+class EOFError < IOError
+end
+
 class IO
+  module WaitReadable
+  end
+
+  module WaitWritable
+  end
+
+  class EAGAINWaitReadable < Errno::EAGAIN
+    include WaitReadable
+  end
+
+  class EAGAINWaitWritable < Errno::EAGAIN
+    include WaitWritable
+  end
+
+  class EINPROGRESSWaitWritable < Errno::EINPROGRESS
+    include WaitWritable
+  end
+
+  # @frozen
+  #: (?Array[untyped]?, ?Array[untyped]?, ?Array[untyped]?, ?(Integer | Float | nil)) -> [Array[IO], Array[IO], Array[IO]]?
+  def self.select reads, writes = nil, excepts = nil, timeout = nil
+    Primitive.rb_builtin_io_select(reads, writes, excepts, timeout)
+  end
+
+  # @frozen
+  #: (?(Integer | Float | nil)) -> IO?
+  def wait_readable timeout = nil
+    Primitive.rb_builtin_io_wait(self, false, timeout)
+  end
+
+  # @frozen
+  #: (?(Integer | Float | nil)) -> IO?
+  def wait_writable timeout = nil
+    Primitive.rb_builtin_io_wait(self, true, timeout)
+  end
+
   # @frozen
   #: () ?{ (IO, IO) -> untyped } -> (Array[IO] | untyped)
   def self.pipe
@@ -24,6 +63,18 @@ class IO
   #: (?Integer?) -> String?
   def read length = nil
     Primitive.rb_builtin_io_read(self, length)
+  end
+
+  # @frozen
+  #: (Integer, ?String?, ?exception: bool) -> (String | Symbol | nil)
+  def read_nonblock maxlen, outbuf = nil, exception: true
+    Primitive.rb_builtin_io_read_nonblock(self, maxlen, outbuf, exception)
+  end
+
+  # @frozen
+  #: (String, ?exception: bool) -> (Integer | Symbol)
+  def write_nonblock str, exception: true
+    Primitive.rb_builtin_io_write_nonblock(self, str, exception)
   end
 
   # @frozen

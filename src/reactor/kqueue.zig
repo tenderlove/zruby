@@ -50,9 +50,13 @@ pub fn arm(self: *Kqueue, fd: i32, wants: Wants, ts: *ThreadState, _: std.mem.Al
 }
 
 pub fn disarm(self: *Kqueue, ts: *ThreadState) void {
+    self.disarmFd(ts.waiting_fd, ts.waiting_wants, ts);
+}
+
+pub fn disarmFd(self: *Kqueue, fd: i32, wants: Wants, _: *ThreadState) void {
     var ev = std.c.Kevent{
-        .ident = @intCast(ts.waiting_fd),
-        .filter = filter(ts.waiting_wants),
+        .ident = @intCast(fd),
+        .filter = filter(wants),
         .flags = std.c.EV.DELETE,
         .fflags = 0,
         .data = 0,

@@ -11,6 +11,9 @@ const RString = @import("string.zig").RString;
 const RArray = @import("array.zig").RArray;
 const errno = @import("errno.zig");
 const Job = @import("blocking.zig").Job;
+const Scheduler = @import("scheduler.zig").Scheduler;
+const Reactor = @import("reactor.zig").Reactor;
+const Wants = @import("reactor.zig").Wants;
 
 pub const RIO = struct {
     header: ObjectHeader,
@@ -182,6 +185,281 @@ pub fn builtinIoRead(rt: *Runtime, recv: Value, len_arg: Value) Error!Value {
     if (want == null) return try rt.newString(buf[0..len]);
     if (len == 0) return Value.qnil;
     return try rt.newStringIn(buf[0..len], .ascii_8bit);
+}
+
+pub fn raiseIoConstError(rt: *Runtime, name: []const u8, msg: []const u8) Error {
+    const scope = rt.newScope();
+    defer scope.release();
+    const RClass = @import("class.zig").RClass;
+    const cls = scope.holdRef(rt.cIO.cast(RClass).constGet(try rt.intern(name)) orelse rt.eIOError);
+    const s = try rt.newString(msg);
+    const exc = try rt.funcall(cls.get(), try rt.intern("new"), &.{s});
+    rt.errinfo = exc;
+    return error.RubyException;
+}
+
+pub fn builtinIoReadNonblock(rt: *Runtime, recv: Value, len_arg: Value, outbuf_arg: Value, exception_arg: Value) Error!Value {
+    const rio = try castIO(rt, recv);
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    if (!len_arg.isFixnum()) {
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(len_arg)});
+    }
+    const n_i = len_arg.toInt();
+    if (n_i < 0) return rt.raisef(rt.eArgumentError, "negative length {d} given", .{n_i});
+    const maxlen: usize = @intCast(n_i);
+    const raise_exc = exception_arg.isTruthy();
+
+    if (!outbuf_arg.isNil() and !outbuf_arg.isString()) {
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(outbuf_arg)});
+    }
+
+    if (maxlen == 0) {
+        if (!outbuf_arg.isNil()) {
+            const scope = rt.newScope();
+            defer scope.release();
+            const out_h = scope.holdRef(outbuf_arg);
+            const empty = try rt.newStringIn("", .ascii_8bit);
+            _ = try rt.funcall(out_h.get(), try rt.intern("replace"), &.{empty});
+            return out_h.get();
+        }
+        return rt.newStringIn("", .ascii_8bit);
+    }
+
+    const buf = try rt.mem.alloc(u8, maxlen);
+    defer rt.mem.free(buf);
+
+    while (true) {
+        const n = std.c.read(rio.fd, buf.ptr, maxlen);
+        if (n >= 0) {
+            if (n == 0) {
+                if (!raise_exc) return Value.qnil;
+                const RClass = @import("class.zig").RClass;
+                const eof_cls = rt.cObject.cast(RClass).constGet(try rt.intern("EOFError")) orelse rt.eIOError;
+                return rt.raiseWith(eof_cls, "end of file reached");
+            }
+            const slice = buf[0..@intCast(n)];
+            if (!outbuf_arg.isNil()) {
+                const scope = rt.newScope();
+                defer scope.release();
+                const out_h = scope.holdRef(outbuf_arg);
+                const s = try rt.newStringIn(slice, .ascii_8bit);
+                _ = try rt.funcall(out_h.get(), try rt.intern("replace"), &.{s});
+                return out_h.get();
+            }
+            return rt.newStringIn(slice, .ascii_8bit);
+        }
+        const e = errno.last();
+        switch (e) {
+            .AGAIN => {
+                if (!raise_exc) return Value.fromSymbolId(try rt.intern("wait_readable"));
+                return raiseIoConstError(rt, "EAGAINWaitReadable", "read would block");
+            },
+            .INTR => try rt.checkInterruptsBlocking(),
+            else => return errno.raise(rt, e, "read(2)", null),
+        }
+    }
+}
+
+pub fn builtinIoWriteNonblock(rt: *Runtime, recv: Value, str: Value, exception_arg: Value) Error!Value {
+    const rio = try castIO(rt, recv);
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    if (!str.isString()) {
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(str)});
+    }
+    const raise_exc = exception_arg.isTruthy();
+    const bytes = str.cast(RString).slice();
+
+    while (true) {
+        const n = std.c.write(rio.fd, bytes.ptr, bytes.len);
+        if (n >= 0) return Value.fromInt(@intCast(n));
+        const e = errno.last();
+        switch (e) {
+            .AGAIN => {
+                if (!raise_exc) return Value.fromSymbolId(try rt.intern("wait_writable"));
+                return raiseIoConstError(rt, "EAGAINWaitWritable", "write would block");
+            },
+            .INTR => try rt.checkInterruptsBlocking(),
+            else => return errno.raise(rt, e, "write(2)", null),
+        }
+    }
+}
+
+fn parseTimeoutNs(rt: *Runtime, timeout: Value) Error!?u64 {
+    if (timeout.isNil()) return null;
+    if (timeout.isFixnum()) {
+        const n = timeout.toInt();
+        if (n < 0) return rt.raiseWith(rt.eArgumentError, "time interval must not be negative");
+        return @as(u64, @intCast(n)) * std.time.ns_per_s;
+    }
+    if (timeout.isFloat()) {
+        const f = timeout.floatValue();
+        if (std.math.isNan(f)) return rt.raiseWith(rt.eRangeError, "NaN out of Time range");
+        if (f < 0) return rt.raiseWith(rt.eArgumentError, "time interval must not be negative");
+        if (std.math.isInf(f)) return null;
+        return @intFromFloat(f * @as(f64, @floatFromInt(std.time.ns_per_s)));
+    }
+    return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Time", .{rt.nameOfClassOf(timeout)});
+}
+
+pub fn builtinIoWait(rt: *Runtime, recv: Value, wants_write: Value, timeout_val: Value) Error!Value {
+    _ = try castIO(rt, recv);
+    const wants: Wants = if (wants_write.isTruthy()) .write else .read;
+    const timeout_ns = try parseTimeoutNs(rt, timeout_val);
+    const deadline: ?u64 = if (timeout_ns) |ns| Scheduler.monotonicNs() +| ns else null;
+
+    const scope = rt.newScope();
+    defer scope.release();
+    const io_h = scope.hold(RIO, recv);
+
+    const rio = io_h.ptr();
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+
+    if (timeout_ns == 0) {
+        var pfd = [_]std.posix.pollfd{.{
+            .fd = rio.fd,
+            .events = if (wants == .read) std.posix.POLL.IN else std.posix.POLL.OUT,
+            .revents = 0,
+        }};
+        const n = std.posix.poll(&pfd, 0) catch return rt.raiseWith(rt.eIOError, "poll failed");
+        return if (n > 0) io_h.get() else Value.qnil;
+    }
+
+    try rt.checkThreadInterrupt(true);
+    const ready = rt.scheduler.parkOnFdTimeout(rio.fd, wants, rio.fifo, deadline) catch
+        return rt.raiseWith(rt.eIOError, "IO wait failed");
+    try rt.checkInterruptsBlocking();
+    return if (ready) io_h.get() else Value.qnil;
+}
+
+fn resolveIoList(rt: *Runtime, arg: Value, list: anytype, scope: anytype) Error!void {
+    if (arg.isNil()) return;
+    if (!arg.isArray()) {
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Array", .{rt.nameOfClassOf(arg)});
+    }
+    const ary_h = scope.hold(RArray, arg);
+    const to_io_id = try rt.intern("to_io");
+    const len = ary_h.ptr().slice().len;
+    for (0..len) |i| {
+        const elem = ary_h.ptr().slice()[i];
+        const io_v = if (elem.isIO()) elem else try rt.funcall(elem, to_io_id, &.{});
+        _ = try castIO(rt, io_v);
+        try list.append(rt.mem, scope.hold(RIO, io_v));
+    }
+}
+
+pub fn builtinIoSelect(rt: *Runtime, reads_arg: Value, writes_arg: Value, excepts_arg: Value, timeout_val: Value) Error!Value {
+    const timeout_ns = try parseTimeoutNs(rt, timeout_val);
+    const deadline: ?u64 = if (timeout_ns) |ns| Scheduler.monotonicNs() +| ns else null;
+
+    const scope = rt.newScope();
+    defer scope.release();
+
+    const IoHandle = @import("handle.zig").Local(RIO);
+    var reads: std.ArrayList(IoHandle) = .empty;
+    defer reads.deinit(rt.mem);
+    var writes: std.ArrayList(IoHandle) = .empty;
+    defer writes.deinit(rt.mem);
+    var excepts: std.ArrayList(IoHandle) = .empty;
+    defer excepts.deinit(rt.mem);
+
+    try resolveIoList(rt, reads_arg, &reads, scope);
+    try resolveIoList(rt, writes_arg, &writes, scope);
+    try resolveIoList(rt, excepts_arg, &excepts, scope);
+
+    const total = reads.items.len + writes.items.len + excepts.items.len;
+    if (total == 0) {
+        if (timeout_ns) |ns| {
+            if (ns > 0) {
+                try rt.checkThreadInterrupt(true);
+                rt.scheduler.sleepUntil(deadline, false);
+                try rt.checkInterruptsBlocking();
+            }
+        }
+        return Value.qnil;
+    }
+
+    const pfds = try rt.mem.alloc(std.posix.pollfd, total);
+    defer rt.mem.free(pfds);
+    const watches = try rt.mem.alloc(Reactor.Watch, reads.items.len + writes.items.len);
+    defer rt.mem.free(watches);
+
+    while (true) {
+        var idx: usize = 0;
+        var w_idx: usize = 0;
+        for (reads.items) |h| {
+            const fd = h.ptr().fd;
+            if (fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+            pfds[idx] = .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 };
+            watches[w_idx] = .{ .fd = fd, .wants = .read };
+            idx += 1;
+            w_idx += 1;
+        }
+        for (writes.items) |h| {
+            const fd = h.ptr().fd;
+            if (fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+            pfds[idx] = .{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 };
+            watches[w_idx] = .{ .fd = fd, .wants = .write };
+            idx += 1;
+            w_idx += 1;
+        }
+        for (excepts.items) |h| {
+            const fd = h.ptr().fd;
+            if (fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+            pfds[idx] = .{ .fd = fd, .events = std.posix.POLL.PRI, .revents = 0 };
+            idx += 1;
+        }
+
+        const ready_count = std.posix.poll(pfds, 0) catch return rt.raiseWith(rt.eIOError, "poll failed");
+        if (ready_count > 0) {
+            const r_out = scope.holdRef(try rt.newArray(0));
+            const w_out = scope.holdRef(try rt.newArray(0));
+            const e_out = scope.holdRef(try rt.newArray(0));
+
+            var p_idx: usize = 0;
+            for (reads.items) |h| {
+                if (pfds[p_idx].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR) != 0) {
+                    try r_out.get().cast(RArray).push(rt, h.get());
+                }
+                p_idx += 1;
+            }
+            for (writes.items) |h| {
+                if (pfds[p_idx].revents & (std.posix.POLL.OUT | std.posix.POLL.ERR) != 0) {
+                    try w_out.get().cast(RArray).push(rt, h.get());
+                }
+                p_idx += 1;
+            }
+            for (excepts.items) |h| {
+                if (pfds[p_idx].revents & std.posix.POLL.PRI != 0) {
+                    try e_out.get().cast(RArray).push(rt, h.get());
+                }
+                p_idx += 1;
+            }
+            const res = try rt.newArray(3);
+            const ra = res.cast(RArray);
+            ra.pushPresized(rt.heap, r_out.get());
+            ra.pushPresized(rt.heap, w_out.get());
+            ra.pushPresized(rt.heap, e_out.get());
+            return res;
+        }
+
+        if (timeout_ns == 0) return Value.qnil;
+        if (deadline) |d| {
+            if (Scheduler.monotonicNs() >= d) return Value.qnil;
+        }
+
+        if (watches.len == 0) {
+            try rt.checkThreadInterrupt(true);
+            rt.scheduler.sleepUntil(deadline, false);
+            try rt.checkInterruptsBlocking();
+            return Value.qnil;
+        }
+
+        try rt.checkThreadInterrupt(true);
+        const ok = rt.scheduler.parkOnMany(watches, deadline) catch
+            return rt.raiseWith(rt.eIOError, "IO.select failed");
+        try rt.checkInterruptsBlocking();
+        if (!ok) return Value.qnil;
+    }
 }
 
 pub fn builtinIoClose(rt: *Runtime, recv: Value) Error!Value {

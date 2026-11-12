@@ -1055,6 +1055,127 @@ pub fn builtinSocketUnpackSockaddrUn(rt: *Runtime, addr_val: Value) Error!Value 
     return rt.newString(path);
 }
 
+pub fn builtinSocketAcceptNonblock(rt: *Runtime, recv: Value, client_cls: Value, exception_val: Value) Error!Value {
+    const rio = try io.castIO(rt, recv);
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    const raise_exc = exception_val.isTruthy();
+
+    var attempt: u8 = 0;
+    while (true) {
+        const fd = std.c.accept(rio.fd, null, null);
+        if (fd >= 0) {
+            makeNonblockCloexec(fd) catch {
+                _ = std.c.close(fd);
+                return rt.raiseWith(rt.eIOError, "failed to configure accepted socket");
+            };
+            return RIO.init(rt, client_cls, fd, true);
+        }
+        const e = errno.last();
+        switch (e) {
+            .AGAIN => {
+                if (!raise_exc) return Value.fromSymbolId(try rt.intern("wait_readable"));
+                return io.raiseIoConstError(rt, "EAGAINWaitReadable", "accept(2) would block");
+            },
+            .INTR => try rt.checkInterruptsBlocking(),
+            .MFILE, .NFILE => {
+                if (attempt >= 3) return errno.raise(rt, e, "accept(2)", null);
+                attempt += 1;
+                rt.gcForFd();
+            },
+            else => return errno.raise(rt, e, "accept(2)", null),
+        }
+    }
+}
+
+pub fn builtinSocketConnectNonblock(rt: *Runtime, recv: Value, addr_val: Value, exception_val: Value) Error!Value {
+    const rio = try io.castIO(rt, recv);
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    if (!addr_val.isString()) {
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(addr_val)});
+    }
+    const bytes = addr_val.cast(RString).slice();
+    if (bytes.len < @sizeOf(std.c.sockaddr) or bytes.len > @sizeOf(std.c.sockaddr.storage)) {
+        return rt.raiseWith(rt.eArgumentError, "invalid sockaddr");
+    }
+    var storage: std.c.sockaddr.storage = undefined;
+    const dst: [*]u8 = @ptrCast(&storage);
+    @memcpy(dst[0..bytes.len], bytes);
+    const raise_exc = exception_val.isTruthy();
+
+    while (true) {
+        const rc = std.c.connect(rio.fd, @ptrCast(&storage), @intCast(bytes.len));
+        if (rc == 0) return Value.fromInt(0);
+        const e = errno.last();
+        switch (e) {
+            .ISCONN => return Value.fromInt(0),
+            .INPROGRESS, .ALREADY => {
+                if (!raise_exc) return Value.fromSymbolId(try rt.intern("wait_writable"));
+                return io.raiseIoConstError(rt, "EINPROGRESSWaitWritable", "connect(2) would block");
+            },
+            .INTR => try rt.checkInterruptsBlocking(),
+            else => return errno.raise(rt, e, "connect(2)", null),
+        }
+    }
+}
+
+pub fn builtinSocketRecvNonblock(
+    rt: *Runtime,
+    recv: Value,
+    maxlen_val: Value,
+    flags_val: Value,
+    with_addr_val: Value,
+    exception_val: Value,
+) Error!Value {
+    const rio = try io.castIO(rt, recv);
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    const maxlen_i = try intArg(rt, maxlen_val);
+    if (maxlen_i < 0) return rt.raiseWith(rt.eArgumentError, "negative string size (or size too big)");
+    const maxlen: usize = @intCast(maxlen_i);
+    const flags = try cIntArg(rt, flags_val);
+    const with_addr = with_addr_val.isTruthy();
+    const raise_exc = exception_val.isTruthy();
+
+    const buf = try rt.mem.alloc(u8, @max(maxlen, 1));
+    defer rt.mem.free(buf);
+
+    while (true) {
+        var storage: std.c.sockaddr.storage = undefined;
+        var addrlen: std.c.socklen_t = @sizeOf(std.c.sockaddr.storage);
+        const n = std.c.recvfrom(
+            rio.fd,
+            buf.ptr,
+            maxlen,
+            @intCast(flags),
+            if (with_addr) @ptrCast(&storage) else null,
+            if (with_addr) &addrlen else null,
+        );
+        if (n >= 0) {
+            const scope = rt.newScope();
+            defer scope.release();
+            const str_v = scope.holdRef(try rt.newStringIn(buf[0..@intCast(n)], .ascii_8bit));
+            if (!with_addr) return str_v.get();
+            const addr_v = scope.holdRef(if (addrlen > 0)
+                try formatIpAddrArray(rt, @ptrCast(&storage), addrlen, false)
+            else
+                Value.qnil);
+            const ary = try rt.newArray(2);
+            const a = ary.cast(RArray);
+            a.pushPresized(rt.heap, str_v.get());
+            a.pushPresized(rt.heap, addr_v.get());
+            return ary;
+        }
+        const e = errno.last();
+        switch (e) {
+            .AGAIN => {
+                if (!raise_exc) return Value.fromSymbolId(try rt.intern("wait_readable"));
+                return io.raiseIoConstError(rt, "EAGAINWaitReadable", "recvfrom(2) would block");
+            },
+            .INTR => try rt.checkInterruptsBlocking(),
+            else => return errno.raise(rt, e, "recvfrom(2)", null),
+        }
+    }
+}
+
 const testing = std.testing;
 const Process = @import("process.zig").Process;
 
@@ -1152,4 +1273,55 @@ test "sockets are always O_NONBLOCK and Thread#kill interrupts a blocked accept"
         \\[r, t.status].inspect
     );
     try testing.expectEqualStrings("[nil, false]", v.cast(RString).slice());
+}
+
+test "*_nonblock methods return :wait_readable/:wait_writable or raise IO::Wait* without blocking" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\srv = TCPServer.new("127.0.0.1", 0)
+        \\port = srv.addr[1]
+        \\a1 = srv.accept_nonblock(exception: false)
+        \\a2 = begin
+        \\  srv.accept_nonblock
+        \\rescue IO::WaitReadable => e
+        \\  e.class
+        \\end
+        \\s1, s2 = UNIXSocket.pair
+        \\r1 = s1.recv_nonblock(10, 0, exception: false)
+        \\r2 = s1.read_nonblock(10, exception: false)
+        \\s2.write_nonblock("hi")
+        \\got = s1.read_nonblock(10)
+        \\s1.close
+        \\s2.close
+        \\srv.close
+        \\[a1, a2 == IO::EAGAINWaitReadable, r1, r2, got].inspect
+    );
+    try testing.expectEqualStrings("[:wait_readable, true, :wait_readable, :wait_readable, \"hi\"]", v.cast(RString).slice());
+}
+
+test "IO#wait_readable and IO.select support timeouts and multi-fd readiness across green threads" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\s1, s2 = UNIXSocket.pair
+        \\s3, s4 = UNIXSocket.pair
+        \\t_out = s1.wait_readable(0.01)
+        \\sel_out = IO.select([s1, s3], nil, nil, 0.01)
+        \\t = Thread.new do
+        \\  Thread.pass
+        \\  s4.write("ready")
+        \\end
+        \\res = IO.select([s1, s3], nil, nil, 1)
+        \\w = s3.wait_readable(1)
+        \\got = s3.read_nonblock(10)
+        \\t.join
+        \\[s1, s2, s3, s4].each(&:close)
+        \\[t_out, sel_out, res[0].length, res[0][0].equal?(s3), w.equal?(s3), got].inspect
+    );
+    try testing.expectEqualStrings("[nil, nil, 1, true, true, \"ready\"]", v.cast(RString).slice());
 }

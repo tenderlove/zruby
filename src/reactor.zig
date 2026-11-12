@@ -10,12 +10,23 @@ const Backend = switch (builtin.os.tag) {
 };
 
 pub const Reactor = struct {
+    pub const Watch = struct {
+        fd: i32,
+        wants: Wants,
+    };
+
+    const WaitEntry = struct {
+        ts: *ThreadState,
+        fd: i32,
+        wants: Wants,
+    };
+
     backend: Backend = .{},
     /// How many threads are parked on an fd. The scheduler reads this to tell "nothing
     /// to run *yet*" (poll and wait) from "nothing to run, ever" (deadlock).
     parked: usize = 0,
-    /// The threads parked on an fd through `register`
-    waiters: std.ArrayList(*ThreadState) = .empty,
+    /// The threads parked on an fd through `register` or `registerMany`.
+    waiters: std.ArrayList(WaitEntry) = .empty,
 
     wake_r: i32 = -1,
     wake_w: std.atomic.Value(i32) = .init(-1),
@@ -32,15 +43,64 @@ pub const Reactor = struct {
         ts.waiting_fd = fd;
         ts.waiting_wants = wants;
         ts.interruptible = true;
-        self.waiters.appendAssumeCapacity(ts);
+        self.waiters.appendAssumeCapacity(.{ .ts = ts, .fd = fd, .wants = wants });
         self.parked += 1;
         return true;
+    }
+
+    /// Arm one-shot readiness watches on all `watches` for `ts` (multi-fd `IO.select`).
+    /// Returns false if any fd is always ready, rolling back watches armed in this call.
+    pub fn registerMany(self: *Reactor, mem: std.mem.Allocator, watches: []const Watch, ts: *ThreadState) !bool {
+        try self.backend.open(mem);
+        try self.waiters.ensureUnusedCapacity(mem, watches.len);
+        const start_len = self.waiters.items.len;
+        errdefer self.rollbackWatches(mem, ts, start_len);
+
+        for (watches) |w| {
+            // Avoid duplicate (ts, fd, wants) entries if caller listed the same fd twice.
+            var dup = false;
+            for (self.waiters.items[start_len..]) |existing| {
+                if (existing.fd == w.fd and existing.wants == w.wants) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+
+            if (self.waiterOn(w.fd, w.wants, null) == null) {
+                if (!try self.backend.arm(w.fd, w.wants, ts, mem)) {
+                    self.rollbackWatches(mem, ts, start_len);
+                    return false;
+                }
+            }
+            self.waiters.appendAssumeCapacity(.{ .ts = ts, .fd = w.fd, .wants = w.wants });
+        }
+
+        ts.waiting_fd = -2;
+        ts.interruptible = true;
+        self.parked += 1;
+        return true;
+    }
+
+    fn rollbackWatches(self: *Reactor, mem: std.mem.Allocator, ts: *ThreadState, start_len: usize) void {
+        while (self.waiters.items.len > start_len) {
+            const w = self.waiters.pop().?;
+            if (self.waiterOn(w.fd, w.wants, ts)) |other| {
+                _ = self.backend.arm(w.fd, w.wants, other, mem) catch false;
+            } else {
+                self.backend.disarmFd(w.fd, w.wants, ts);
+            }
+        }
     }
 
     /// Take back the registration `ts` parked on, so it can be woken early. Its event
     /// may still be armed, and would otherwise wake it again later and count it twice.
     pub fn cancel(self: *Reactor, mem: std.mem.Allocator, ts: *ThreadState) void {
         std.debug.assert(ts.interruptible);
+        if (ts.waiting_fd == -2) {
+            self.cancelAllFor(mem, ts);
+            return;
+        }
         const fd = ts.waiting_fd;
         const wants = ts.waiting_wants;
         if (self.waiterOn(fd, wants, ts)) |other| {
@@ -54,10 +114,29 @@ pub const Reactor = struct {
         }
     }
 
+    fn cancelAllFor(self: *Reactor, mem: std.mem.Allocator, ts: *ThreadState) void {
+        var i = self.waiters.items.len;
+        while (i > 0) {
+            i -= 1;
+            const w = self.waiters.items[i];
+            if (w.ts != ts) continue;
+            _ = self.waiters.swapRemove(i);
+            if (self.waiterOn(w.fd, w.wants, ts)) |other| {
+                const ok = self.backend.arm(w.fd, w.wants, other, mem) catch false;
+                if (!ok) self.backend.disarmFd(w.fd, w.wants, ts);
+            } else {
+                self.backend.disarmFd(w.fd, w.wants, ts);
+            }
+        }
+        ts.waiting_fd = -1;
+        ts.interruptible = false;
+        self.parked -= 1;
+    }
+
     /// A thread other than `except` parked on `(fd, wants)`, if any.
     fn waiterOn(self: *const Reactor, fd: i32, wants: Wants, except: ?*ThreadState) ?*ThreadState {
         for (self.waiters.items) |w| {
-            if (w != except and w.waiting_fd == fd and w.waiting_wants == wants) return w;
+            if (w.ts != except and w.fd == fd and w.wants == wants) return w.ts;
         }
         return null;
     }
@@ -65,7 +144,7 @@ pub const Reactor = struct {
     /// `ts` is no longer parked on its fd, whichever way that came about.
     fn unparkFd(self: *Reactor, ts: *ThreadState) void {
         for (self.waiters.items, 0..) |w, i| {
-            if (w == ts) {
+            if (w.ts == ts) {
                 _ = self.waiters.swapRemove(i);
                 break;
             }
@@ -148,9 +227,14 @@ pub const Reactor = struct {
 
         for (ready[0..n]) |ts| {
             if (ts.interruptible) {
-                // The one-shot watch is gone, so everyone it stood for goes: each
-                // retries its syscall, and whoever loses the race parks again.
-                self.wakeKey(ts.waiting_fd, ts.waiting_wants);
+                if (ts.waiting_fd == -2) {
+                    self.cancelAllFor(mem, ts);
+                    ts.setStatus(.runnable);
+                } else {
+                    // The one-shot watch is gone, so everyone it stood for goes: each
+                    // retries its syscall, and whoever loses the race parks again.
+                    self.wakeKey(ts.waiting_fd, ts.waiting_wants);
+                }
             } else if (ts.status == .io_wait) {
                 // A child-exit watch (`registerExit`), one thread each.
                 ts.setStatus(.runnable);

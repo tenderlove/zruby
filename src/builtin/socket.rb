@@ -77,6 +77,12 @@ class BasicSocket < IO
   end
 
   # @frozen
+  #: (Integer, ?Integer, ?exception: bool) -> (String | Symbol)
+  def recv_nonblock maxlen, flags = 0, exception: true
+    Primitive.rb_socket_recv_nonblock self, maxlen, flags, false, exception
+  end
+
+  # @frozen
   #: (String, Integer, ?String?) -> Integer
   def send mesg, flags, dest_sockaddr = nil
     Primitive.rb_socket_send self, mesg, flags, dest_sockaddr
@@ -115,6 +121,12 @@ class IPSocket < BasicSocket
   def recvfrom maxlen, flags = 0
     Primitive.rb_socket_recv self, maxlen, flags, true
   end
+
+  # @frozen
+  #: (Integer, ?Integer, ?exception: bool) -> ([String, [String, Integer, String, String]] | Symbol)
+  def recvfrom_nonblock maxlen, flags = 0, exception: true
+    Primitive.rb_socket_recv_nonblock self, maxlen, flags, true, exception
+  end
 end
 
 class TCPSocket < IPSocket
@@ -148,6 +160,12 @@ class TCPServer < TCPSocket
   #: () -> TCPSocket
   def accept
     Primitive.rb_socket_accept self, TCPSocket
+  end
+
+  # @frozen
+  #: (?exception: bool) -> (TCPSocket | Symbol)
+  def accept_nonblock exception: true
+    Primitive.rb_socket_accept_nonblock self, TCPSocket, exception
   end
 
   # @frozen
@@ -249,6 +267,12 @@ class UNIXServer < UNIXSocket
   end
 
   # @frozen
+  #: (?exception: bool) -> (UNIXSocket | Symbol)
+  def accept_nonblock exception: true
+    Primitive.rb_socket_accept_nonblock self, UNIXSocket, exception
+  end
+
+  # @frozen
   #: (Integer) -> Integer
   def listen backlog
     Primitive.rb_socket_listen self, backlog
@@ -344,8 +368,20 @@ class Socket < BasicSocket
   end
 
   # @frozen
+  #: (?exception: bool) -> (Socket | Symbol)
+  def accept_nonblock exception: true
+    Primitive.rb_socket_accept_nonblock self, Socket, exception
+  end
+
+  # @frozen
   #: (String) -> Integer
   def connect sockaddr
     Primitive.rb_socket_connect self, sockaddr
+  end
+
+  # @frozen
+  #: (String, ?exception: bool) -> (Integer | Symbol)
+  def connect_nonblock sockaddr, exception: true
+    Primitive.rb_socket_connect_nonblock self, sockaddr, exception
   end
 end

@@ -444,6 +444,7 @@ pub const ThreadState = struct {
     woken: bool = false,
     waiting_wants: Wants = .read,
     interruptible: bool = false,
+    timed_out: bool = false,
     blocking_job: ?*Job = null,
     /// `blocked` is waiting on another thread (`join`); `io_wait` is parked on an fd in
     /// the reactor. They differ in who can wake it: a `blocked` thread needs another

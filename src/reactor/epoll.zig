@@ -83,9 +83,12 @@ pub fn arm(self: *Epoll, fd: i32, wants: Wants, ts: *ThreadState, mem: std.mem.A
 }
 
 pub fn disarm(self: *Epoll, ts: *ThreadState) void {
-    const fd = ts.waiting_fd;
+    self.disarmFd(ts.waiting_fd, ts.waiting_wants, ts);
+}
+
+pub fn disarmFd(self: *Epoll, fd: i32, wants: Wants, ts: *ThreadState) void {
     const w = self.fds.getPtr(fd) orelse return;
-    const slot = w.slot(ts.waiting_wants);
+    const slot = w.slot(wants);
     if (slot.* == ts) slot.* = null;
     if (w.empty()) {
         _ = self.fds.remove(fd);
