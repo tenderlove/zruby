@@ -969,7 +969,6 @@ pub const VM = struct {
                 self.sp += 1;
                 vm.ec.sp = self.sp;
                 self.given = @intCast(fwd_count);
-                if (pushed == 0) self.base_sp = self.sp;
             }
         }
 
@@ -1028,7 +1027,6 @@ pub const VM = struct {
                 vm.ec.stack[self.sp] = Value.fromInt(@intCast(over));
                 self.sp += 1;
                 vm.ec.sp = self.sp;
-                if (over == 0) self.base_sp = self.sp;
                 self.given = @intCast(splat_slot - 1 + n);
             }
         }
@@ -7353,6 +7351,39 @@ test "yield spreads a splat and keywords together" {
     try testing.expectEqual(Value.fromInt(1), try evalSource(mem,
         \\ def f(a, **kw) = yield(a, **kw)
         \\ f(2) { |*args| args.length }
+    ));
+}
+
+test "a short splat into a method with stack parameters keeps the caller's locals" {
+    const mem = testing.allocator;
+
+    try testing.expectEqual(Value.fromInt(102039), try evalSource(mem,
+        \\ def m a, b = 2, c = 3, d = 4, e = 5, f = 6, g = 7, h = 8, i = 9
+        \\   i
+        \\ end
+        \\ def go args
+        \\   x = 10
+        \\   y = 20
+        \\   z = 30
+        \\   r = m(*args)
+        \\   x * 10000 + y * 100 + z + r
+        \\ end
+        \\ go([1])
+    ));
+    try testing.expectEqual(Value.fromInt(1029), try evalSource(mem,
+        \\ def m a, b = 2, c = 3, d = 4, e = 5, f = 6, g = 7, h = 8, i = 9
+        \\   i
+        \\ end
+        \\ def fw(...)
+        \\   m(...)
+        \\ end
+        \\ def go args
+        \\   x = 10
+        \\   y = 20
+        \\   r = fw(*args)
+        \\   x * 100 + y + r
+        \\ end
+        \\ go([1])
     ));
 }
 
