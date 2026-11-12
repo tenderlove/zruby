@@ -8893,6 +8893,19 @@ test "next inside a block ends that call of the block" {
     ));
 }
 
+test "a method declaring more than 64 keywords is refused" {
+    const mem = testing.allocator;
+
+    const params = comptime blk: {
+        @setEvalBranchQuota(100_000);
+        var s: []const u8 = "k0: 0";
+        for (1..65) |i| s = s ++ std.fmt.comptimePrint(", k{d}: {d}", .{ i, i });
+        break :blk s;
+    };
+    try testing.expectError(error.NotImplementedError, evalSource(mem, "def t(" ++ params ++ ") = k64"));
+    try testing.expectEqual(Value.fromInt(7), try evalSource(mem, "def t(" ++ params[0 .. params.len - ", k64: 64".len] ++ ") = k63\nt(k63: 7)"));
+}
+
 test "a block `next` this compiler cannot place yet is refused" {
     const mem = testing.allocator;
 

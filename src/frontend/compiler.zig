@@ -2615,6 +2615,8 @@ pub const Compiler = struct {
             // in that sorted list.
             if (params.*.keywords.size > 0) {
                 const kws = params.*.keywords.nodes[0..params.*.keywords.size];
+                // Keyword binding tracks the declared set in a 64-bit mask.
+                if (kws.len > 64) return cc.notImplemented(@ptrCast(params), "more than 64 keyword parameters");
 
                 var kw_optional: u16 = 0;
                 for (kws) |knode| {
