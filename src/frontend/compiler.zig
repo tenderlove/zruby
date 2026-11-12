@@ -2708,6 +2708,7 @@ pub const Compiler = struct {
             // `getparam` has to sit in the entry prologue, ahead of `param_layout`,
             // so the allocator keeps those arg registers live.
             if (params.*.rest != null or forwarding) {
+                if (first > lir.max_args) return cc.notImplemented(@ptrCast(params), "a `*rest` or `...` after more parameters than the argument registers hold");
                 // With keywords behind it the rest is always built at the call
                 // boundary, and the slots past `first` are the keywords'.
                 const slots = try scope.arena.allocator().alloc(*Insn, if (kw_tail) 0 else lir.max_args - first);

@@ -8893,6 +8893,15 @@ test "next inside a block ends that call of the block" {
     ));
 }
 
+test "a rest after more parameters than the argument registers hold is refused" {
+    const mem = testing.allocator;
+
+    try testing.expectError(error.NotImplementedError, evalSource(mem, "def q a, b, c, d, e, f, g, h, *r; r; end"));
+    try testing.expectError(error.NotImplementedError, evalSource(mem, "def q(a, b, c, d, e, f, g, h, ...) = p(...)"));
+    try testing.expectError(error.NotImplementedError, evalSource(mem, "proc { |a, b, c, d, e, f, g, h, *r| r }"));
+    try testing.expectEqual(Value.fromInt(8), try evalSource(mem, "def q a, b, c, d, e, f, g, *r; r[0]; end; q(1, 2, 3, 4, 5, 6, 7, 8)"));
+}
+
 test "a method declaring more than 64 keywords is refused" {
     const mem = testing.allocator;
 
