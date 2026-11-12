@@ -677,6 +677,15 @@ pub const Runtime = struct {
         return meta;
     }
 
+    /// Give a new class its metaclass. Method lookup on a class starts at its
+    /// metaclass; without one it starts at `Class`, skipping the superclass's
+    /// metaclass, so `def Exception.tag` would not be found on `TypeError`. The root
+    /// classes come from `bootClass`, so `Class` exists for every caller.
+    pub fn ensureMetaclass(self: *Runtime, class: Value) !void {
+        std.debug.assert(self.cClass.isHeapObject());
+        _ = try self.singletonClassOf(class);
+    }
+
     pub fn defineClassUnder(self: *Runtime, outer: Value, name: []const u8, super: Value) !Value {
         const n = try self.symbols.intern(self.mem, name);
 
@@ -699,6 +708,7 @@ pub const Runtime = struct {
             const classpath = try self.classPathUnder(under.get(), name);
             const cls = scope.holdRef(try self.classBoot(classpath, sup.get()));
             try self.constSet(under.get(), n, cls.get());
+            try self.ensureMetaclass(cls.get());
             return cls.get();
         }
     }
@@ -1568,8 +1578,7 @@ pub const Runtime = struct {
             break :create created;
         };
 
-        // Give the class its metaclass now.
-        _ = try self.singletonClassOf(cls.get());
+        try self.ensureMetaclass(cls.get());
 
         const cref = scope.holdRef(try RCRef.init(self, cls.get(), outer.get(), .public));
         return try self.newFrameEntry(seq.get(), cref.get());

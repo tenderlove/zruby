@@ -616,3 +616,15 @@ test "Exception#backtrace is nil until raised, then one String per frame, built 
     );
     try testing.expectEqualStrings("[nil, 3, true, true, true, true]", v.cast(RString).slice());
 }
+
+test "every class made from Zig has a metaclass, so a singleton method on an ancestor is found on it" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\def Exception.tag = :tagged
+        \\[TypeError.tag, IOError.tag, FrozenError.tag, RuntimeError.singleton_class.superclass.equal?(StandardError.singleton_class)].inspect
+    );
+    try testing.expectEqualStrings("[:tagged, :tagged, :tagged, true]", out.cast(RString).slice());
+}

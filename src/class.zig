@@ -225,7 +225,7 @@ pub const RClass = struct {
         const scope = rt.newScope();
         defer scope.release();
         const cls = scope.holdRef(try rt.classBoot(Value.qnil, super));
-        _ = try rt.singletonClassOf(cls.get());
+        try rt.ensureMetaclass(cls.get());
         return cls.get();
     }
 
@@ -303,7 +303,7 @@ pub const RClass = struct {
 
         if (s.get().isClass()) {
             const cls = scope.hold(RClass, try RClass.init(rt, Value.qnil, rt.cObject, rt.classOf(s.get())));
-            _ = try rt.singletonClassOf(cls.get());
+            try rt.ensureMetaclass(cls.get());
             return cls.get();
         }
         if (s.get().isModule()) {
