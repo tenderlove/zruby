@@ -78,6 +78,7 @@ pub const RException = struct {
         try rt.defineFrozenMethod(rt.cException, "message", excMessage);
         try rt.defineFrozenMethod(rt.cException, "to_s", excMessage);
         try rt.defineFrozenMethod(rt.cException, "backtrace", excBacktrace);
+        try rt.defineFrozenMethod(rt.cException, "set_backtrace", excSetBacktrace);
         try rt.defineFrozenMethod(rt.eLoadError, "path", loadErrorPath);
         try rt.defineFrozenMethod(rt.mKernel, "raise", kernelRaise);
     }
@@ -128,6 +129,32 @@ pub const RException = struct {
         }
         rt.heap.writeRef(exc.get(), &exc.get().cast(RException).backtrace, out.get());
         return out.get();
+    }
+
+    /// `Exception#set_backtrace`: a String, an Array of Strings, or nil.
+    fn excSetBacktrace(rt: *Runtime, recv: Value, bt: Value) Error!Value {
+        const bad = "backtrace must be an Array of String or an Array of Thread::Backtrace::Location";
+        if (bt.isNil()) {
+            rt.heap.writeRef(recv, &recv.cast(RException).backtrace, bt);
+            return bt;
+        }
+        if (bt.isString()) {
+            const scope = rt.newScope();
+            defer scope.release();
+            const exc = scope.holdRef(recv);
+            const str = scope.holdRef(bt);
+            const out = try RArray.init(rt, 1, rt.cArray);
+            out.cast(RArray).pushPresized(rt.heap, str.get());
+            rt.heap.writeRef(exc.get(), &exc.get().cast(RException).backtrace, out);
+            return out;
+        }
+        if (!bt.isArray()) return rt.raiseWith(rt.eTypeError, bad);
+        const ary = bt.cast(RArray);
+        for (0..ary.len()) |i| {
+            if (!(try ary.get(@intCast(i))).isString()) return rt.raiseWith(rt.eTypeError, bad);
+        }
+        rt.heap.writeRef(recv, &recv.cast(RException).backtrace, bt);
+        return bt;
     }
 
     /// One frame as CRuby prints it: `path:line:in 'name'`.
@@ -627,4 +654,28 @@ test "every class made from Zig has a metaclass, so a singleton method on an anc
         \\[TypeError.tag, IOError.tag, FrozenError.tag, RuntimeError.singleton_class.superclass.equal?(StandardError.singleton_class)].inspect
     );
     try testing.expectEqualStrings("[:tagged, :tagged, :tagged, true]", out.cast(RString).slice());
+}
+
+test "Exception#exception returns itself or a copy with a new message, which Thread#raise and dup keep" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\e = RuntimeError.new("a")
+        \\copy = e.exception("b")
+        \\begin; raise "raised"; rescue => r; end
+        \\d = r.dup
+        \\class Passthrough < Exception; def exception(*) = self; end
+        \\x = Passthrough.new("m")
+        \\Thread.new { Thread.main.raise(x, "msg") }
+        \\same = begin; sleep; rescue Exception => got; got.equal?(x); end
+        \\with_bt = begin; Thread.current.raise(RuntimeError, "m", ["bt:1"]); rescue => got; [got.message, got.backtrace]; end
+        \\bad = begin; Thread.current.raise(1); rescue TypeError => got; got.message; end
+        \\[RuntimeError.exception("x").message, e.exception.equal?(e), copy.message, copy.class, copy.equal?(e), e.exception(e).equal?(e),
+        \\ d.message, d.backtrace == r.backtrace, same, with_bt, bad].inspect
+    );
+    try testing.expectEqualStrings(
+        \\["x", true, "b", RuntimeError, false, true, "raised", true, true, ["m", ["bt:1"]], "exception class/object expected"]
+    , out.cast(RString).slice());
 }

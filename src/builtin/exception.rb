@@ -11,16 +11,35 @@ class Exception
         RuntimeError.new("")
       elsif args.size == 1 && args[0].is_a?(String)
         RuntimeError.new(args[0])
-      elsif args.size == 1 && args[0].is_a?(Exception)
-        args[0]
-      elsif args.size <= 2 && args[0].is_a?(Class)
-        args[0].new(*args[1, 1])
+      elsif args.size <= 3 && Primitive.rb_respond_to(args[0], :exception)
+        args.size == 1 ? args[0].exception : args[0].exception(args[1])
+      elsif args.size > 3
+        ::Kernel.raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..3)"
       else
         ::Kernel.raise TypeError, "exception class/object expected"
       end
       ::Kernel.raise TypeError, "exception object expected" unless exc.is_a?(Exception)
+      exc.set_backtrace(args[2]) if args.size == 3
       exc
     end
+  end
+
+  # @frozen
+  #: (*untyped) -> Exception
+  def self.exception *args
+    new(*args)
+  end
+
+  # With no argument, or itself, this exception; with a message, a copy carrying it.
+  # @frozen
+  #: (*untyped) -> Exception
+  def exception *args
+    return self if args.empty?
+    ::Kernel.raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..1)" if args.size > 1
+    return self if args[0].equal?(self)
+    copy = dup
+    Exception.instance_method(:initialize).bind_call(copy, args[0])
+    copy
   end
 
   # @frozen

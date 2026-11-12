@@ -839,6 +839,13 @@ pub fn builtinIsHeapObject(_: *Runtime, v: Value) Error!Value {
 
 pub fn objInitCopy(rt: *Runtime, dest_val: Value, orig_val: Value) Error!Value {
     if (!orig_val.isHeapObject() or !dest_val.isHeapObject()) return dest_val;
+    // An exception's message and backtrace live beside its ivars.
+    if (orig_val.header().bits.layout == .exception and dest_val.header().bits.layout == .exception) {
+        const o = orig_val.cast(RException);
+        rt.heap.writeRef(dest_val, &dest_val.cast(RException).message, o.message);
+        rt.heap.writeRef(dest_val, &dest_val.cast(RException).path, o.path);
+        rt.heap.writeRef(dest_val, &dest_val.cast(RException).backtrace, o.backtrace);
+    }
     const orig_shape = orig_val.header().shape();
     if (orig_shape.layout == .none) return dest_val;
     const count = rt.shapes.at(orig_shape.id).field_count;
