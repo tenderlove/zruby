@@ -1796,3 +1796,27 @@ test "Monitor and MonitorMixin allow reentrant entry per fiber and coordinate th
         \\[true, false, [false, true, true], :item, false, [7, true, true]]
     , out.cast(RString).slice());
 }
+
+test "IO.pipe ends park in the reactor, so readers woken by one write run in a fixed order" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // A pipe end is a FIFO to `fstat`, but must not take the named-FIFO `select`
+    // fallback: worker threads finish in any order, and the readers would wake in it.
+    const out = try vm.evalString(mem,
+        \\bad = []
+        \\20.times do |i|
+        \\  r, w = IO.pipe
+        \\  a = Thread.new { r.read }
+        \\  b = Thread.new { r.read }
+        \\  Thread.pass until a.stop? && b.stop?
+        \\  w.write "xy"; w.close
+        \\  got = [a.value, b.value]
+        \\  bad << [i, got] unless got == ["xy", ""]
+        \\  r.close
+        \\end
+        \\bad.inspect
+    );
+    try testing.expectEqualStrings("[]", out.cast(RString).slice());
+}

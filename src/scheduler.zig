@@ -301,8 +301,8 @@ pub const Scheduler = struct {
     /// Anything the caller holds across this call can move: parking hands control to
     /// threads that allocate, and a collection relocates objects. Hold Ruby values in a
     /// scope and re-derive raw pointers and slices after this returns.
-    pub fn parkOnFd(self: *Scheduler, fd: i32, wants: Wants) !void {
-        if (builtin.os.tag.isDarwin() and FifoWait.applies(fd)) {
+    pub fn parkOnFd(self: *Scheduler, fd: i32, wants: Wants, fifo: bool) !void {
+        if (fifo and builtin.os.tag.isDarwin() and FifoWait.applies(fd)) {
             var job: FifoWait.SelectJob = .{ .fd = fd, .wants = wants };
             return self.runBlocking(&job.job);
         }
@@ -312,9 +312,11 @@ pub const Scheduler = struct {
         self.yieldToSched();
     }
 
-    /// Darwin's kqueue never reports a FIFO's EOF to a watch armed before its last
-    /// writer closed, and `poll(2)` is as blind (CRuby selects on macOS for the same
-    /// reason), so a FIFO waits in `select` on a worker thread instead. `std` has no
+    /// Darwin's kqueue never reports a named FIFO's EOF to a watch armed before its
+    /// last writer closed, and `poll(2)` is as blind (CRuby selects on macOS for the
+    /// same reason), so one waits in `select` on a worker thread instead. Pipes from
+    /// `IO.pipe` are FIFOs to `fstat` too, but kqueue serves them, and they stay in
+    /// the reactor, whose wake order the scheduler's fairness rests on. `std` has no
     /// `select` or `fd_set`; these are Darwin's.
     const FifoWait = if (builtin.os.tag.isDarwin()) struct {
         const setsize = 1024;
@@ -322,10 +324,7 @@ pub const Scheduler = struct {
         extern "c" fn select(nfds: c_int, r: ?*fd_set, w: ?*fd_set, e: ?*fd_set, timeout: ?*std.c.timeval) c_int;
 
         fn applies(fd: i32) bool {
-            if (fd < 0 or fd >= setsize) return false;
-            var st: std.c.Stat = undefined;
-            if (std.c.fstat(fd, &st) != 0) return false;
-            return std.c.S.ISFIFO(st.mode);
+            return fd >= 0 and fd < setsize;
         }
 
         const SelectJob = struct {

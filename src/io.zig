@@ -17,6 +17,9 @@ pub const RIO = struct {
     fields: Value = Value.qundef,
     fd: i32,
     autoclose: bool,
+    /// Opened by path on a FIFO, which the reactor can't wait on everywhere (see
+    /// `Scheduler.parkOnFd`). An `IO.pipe` end is a FIFO to `fstat` too, but not this.
+    fifo: bool = false,
 
     pub fn init(rt: *Runtime, class: Value, fd: i32, autoclose: bool) !Value {
         const scope = rt.newScope();
@@ -123,7 +126,7 @@ pub fn builtinIoWrite(rt: *Runtime, recv: Value, str: Value) Error!Value {
         if (wrote) |n| {
             off += n;
         } else {
-            rt.scheduler.parkOnFd(rio.fd, .write) catch
+            rt.scheduler.parkOnFd(rio.fd, .write, rio.fifo) catch
                 return rt.raiseWith(rt.eIOError, "IO write failed");
             try rt.checkInterrupts();
         }
@@ -169,7 +172,7 @@ pub fn builtinIoRead(rt: *Runtime, recv: Value, len_arg: Value) Error!Value {
             if (n == 0) break; // EOF
             len += n;
         } else {
-            rt.scheduler.parkOnFd(rio.fd, .read) catch
+            rt.scheduler.parkOnFd(rio.fd, .read, rio.fifo) catch
                 return rt.raiseWith(rt.eIOError, "IO read failed");
             try rt.checkInterrupts();
         }
@@ -287,8 +290,10 @@ pub fn builtinFileOpen(rt: *Runtime, path_arg: Value, mode_arg: Value, perm_arg:
         var job: OpenJob = .{ .path = @ptrCast(&pathbuf), .oflag = oflag, .perm = perm };
         rt.scheduler.runBlocking(&job.job);
         if (job.fd >= 0) {
-            setNonblockUnlessRegular(job.fd);
-            return RIO.init(rt, rt.cFile, job.fd, true);
+            const kind = setNonblockUnlessRegular(job.fd);
+            const file = try RIO.init(rt, rt.cFile, job.fd, true);
+            file.cast(RIO).fifo = kind == .fifo;
+            return file;
         }
 
         const e = job.err;
@@ -331,11 +336,12 @@ const OpenJob = struct {
 /// A FIFO, device, or socket opened by path reads and writes through the same chokepoints
 /// as a pipe, so it has to park on `EAGAIN` rather than block the OS thread. The open
 /// file description is fresh, so the flag reaches nobody else.
-fn setNonblockUnlessRegular(fd: i32) void {
+fn setNonblockUnlessRegular(fd: i32) enum { regular, fifo, other } {
     var st: Stat = undefined;
-    if (statOf(.{ .fd = fd }, &st) != .SUCCESS) return;
-    if (st.mode & std.c.S.IFMT == std.c.S.IFREG) return;
+    if (statOf(.{ .fd = fd }, &st) != .SUCCESS) return .other;
+    if (st.mode & std.c.S.IFMT == std.c.S.IFREG) return .regular;
     setNonblock(fd) catch {};
+    return if (st.mode & std.c.S.IFMT == std.c.S.IFIFO) .fifo else .other;
 }
 
 /// A path argument copied into `buf` with the NUL a syscall needs. Answers the slice
