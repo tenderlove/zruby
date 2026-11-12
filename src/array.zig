@@ -1564,3 +1564,22 @@ test "Array#fetch returns the element at the index or handles defaults, blocks, 
         \\[10, 30, 20, :default, "missing 5", 10, "missing 5", ["index 3 outside of array bounds: -3...3", "index -4 outside of array bounds: -3...3", "index 0 outside of array bounds: 0...0", "no implicit conversion of String into Integer", "wrong number of arguments (given 3, expected 1..2)"]]
     , out.cast(RString).slice());
 }
+
+test "Array#reverse, reverse!, reverse_each and Enumerable#min_by/max_by, with and without a count" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\a = [1, 2, 3]
+        \\r = a.reverse
+        \\bang = a.reverse!
+        \\frozen = begin; [1].freeze.reverse!; rescue FrozenError; :frozen; end
+        \\[r, a, bang.equal?(a), [].reverse, [1, 2, 3].reverse_each.to_a, (1..3).reverse_each.to_a, frozen,
+        \\ [3, 1, 2].min_by { |x| -x }, [3, 1, 2].max_by { |x| -x }, %w[bb a ccc].min_by(2, &:size), %w[bb a ccc].max_by(2, &:size),
+        \\ [].min_by { |x| x }, [1, 2].min_by.class].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[[3, 2, 1], [3, 2, 1], true, [], [3, 2, 1], [3, 2, 1], :frozen, 3, 1, ["a", "bb"], ["ccc", "bb"], nil, Enumerator]
+    , out.cast(RString).slice());
+}

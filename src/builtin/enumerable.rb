@@ -10,6 +10,14 @@ module Enumerable
   end
 
   # @frozen
+  #: () ?{ (untyped) -> void } -> (self | Enumerator)
+  def reverse_each
+    return to_enum(:reverse_each) { enum_size } unless block_given?
+    to_a.reverse_each { |item| yield item }
+    self
+  end
+
+  # @frozen
   #: () ?{ (untyped, Integer) -> void } -> untyped
   def each_with_index
     return to_enum(:each_with_index) { enum_size } unless block_given?
@@ -313,6 +321,46 @@ module Enumerable
           best = item
           seen = true
         end
+      end
+    end
+    best
+  end
+
+  # @frozen
+  #: (?Integer?) ?{ (untyped) -> untyped } -> (untyped | Enumerator)
+  def min_by n = nil
+    return to_enum(:min_by, n) { enum_size } unless block_given?
+    return sort_by { |x| yield x }.first(n) unless n.nil?
+    best = nil
+    best_key = nil
+    seen = false
+    each do |item, argc|
+      Primitive.pack_args
+      key = yield(item)
+      if !seen || Primitive.rb_cmpint(Primitive.rb_ensure_cmp(key <=> best_key, key, best_key), key, best_key) < 0
+        best = item
+        best_key = key
+        seen = true
+      end
+    end
+    best
+  end
+
+  # @frozen
+  #: (?Integer?) ?{ (untyped) -> untyped } -> (untyped | Enumerator)
+  def max_by n = nil
+    return to_enum(:max_by, n) { enum_size } unless block_given?
+    return sort_by { |x| yield x }.reverse.first(n) unless n.nil?
+    best = nil
+    best_key = nil
+    seen = false
+    each do |item, argc|
+      Primitive.pack_args
+      key = yield(item)
+      if !seen || Primitive.rb_cmpint(Primitive.rb_ensure_cmp(key <=> best_key, key, best_key), key, best_key) > 0
+        best = item
+        best_key = key
+        seen = true
       end
     end
     best

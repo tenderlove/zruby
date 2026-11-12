@@ -85,6 +85,36 @@ class Array
   end
 
   # @frozen
+  #: () -> Array
+  def reverse
+    out = []
+    i = length
+    until i == 0
+      i -= 1
+      out << self[i]
+    end
+    out
+  end
+
+  # @frozen
+  #: () -> self
+  def reverse!
+    replace reverse
+  end
+
+  # @frozen
+  #: () ?{ (untyped) -> void } -> (self | Enumerator)
+  def reverse_each
+    return to_enum(:reverse_each) { size } unless block_given?
+    i = length
+    until i == 0
+      i -= 1
+      yield self[i]
+    end
+    self
+  end
+
+  # @frozen
   #: (untyped, *untyped) ?{ (untyped) -> untyped } -> untyped
   def fetch index, *default
     if default.length > 1
