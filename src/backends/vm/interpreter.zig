@@ -866,6 +866,12 @@ pub const VM = struct {
             return if (arg_slots > window) arg_slots - window else 0;
         }
 
+        /// `gather_rest` indexes the caller's overflow run by the given count, so a
+        /// `*rest` callee must find it as the caller pushed it.
+        inline fn restOwnsRun(self: CallConv, ar: Arity) bool {
+            return ar.has_rest and !ar.forwards and overflowFor(self.given) > 0;
+        }
+
         /// Words `leave` pops under the frame when the call site has no `dropargs`.
         inline fn calleeOverflow(self: CallConv) u8 {
             return if (self.sp > self.base_sp) @intCast(@min(self.sp - self.base_sp - 1, 255)) else 0;
@@ -1148,7 +1154,7 @@ pub const VM = struct {
             }
 
             const callee_slots = ar.argc() - 1;
-            if (callee_slots > window) {
+            if (callee_slots > window and !self.restOwnsRun(ar)) {
                 try self.setCalleeSlots(callee_slots);
                 var s: usize = @max(window, positional);
                 while (s < opt_end) : (s += 1) {
@@ -1611,7 +1617,7 @@ pub const VM = struct {
         }
 
         const callee_slots = ar.argc() - 1;
-        if (callee_slots > CallConv.window) try cc.setCalleeSlots(callee_slots);
+        if (callee_slots > CallConv.window and !cc.restOwnsRun(ar)) try cc.setCalleeSlots(callee_slots);
         cc.fill(cc.given, ar.required, .qnil);
         return cc;
     }
@@ -2755,7 +2761,9 @@ pub const VM = struct {
                         const is_bm = def.kind == .bmethod;
                         const caller_has_dropargs = info.argc > lir.max_args or info.flags.has_splat;
                         const callee_argc = def.arity().argc();
-                        const callee_overflow = if (callee_argc > lir.max_args) callee_argc - lir.max_args else 0;
+                        // Nothing to pop when binding left the slots unreserved, as a
+                        // prebuilt `*rest` does.
+                        const callee_overflow = if (callee_argc > lir.max_args and cc.sp > cc.base_sp) callee_argc - lir.max_args else 0;
                         const passed_blk = if (info.flags.has_block) regs[lir.blk_transfer] else .qnil;
                         const fc: FrameCall = .{
                             .pc = @intCast(pc + 1),
@@ -8890,6 +8898,39 @@ test "next inside a block ends that call of the block" {
     try testing.expectEqual(Value.fromInt(4), try evalSource(mem,
         \\ def one; yield 5; end
         \\ one { |x| begin; next 4; rescue; 0; end }
+    ));
+}
+
+test "a rest with post parameters gathers arguments passed on the stack" {
+    const mem = testing.allocator;
+
+    try testing.expectEqual(Value.fromInt(1789), try evalSource(mem,
+        \\ def q a, b, c, d, e, f, g, *r, z
+        \\   a * 1000 + g * 100 + r[0] * 10 + z
+        \\ end
+        \\ q(1, 2, 3, 4, 5, 6, 7, 8, 9)
+    ));
+    try testing.expectEqual(Value.fromInt(5670), try evalSource(mem,
+        \\ def q a, b, c, d, e, *r, x, y, z
+        \\   e * 1000 + r[0] * 100 + r[1] * 10 + x - 8 + z - 10
+        \\ end
+        \\ q(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+    ));
+}
+
+test "an optional tail leaves the caller's locals alone" {
+    const mem = testing.allocator;
+
+    try testing.expectEqual(Value.fromInt(10206), try evalSource(mem,
+        \\ def q a, b, c, d, e, f = 60, g = 70, *r, z
+        \\   z
+        \\ end
+        \\ def go
+        \\   x = 10
+        \\   y = 20
+        \\   x * 1000 + y * 10 + q(1, 2, 3, 4, 5, 6)
+        \\ end
+        \\ go
     ));
 }
 
