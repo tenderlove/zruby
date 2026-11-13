@@ -8,7 +8,7 @@ const Epoll = @This();
 ep: i32 = -1,
 /// epoll keeps one entry per fd, where kqueue keeps one per (fd, filter), so the thread
 /// parked for each direction lives here and the entry's interest is derived from it.
-fds: std.AutoHashMapUnmanaged(i32, Waiters) = .empty,
+slots: std.ArrayList(Waiters) = .empty,
 
 const Waiters = struct {
     read: ?*ThreadState = null,
@@ -66,16 +66,32 @@ fn ctl(self: *Epoll, fd: i32, w: Waiters) !void {
     }
 }
 
+fn ensureSlot(self: *Epoll, mem: std.mem.Allocator, fd: i32) !*Waiters {
+    const idx: usize = @intCast(fd);
+    if (idx >= self.slots.items.len) {
+        const old_len = self.slots.items.len;
+        const new_len = idx + 1;
+        try self.slots.ensureTotalCapacity(mem, new_len);
+        self.slots.appendNTimesAssumeCapacity(.{}, new_len - old_len);
+    }
+    return &self.slots.items[idx];
+}
+
+fn slotPtr(self: *Epoll, fd: i32) ?*Waiters {
+    if (fd < 0) return null;
+    const idx: usize = @intCast(fd);
+    if (idx >= self.slots.items.len) return null;
+    return &self.slots.items[idx];
+}
+
 /// Returns false when `fd` is always ready, so there is nothing to park on.
 pub fn arm(self: *Epoll, fd: i32, wants: Wants, ts: *ThreadState, mem: std.mem.Allocator) !bool {
-    const gop = try self.fds.getOrPut(mem, fd);
-    if (!gop.found_existing) gop.value_ptr.* = .{};
-    const slot = gop.value_ptr.slot(wants);
+    const w = try self.ensureSlot(mem, fd);
+    const slot = w.slot(wants);
     const prev = slot.*;
     slot.* = ts;
-    self.ctl(fd, gop.value_ptr.*) catch |e| {
+    self.ctl(fd, w.*) catch |e| {
         slot.* = prev;
-        if (gop.value_ptr.empty()) _ = self.fds.remove(fd);
         if (e == error.NotPollable) return false;
         return e;
     };
@@ -87,11 +103,10 @@ pub fn disarm(self: *Epoll, ts: *ThreadState) void {
 }
 
 pub fn disarmFd(self: *Epoll, fd: i32, wants: Wants, ts: *ThreadState) void {
-    const w = self.fds.getPtr(fd) orelse return;
+    const w = self.slotPtr(fd) orelse return;
     const slot = w.slot(wants);
     if (slot.* == ts) slot.* = null;
     if (w.empty()) {
-        _ = self.fds.remove(fd);
         // `ENOENT`/`EBADF` if the fd was closed under it, which dropped the entry too.
         _ = linux.epoll_ctl(self.ep, linux.EPOLL.CTL_DEL, fd, null);
     } else {
@@ -126,7 +141,7 @@ pub fn armWakeup(self: *Epoll, fd: i32) !void {
     if (linux.errno(linux.epoll_ctl(self.ep, linux.EPOLL.CTL_ADD, fd, &ev)) != .SUCCESS) return error.ReactorRegisterFailed;
 }
 
-const max_events = 64;
+const max_events = 512;
 
 /// One event can wake both the reader and the writer of an fd.
 pub const max_ready = max_events * 2;
@@ -167,7 +182,7 @@ pub fn wait(self: *Epoll, timeout_ns: ?u64, out: []*ThreadState, wakeup: *bool) 
         }
 
         const fd: i32 = @intCast(tag >> 1);
-        const w = self.fds.getPtr(fd) orelse continue;
+        const w = self.slotPtr(fd) orelse continue;
         // `ERR` and `HUP` wake both directions rather than being handled here: the
         // thread retries the syscall, which reports the real error or the clean EOF.
         const broken = ev.events & (linux.EPOLL.ERR | linux.EPOLL.HUP) != 0;
@@ -181,9 +196,7 @@ pub fn wait(self: *Epoll, timeout_ns: ?u64, out: []*ThreadState, wakeup: *bool) 
             woke += 1;
             w.write = null;
         };
-        if (w.empty()) {
-            _ = self.fds.remove(fd);
-        } else {
+        if (!w.empty()) {
             self.ctl(fd, w.*) catch {};
         }
     }
@@ -195,5 +208,5 @@ pub fn deinit(self: *Epoll, mem: std.mem.Allocator) void {
         _ = std.c.close(self.ep);
         self.ep = -1;
     }
-    self.fds.deinit(mem);
+    self.slots.deinit(mem);
 }
