@@ -41,6 +41,21 @@ class IO
   end
 
   # @frozen
+  #: (IO | String, IO | String, ?Integer?, ?Integer?) -> Integer
+  def self.copy_stream src, dst, copy_length = nil, src_offset = nil
+    src_io = src.is_a?(IO) ? src : nil
+    dst_io = dst.is_a?(IO) ? dst : nil
+    begin
+      src_io ||= File.open(src, "rb")
+      dst_io ||= File.open(dst, "wb")
+      Primitive.rb_builtin_io_copy_stream(self, src_io, dst_io, copy_length, src_offset)
+    ensure
+      src_io.close if !src.is_a?(IO) && src_io && !src_io.closed?
+      dst_io.close if !dst.is_a?(IO) && dst_io && !dst_io.closed?
+    end
+  end
+
+  # @frozen
   #: () ?{ (IO, IO) -> untyped } -> (Array[IO] | untyped)
   def self.pipe
     ios = Primitive.rb_builtin_io_pipe

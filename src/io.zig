@@ -23,6 +23,9 @@ pub const RIO = struct {
     /// Opened by path on a FIFO, which the reactor can't wait on everywhere (see
     /// `Scheduler.parkOnFd`). An `IO.pipe` end is a FIFO to `fstat` too, but not this.
     fifo: bool = false,
+    regular: bool = false,
+    append: bool = false,
+    offset: i64 = 0,
 
     pub fn init(rt: *Runtime, class: Value, fd: i32, autoclose: bool) !Value {
         const scope = rt.newScope();
@@ -124,6 +127,21 @@ pub fn builtinIoWrite(rt: *Runtime, recv: Value, str: Value) Error!Value {
         const bytes = str_h.ptr().slice();
         if (off >= bytes.len) break;
 
+        if (rio.regular) {
+            var scratch: [65536]u8 = undefined;
+            const chunk_len = @min(bytes.len - off, scratch.len);
+            @memcpy(scratch[0..chunk_len], bytes[off..][0..chunk_len]);
+            const n = if (rio.append)
+                try writeBlocking(rt, rio.fd, scratch[0..chunk_len])
+            else blk: {
+                const wrote = try pwriteBlocking(rt, rio.fd, scratch[0..chunk_len], rio.offset);
+                io_h.ptr().offset += @intCast(wrote);
+                break :blk wrote;
+            };
+            off += n;
+            continue;
+        }
+
         const wrote = writeOnce(rio.fd, bytes[off..]) catch
             return rt.raiseWith(rt.eIOError, "IO write failed");
         if (wrote) |n| {
@@ -136,6 +154,214 @@ pub fn builtinIoWrite(rt: *Runtime, recv: Value, str: Value) Error!Value {
         }
     }
     return Value.fromInt(@intCast(off));
+}
+
+const FcopyfileJob = struct {
+    job: Job = .{ .run = run },
+    src_fd: i32,
+    dst_fd: i32,
+    err: std.c.E = .SUCCESS,
+
+    fn run(j: *Job) void {
+        const self: *FcopyfileJob = @fieldParentPtr("job", j);
+        while (true) {
+            const rc = std.c.fcopyfile(self.src_fd, self.dst_fd, null, .{ .DATA = true });
+            if (rc == 0) {
+                self.err = .SUCCESS;
+                return;
+            }
+            const e = std.c.errno(rc);
+            if (e != .INTR or j.isInterrupted()) {
+                self.err = e;
+                return;
+            }
+        }
+    }
+};
+
+const CopyFileRangeJob = struct {
+    job: Job = .{ .run = run },
+    src_fd: i32,
+    dst_fd: i32,
+    in_off: i64,
+    out_off: i64,
+    max_len: ?usize,
+    copied: usize = 0,
+    err: std.c.E = .SUCCESS,
+
+    fn run(j: *Job) void {
+        const self: *CopyFileRangeJob = @fieldParentPtr("job", j);
+        const linux = std.os.linux;
+        while (true) {
+            const want: usize = if (self.max_len) |m| blk: {
+                if (self.copied >= m) {
+                    self.err = .SUCCESS;
+                    return;
+                }
+                break :blk @min(m - self.copied, 1 << 24);
+            } else 1 << 24;
+            const rc = linux.copy_file_range(self.src_fd, &self.in_off, self.dst_fd, &self.out_off, want, 0);
+            const e = linux.errno(rc);
+            if (e == .SUCCESS) {
+                if (rc == 0) {
+                    self.err = .SUCCESS;
+                    return;
+                }
+                self.copied += rc;
+                continue;
+            }
+            if (e != .INTR or j.isInterrupted()) {
+                self.err = e;
+                return;
+            }
+        }
+    }
+};
+
+pub fn builtinIoCopyStream(rt: *Runtime, _: Value, src_val: Value, dst_val: Value, len_val: Value, off_val: Value) Error!Value {
+    _ = try castIO(rt, src_val);
+    _ = try castIO(rt, dst_val);
+
+    const copy_len: ?usize = if (len_val.isNil()) null else blk: {
+        if (!len_val.isFixnum()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(len_val)});
+        const n = len_val.toInt();
+        if (n < 0) return rt.raisef(rt.eArgumentError, "negative length {d} given", .{n});
+        break :blk @intCast(n);
+    };
+    const explicit_off: ?i64 = if (off_val.isNil()) null else blk: {
+        if (!off_val.isFixnum()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(off_val)});
+        const o = off_val.toInt();
+        if (o < 0) return rt.raisef(rt.eArgumentError, "negative offset {d} given", .{o});
+        break :blk o;
+    };
+    if (copy_len == 0) return Value.fromInt(0);
+
+    const scope = rt.newScope();
+    defer scope.release();
+    const src_h = scope.hold(RIO, src_val);
+    const dst_h = scope.hold(RIO, dst_val);
+
+    const src0 = src_h.ptr();
+    const dst0 = dst_h.ptr();
+    if (src0.fd < 0 or dst0.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+
+    var src_off: i64 = explicit_off orelse src0.offset;
+
+    if (src0.regular and dst0.regular) {
+        if (builtin.os.tag.isDarwin() and copy_len == null and explicit_off == null and src_off == 0 and dst0.offset == 0) {
+            while (true) {
+                var job: FcopyfileJob = .{ .src_fd = src_h.ptr().fd, .dst_fd = dst_h.ptr().fd };
+                try rt.checkThreadInterrupt(true);
+                rt.scheduler.runBlocking(&job.job);
+                if (job.err == .INTR) {
+                    try rt.checkInterruptsBlocking();
+                    continue;
+                }
+                if (job.err == .SUCCESS) {
+                    var st: Stat = undefined;
+                    if (try statBlocking(rt, .{ .fd = dst_h.ptr().fd }, &st) == .SUCCESS) {
+                        const copied: i64 = st.size;
+                        src_h.ptr().offset += copied;
+                        dst_h.ptr().offset += copied;
+                        return Value.fromInt(copied);
+                    }
+                }
+                if (job.err == .INVAL or job.err == .OPNOTSUPP or job.err == .XDEV) break;
+                return errno.raise(rt, job.err, "fcopyfile", null);
+            }
+        } else if (builtin.os.tag == .linux) {
+            var job: CopyFileRangeJob = .{
+                .src_fd = src0.fd,
+                .dst_fd = dst0.fd,
+                .in_off = src_off,
+                .out_off = dst0.offset,
+                .max_len = copy_len,
+            };
+            while (true) {
+                try rt.checkThreadInterrupt(true);
+                rt.scheduler.runBlocking(&job.job);
+                if (job.err == .INTR) {
+                    try rt.checkInterruptsBlocking();
+                    continue;
+                }
+                if (job.err == .SUCCESS) {
+                    if (explicit_off == null) src_h.ptr().offset += @intCast(job.copied);
+                    dst_h.ptr().offset += @intCast(job.copied);
+                    return Value.fromInt(@intCast(job.copied));
+                }
+                if (job.err == .INVAL or job.err == .NOSYS or job.err == .XDEV or job.err == .OPNOTSUPP) break;
+                return errno.raise(rt, job.err, "copy_file_range", null);
+            }
+        }
+    }
+
+    // Fallback: chunked read/write loop.
+    const buf = try rt.mem.alloc(u8, 65536);
+    defer rt.mem.free(buf);
+    var total: usize = 0;
+
+    while (true) {
+        const want: usize = if (copy_len) |m| blk: {
+            if (total >= m) break;
+            break :blk @min(m - total, buf.len);
+        } else buf.len;
+
+        const src = src_h.ptr();
+        if (src.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+
+        var n: usize = 0;
+        if (src.regular) {
+            n = try preadBlocking(rt, src.fd, buf[0..want], src_off);
+            if (n == 0) break;
+            src_off += @intCast(n);
+            if (explicit_off == null) src_h.ptr().offset += @intCast(n);
+        } else {
+            while (true) {
+                const s = src_h.ptr();
+                if (s.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+                const got = readOnce(s.fd, buf[0..want]) catch
+                    return rt.raiseWith(rt.eIOError, "IO read failed");
+                if (got) |r| {
+                    n = r;
+                    break;
+                }
+                try rt.checkThreadInterrupt(true);
+                rt.scheduler.parkOnFd(s.fd, .read, s.fifo) catch
+                    return rt.raiseWith(rt.eIOError, "IO read failed");
+                try rt.checkInterruptsBlocking();
+            }
+            if (n == 0) break;
+        }
+
+        var written: usize = 0;
+        while (written < n) {
+            const dst = dst_h.ptr();
+            if (dst.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+            if (dst.regular) {
+                const w = if (dst.append)
+                    try writeBlocking(rt, dst.fd, buf[written..n])
+                else blk: {
+                    const pw = try pwriteBlocking(rt, dst.fd, buf[written..n], dst.offset);
+                    dst_h.ptr().offset += @intCast(pw);
+                    break :blk pw;
+                };
+                written += w;
+            } else {
+                const wrote = writeOnce(dst.fd, buf[written..n]) catch
+                    return rt.raiseWith(rt.eIOError, "IO write failed");
+                if (wrote) |w| {
+                    written += w;
+                } else {
+                    try rt.checkThreadInterrupt(true);
+                    rt.scheduler.parkOnFd(dst.fd, .write, dst.fifo) catch
+                        return rt.raiseWith(rt.eIOError, "IO write failed");
+                    try rt.checkInterruptsBlocking();
+                }
+            }
+        }
+        total += n;
+    }
+    return Value.fromInt(@intCast(total));
 }
 
 /// `read` with no length takes everything to EOF as text. With one it takes up to
@@ -169,6 +395,14 @@ pub fn builtinIoRead(rt: *Runtime, recv: Value, len_arg: Value) Error!Value {
         }
         const rio = io_h.ptr();
         if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+
+        if (rio.regular) {
+            const n = try preadBlocking(rt, rio.fd, buf[len..cap], rio.offset);
+            if (n == 0) break;
+            io_h.ptr().offset += @intCast(n);
+            len += n;
+            continue;
+        }
 
         const got = readOnce(rio.fd, buf[len..cap]) catch
             return rt.raiseWith(rt.eIOError, "IO read failed");
@@ -216,7 +450,11 @@ pub fn builtinIoGets(rt: *Runtime, recv: Value, sep_val: Value, limit_val: Value
         if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
 
         var byte: [1]u8 = undefined;
-        const got = readOnce(rio.fd, &byte) catch
+        const got: ?usize = if (rio.regular) blk: {
+            const n = try preadBlocking(rt, rio.fd, &byte, rio.offset);
+            io_h.ptr().offset += @intCast(n);
+            break :blk n;
+        } else readOnce(rio.fd, &byte) catch
             return rt.raiseWith(rt.eIOError, "IO read failed");
         if (got) |n| {
             if (n == 0) break;
@@ -654,7 +892,10 @@ pub fn builtinFileOpen(rt: *Runtime, path_arg: Value, mode_arg: Value, perm_arg:
         if (job.fd >= 0) {
             const kind = setNonblockUnlessRegular(job.fd);
             const file = try RIO.init(rt, rt.cFile, job.fd, true);
-            file.cast(RIO).fifo = kind == .fifo;
+            const r = file.cast(RIO);
+            r.fifo = kind == .fifo;
+            r.regular = kind == .regular;
+            r.append = oflag.APPEND;
             return file;
         }
 
@@ -825,13 +1066,137 @@ fn makedev(major: u32, minor: u32) u64 {
     return ((ma & 0xfffff000) << 32) | ((ma & 0xfff) << 8) | ((mi & 0xffffff00) << 12) | (mi & 0xff);
 }
 
+const StatJob = struct {
+    job: Job = .{ .run = run },
+    target: StatTarget,
+    st: *Stat,
+    err: std.c.E = .SUCCESS,
+
+    fn run(j: *Job) void {
+        const self: *StatJob = @fieldParentPtr("job", j);
+        while (true) {
+            self.err = statOf(self.target, self.st);
+            if (self.err != .INTR or j.isInterrupted()) return;
+        }
+    }
+};
+
+fn statBlocking(rt: *Runtime, target: StatTarget, st: *Stat) Error!std.c.E {
+    while (true) {
+        var job: StatJob = .{ .target = target, .st = st };
+        try rt.checkThreadInterrupt(true);
+        rt.scheduler.runBlocking(&job.job);
+        if (job.err == .INTR) {
+            try rt.checkInterruptsBlocking();
+            continue;
+        }
+        return job.err;
+    }
+}
+
+const PreadJob = struct {
+    job: Job = .{ .run = run },
+    fd: i32,
+    buf: []u8,
+    offset: i64,
+    n: usize = 0,
+    err: std.c.E = .SUCCESS,
+
+    fn run(j: *Job) void {
+        const self: *PreadJob = @fieldParentPtr("job", j);
+        while (true) {
+            const rc = std.c.pread(self.fd, self.buf.ptr, self.buf.len, self.offset);
+            if (rc >= 0) {
+                self.n = @intCast(rc);
+                self.err = .SUCCESS;
+                return;
+            }
+            const e = std.c.errno(rc);
+            if (e != .INTR or j.isInterrupted()) {
+                self.err = e;
+                return;
+            }
+        }
+    }
+};
+
+fn preadBlocking(rt: *Runtime, fd: i32, buf: []u8, offset: i64) Error!usize {
+    while (true) {
+        var job: PreadJob = .{ .fd = fd, .buf = buf, .offset = offset };
+        try rt.checkThreadInterrupt(true);
+        rt.scheduler.runBlocking(&job.job);
+        if (job.err == .INTR) {
+            try rt.checkInterruptsBlocking();
+            continue;
+        }
+        if (job.err != .SUCCESS) return rt.raiseWith(rt.eIOError, "IO read failed");
+        return job.n;
+    }
+}
+
+const PwriteJob = struct {
+    job: Job = .{ .run = run },
+    fd: i32,
+    buf: []const u8,
+    offset: i64,
+    append: bool,
+    n: usize = 0,
+    err: std.c.E = .SUCCESS,
+
+    fn run(j: *Job) void {
+        const self: *PwriteJob = @fieldParentPtr("job", j);
+        while (true) {
+            const rc = if (self.append)
+                std.c.write(self.fd, self.buf.ptr, self.buf.len)
+            else
+                std.c.pwrite(self.fd, self.buf.ptr, self.buf.len, self.offset);
+            if (rc >= 0) {
+                self.n = @intCast(rc);
+                self.err = .SUCCESS;
+                return;
+            }
+            const e = std.c.errno(rc);
+            if (e != .INTR or j.isInterrupted()) {
+                self.err = e;
+                return;
+            }
+        }
+    }
+};
+
+fn pwriteBlocking(rt: *Runtime, fd: i32, buf: []const u8, offset: i64) Error!usize {
+    return writeBlockingImpl(rt, fd, buf, offset, false);
+}
+
+fn writeBlocking(rt: *Runtime, fd: i32, buf: []const u8) Error!usize {
+    return writeBlockingImpl(rt, fd, buf, 0, true);
+}
+
+fn writeBlockingImpl(rt: *Runtime, fd: i32, buf: []const u8, offset: i64, append: bool) Error!usize {
+    while (true) {
+        var job: PwriteJob = .{ .fd = fd, .buf = buf, .offset = offset, .append = append };
+        try rt.checkThreadInterrupt(true);
+        rt.scheduler.runBlocking(&job.job);
+        if (job.err == .INTR) {
+            try rt.checkInterruptsBlocking();
+            continue;
+        }
+        if (job.err != .SUCCESS) return rt.raiseWith(rt.eIOError, "IO write failed");
+        return job.n;
+    }
+}
+
 pub fn builtinFileStat(rt: *Runtime, path_arg: Value) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const path_h = scope.holdRef(path_arg);
+
     var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try cPath(rt, path_arg, &pathbuf);
+    _ = try cPath(rt, path_h.get(), &pathbuf);
 
     var st: Stat = undefined;
-    const e = statOf(.{ .path = @ptrCast(&pathbuf) }, &st);
-    if (e != .SUCCESS) return errno.raise(rt, e, "rb_file_s_stat", path);
+    const e = try statBlocking(rt, .{ .path = @ptrCast(&pathbuf) }, &st);
+    if (e != .SUCCESS) return errno.raise(rt, e, "rb_file_s_stat", path_h.get().cast(RString).slice());
 
     return tuple(rt, &.{
         try statNum(rt, "dev", st.dev),
@@ -868,7 +1233,7 @@ pub fn builtinFileStatMode(rt: *Runtime, file: Value, follow: Value) Error!Value
     if (file.isIO()) {
         const rio = file.cast(RIO);
         if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
-        if (statOf(.{ .fd = rio.fd }, &st) != .SUCCESS) return Value.qnil;
+        if (try statBlocking(rt, .{ .fd = rio.fd }, &st) != .SUCCESS) return Value.qnil;
         return statNum(rt, "mode", st.mode);
     }
 
@@ -883,7 +1248,7 @@ pub fn builtinFileStatMode(rt: *Runtime, file: Value, follow: Value) Error!Value
 
     const z: [*:0]const u8 = @ptrCast(&pathbuf);
     const target: StatTarget = if (follow.isTruthy()) .{ .path = z } else .{ .lpath = z };
-    if (statOf(target, &st) != .SUCCESS) return Value.qnil;
+    if (try statBlocking(rt, target, &st) != .SUCCESS) return Value.qnil;
     return statNum(rt, "mode", st.mode);
 }
 
