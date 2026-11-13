@@ -715,6 +715,16 @@ pub const RObject = struct {
         return Value.fromBool(rt.resolveZSuper(rt.classOf(recv), found) != null);
     }
 
+    /// `respond_to?(name, include_all = false)`: public methods only unless asked.
+    fn objRespondToVisible(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        if (args.len < 1 or args.len > 2) return rt.raiseArityRange(args.len, 1, 2);
+        const include_all = args.len == 2 and args[1].isTruthy();
+        const id = try rt.nameArgToId(args[0]);
+        const found = rt.findMethod(recv, id) orelse return Value.qfalse;
+        if (!include_all and found.cast(RMethod).visibility != .public) return Value.qfalse;
+        return Value.fromBool(rt.resolveZSuper(rt.classOf(recv), found) != null);
+    }
+
     /// `instance_variable_set(name, value)`, and `Primitive.rb_setiv(obj, name, value)`.
     pub fn objInstanceVariableSet(rt: *Runtime, recv: Value, name: Value, value: Value) Error!Value {
         // Held across the intern and `ivarSet`, which both can allocate.
@@ -815,7 +825,7 @@ pub const RObject = struct {
         try rt.defineFinalMethod(rt.mKernel, "kind_of?", objIsA);
         try rt.defineFrozenMethod(rt.mKernel, "frozen?", objFrozenP);
         try rt.defineFrozenMethod(rt.mKernel, "freeze", objFreeze);
-        try rt.defineFrozenMethod(rt.mKernel, "respond_to?", objRespondTo);
+        try rt.defineFrozenMethod(rt.mKernel, "respond_to?", objRespondToVisible);
         try rt.defineFrozenMethod(rt.mKernel, "instance_variable_set", objInstanceVariableSet);
         try rt.defineFrozenMethod(rt.mKernel, "instance_variable_get", objInstanceVariableGet);
         try rt.defineFrozenMethod(rt.mKernel, "instance_variable_defined?", objInstanceVariableDefinedP);

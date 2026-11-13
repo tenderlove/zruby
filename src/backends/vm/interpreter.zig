@@ -8901,6 +8901,31 @@ test "next inside a block ends that call of the block" {
     ));
 }
 
+test "a method defined at the top level is private" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const got = try vm.evalString(mem,
+        \\ def top a
+        \\   a
+        \\ end
+        \\ o = Object.new
+        \\ def o.sing
+        \\   6
+        \\ end
+        \\ Object.send(:define_method, :dm) { 8 }
+        \\ [
+        \\   top(1), self.top(2), send(:top, 3),
+        \\   (o.top(4) rescue $!.class),
+        \\   (public_send(:top, 5) rescue $!.class),
+        \\   o.sing, o.dm,
+        \\   respond_to?(:top), respond_to?(:top, true),
+        \\ ].inspect
+    );
+    try testing.expectEqualStrings("[1, 2, 3, NoMethodError, NoMethodError, 6, 8, false, true]", got.cast(RString).slice());
+}
+
 test "a rest with post parameters gathers arguments passed on the stack" {
     const mem = testing.allocator;
 

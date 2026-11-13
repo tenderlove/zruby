@@ -191,15 +191,40 @@ class IO
       Primitive.send(self, :write, "\n")
       return nil
     end
-    args.each do |arg|
-      s = if Primitive.rb_builtin_is_string(arg) then arg else arg.to_s end
-      Primitive.send(self, :write, s)
-      unless Primitive.rb_builtin_str_ends_with_nl(s)
-        Primitive.send(self, :write, "\n")
+    args.each { |arg| puts_line arg, [] }
+    nil
+  end
+
+  # One `puts` argument: an Array, or anything with `to_ary`, goes out an element
+  # per line. `seen` holds the Arrays being walked, so one inside itself stops.
+  # @frozen
+  #: (untyped, Array[untyped]) -> nil
+  def puts_line arg, seen
+    unless Primitive.rb_builtin_is_string(arg)
+      ary = if Primitive.rb_builtin_is_array(arg)
+        arg
+      elsif arg.respond_to?(:to_ary)
+        arg.to_ary
       end
+      if ary
+        if seen.any? { |s| s.equal?(ary) }
+          Primitive.send(self, :write, "[...]\n")
+          return nil
+        end
+        seen.push ary
+        ary.each { |e| puts_line e, seen }
+        seen.pop
+        return nil
+      end
+    end
+    s = if Primitive.rb_builtin_is_string(arg) then arg else arg.to_s end
+    Primitive.send(self, :write, s)
+    unless Primitive.rb_builtin_str_ends_with_nl(s)
+      Primitive.send(self, :write, "\n")
     end
     nil
   end
+  private :puts_line
 
   # @frozen
   #: (untyped) -> self

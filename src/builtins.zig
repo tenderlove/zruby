@@ -1497,6 +1497,34 @@ test "puts and print use a String argument as-is, without calling to_s" {
     try testing.expectEqualStrings("kept\nalso7\n", contents.cast(RString).slice());
 }
 
+test "puts writes an Array one element per line" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const path = try std.fmt.allocPrintSentinel(mem, "/tmp/zruby_putsary_{d}.txt", .{std.c.getpid()}, 0);
+    defer mem.free(path);
+    defer _ = std.c.unlink(path.ptr);
+
+    const src = try std.fmt.allocPrint(mem,
+        \\f = File.open("{s}", "w")
+        \\f.puts [1, [2, [nil, "x\n"]], :a]
+        \\f.puts []
+        \\a = [3]
+        \\a << a
+        \\f.puts a
+        \\o = Object.new
+        \\def o.to_ary = [7, 8]
+        \\f.puts o
+        \\f.close
+        \\File.read("{s}")
+    , .{ path, path });
+    defer mem.free(src);
+
+    const contents = try vm.evalString(mem, src);
+    try testing.expectEqualStrings("1\n2\n\nx\na\n3\n[...]\n7\n8\n", contents.cast(RString).slice());
+}
+
 test "block_given? is a real method, so redefinition shadows it" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);

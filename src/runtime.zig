@@ -401,7 +401,7 @@ pub const Runtime = struct {
         self.cCRef = try self.defineClassUnder(self.mRubyVM, "CRef", self.cObject);
 
         // The outermost lexical scope, now that there is an `Object` for it to name.
-        self.top_cref = try RCRef.init(self, self.cObject, Value.qnil, .public);
+        self.top_cref = try RCRef.init(self, self.cObject, Value.qnil, .private);
 
         self.id_initialize = try self.intern("initialize");
         self.id_binding = try self.intern("binding");
@@ -1463,15 +1463,13 @@ pub const Runtime = struct {
         const rec = scope.holdRef(recv);
         const cr = scope.holdRef(cref);
         const seq = scope.holdRef(is);
-        // An enum value, immune to the relocations `singletonClassOf` can cause.
-        const visibility = cref.cast(RCRef).visibility;
-
         const meta = scope.holdRef(try self.singletonClassOf(rec.get()));
+        // `def obj.name` is public whatever the scope's default visibility.
         return self.defineEntry(
             meta.get(),
             id,
             .{ .iseq = .{ .iseq = seq.get(), .cref = cr.get() } },
-            visibility,
+            .public,
         );
     }
 

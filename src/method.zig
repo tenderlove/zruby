@@ -853,7 +853,8 @@ pub fn primitiveDefineMethod(rt: *Runtime, targetv: Value, name: Value, bodyv: V
     const id = try rt.nameArgToId(name);
     // The caller's `private`/`module_function` only reach a method defined on the
     // class that scope is open on.
-    const in_scope = crefv.isCref() and crefv.cast(RCRef).crefClass() == target.get();
+    // The top-level scope is open on Object, but its self is main.
+    const in_scope = crefv.isCref() and crefv != rt.top_cref and crefv.cast(RCRef).crefClass() == target.get();
     const visibility = if (in_scope) crefv.cast(RCRef).visibility else .public;
     const is_module_func = in_scope and crefv.cast(RCRef).is_module_func;
 
