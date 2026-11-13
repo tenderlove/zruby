@@ -9,9 +9,11 @@
 //!
 //!                     +-------------------------------------+
 //!         fp + 0 ---> | prev_fp   caller's fp, or qnil      |  \
-//!              fp + 1 | ret_pc    the call that got here    |  |  frame_header_len = 4
+//!              fp + 1 | ret_pc    the call that got here    |  |  frame_header_len = 6
 //!              fp + 2 | method    the entry running here    |  |  VM-owned; no Slot
-//!              fp + 3 | block     block passed in, or qnil  |  /  can address it
+//!              fp + 3 | block     block passed in, or qnil  |  |  can address it
+//!              fp + 4 | env       the frame's locals        |  |
+//!              fp + 5 | self      the frame's receiver      |  /
 //!                     +=====================================+
 //!       base + 0 ---> | env[0]                              |  \
 //!            base + 1 | env[1]                              |  |  env area: slots
@@ -708,6 +710,7 @@ pub const VM = struct {
         self.ec.stack[sp + frame_method] = method;
         self.ec.stack[sp + frame_block] = blk;
         self.ec.stack[sp + frame_env] = Value.fromInt(@intCast(sp + frame_header_len));
+        self.ec.stack[sp + frame_self] = if (method.isLayout(.block)) method.cast(RBlock).self else self.ec.regs[lir.arg(0)];
         at.fp.* = sp;
         at.sp.* = sp + frame_header_len;
         at.base.* = sp + frame_header_len;
@@ -1680,6 +1683,7 @@ pub const VM = struct {
         self.ec.stack[entry_sp + frame_method] = top_method;
         self.ec.stack[entry_sp + frame_block] = .qnil;
         self.ec.stack[entry_sp + frame_env] = Value.fromInt(@intCast(entry_sp + frame_header_len));
+        self.ec.stack[entry_sp + frame_self] = self.ec.regs[lir.arg(0)];
 
         self.ec.sp = entry_sp + frame_header_len;
         self.ec.fp = entry_sp;
@@ -2335,6 +2339,12 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.step(publish, pc);
             },
+            .ldrself => {
+                const x: CrefLoad = @bitCast(v.words[pc]);
+                regs[x.dst] = self.ec.stack[fp + frame_self];
+                pc += 1;
+                continue :vm v.step(publish, pc);
+            },
             .ldrfrozencore => {
                 const x: CrefLoad = @bitCast(v.words[pc]);
                 regs[x.dst] = self.rt.frozen_core;
@@ -2505,6 +2515,8 @@ pub const VM = struct {
                 // Unlinked slots still hold a Symbol while builtins load.
                 const static_target: ?Value = if ((x.op == .callstatic or x.op == .callfinal) and !v.iseq.constSlice()[x.k + 1].isSymbol()) v.iseq.constSlice()[x.k + 1] else null;
                 self.ec.sp = sp;
+                // `cget` and `cset` arrive here with an `Index` word.
+                if (x.recv_self and x.op != .cget and x.op != .cset) regs[0] = self.ec.stack[fp + frame_self];
 
                 if (x.simple) if (static_target) |target| {
                     self.enterFrame(.{ .pc = @intCast(pc + 1), .argc = info.argc }, target, .qnil, cursor) catch |err| {
@@ -2554,13 +2566,19 @@ pub const VM = struct {
                 };
 
                 // Check visibility before resolving zsuper or checking arity.
-                if (static_target == null and missing == null and !info.flags.self_call and mv.cast(RMethod).visibility == .private) private: {
+                if (static_target == null and missing == null and !info.flags.self_call) hidden: {
+                    const found = mv.cast(RMethod);
+                    switch (found.visibility) {
+                        .public => break :hidden,
+                        .private => {},
+                        .protected => if (self.rt.isKindOf(self.ec.stack[fp + frame_self], found.owner)) break :hidden,
+                    }
                     if (self.rt.findMethodMissing(regs[0])) |m| {
                         missing = info.name;
                         mv = m;
-                        break :private;
+                        break :hidden;
                     }
-                    const err = self.rt.raisePrivateMethod(regs[0], info.name);
+                    const err = self.rt.raiseHiddenMethod(regs[0], info.name, found.visibility);
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.step(publish, pc);
                 }
@@ -2628,14 +2646,14 @@ pub const VM = struct {
                         };
                     };
                     var resolved = entry;
-                    if (missing == null and public_only and entry.cast(RMethod).visibility == .private) private: {
+                    if (missing == null and public_only and entry.cast(RMethod).visibility != .public) hidden: {
                         if (self.rt.findMethodMissing(regs[0])) |m| {
                             missing = target_id;
                             resolved = m;
-                            break :private;
+                            break :hidden;
                         }
                         self.ec.sp = cc.sp;
-                        const err = self.rt.raisePrivateMethod(regs[0], target_id);
+                        const err = self.rt.raiseHiddenMethod(regs[0], target_id, entry.cast(RMethod).visibility);
                         try self.intoHandler(err, cursor, entry_sp);
                         continue :vm v.step(publish, pc);
                     }
@@ -2687,6 +2705,7 @@ pub const VM = struct {
                         self.ec.stack[sp + frame_method] = target;
                         self.ec.stack[sp + frame_block] = if (info.flags.has_block) regs[lir.blk_transfer] else .qnil;
                         self.ec.stack[sp + frame_env] = Value.fromInt(@intCast(sp + frame_header_len));
+                        self.ec.stack[sp + frame_self] = regs[lir.arg(0)];
                         const nfp = sp;
                         self.ec.fp = nfp;
                         self.ec.passed_block = self.ec.stack[nfp + frame_block];
@@ -2891,6 +2910,7 @@ pub const VM = struct {
                 // Nothing allocates between `defineModuleISeq` returning and this
                 // read, so the by-value `mv` is still good.
                 regs[lir.arg(0)] = method_mod.codeCref(mv).cast(RCRef).crefClass();
+                self.ec.stack[fp + frame_self] = regs[lir.arg(0)];
                 continue :vm v.step(publish, pc);
             },
             .defclass => {
@@ -2915,6 +2935,7 @@ pub const VM = struct {
                 // Nothing allocates between `defineClassISeq` returning and this
                 // read, so the by-value `mv` is still good.
                 regs[lir.arg(0)] = method_mod.codeCref(mv).cast(RCRef).crefClass();
+                self.ec.stack[fp + frame_self] = regs[lir.arg(0)];
                 continue :vm v.step(publish, pc);
             },
             .defsclass => {
@@ -2935,6 +2956,7 @@ pub const VM = struct {
                     continue :vm v.step(publish, pc);
                 };
                 regs[lir.arg(0)] = method_mod.codeCref(mv).cast(RCRef).crefClass();
+                self.ec.stack[fp + frame_self] = regs[lir.arg(0)];
                 continue :vm v.step(publish, pc);
             },
             .makeblock => {
@@ -3407,6 +3429,23 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.step(publish, pc);
             },
+            .strselfivar => {
+                const x: SetGlobal = @bitCast(v.words[pc]);
+                self.ec.sp = sp;
+                self.ec.stack[fp + frame_self].ivarSet(self.rt, v.iseq.symbolIds()[x.sym], regs[x.src]) catch |err| {
+                    try self.intoHandler(err, cursor, entry_sp);
+                    continue :vm v.step(publish, pc);
+                };
+                v.reload();
+                pc += 1;
+                continue :vm v.step(publish, pc);
+            },
+            .ldrselfivar => {
+                const x: GetGlobal = @bitCast(v.words[pc]);
+                regs[x.dst] = self.ec.stack[fp + frame_self].ivarGet(self.rt, v.iseq.symbolIds()[x.sym]);
+                pc += 1;
+                continue :vm v.step(publish, pc);
+            },
             .strclsivar => {
                 const x: SetIvar = @bitCast(v.words[pc]);
                 const recv = regs[x.recv];
@@ -3635,6 +3674,7 @@ pub const VM = struct {
         self.ec.stack[frame_at + frame_method] = method;
         self.ec.stack[frame_at + frame_block] = blk;
         self.ec.stack[frame_at + frame_env] = Value.fromInt(@intCast(frame_at + frame_header_len));
+        self.ec.stack[frame_at + frame_self] = if (method.isLayout(.block)) method.cast(RBlock).self else staged[0];
 
         self.ec.pending_call_info = (CallInfo{
             .name = @fromBackingInt(@intCast(0)),
@@ -3792,7 +3832,8 @@ const frame_ret_pc = 1;
 const frame_method = 2;
 const frame_block = 3;
 const frame_env = 4;
-pub const frame_header_len = 5;
+const frame_self = 5;
+pub const frame_header_len = 6;
 
 /// Where an unwind resumes. `sp` and `base` follow from `fp`, so they are not here.
 const Landing = struct { fp: usize, pc: usize };
@@ -4088,7 +4129,9 @@ pub const Call = bitpack struct(u64) {
     ci: u16,
     k: u16 = 0,
     simple: bool = false,
-    _pad: u7 = 0,
+    /// The receiver is the frame's `self`, not yet in its register.
+    recv_self: bool = false,
+    _pad: u6 = 0,
     saved: u16 = 0,
 };
 pub const FrameOp = bitpack struct(u64) { op: Op, _pad0: u8 = 0, slots: u16, _pad: u32 = 0 };
@@ -4131,6 +4174,7 @@ pub const Encoded = union(Op) {
     ldrslot: Load,
     strslot: Store,
     ldrcref: CrefLoad,
+    ldrself: CrefLoad,
     ldrfrozencore: CrefLoad,
     ldrrootcbase: CrefLoad,
     ldrblock: BlockLoad,
@@ -4204,6 +4248,8 @@ pub const Encoded = union(Op) {
     alias: Alias,
     strivar: SetIvar,
     ldrivar: GetIvar,
+    strselfivar: SetGlobal,
+    ldrselfivar: GetGlobal,
     strclsivar: SetIvar,
     ldrclsivar: GetIvar,
     invokebuiltin: InvokeBuiltin,
@@ -4242,6 +4288,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .ldrslot => .{ .ldrslot = @bitCast(word) },
         .strslot => .{ .strslot = @bitCast(word) },
         .ldrcref => .{ .ldrcref = @bitCast(word) },
+        .ldrself => .{ .ldrself = @bitCast(word) },
         .ldrfrozencore => .{ .ldrfrozencore = @bitCast(word) },
         .ldrrootcbase => .{ .ldrrootcbase = @bitCast(word) },
         .ldrblock => .{ .ldrblock = @bitCast(word) },
@@ -4323,6 +4370,8 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .alias => .{ .alias = @bitCast(word) },
         .strivar => .{ .strivar = @bitCast(word) },
         .ldrivar => .{ .ldrivar = @bitCast(word) },
+        .strselfivar => .{ .strselfivar = @bitCast(word) },
+        .ldrselfivar => .{ .ldrselfivar = @bitCast(word) },
         .strclsivar => .{ .strclsivar = @bitCast(word) },
         .ldrclsivar => .{ .ldrclsivar = @bitCast(word) },
         .invokebuiltin => .{ .invokebuiltin = @bitCast(word) },
@@ -4560,6 +4609,7 @@ const Pools = struct {
             .ldrslot => |x| @bitCast(Load{ .op = .ldrslot, .dst = try p.reg(x.dst), .slot = x.slot }),
             .strslot => |x| @bitCast(Store{ .op = .strslot, .src = try p.reg(x.src), .slot = x.slot }),
             .ldrcref => |x| @bitCast(CrefLoad{ .op = .ldrcref, .dst = try p.reg(x.dst) }),
+            .ldrself => |x| @bitCast(CrefLoad{ .op = .ldrself, .dst = try p.reg(x.dst) }),
             .ldrfrozencore => |x| @bitCast(CrefLoad{ .op = .ldrfrozencore, .dst = try p.reg(x.dst) }),
             .ldrrootcbase => |x| @bitCast(CrefLoad{ .op = .ldrrootcbase, .dst = try p.reg(x.dst) }),
             .ldrblock => |x| @bitCast(BlockLoad{ .op = .ldrblock, .dst = try p.reg(x.dst), .maybe_bmethod = @intFromBool(x.maybe_bmethod) }),
@@ -4607,6 +4657,16 @@ const Pools = struct {
                 .op = .ldrivar,
                 .dst = try p.reg(x.dst),
                 .recv = try p.reg(x.recv),
+                .sym = try p.symbolIndex(x.name),
+            }),
+            .strselfivar => |x| @bitCast(SetGlobal{
+                .op = .strselfivar,
+                .src = try p.reg(x.src),
+                .sym = try p.symbolIndex(x.name),
+            }),
+            .ldrselfivar => |x| @bitCast(GetGlobal{
+                .op = .ldrselfivar,
+                .dst = try p.reg(x.dst),
                 .sym = try p.symbolIndex(x.name),
             }),
             .strclsivar => |x| @bitCast(SetIvar{
@@ -4726,6 +4786,7 @@ const Pools = struct {
                 .ci = try p.callInfoIndex(x),
                 .k = if (x.static orelse x.final) |class| try p.staticIndex(class, x.name, if (Pools.isSimpleCall(x)) x.argc else null) else 0,
                 .simple = Pools.isSimpleCall(x),
+                .recv_self = x.recv_self,
                 .saved = x.saved,
             }),
             .ldrlayout => |x| @bitCast(ParamLayout{ .op = .ldrlayout, .dst = try p.reg(x.dst) }),
@@ -5361,6 +5422,7 @@ pub fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir
         .ldrslot => |x| .{ .ldrslot = .{ .dst = x.dst, .slot = x.slot } },
         .strslot => |x| .{ .strslot = .{ .slot = x.slot, .src = x.src } },
         .ldrcref => |x| .{ .ldrcref = .{ .dst = x.dst } },
+        .ldrself => |x| .{ .ldrself = .{ .dst = x.dst } },
         .ldrfrozencore => |x| .{ .ldrfrozencore = .{ .dst = x.dst } },
         .ldrrootcbase => |x| .{ .ldrrootcbase = .{ .dst = x.dst } },
         .ldrblock => |x| .{ .ldrblock = .{ .dst = x.dst, .maybe_bmethod = x.maybe_bmethod == 1 } },
@@ -5474,6 +5536,7 @@ pub fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir
                 .static = if (x.op == .callstatic) staticClassName(rt, iseq.constSlice()[x.k]) else null,
                 .final = if (x.op == .callfinal) staticClassName(rt, iseq.constSlice()[x.k]) else null,
                 .simple = x.simple,
+                .recv_self = x.recv_self,
             } };
         },
         .pushregs => |x| .{ .pushregs = .{ .mask = x.mask } },
@@ -5523,6 +5586,8 @@ pub fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir
             .recv = x.recv,
             .name = try symbolAt(rt, iseq, x.sym),
         } },
+        .strselfivar => |x| .{ .strselfivar = .{ .name = try symbolAt(rt, iseq, x.sym), .src = x.src } },
+        .ldrselfivar => |x| .{ .ldrselfivar = .{ .dst = x.dst, .name = try symbolAt(rt, iseq, x.sym) } },
         .strclsivar => |x| .{ .strclsivar = .{
             .recv = x.recv,
             .name = try symbolAt(rt, iseq, x.sym),
@@ -5726,6 +5791,18 @@ test "every opcode round-trips its own fields" {
         .{
             .insn = .{ .ldrcref = .{ .dst = 2 } },
             .want = .{ .ldrcref = .{ .op = .ldrcref, .dst = 2 } },
+        },
+        .{
+            .insn = .{ .ldrself = .{ .dst = 6 } },
+            .want = .{ .ldrself = .{ .op = .ldrself, .dst = 6 } },
+        },
+        .{
+            .insn = .{ .strselfivar = .{ .name = "sym", .src = 4 } },
+            .want = .{ .strselfivar = .{ .op = .strselfivar, .src = 4, .sym = 0 } },
+        },
+        .{
+            .insn = .{ .ldrselfivar = .{ .dst = 3, .name = "sym" } },
+            .want = .{ .ldrselfivar = .{ .op = .ldrselfivar, .dst = 3, .sym = 0 } },
         },
         .{
             .insn = .{ .ldrimm = .{ .dst = 5, .val = .{ .imm = .qtrue } } },
@@ -5971,6 +6048,7 @@ test "every instruction survives a trip through the ISeq" {
         .{ .ldrslot = .{ .dst = 1, .slot = 7 } },
         .{ .strslot = .{ .slot = 7, .src = 2 } },
         .{ .ldrcref = .{ .dst = 3 } },
+        .{ .ldrself = .{ .dst = 4 } },
         .{ .ldrfrozencore = .{ .dst = 3 } },
         .{ .ldrrootcbase = .{ .dst = 3 } },
         .{ .ldrblock = .{ .dst = 3 } },
@@ -6041,6 +6119,7 @@ test "every instruction survives a trip through the ISeq" {
             .has_kwsplat = true,
             .kw_names = &.{ "alpha", "beta" },
             .saved = 0x8001,
+            .recv_self = true,
         } },
         .{ .invokeblock = .{ .argc = 3, .pair = true, .saved = 0x8001 } },
         .{ .invokebuiltin = .{ .index = 4, .argc = 2, .saved = 0x8001 } },
@@ -6071,6 +6150,8 @@ test "every instruction survives a trip through the ISeq" {
         .{ .alias = .{ .cref = 1, .new_name = 2, .old_name = 3 } },
         .{ .strivar = .{ .recv = 1, .name = "@ivar", .src = 2 } },
         .{ .ldrivar = .{ .dst = 1, .recv = 2, .name = "@ivar" } },
+        .{ .strselfivar = .{ .name = "@ivar", .src = 2 } },
+        .{ .ldrselfivar = .{ .dst = 1, .name = "@ivar" } },
         .{ .strclsivar = .{ .recv = 1, .name = "@@ivar", .src = 2 } },
         .{ .ldrclsivar = .{ .dst = 1, .recv = 2, .name = "@@ivar" } },
         .{ .invokebuiltin = .{ .index = 3, .argc = 2 } },
@@ -8924,6 +9005,214 @@ test "a method defined at the top level is private" {
         \\ ].inspect
     );
     try testing.expectEqualStrings("[1, 2, 3, NoMethodError, NoMethodError, 6, 8, false, true]", got.cast(RString).slice());
+}
+
+test "ivars of self are reached from methods, blocks and singleton methods" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const got = try vm.evalString(mem,
+        \\ class P
+        \\   @count = 0
+        \\   class << self
+        \\     attr_reader :count
+        \\     def bump = @count += 1
+        \\   end
+        \\
+        \\   def initialize a, b
+        \\     @a = a
+        \\     @b = b
+        \\   end
+        \\
+        \\   def sum = @a + @b
+        \\
+        \\   def swap
+        \\     @a, @b = @b, @a
+        \\     self
+        \\   end
+        \\
+        \\   def each_add
+        \\     [1, 2].map { |v| @a + v }
+        \\   end
+        \\
+        \\   def unset = @nope
+        \\
+        \\   def copy_from other
+        \\     @a = other.sum
+        \\     other.swap
+        \\     [@a, @b]
+        \\   end
+        \\ end
+        \\ P.bump
+        \\ P.bump
+        \\ p0 = P.new(1, 2)
+        \\ frozen = begin
+        \\   P.new(1, 2).freeze.swap
+        \\ rescue => e
+        \\   e.class
+        \\ end
+        \\ [p0.sum, p0.swap.each_add, p0.unset, P.new(5, 6).copy_from(p0), P.count, frozen].inspect
+    );
+    try testing.expectEqualStrings("[3, [3, 4], nil, [3, 6], 2, FrozenError]", got.cast(RString).slice());
+}
+
+test "self reaches calls, blocks and class bodies without being passed" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const got = try vm.evalString(mem,
+        \\ class C
+        \\   def id = 7
+        \\
+        \\   def a x
+        \\     id + x
+        \\   end
+        \\
+        \\   def b
+        \\     [1, 2].map { |v| id + v }
+        \\   end
+        \\
+        \\   def c
+        \\     x = other
+        \\     y = id
+        \\     [x, y, self.class]
+        \\   end
+        \\
+        \\   def other = 3
+        \\
+        \\   def d
+        \\     other
+        \\     self
+        \\   end
+        \\
+        \\   def e x
+        \\     x.id + id
+        \\   end
+        \\
+        \\   class << self
+        \\     def k = name
+        \\   end
+        \\   K = k
+        \\ end
+        \\ c = C.new
+        \\ [c.a(1), c.b, c.c, c.d.equal?(c), c.e(C.new), C::K].inspect
+    );
+    try testing.expectEqualStrings("[8, [8, 9], [3, 7, C], true, 14, \"C\"]", got.cast(RString).slice());
+}
+
+test "a protected method is reachable only from an instance of its owner" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const got = try vm.evalString(mem,
+        \\ class Account
+        \\   def initialize n
+        \\     @n = n
+        \\   end
+        \\
+        \\   def peek other
+        \\     other.balance
+        \\   end
+        \\
+        \\   def peek_in_block other
+        \\     [other].map { |o| o.balance }
+        \\   end
+        \\
+        \\   def peek_public other
+        \\     other.public_send :balance
+        \\   rescue NoMethodError => e
+        \\     e.message
+        \\   end
+        \\
+        \\   protected def balance
+        \\     @n
+        \\   end
+        \\ end
+        \\
+        \\ class Savings < Account
+        \\ end
+        \\
+        \\ class Stranger
+        \\   def peek other
+        \\     other.balance
+        \\   rescue NoMethodError => e
+        \\     e.message
+        \\   end
+        \\ end
+        \\
+        \\ class Ghost
+        \\   def method_missing name
+        \\     [:missing, name]
+        \\   end
+        \\
+        \\   protected def hidden
+        \\     :hidden
+        \\   end
+        \\ end
+        \\
+        \\ a = Account.new 1
+        \\ s = Savings.new 2
+        \\ outside = begin
+        \\   a.balance
+        \\ rescue NoMethodError => e
+        \\   e.message
+        \\ end
+        \\ [
+        \\   a.peek(s),
+        \\   s.peek(a),
+        \\   a.peek_in_block(s),
+        \\   a.peek_public(s),
+        \\   Stranger.new.peek(a),
+        \\   outside,
+        \\   a.send(:balance),
+        \\   a.instance_eval { balance },
+        \\   Ghost.new.hidden,
+        \\ ].inspect
+    );
+    try testing.expectEqualStrings(
+        "[2, 1, [2], \"protected method 'balance' called for an instance of Savings\", " ++
+            "\"protected method 'balance' called for an instance of Account\", " ++
+            "\"protected method 'balance' called for an instance of Account\", " ++
+            "1, 1, [:missing, :hidden]]",
+        got.cast(RString).slice(),
+    );
+}
+
+test "a class body calling a protected method is checked against the class" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const got = try vm.evalString(mem,
+        \\ class Account
+        \\   def peek_from_singleton
+        \\     class << self
+        \\       Account.new.balance
+        \\     rescue NoMethodError => e
+        \\       e.message
+        \\     end
+        \\   end
+        \\
+        \\   protected def balance
+        \\     1
+        \\   end
+        \\ end
+        \\
+        \\ in_body = class Account
+        \\   Account.new.balance
+        \\ rescue NoMethodError => e
+        \\   e.message
+        \\ end
+        \\ [Account.new.peek_from_singleton, in_body].inspect
+    );
+    try testing.expectEqualStrings(
+        "[\"protected method 'balance' called for an instance of Account\", " ++
+            "\"protected method 'balance' called for an instance of Account\"]",
+        got.cast(RString).slice(),
+    );
 }
 
 test "a rest with post parameters gathers arguments passed on the stack" {

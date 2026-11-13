@@ -125,6 +125,8 @@ pub const Scope = struct {
     is_method: bool = false,
     /// The atoms the entry guard on `self` asserts. See `Function.self_types`.
     self_types: TypeSet = .bottom,
+    self_guard: ?TypeSet = null,
+    exact_self_guards: std.ArrayList(*Insn) = .empty,
     /// The return type a user method declares, checked wherever it returns.
     return_check: ?rbs.Check = null,
     lock: rbs.Lock = .none,
@@ -261,8 +263,24 @@ pub const Scope = struct {
         return try self.readVariableRecursive(v, block);
     }
 
+    /// A fresh load each time: `self` lives in the frame, and load elimination
+    /// merges any load that another one dominates.
     pub fn readSelf(self: *Scope) !*Insn {
-        return try self.readVariable(.self, self.currentBlock());
+        const loaded = try self.pushInsn(.{ .loadself = .{} });
+        const types = self.self_guard orelse return loaded;
+        const guard = try self.pushGuardType(loaded, types);
+        if (types.exactClassName() != null) try self.exact_self_guards.append(self.arena.allocator(), guard);
+        return guard;
+    }
+
+    /// `self` took a singleton method or class, so no read of it in this scope,
+    /// earlier ones included (a loop can come back round), may claim an exact class.
+    pub fn demoteSelf(self: *Scope) void {
+        const types = self.self_guard orelse return;
+        const name = types.exactClassName() orelse return;
+        self.self_guard = types.withClass(name);
+        for (self.exact_self_guards.items) |g| g.data.guardtype.types = g.data.guardtype.types.withClass(name);
+        self.exact_self_guards.clearRetainingCapacity();
     }
 
     pub fn insnCount(self: *Scope) usize {
@@ -397,6 +415,7 @@ pub const Scope = struct {
             self.arity,
             self.trusted,
             self.sealed,
+            self.self_guard orelse .top,
         );
 
         cfg_ptr.origins = self.origins;
@@ -501,6 +520,14 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .setiv = .{ .recv = recv, .name = name, .value = value } });
     }
 
+    pub fn pushSelfInstanceVariableRead(self: *Scope, name: []const u8) !*Insn {
+        return try self.pushInsn(.{ .getselfiv = .{ .name = name } });
+    }
+
+    pub fn pushSelfInstanceVariableWrite(self: *Scope, name: []const u8, value: *Insn) !*Insn {
+        return try self.pushInsn(.{ .setselfiv = .{ .name = name, .value = value } });
+    }
+
     pub fn pushClassVariableRead(self: *Scope, recv: *Insn, name: []const u8) !*Insn {
         return try self.pushInsn(.{ .getclassiv = .{ .recv = recv, .name = name } });
     }
@@ -539,6 +566,25 @@ pub const Scope = struct {
     pub fn pushCallWithBlock(self: *Scope, recv: *Insn, name: []const u8, args: []const *Insn, block: ?*Insn, flags: ir.CallFlags) !*Insn {
         return try self.pushInsn(.{ .call = .{
             .recv = recv,
+            .name = name,
+            .params = try self.arena.allocator().dupe(*Insn, args),
+            .block = block,
+            .flags = flags,
+        } });
+    }
+
+    /// Who a call is made on.
+    pub const Receiver = union(enum) { self, value: *Insn };
+
+    pub fn pushSend(self: *Scope, recv: Receiver, name: []const u8, args: []const *Insn, block: ?*Insn, flags: ir.CallFlags) !*Insn {
+        return switch (recv) {
+            .self => try self.pushSelfCall(name, args, block, flags),
+            .value => |v| try self.pushCallWithBlock(v, name, args, block, flags),
+        };
+    }
+
+    pub fn pushSelfCall(self: *Scope, name: []const u8, args: []const *Insn, block: ?*Insn, flags: ir.CallFlags) !*Insn {
+        return try self.pushInsn(.{ .callself = .{
             .name = name,
             .params = try self.arena.allocator().dupe(*Insn, args),
             .block = block,

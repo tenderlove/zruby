@@ -1651,8 +1651,8 @@ pub const Runtime = struct {
         var n: usize = 0;
         insns: for (seq.insns()) |word| {
             const op: interp.Op = @fromBackingInt(@intCast(@as(u8, @truncate(word))));
-            if (op != .strivar) continue;
-            const name = syms[@as(interp.SetIvar, @bitCast(word)).sym];
+            if (op != .strselfivar) continue;
+            const name = syms[@as(interp.SetGlobal, @bitCast(word)).sym];
             // Linear, because `n` is bounded by the ivars one method assigns.
             for (seen[0..n]) |s| if (s == name) continue :insns;
             if (n == seen.len) break;
@@ -1867,8 +1867,8 @@ pub const Runtime = struct {
                 if (args.len == 0) return self.raiseArityAtLeast(0, 1);
                 const target = try self.nameArgToId(args[0]);
                 const found = self.findMethod(recv, target) orelse return self.raiseNoMethod(recv, target);
-                if (def.kind == .public_send and found.cast(RMethod).visibility == .private) {
-                    return self.raisePrivateMethod(recv, target);
+                if (def.kind == .public_send and found.cast(RMethod).visibility != .public) {
+                    return self.raiseHiddenMethod(recv, target, found.cast(RMethod).visibility);
                 }
                 return self.dispatchEntryWithBlock(found, target, recv, args[1..], blk);
             },
@@ -2350,17 +2350,18 @@ pub const Runtime = struct {
 
     /// `NoMethodError` for a private method reached through a non-`self` receiver,
     /// worded as CRuby words it.
-    pub fn raisePrivateMethod(self: *Runtime, recv: Value, id: SymbolId) Error {
+    pub fn raiseHiddenMethod(self: *Runtime, recv: Value, id: SymbolId, visibility: RMethod.Visibility) Error {
+        const vis = @tagName(visibility);
         const name = self.symbols.nameOf(id);
         const e = self.eNoMethodError;
         var buf: [128]u8 = undefined;
         if (recv.isClass()) {
-            return self.raisef(e, "private method '{s}' called for class {s}", .{ name, recv.cast(RClass).class2name(&buf) });
+            return self.raisef(e, "{s} method '{s}' called for class {s}", .{ vis, name, recv.cast(RClass).class2name(&buf) });
         }
         if (recv.isModule()) {
-            return self.raisef(e, "private method '{s}' called for module {s}", .{ name, recv.cast(RClass).class2name(&buf) });
+            return self.raisef(e, "{s} method '{s}' called for module {s}", .{ vis, name, recv.cast(RClass).class2name(&buf) });
         }
-        return self.raisef(e, "private method '{s}' called for an instance of {s}", .{ name, self.nameOfClassOf(recv) });
+        return self.raisef(e, "{s} method '{s}' called for an instance of {s}", .{ vis, name, self.nameOfClassOf(recv) });
     }
 
     /// `FrozenError`. CRuby appends `: <recv.inspect>`; supplied only where it costs

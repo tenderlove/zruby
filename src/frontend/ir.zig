@@ -56,6 +56,7 @@ pub const InstructionName = enum {
     cset,
     cget,
     call,
+    callself,
     defined,
     define_method,
     definesmethod,
@@ -87,6 +88,8 @@ pub const InstructionName = enum {
     set_global,
     getiv,
     setiv,
+    getselfiv,
+    setselfiv,
     getclassiv,
     setclassiv,
     cond,
@@ -112,6 +115,7 @@ pub const InstructionName = enum {
     loadtrue,
     loadfalse,
     loadcref,
+    loadself,
     loadfrozencore,
     loadrootcbase,
     loadblock,
@@ -244,6 +248,14 @@ pub const Instruction = union(InstructionName) {
     },
     call: struct {
         recv: *Insn,
+        name: []const u8,
+        params: []*Insn,
+        block: ?*Insn = null,
+        flags: CallFlags = .{},
+    },
+
+    /// A call on the frame's `self`, which it reads for itself.
+    callself: struct {
         name: []const u8,
         params: []*Insn,
         block: ?*Insn = null,
@@ -416,6 +428,16 @@ pub const Instruction = union(InstructionName) {
         value: *Insn,
     },
 
+    /// An ivar of the frame's `self`.
+    getselfiv: struct {
+        name: []const u8,
+    },
+
+    setselfiv: struct {
+        name: []const u8,
+        value: *Insn,
+    },
+
     getclassiv: struct {
         recv: *Insn,
         name: []const u8,
@@ -543,6 +565,8 @@ pub const Instruction = union(InstructionName) {
     loadfalse: struct {},
 
     loadcref: struct {},
+    /// `self`, read from the frame header.
+    loadself: struct {},
 
     loadfrozencore: struct {},
 
@@ -724,6 +748,7 @@ pub const Instruction = union(InstructionName) {
             .loadtrue => "true",
             .loadfalse => "false",
             .loadcref => "cref",
+            .loadself => "self",
             .loadfrozencore => "frozencore",
             .loadrootcbase => "rootcbase",
             .loadblock => "block",
@@ -813,6 +838,7 @@ pub const Instruction = union(InstructionName) {
             .getlocal => Effect.readOnly(.Locals),
             .setlocal => Effect.writeOnly(.Locals),
             .get_global => Effect.readOnly(.Heap),
+            .loadself => Effect.readOnly(.Self),
             .set_global => Effect.writeOnly(.Heap),
 
             // Constant table. `get_constant` can raise NameError, so it writes
@@ -826,8 +852,8 @@ pub const Instruction = union(InstructionName) {
                 .ivar, .func, .method, .cvar, .gvar => Effect.readOnly(.Heap),
             },
 
-            .aset, .hset, .setiv, .setclassiv => Effect.promote(.Heap),
-            .getiv => Effect.readOnly(.Heap),
+            .aset, .hset, .setiv, .setselfiv, .setclassiv => Effect.promote(.Heap),
+            .getiv, .getselfiv => Effect.readOnly(.Heap),
             .getclassiv => Effect.readOnly(.Heap),
             .aget => Effect.readOnly(.Heap),
             .alen => Effect.readOnly(.Heap),
@@ -870,6 +896,7 @@ pub const Instruction = union(InstructionName) {
 
             // Arbitrary user code: assume it touches everything.
             .call,
+            .callself,
             .invokeblock,
             .hget,
             .cset,
@@ -897,9 +924,17 @@ pub const Instruction = union(InstructionName) {
         };
     }
 
+    /// The method a `call` or `callself` names.
+    pub fn callName(self: *const Instruction) ?[]const u8 {
+        return switch (self.*) {
+            inline .call, .callself => |x| x.name,
+            else => null,
+        };
+    }
+
     pub fn isCall(self: *const Instruction) bool {
         return switch (self.*) {
-            .call => true,
+            .call, .callself => true,
             else => false,
         };
     }
@@ -958,6 +993,19 @@ pub const InstructionListNode = struct {
     alias: ?*InstructionListNode = null,
 
     origin: OriginId = .none,
+
+    /// The value behind any type guards: a guard narrows what is known about an object
+    /// without making it a different one.
+    pub fn object(self: *InstructionListNode) *InstructionListNode {
+        var cur = self.resolve();
+        while (true) {
+            cur = switch (cur.data) {
+                .guardtype => |g| g.in.resolve(),
+                .demote => |d| d.in.resolve(),
+                else => return cur,
+            };
+        }
+    }
 
     pub fn resolve(self: *InstructionListNode) *InstructionListNode {
         var cur = self;

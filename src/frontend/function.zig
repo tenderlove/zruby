@@ -258,6 +258,8 @@ pub const Function = struct {
     /// What the entry guard on `self` says, kept for the ISeq: guards are dropped
     /// before lowering.
     self_types: TypeSet = .bottom,
+    /// What `self` is known to be: the type of a call's absent receiver.
+    self_guard: TypeSet = .top,
     /// This method's declared keyword-parameter names, sorted by name. Borrowed from
     /// the scope arena this function owns, so they outlive compilation into an ISeq,
     /// where `encode` interns them into the `RISeq`'s keyword-name pool.
@@ -576,12 +578,12 @@ pub const Function = struct {
     }
 
     /// Renumbers when it adds instructions, updating `insn_count`.
-    fn foldTypeTests(mem: std.mem.Allocator, arena: std.mem.Allocator, rpo: []const *BasicBlock, insn_count: *u64, trusted: bool, sealed: bool, dom: *const dominators.DominatorTree) !usize {
-        const types = try type_lattice.analyze(mem, rpo, insn_count.*, type_lattice.builtin_return_types, .{ .trusted = trusted, .sealed = sealed });
+    fn foldTypeTests(mem: std.mem.Allocator, arena: std.mem.Allocator, rpo: []const *BasicBlock, insn_count: *u64, bind: type_lattice.Binding, dom: *const dominators.DominatorTree) !usize {
+        const types = try type_lattice.analyze(mem, rpo, insn_count.*, type_lattice.builtin_return_types, bind);
         defer mem.free(types);
-        const folded = try type_lattice.fold(arena, rpo, types, trusted, sealed);
+        const folded = try type_lattice.fold(arena, rpo, types, bind);
         // After the fold, which reads `types` by id and would miss a new guard's.
-        const narrowed = if (trusted or sealed) try type_lattice.narrowBranches(arena, rpo, types, dom) else 0;
+        const narrowed = if (bind.trusted or bind.sealed) try type_lattice.narrowBranches(arena, rpo, types, dom) else 0;
         if (folded + narrowed > 0) insn_count.* = try numberInsns(rpo);
         return folded + narrowed;
     }
@@ -589,7 +591,7 @@ pub const Function = struct {
     /// `arena` is the function's instruction arena, for the instructions a pass adds.
     /// Takes ownership of `start`, and answers the order of the graph it leaves.
     /// `insn_count` bounds the ids `start`'s instructions are numbered with.
-    fn simplify(mem: std.mem.Allocator, arena: std.mem.Allocator, start: RPO, start_insn_count: u64, trusted: bool, sealed: bool) !RPO {
+    fn simplify(mem: std.mem.Allocator, arena: std.mem.Allocator, start: RPO, start_insn_count: u64, bind: type_lattice.Binding) !RPO {
         const head = start.numbered.blocks[0];
         var insn_count = start_insn_count;
         var current = start;
@@ -614,7 +616,7 @@ pub const Function = struct {
 
             const mem_stores_removed = try memory_ssa.DSE.run(mem, rpo);
 
-            const folded = try foldTypeTests(mem, arena, rpo, &insn_count, trusted, sealed, &dom);
+            const folded = try foldTypeTests(mem, arena, rpo, &insn_count, bind, &dom);
 
             const changed = try cleanPass(mem, rpo, insn_count, false);
             if (!changed and forwarded == 0 and stores_removed == 0 and folded == 0 and mem_stores_removed == 0) {
@@ -639,6 +641,7 @@ pub const Function = struct {
         arity: Arity,
         trusted: bool,
         sealed: bool,
+        self_guard: TypeSet,
     ) !*Function {
         // Owns `start` from here on.
         const cfg = mem.create(Function) catch |err| {
@@ -650,7 +653,7 @@ pub const Function = struct {
         // Copied out after `simplify`, which may allocate from it.
         var arena = arena_in;
         const head = start.numbered.blocks[0];
-        const rpo = (try simplify(mem, arena.allocator(), start, insn_count, trusted, sealed)).numbered.blocks;
+        const rpo = (try simplify(mem, arena.allocator(), start, insn_count, .{ .trusted = trusted, .sealed = sealed, .self = self_guard })).numbered.blocks;
         errdefer mem.free(rpo);
         if (std.debug.runtime_safety) try verifyHir(mem, name, rpo, locals);
 
@@ -668,6 +671,7 @@ pub const Function = struct {
             .arity = arity,
             .trusted = trusted,
             .sealed = sealed,
+            .self_guard = self_guard,
         };
 
         return cfg;
@@ -854,14 +858,19 @@ pub const Function = struct {
                 switch (insn.data) {
                     .call => |c| {
                         const callee = (try self.findCallee(map, nesting, insn, &types)) orelse continue;
-                        try self.splice(bb, insn, callee, .{ .self = c.recv, .args = c.params, .block = c.block });
+                        try self.splice(bb, insn, callee, .{ .self = .{ .value = c.recv }, .args = c.params, .block = c.block });
+                        try self.adoptOrder();
+                    },
+                    .callself => |c| {
+                        const callee = (try self.findCallee(map, nesting, insn, &types)) orelse continue;
+                        try self.splice(bb, insn, callee, .{ .self = .ours, .args = c.params, .block = c.block });
                         try self.adoptOrder();
                     },
                     .invokeblock => |ib| {
                         const made = findBlock(insn) orelse continue;
                         const m = made.data.makeblock;
                         try self.splice(bb, insn, m.func, .{
-                            .self = m.self,
+                            .self = .{ .value = m.self },
                             .args = ib.params,
                             .made = made,
                             .packed_argc = if (m.func.arity.packs) ib.params.len else null,
@@ -878,7 +887,8 @@ pub const Function = struct {
 
     /// What a spliced body's frame reads become.
     const SpliceFrame = struct {
-        self: *Insn,
+        /// Whose `self` the body runs on.
+        self: union(enum) { ours, value: *Insn },
         args: []const *Insn,
         /// A method's block: the call's literal one, or null for none.
         block: ?*Insn = null,
@@ -921,6 +931,25 @@ pub const Function = struct {
         var returns: std.ArrayList(struct { from: *BasicBlock, value: *Insn }) = .empty;
         defer returns.deinit(mem);
 
+        // The callee's `self` is ours only when the call was on `self`.
+        // The body's `self` where it isn't ours: its frame reads take a receiver.
+        const callee_self: ?*Insn = switch (frame.self) {
+            .ours => null,
+            .value => |s| if (s.object().data == .loadself) null else s,
+        };
+        // What the body's `callself`s are made on: `callee_self` as the body knew it.
+        var call_self = callee_self;
+        if (callee_self) |s| {
+            try values.put(mem, s.resolve(), s);
+            if (!callee.self_guard.eql(.top)) {
+                const guard = try arena.create(Insn);
+                guard.* = .{ .node = .{}, .id = 0, .data = .{ .guardtype = .{ .in = s, .types = callee.self_guard } }, .origin = site.origin };
+                bb.insns.insertBefore(&site.node, &guard.node);
+                try values.put(mem, guard, guard);
+                call_self = guard;
+            }
+        }
+
         for (callee.blocks) |cb| {
             const nb = copies[cb.name] orelse continue;
             var it = cb.instructionIter(.{});
@@ -928,11 +957,12 @@ pub const Function = struct {
                 if (insn.alias != null) continue;
                 const same: ?*Insn = switch (insn.data) {
                     .getparam => |p| if (p.index == 0)
-                        frame.self
+                        callee_self
                     else if (frame.packed_argc) |n|
                         (if (p.index == 1 and n == 1) frame.args[0] else null)
                     else
                         frame.args[p.index - 1],
+                    .loadself => callee_self,
                     .loadblock => if (frame.made == null) frame.block else null,
                     .loadcref => if (frame.made) |m| m.data.makeblock.cref else null,
                     .get_ep => |e| if (frame.made) |m| (if (e.depth == 1) m.data.makeblock.ep else null) else null,
@@ -943,7 +973,7 @@ pub const Function = struct {
                     continue;
                 }
                 const data: ir.Instruction = switch (insn.data) {
-                    .getparam => |p| if (p.index == 2) .{ .loadi = .{ .val = frame.packed_argc.? } } else .{ .loadnil = .{} },
+                    .getparam => |p| if (p.index == 0) .{ .loadself = .{} } else if (p.index == 2) .{ .loadi = .{ .val = frame.packed_argc.? } } else .{ .loadnil = .{} },
                     // A `yield` passes a block nothing.
                     .loadblock => |lb| if (frame.made == null or !lb.maybe_bmethod) .{ .loadnil = .{} } else insn.data,
                     .block_given => if (has_block) |t| (if (t) .{ .loadtrue = .{} } else .{ .loadfalse = .{} }) else insn.data,
@@ -967,6 +997,15 @@ pub const Function = struct {
                             .{ .throw = .{ .in = t.in, .kind = .{ .@"return" = depth - 1 } } },
                         .@"break" => unreachable, // `canInline` refused it
                     },
+                    .getselfiv => |x| if (callee_self) |s| .{ .getiv = .{ .recv = s, .name = x.name } } else insn.data,
+                    .setselfiv => |x| if (callee_self) |s| .{ .setiv = .{ .recv = s, .name = x.name, .value = x.value } } else insn.data,
+                    .callself => |x| if (call_self) |s| .{ .call = .{
+                        .recv = s,
+                        .name = x.name,
+                        .params = try arena.dupe(*Insn, x.params),
+                        .block = x.block,
+                        .flags = x.flags,
+                    } } else try copyOperandLists(mem, arena, insn.data),
                     else => try copyOperandLists(mem, arena, insn.data),
                 };
                 // A block comes from our own source, so its origins are ours to keep.
@@ -1239,9 +1278,13 @@ pub const Function = struct {
         self.insn_count = try numberInsns(self.blocks);
     }
 
+    fn binding(self: *const Function) type_lattice.Binding {
+        return .{ .trusted = self.trusted, .sealed = self.sealed, .self = self.self_guard };
+    }
+
     /// Re-run the pipeline after a splice and adopt the new block order.
     fn resimplify(self: *Function) !void {
-        const rpo = (try simplify(self.mem, self.arena.allocator(), try reversePostOrder(self.mem, self.head, self.block_names), self.insn_count, self.trusted, self.sealed)).numbered.blocks;
+        const rpo = (try simplify(self.mem, self.arena.allocator(), try reversePostOrder(self.mem, self.head, self.block_names), self.insn_count, self.binding())).numbered.blocks;
         self.mem.free(self.blocks);
         self.blocks = rpo;
         self.block_names = rpo.len;
@@ -1265,8 +1308,14 @@ pub const Function = struct {
 
     /// The method `insn` statically reaches, if it's one we can splice in.
     fn findCallee(self: *Function, map: *const ClassTable, nesting: []const u8, insn: *Insn, types_slot: *?[]const TypeSet) !?*Function {
+        return switch (insn.data) {
+            inline .call, .callself => |call| self.calleeOf(map, nesting, call, types_slot),
+            else => unreachable,
+        };
+    }
+
+    fn calleeOf(self: *Function, map: *const ClassTable, nesting: []const u8, call: anytype, types_slot: *?[]const TypeSet) !?*Function {
         if (map.count() == 0) return null;
-        const call = insn.data.call;
         const f = call.flags;
         // A `dispatch` site wants whatever the receiver's class defines, which no
         // body known here can stand in for.
@@ -1279,11 +1328,11 @@ pub const Function = struct {
         }
 
         const types = types_slot.* orelse blk: {
-            const t = try type_lattice.analyze(self.mem, self.blocks, self.insn_count, type_lattice.builtin_return_types, .{ .trusted = self.trusted, .sealed = self.sealed });
+            const t = try type_lattice.analyze(self.mem, self.blocks, self.insn_count, type_lattice.builtin_return_types, self.binding());
             types_slot.* = t;
             break :blk t;
         };
-        const class_name = types[call.recv.resolve().id].className() orelse return null;
+        const class_name = type_lattice.recvType(call, types, self.self_guard).className() orelse return null;
         const methods = map.get(class_name) orelse return null;
         const callee = methods.get(call.name) orelse return null;
         if (callee == self or !takesArgs(callee.arity, call.params.len)) return null;
@@ -1394,9 +1443,9 @@ pub const Function = struct {
                         // Leaves a frame the splice is about to take away.
                         .@"break" => return false,
                     },
-                    .call => |c| if (c.flags.super or c.flags.has_forward) return false,
+                    inline .call, .callself => |c| if (c.flags.super or c.flags.has_forward) return false,
                     // Frame reads the splice replaces, and ordinary instructions.
-                    .alen, .aset, .aget, .hset, .hget, .cset, .cget, .eql, .checkblock, .blockself, .invokeblock, .invokebuiltin, .add, .sub, .mul, .div, .saturating_add, .fixsign, .getparam, .get_ep, .getlocal, .setlocal, .get_global, .set_global, .getiv, .setiv, .setclassiv, .get_constant, .set_constant, .loadi, .loadfloat, .loadstr, .loadbig, .loadencoding, .loadregexp, .toregexp, .dup, .anytostring, .concatstring, .loadsym, .loadnil, .loadtrue, .loadfalse, .loadfrozencore, .loadrootcbase, .loadcref, .loadblock, .block_given, .new_hash, .new_array, .newrange, .phi, .tst, .istype, .guardtype, .demote, .checktype, .checkcmp, .checkdecl, .gte, .gt, .lte, .lt, .not, .intern, .jump, .cond, .getclassiv => {},
+                    .alen, .aset, .aget, .hset, .hget, .cset, .cget, .eql, .checkblock, .blockself, .invokeblock, .invokebuiltin, .add, .sub, .mul, .div, .saturating_add, .fixsign, .getparam, .get_ep, .getlocal, .setlocal, .get_global, .set_global, .getiv, .setiv, .getselfiv, .setselfiv, .setclassiv, .get_constant, .set_constant, .loadi, .loadfloat, .loadstr, .loadbig, .loadencoding, .loadregexp, .toregexp, .dup, .anytostring, .concatstring, .loadsym, .loadnil, .loadtrue, .loadfalse, .loadfrozencore, .loadrootcbase, .loadcref, .loadself, .loadblock, .block_given, .new_hash, .new_array, .newrange, .phi, .tst, .istype, .guardtype, .demote, .checktype, .checkcmp, .checkdecl, .gte, .gt, .lte, .lt, .not, .intern, .jump, .cond, .getclassiv => {},
                 }
             }
         }
@@ -2465,7 +2514,7 @@ test "next jumps to the loop header" {
     var found_puts_in_body = false;
     var body_iter = body.instructionIter(.{});
     while (body_iter.next()) |insn| {
-        if (insn.data == .call and std.mem.eql(u8, insn.data.call.name, "puts")) {
+        if (std.mem.eql(u8, insn.data.callName() orelse "", "puts")) {
             found_puts_in_body = true;
         }
     }
@@ -2474,7 +2523,7 @@ test "next jumps to the loop header" {
     var found_puts = false;
     var puts_iter = puts_block.instructionIter(.{});
     while (puts_iter.next()) |insn| {
-        if (insn.data == .call and std.mem.eql(u8, insn.data.call.name, "puts")) {
+        if (std.mem.eql(u8, insn.data.callName() orelse "", "puts")) {
             found_puts = true;
         }
     }
@@ -2514,12 +2563,12 @@ test "next jumps to the loop header" {
 // Array/String/Hash, because a fixnum has no object header to carry a layout.
 /// What `findCallee` returns for the first call named `name` in `caller`.
 fn testFindCallee(mem: std.mem.Allocator, map: *const Function.ClassTable, nesting: []const u8, caller: *Function, name: []const u8) !?*Function {
-    var types: ?[]const TypeSet = try type_lattice.analyze(mem, caller.blocks, caller.insn_count, type_lattice.builtin_return_types, .{ .trusted = caller.trusted, .sealed = caller.sealed });
+    var types: ?[]const TypeSet = try type_lattice.analyze(mem, caller.blocks, caller.insn_count, type_lattice.builtin_return_types, caller.binding());
     defer if (types) |t| mem.free(t);
     for (caller.blocks) |bb| {
         var it = bb.instructionIter(.{});
         while (it.next()) |insn| {
-            if (insn.data == .call and std.mem.eql(u8, insn.data.call.name, name)) return caller.findCallee(map, nesting, insn, &types);
+            if (std.mem.eql(u8, insn.data.callName() orelse "", name)) return caller.findCallee(map, nesting, insn, &types);
         }
     }
     return error.TestUnexpectedResult;
@@ -2664,7 +2713,7 @@ fn countCallsTo(cfg: *Function, name: []const u8) usize {
     for (cfg.blockList()) |block| {
         var it = block.instructionIter(.{});
         while (it.next()) |insn| {
-            if (insn.alias == null and insn.data == .call and std.mem.eql(u8, insn.data.call.name, name)) total += 1;
+            if (insn.alias == null and std.mem.eql(u8, insn.data.callName() orelse "", name)) total += 1;
         }
     }
     return total;
@@ -2929,27 +2978,20 @@ test "an index with an explicit receiver is a cget, which trusted code folds onc
     try std.testing.expectEqual(0, countInsnsOf(user, .aget));
 }
 
-fn selfGuardOf(f: *Function, name: []const u8) !?@FieldType(ir.Instruction, "guardtype") {
-    if (std.mem.eql(u8, f.name, name)) {
-        for (f.blockList()) |bb| {
-            var it = bb.instructionIter(.{});
-            while (it.next()) |insn| if (insn.data == .guardtype) return insn.data.guardtype;
-        }
-        return null;
-    }
-    for (f.children) |child| if (selfGuardOf(child, name)) |guard| return guard else |_| {};
+fn selfTypeOf(f: *Function, name: []const u8) !TypeSet {
+    if (std.mem.eql(u8, f.name, name)) return f.self_guard;
+    for (f.children) |child| if (selfTypeOf(child, name)) |types| return types else |_| {};
     return error.TestUnexpectedResult;
 }
 
 fn selfClassOf(f: *Function, name: []const u8) !?[]const u8 {
-    return if (try selfGuardOf(f, name)) |guard| guard.types.className() else null;
+    return (try selfTypeOf(f, name)).className();
 }
 
 test "a def knows its self's class by where it is written, except inside a block" {
     const allocator = std.testing.allocator;
 
-    // Each body reads `self` so its guard survives. A block can land its `def`s
-    // anywhere, so those get no class.
+    // A block can land its `def`s anywhere, so those get no class.
     const cfg = try compileScope(allocator, "<test>",
         \\ class Foo
         \\   def a = b
@@ -2989,10 +3031,10 @@ test "a builtin's self has a class's layout only under that class's own name" {
     );
     defer cfg.deinit();
 
-    try std.testing.expect((try selfGuardOf(cfg, "loud")).?.types.isOnly(.string));
-    const shout = (try selfGuardOf(cfg, "shout")).?;
-    try std.testing.expectEqualStrings("Liquid::String", shout.types.className().?);
-    try std.testing.expect(shout.types.hasEveryAtom());
+    try std.testing.expect((try selfTypeOf(cfg, "loud")).isOnly(.string));
+    const shout = try selfTypeOf(cfg, "shout");
+    try std.testing.expectEqualStrings("Liquid::String", shout.className().?);
+    try std.testing.expect(shout.hasEveryAtom());
 }
 
 test "a self annotation on an immediate proves a fold the receiver needs" {
@@ -3026,7 +3068,7 @@ test "a self annotation on an immediate proves a fold the receiver needs" {
                     try std.testing.expect(x.types.isOnly(.fixnum));
                 },
                 .add => adds += 1,
-                .call => calls += 1,
+                .call, .callself => calls += 1,
                 else => {},
             }
         }
@@ -3054,7 +3096,7 @@ test "an RBS annotation types a call no instruction could" {
         while (iter.next()) |insn| {
             switch (insn.data) {
                 .add => adds += 1,
-                .call => calls += 1,
+                .call, .callself => calls += 1,
                 else => {},
             }
         }
@@ -3078,7 +3120,7 @@ test "a value the instruction builds itself has an exact class" {
     defer cfg.deinit();
 
     const body = cfg.children[0];
-    const types = try type_lattice.analyze(allocator, body.blocks, body.insn_count, type_lattice.builtin_return_types, .{ .trusted = body.trusted, .sealed = body.sealed });
+    const types = try type_lattice.analyze(allocator, body.blocks, body.insn_count, type_lattice.builtin_return_types, body.binding());
     defer allocator.free(types);
 
     var exact: usize = 0;
@@ -3252,7 +3294,7 @@ test "coerce_to narrows its result so the comparison folds" {
                     try std.testing.expect(x.types.isOnly(.fixnum));
                 },
                 .lt => lts += 1,
-                .call => calls += 1,
+                .call, .callself => calls += 1,
                 else => {},
             }
         }
@@ -3312,7 +3354,7 @@ test "an is_a? guard plus a coerce folds the fixnum arm and leaves the fallback"
     try std.testing.expectEqual(1, countInsnsOf(body, .lte));
     // The else arm's `self < other` sees an untyped `other`, so it stays a
     // dispatch — exactly the polymorphic path that handles Floats.
-    try std.testing.expectEqual(1, countInsnsOf(body, .call));
+    try std.testing.expectEqual(1, countInsnsOf(body, .callself));
 }
 
 test "rb_getiv and rb_setiv with a Symbol literal name are plain ivar reads and writes" {
@@ -3327,7 +3369,7 @@ test "rb_getiv and rb_setiv with a Symbol literal name are plain ivar reads and 
     defer cfg.deinit();
 
     const body = cfg.children[0];
-    try std.testing.expectEqual(1, countInsnsOf(body, .getiv));
+    try std.testing.expectEqual(1, countInsnsOf(body, .getselfiv));
     try std.testing.expectEqual(1, countInsnsOf(body, .setiv));
     // A name that is not a literal still takes the native call.
     try std.testing.expectEqual(1, countInsnsOf(body, .invokebuiltin));
@@ -3942,7 +3984,7 @@ fn expectFullySimplified(cfg: *Function) !void {
     // `cond` on a determined operand means the fold missed a round.
     var dom = try dominators.build(cfg.mem, .number(cfg.blocks));
     defer dom.deinit(cfg.mem);
-    try std.testing.expectEqual(0, try Function.foldTypeTests(cfg.mem, cfg.arena.allocator(), cfg.blocks, &cfg.insn_count, cfg.trusted, cfg.sealed, &dom));
+    try std.testing.expectEqual(0, try Function.foldTypeTests(cfg.mem, cfg.arena.allocator(), cfg.blocks, &cfg.insn_count, cfg.binding(), &dom));
     try std.testing.expect(!try Function.cleanPass(cfg.mem, cfg.blocks, cfg.insn_count, false));
 }
 

@@ -354,10 +354,13 @@ pub const IonGraph = struct {
                 try writeRef(w, i.value);
             },
 
-            .call => |i| {
+            inline .call, .callself => |i, tag| {
                 try w.print(" ", .{});
-                try writeRef(w, i.recv);
-                if (i.flags.static) |class| try w.print(", %{s}#{s}", .{ class, i.name }) else if (i.flags.final) |class| try w.print(", %{s}#{s} final", .{ class, i.name }) else try w.print(", %{s}", .{i.name});
+                if (tag == .call) {
+                    try writeRef(w, i.recv);
+                    try w.print(", ", .{});
+                }
+                if (i.flags.static) |class| try w.print("%{s}#{s}", .{ class, i.name }) else if (i.flags.final) |class| try w.print("%{s}#{s} final", .{ class, i.name }) else try w.print("%{s}", .{i.name});
                 for (i.params) |p| {
                     try w.print(", ", .{});
                     try writeRef(w, p);

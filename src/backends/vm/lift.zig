@@ -267,8 +267,7 @@ const Lifter = struct {
         // every `getparam`, which have to lead the prologue.
         if (self.iseq.self_types != 0) {
             self.scope.self_types = .fromBits(self.iseq.self_types);
-            const self_val = try self.read(0, lir.arg(0));
-            try self.write(0, lir.arg(0), try self.scope.pushGuardType(self_val, .fromBits(self.iseq.self_types)));
+            self.scope.self_guard = .fromBits(self.iseq.self_types);
         }
     }
 
@@ -634,6 +633,7 @@ const Lifter = struct {
             },
             .ldrsym => |x| try scope.pushLoadSymbol(x.name),
             .ldrcref => try scope.pushLoadCref(),
+            .ldrself => try scope.readSelf(),
             .ldrfrozencore => try scope.pushLoadFrozenCore(),
             .ldrrootcbase => try scope.pushLoadRootCbase(),
             .ldrblock => |x| try scope.pushLoadBlockAs(x.maybe_bmethod),
@@ -643,6 +643,8 @@ const Lifter = struct {
             .defined => |x| try scope.pushDefinedNode(args[0], args[1], x.what, x.kind),
             .ldrivar => |x| try scope.pushInstanceVariableRead(args[0], x.name),
             .strivar => |x| try scope.pushInstanceVariableWrite(args[0], x.name, args[1]),
+            .ldrselfivar => |x| try scope.pushSelfInstanceVariableRead(x.name),
+            .strselfivar => |x| try scope.pushSelfInstanceVariableWrite(x.name, args[0]),
             .ldrglobal => |x| try scope.pushGetGlobalVariable(x.name),
             .strclsivar => |x| try scope.pushClassVariableWrite(args[0], x.name, args[1]),
             .ldrclsivar => |x| try scope.pushClassVariableRead(args[0], x.name),
@@ -801,7 +803,9 @@ const Lifter = struct {
 
         var params: std.ArrayList(*Insn) = .empty;
         defer params.deinit(self.arena);
-        try params.appendSlice(self.arena, args[1 .. 1 + in_regs]);
+        const recv: Scope.Receiver = if (x.recv_self) .self else .{ .value = args[0] };
+        const passed = if (x.recv_self) args else args[1..];
+        try params.appendSlice(self.arena, passed[0..in_regs]);
 
         // Still on the stack: the `dropargs` that closes the run comes *after* the
         // call. They were pushed in index order with the count on top, so they read
@@ -819,8 +823,8 @@ const Lifter = struct {
         // flags as they are, and these names were decoded into the lift's arena.
         const kw_names = try self.scope.arena.allocator().dupe([]const u8, x.kw_names);
 
-        return try self.scope.pushCallWithBlock(
-            args[0],
+        return try self.scope.pushSend(
+            recv,
             x.name,
             params.items,
             if (x.has_block) args[args.len - 1] else null,

@@ -445,7 +445,7 @@ pub const Compiler = struct {
             c.PM_RESCUE_MODIFIER_NODE => try cc.compileRescueModifierNode(scope, @ptrCast(@alignCast(node))),
             c.PM_RETURN_NODE => try cc.afterJump(scope, try cc.compileReturnNode(scope, @ptrCast(@alignCast(node)))),
             c.PM_SCOPE_NODE => return cc.notImplemented(node, null),
-            c.PM_SELF_NODE => try scope.readVariable(.self, scope.currentBlock()),
+            c.PM_SELF_NODE => try scope.readSelf(),
             c.PM_SINGLETON_CLASS_NODE => try cc.compileSingletonClassNode(scope, @ptrCast(@alignCast(node))),
             c.PM_SOURCE_ENCODING_NODE => try scope.pushLoadEncoding(prism.encodingIndexOf(cc.parser)),
             c.PM_SOURCE_FILE_NODE => try cc.compileSourceFileNode(scope, @ptrCast(@alignCast(node))),
@@ -643,8 +643,7 @@ pub const Compiler = struct {
             try scope.sealBlock(clauses);
             try scope.sealBlock(past);
             scope.setCurrentBlock(past);
-            const self_past = try scope.readVariable(.self, scope.currentBlock());
-            _ = try scope.pushLeave(try scope.pushCall(self_past, "raise", &.{exc}));
+            _ = try scope.pushLeave(try scope.pushSelfCall("raise", &.{exc}, null, .{}));
             scope.setCurrentBlock(clauses);
         }
 
@@ -687,8 +686,7 @@ pub const Compiler = struct {
         // Every test fell through, so this `begin` is not the owner. Back in flight
         // it goes, from a block the pad does not protect, and `leave` only marks the
         // block terminated — `raise` has already left by then.
-        const self_val = try scope.readVariable(.self, scope.currentBlock());
-        _ = try scope.pushLeave(try scope.pushCall(self_val, "raise", &.{exc}));
+        _ = try scope.pushLeave(try scope.pushSelfCall("raise", &.{exc}, null, .{}));
 
         try scope.retry_stack.append(cc.allocator, .{ .body = region.body_entry, .saved = saved });
 
@@ -781,8 +779,7 @@ pub const Compiler = struct {
             try scope.sealBlock(clauses);
             try scope.sealBlock(past);
             scope.setCurrentBlock(past);
-            const self_past = try scope.readVariable(.self, scope.currentBlock());
-            _ = try scope.pushLeave(try scope.pushCall(self_past, "raise", &.{exc}));
+            _ = try scope.pushLeave(try scope.pushSelfCall("raise", &.{exc}, null, .{}));
             scope.setCurrentBlock(clauses);
         }
 
@@ -791,8 +788,7 @@ pub const Compiler = struct {
         const klass = try scope.pushGetConstant(cref, "StandardError");
         try cc.emitEqqTest(scope, klass, exc, arm);
 
-        const self_val = try scope.readVariable(.self, scope.currentBlock());
-        _ = try scope.pushLeave(try scope.pushCall(self_val, "raise", &.{exc}));
+        _ = try scope.pushLeave(try scope.pushSelfCall("raise", &.{exc}, null, .{}));
 
         try scope.retry_stack.append(cc.allocator, .{ .body = region.body_entry, .saved = saved });
 
@@ -884,8 +880,7 @@ pub const Compiler = struct {
         // A body that leaves by itself (`ensure; return 2; end`) wins over the
         // exception: Ruby drops what was in flight rather than re-raising after it.
         if (!scope.currentBlock().isTerminated()) {
-            const self_val = try scope.readVariable(.self, scope.currentBlock());
-            _ = try scope.pushLeave(try scope.pushCall(self_val, "raise", &.{exc}));
+            _ = try scope.pushLeave(try scope.pushSelfCall("raise", &.{exc}, null, .{}));
         }
 
         // Normal path. Nothing reaches `exit` when the body left by itself, and then
@@ -997,8 +992,7 @@ pub const Compiler = struct {
                     const demoted = try scope.pushDemote(recv);
                     try cc.writeLocalAt(scope, lread.*.name, @intCast(lread.*.depth), demoted);
                 } else if (c.PM_NODE_TYPE(recv_node) == c.PM_SELF_NODE) {
-                    const demoted = try scope.pushDemote(recv);
-                    try scope.writeVariable(.self, scope.currentBlock(), demoted);
+                    scope.demoteSelf();
                 }
             }
         } else {
@@ -1025,7 +1019,7 @@ pub const Compiler = struct {
                 const block_scope = try cc.compileScopeNode(scope, &scope_node);
                 const block_cfg = try block_scope.cfg(cc.allocator);
 
-                const self_op = try scope.readVariable(.self, scope.currentBlock());
+                const self_op = try scope.readSelf();
                 const cref = try scope.readVariable(.cref, scope.currentBlock());
                 const ep = try scope.readVariable(.ep, scope.currentBlock());
                 break :blk try scope.pushMakeBlock(self_op, cref, ep, block_cfg);
@@ -1049,7 +1043,7 @@ pub const Compiler = struct {
         const for_scope = try cc.compileScopeNode(scope, &scope_node);
         const for_cfg = try for_scope.cfg(cc.allocator);
 
-        const self_op = try scope.readVariable(.self, scope.currentBlock());
+        const self_op = try scope.readSelf();
         const cref = try scope.readVariable(.cref, scope.currentBlock());
         const ep = try scope.readVariable(.ep, scope.currentBlock());
         const blk = try scope.pushMakeBlock(self_op, cref, ep, for_cfg);
@@ -1067,7 +1061,7 @@ pub const Compiler = struct {
 
         try cc.spillLocals(scope);
 
-        const self_op = try scope.readVariable(.self, scope.currentBlock());
+        const self_op = try scope.readSelf();
         const cref = try scope.readVariable(.cref, scope.currentBlock());
         const cur = try scope.readVariable(.ep, scope.currentBlock());
         const ep = try scope.pushEscapeEnv(cur);
@@ -1088,7 +1082,7 @@ pub const Compiler = struct {
         // the SSA ones into it first (env-resident captured locals are already there).
         try cc.spillLocals(scope);
 
-        const self_op = try scope.readVariable(.self, scope.currentBlock());
+        const self_op = try scope.readSelf();
         const cref = try scope.readVariable(.cref, scope.currentBlock());
         const cur = try scope.readVariable(.ep, scope.currentBlock());
         const ep = try scope.pushEscapeEnv(cur);
@@ -1302,8 +1296,6 @@ pub const Compiler = struct {
         var params = params_in;
         defer params.deinit(cc.allocator);
 
-        const recv = try scope.readVariable(.self, scope.currentBlock());
-
         var literal_block = false;
         const block_op: *Insn = if (block_node) |bn|
             try cc.compileBlockOperand(scope, bn, &literal_block)
@@ -1319,11 +1311,11 @@ pub const Compiler = struct {
 
         if (literal_block) {
             try cc.spillLocals(scope);
-            const call = try scope.pushCallWithBlock(recv, scope.name, params.items, block_op, flags);
+            const call = try scope.pushSelfCall(scope.name, params.items, block_op, flags);
             try cc.reloadLocals(scope);
             return call;
         }
-        return try scope.pushCallWithBlock(recv, scope.name, params.items, block_op, flags);
+        return try scope.pushSelfCall(scope.name, params.items, block_op, flags);
     }
 
     /// `eval "literal"`, compiled here instead of parsed at run time: the string is a
@@ -1403,7 +1395,7 @@ pub const Compiler = struct {
             return try raiseSyntaxError(scope, msg);
         };
 
-        const self_op = try scope.readVariable(.self, scope.currentBlock());
+        const self_op = try scope.readSelf();
         const cref = try scope.readVariable(.cref, scope.currentBlock());
         const ep = try scope.readVariable(.ep, scope.currentBlock());
         const blk = try scope.pushMakeBlock(self_op, cref, ep, eval_cfg);
@@ -1466,14 +1458,6 @@ pub const Compiler = struct {
             if (try cc.compileInlineEval(scope, node)) |value| return value;
         }
 
-        // If there's a receiver, compile it. Otherwise we know it's a
-        // "getself". In the case of a "getself" we want to do that right
-        // next to the call in order to reduce register interference
-        const recv_op = if (node.*.receiver) |recv|
-            try cc.compileNode(scope, recv)
-        else
-            try scope.readVariable(.self, scope.currentBlock());
-
         // A call reaches a private method only when its receiver is `self`: either
         // implicit (no receiver written) or an explicit `self.foo`. Any other explicit
         // receiver makes a private target a NoMethodError at dispatch.
@@ -1483,14 +1467,16 @@ pub const Compiler = struct {
             true;
 
         if ((node.*.base.flags & c.PM_CALL_NODE_FLAGS_SAFE_NAVIGATION) != 0)
-            return try cc.compileSafeNavCall(scope, node, recv_op, is_self_call);
+            return try cc.compileSafeNavCall(scope, node, try cc.compileNode(scope, node.*.receiver.?), is_self_call);
 
+        // A call on `self` names no receiver: it reads the frame's.
+        const recv_op: Scope.Receiver = if (is_self_call) .self else .{ .value = try cc.compileNode(scope, node.*.receiver.?) };
         return try cc.compileCallWithReceiver(scope, node, recv_op, is_self_call);
     }
 
     fn compileSafeNavCall(cc: *Compiler, scope: *Scope, node: *const c.pm_call_node_t, recv_op: *Insn, is_self_call: bool) !*Insn {
         const skip = try beginNilSkip(scope, recv_op);
-        const called = try cc.compileCallWithReceiver(scope, node, recv_op, is_self_call);
+        const called = try cc.compileCallWithReceiver(scope, node, .{ .value = recv_op }, is_self_call);
         return try cc.endNilSkip(scope, skip, called);
     }
 
@@ -1527,7 +1513,7 @@ pub const Compiler = struct {
     }
 
     /// The arguments, block and dispatch of a call whose receiver is already compiled.
-    fn compileCallWithReceiver(cc: *Compiler, scope: *Scope, node: *const c.pm_call_node_t, recv_op: *Insn, is_self_call: bool) !*Insn {
+    fn compileCallWithReceiver(cc: *Compiler, scope: *Scope, node: *const c.pm_call_node_t, recv_op: Scope.Receiver, is_self_call: bool) !*Insn {
         var flags: ir.CallFlags = .{ .self_call = is_self_call };
 
         // `x.y = v` / `a[i] = v` returns `v` regardless of writer returns.
@@ -1570,20 +1556,20 @@ pub const Compiler = struct {
             // sum = 0
             // list.each { sum += 1 }
             try cc.spillLocals(scope);
-            const call = try scope.pushCallWithBlock(recv_op, name, params.items, block_op, flags);
+            const call = try scope.pushSend(recv_op, name, params.items, block_op, flags);
             try cc.reloadLocals(scope);
             return call;
         }
 
         // A String of code runs over this frame's locals, and may write them.
         if (eval_site) {
-            const call = try scope.pushCallWithBlock(recv_op, name, params.items, null, flags);
+            const call = try scope.pushSend(recv_op, name, params.items, null, flags);
             try cc.reloadLocals(scope);
             return call;
         }
 
-        if (block_op == null) {
-            if (try pushIndexOp(scope, recv_op, name, params.items, flags)) |value| return value;
+        if (block_op == null and recv_op == .value) {
+            if (try pushIndexOp(scope, recv_op.value, name, params.items, flags)) |value| return value;
         }
 
         if (is_self_call and block_op == null and !flags.super and !flags.has_splat and
@@ -1600,7 +1586,7 @@ pub const Compiler = struct {
         if (recorded) |r| flags.simple = r.required != null and r.required.? == params.items.len;
 
         // Blockless calls, plus `list.each(&foo)` where the block is already a value.
-        const call = try scope.pushCallWithBlock(recv_op, name, params.items, block_op, flags);
+        const call = try scope.pushSend(recv_op, name, params.items, block_op, flags);
         if (recorded) |r| {
             if (r.ret) |check| {
                 // A final method calling itself on `self`: its body runs only if this
@@ -1999,12 +1985,12 @@ pub const Compiler = struct {
     fn compileXStringNode(self: *Compiler, scope: *Scope, node: *const c.pm_x_string_node_t) !*Insn {
         const str = try self.compileStaticString(scope, @ptrCast(node));
         // A backtick literal is a funcall, so a private `` ` `` is reachable from it.
-        return try scope.pushCallWithBlock(try scope.readSelf(), "`", &.{str}, null, .{ .self_call = true });
+        return try scope.pushSelfCall("`", &.{str}, null, .{ .self_call = true });
     }
 
     fn compileInterpolatedXStringNode(self: *Compiler, scope: *Scope, node: *const c.pm_interpolated_x_string_node_t) !*Insn {
         const cmd = try self.compileInterpolationParts(scope, node.*.parts.nodes[0..node.*.parts.size]);
-        return try scope.pushCallWithBlock(try scope.readSelf(), "`", &.{cmd}, null, .{ .self_call = true });
+        return try scope.pushSelfCall("`", &.{cmd}, null, .{ .self_call = true });
     }
 
     fn compileYieldNode(cc: *Compiler, scope: *Scope, node: *const c.pm_yield_node_t) !*Insn {
@@ -2135,8 +2121,7 @@ pub const Compiler = struct {
         try scope.sealBlock(swallow);
         try scope.sealBlock(past);
         scope.setCurrentBlock(past);
-        const self_past = try scope.readVariable(.self, scope.currentBlock());
-        _ = try scope.pushLeave(try scope.pushCall(self_past, "raise", &.{exc}));
+        _ = try scope.pushLeave(try scope.pushSelfCall("raise", &.{exc}, null, .{}));
 
         scope.setCurrentBlock(swallow);
         try scope.pushSetException(saved);
@@ -2170,16 +2155,16 @@ pub const Compiler = struct {
                     try cc.definedPrecheck(scope, parent_node, exits);
                     break :p try cc.compileNode(scope, parent_node);
                 } else try scope.pushLoadRootCbase();
-                break :blk try scope.pushDefinedNode(parent, try scope.readVariable(.self, scope.currentBlock()), cc.stringFromId(read.*.name), .constant);
+                break :blk try scope.pushDefinedNode(parent, try scope.readSelf(), cc.stringFromId(read.*.name), .constant);
             },
             c.PM_CONSTANT_READ_NODE => blk: {
                 const read: *const c.pm_constant_read_node_t = @ptrCast(@alignCast(value));
                 const cref = try scope.readVariable(.cref, scope.currentBlock());
-                break :blk try scope.pushDefinedNode(cref, try scope.readVariable(.self, scope.currentBlock()), cc.stringFromId(read.*.name), .constant);
+                break :blk try scope.pushDefinedNode(cref, try scope.readSelf(), cc.stringFromId(read.*.name), .constant);
             },
             c.PM_INSTANCE_VARIABLE_READ_NODE => blk: {
                 const read: *const c.pm_instance_variable_read_node_t = @ptrCast(@alignCast(value));
-                const self_op = try scope.readVariable(.self, scope.currentBlock());
+                const self_op = try scope.readSelf();
                 break :blk try scope.pushDefinedNode(self_op, self_op, cc.stringFromId(read.*.name), .ivar);
             },
             c.PM_CLASS_VARIABLE_READ_NODE => blk: {
@@ -2190,7 +2175,7 @@ pub const Compiler = struct {
             },
             c.PM_GLOBAL_VARIABLE_READ_NODE => blk: {
                 const read: *const c.pm_global_variable_read_node_t = @ptrCast(@alignCast(value));
-                const self_op = try scope.readVariable(.self, scope.currentBlock());
+                const self_op = try scope.readSelf();
                 break :blk try scope.pushDefinedNode(self_op, self_op, canonicalGlobalName(cc.stringFromId(read.*.name)), .gvar);
             },
             c.PM_CALL_NODE => blk: {
@@ -2205,12 +2190,12 @@ pub const Compiler = struct {
                 // Only a receiverless call may reach a private method; unlike a call,
                 // `defined?(self.foo)` does not.
                 const recv_node = call.*.receiver orelse {
-                    const self_op = try scope.readVariable(.self, scope.currentBlock());
+                    const self_op = try scope.readSelf();
                     break :blk try scope.pushDefinedNode(self_op, self_op, cc.stringFromId(call.*.name), .func);
                 };
                 try cc.definedPrecheck(scope, recv_node, exits);
                 const recv = try cc.compileNode(scope, recv_node);
-                const caller = try scope.readVariable(.self, scope.currentBlock());
+                const caller = try scope.readSelf();
                 break :blk try scope.pushDefinedNode(recv, caller, cc.stringFromId(call.*.name), .method);
             },
             // A literal is an expression once everything in it is defined.
@@ -2481,7 +2466,6 @@ pub const Compiler = struct {
         scope.origins = cc.origins;
         scope.current_origin = try cc.originOf(ast_node);
 
-        const self_raw = try scope.pushGetParam(0);
         // A `for` body takes each element as a block takes `|x|`.
         const for_value = if (scope.is_for) blk: {
             scope.arity.required = 1;
@@ -2492,7 +2476,6 @@ pub const Compiler = struct {
             scope.arity.required = 1;
             break :blk try scope.pushGetParam(1);
         } else null;
-        try scope.writeVariable(.self, scope.currentBlock(), self_raw);
 
         const param_base: usize = 1;
 
@@ -2795,8 +2778,7 @@ pub const Compiler = struct {
         if (self_types != null or self_class != null) {
             const types = self_types orelse TypeSet.top;
             if (!types.hasEveryAtom()) scope.self_types = types;
-            const grd = try scope.pushGuardType(self_raw, if (self_class) |name| types.withClass(name) else types);
-            try scope.writeVariable(.self, scope.currentBlock(), grd);
+            scope.self_guard = if (self_class) |name| types.withClass(name) else types;
         }
 
         try scope.writeVariable(.cref, scope.currentBlock(), try scope.pushLoadCref());
@@ -3476,20 +3458,20 @@ pub const Compiler = struct {
     }
 
     fn compileCallWrite(cc: *Compiler, scope: *Scope, w: CallWrite) !*Insn {
-        const recv = if (w.receiver) |r| try cc.compileNode(scope, r) else try scope.readVariable(.self, scope.currentBlock());
         // `self.m ||= v` may reach a private `m` and `m=`.
         const flags: ir.CallFlags = .{ .self_call = if (w.receiver) |r| c.PM_NODE_TYPE(r) == c.PM_SELF_NODE else true };
 
         if ((w.node.*.flags & c.PM_CALL_NODE_FLAGS_SAFE_NAVIGATION) == 0)
-            return cc.compileCallWriteBody(scope, w, recv, flags);
+            return cc.compileCallWriteBody(scope, w, if (flags.self_call) .self else .{ .value = try cc.compileNode(scope, w.receiver.?) }, flags);
+        const recv = try cc.compileNode(scope, w.receiver.?);
         const skip = try beginNilSkip(scope, recv);
-        const value = try cc.compileCallWriteBody(scope, w, recv, flags);
+        const value = try cc.compileCallWriteBody(scope, w, .{ .value = recv }, flags);
         return try cc.endNilSkip(scope, skip, value);
     }
 
-    fn compileCallWriteBody(cc: *Compiler, scope: *Scope, w: CallWrite, recv: *Insn, flags: ir.CallFlags) !*Insn {
+    fn compileCallWriteBody(cc: *Compiler, scope: *Scope, w: CallWrite, recv: Scope.Receiver, flags: ir.CallFlags) !*Insn {
         const write_name = cc.stringFromId(w.write_name);
-        const current = try scope.pushCallWithBlock(recv, cc.stringFromId(w.read_name), &.{}, null, flags);
+        const current = try scope.pushSend(recv, cc.stringFromId(w.read_name), &.{}, null, flags);
 
         const op = switch (w.kind) {
             .operator => |op| op,
@@ -3511,7 +3493,7 @@ pub const Compiler = struct {
                 const rhs = try cc.compileNode(scope, w.value);
                 const store_terminated = scope.currentBlock().isTerminated();
                 if (!store_terminated) {
-                    _ = try scope.pushCallWithBlock(recv, write_name, &.{rhs}, null, flags);
+                    _ = try scope.pushSend(recv, write_name, &.{rhs}, null, flags);
                     try scope.pushJump(merge);
                 }
 
@@ -3529,24 +3511,22 @@ pub const Compiler = struct {
         };
 
         const updated = try scope.pushCall(current, cc.stringFromId(op), &.{try cc.compileNode(scope, w.value)});
-        _ = try scope.pushCallWithBlock(recv, write_name, &.{updated}, null, flags);
+        _ = try scope.pushSend(recv, write_name, &.{updated}, null, flags);
         return updated;
     }
 
     fn compileInstanceVariableOperatorWriteNode(self: *Compiler, scope: *Scope, node: *const c.pm_instance_variable_operator_write_node_t) !*Insn {
-        const target = try scope.readVariable(.self, scope.currentBlock());
-        const current_value = try scope.pushInstanceVariableRead(target, self.stringFromId(node.*.name));
+        const current_value = try scope.pushSelfInstanceVariableRead(self.stringFromId(node.*.name));
         const op = self.stringFromId(node.*.binary_operator);
 
         const new_value = try scope.pushCall(current_value, op, &.{try self.compileNode(scope, node.*.value)});
-        _ = try scope.pushInstanceVariableWrite(target, self.stringFromId(node.*.name), new_value);
+        _ = try scope.pushSelfInstanceVariableWrite(self.stringFromId(node.*.name), new_value);
         return new_value;
     }
 
     fn compileInstanceVariableOrWriteNode(self: *Compiler, scope: *Scope, node: *const c.pm_instance_variable_or_write_node_t) !*Insn {
         const name = self.stringFromId(node.*.name);
-        const target = try scope.readVariable(.self, scope.currentBlock());
-        const current = try scope.pushInstanceVariableRead(target, name);
+        const current = try scope.pushSelfInstanceVariableRead(name);
 
         const on_true = try scope.newBlock();
         const on_false = try scope.newBlock();
@@ -3563,7 +3543,7 @@ pub const Compiler = struct {
         // merge first, so it is merge's predecessor 0 — the phi lists it first.
         scope.setCurrentBlock(on_false);
         const rhs = try self.compileNode(scope, node.*.value);
-        _ = try scope.pushInstanceVariableWrite(target, name, rhs);
+        _ = try scope.pushSelfInstanceVariableWrite(name, rhs);
         try scope.pushJump(merge);
 
         // Truthy: the slot keeps what it had, and nothing is written.
@@ -3580,8 +3560,7 @@ pub const Compiler = struct {
 
     fn compileInstanceVariableAndWriteNode(self: *Compiler, scope: *Scope, node: *const c.pm_instance_variable_and_write_node_t) !*Insn {
         const name = self.stringFromId(node.*.name);
-        const target = try scope.readVariable(.self, scope.currentBlock());
-        const current = try scope.pushInstanceVariableRead(target, name);
+        const current = try scope.pushSelfInstanceVariableRead(name);
 
         const on_true = try scope.newBlock();
         const on_false = try scope.newBlock();
@@ -3596,7 +3575,7 @@ pub const Compiler = struct {
         // Truthy: the RHS is stored and is the expression's value.
         scope.setCurrentBlock(on_true);
         const rhs = try self.compileNode(scope, node.*.value);
-        _ = try scope.pushInstanceVariableWrite(target, name, rhs);
+        _ = try scope.pushSelfInstanceVariableWrite(name, rhs);
         try scope.pushJump(merge);
 
         // Falsy: nothing is written.
@@ -3612,14 +3591,12 @@ pub const Compiler = struct {
     }
 
     fn compileInstanceVariableReadNode(cc: *Compiler, scope: *Scope, node: *const c.pm_instance_variable_read_node_t) !*Insn {
-        const target = try scope.readVariable(.self, scope.currentBlock());
-        return try scope.pushInstanceVariableRead(target, cc.stringFromId(node.*.name));
+        return try scope.pushSelfInstanceVariableRead(cc.stringFromId(node.*.name));
     }
 
     fn compileInstanceVariableWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_instance_variable_write_node_t) !*Insn {
-        const target = try scope.readVariable(.self, scope.currentBlock());
         const value = try cc.compileNode(scope, @ptrCast(node.*.value));
-        _ = try scope.pushInstanceVariableWrite(target, cc.stringFromId(node.*.name), value);
+        _ = try scope.pushSelfInstanceVariableWrite(cc.stringFromId(node.*.name), value);
         return value;
     }
 
@@ -3706,6 +3683,12 @@ pub const Compiler = struct {
         if (c.PM_NODE_TYPE(args[1]) != c.PM_SYMBOL_NODE) return null;
         const ivar = prism.Prism.unwrapSymbol(@ptrCast(@alignCast(args[1])));
 
+        if (c.PM_NODE_TYPE(args[0]) == c.PM_SELF_NODE) {
+            if (!write) return try scope.pushSelfInstanceVariableRead(ivar);
+            const value = try cc.compileNode(scope, args[2]);
+            _ = try scope.pushSelfInstanceVariableWrite(ivar, value);
+            return value;
+        }
         const recv = try cc.compileNode(scope, args[0]);
         if (!write) return try scope.pushInstanceVariableRead(recv, ivar);
         const value = try cc.compileNode(scope, args[2]);
@@ -4982,7 +4965,7 @@ pub const Compiler = struct {
     fn compileConstantOrWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_constant_or_write_node_t) !*Insn {
         const cref = try scope.readVariable(.cref, scope.currentBlock());
         const name = cc.stringFromId(node.*.name);
-        const self_op = try scope.readVariable(.self, scope.currentBlock());
+        const self_op = try scope.readSelf();
         const is_def = try scope.pushDefinedNode(cref, self_op, name, .constant);
 
         const on_defined = try scope.newBlock();
@@ -5085,7 +5068,7 @@ pub const Compiler = struct {
         else
             try scope.pushLoadRootCbase();
         const name = cc.stringFromId(target.*.name);
-        const self_op = try scope.readVariable(.self, scope.currentBlock());
+        const self_op = try scope.readSelf();
         const is_def = try scope.pushDefinedNode(owner, self_op, name, .constant);
 
         const on_defined = try scope.newBlock();
@@ -5304,8 +5287,7 @@ pub const Compiler = struct {
             c.PM_INSTANCE_VARIABLE_TARGET_NODE => {
                 const t: *const c.pm_instance_variable_target_node_t = @ptrCast(@alignCast(target));
                 const name = self.stringFromId(t.*.name);
-                const obj = try scope.readVariable(.self, scope.currentBlock());
-                _ = try scope.pushInstanceVariableWrite(obj, name, value);
+                _ = try scope.pushSelfInstanceVariableWrite(name, value);
             },
             c.PM_CLASS_VARIABLE_TARGET_NODE => {
                 const t: *const c.pm_class_variable_target_node_t = @ptrCast(@alignCast(target));
@@ -5684,8 +5666,7 @@ pub const Compiler = struct {
             const demoted = try scope.pushDemote(singleton_of);
             try self.writeLocalAt(scope, lread.*.name, @intCast(lread.*.depth), demoted);
         } else if (c.PM_NODE_TYPE(node.*.expression) == c.PM_SELF_NODE) {
-            const demoted = try scope.pushDemote(singleton_of);
-            try scope.writeVariable(.self, scope.currentBlock(), demoted);
+            scope.demoteSelf();
         }
         return try self.handleClassJump(scope, class_scope, def_insn);
     }
@@ -6199,8 +6180,8 @@ test "store to load forwarding replaces a read of an ivar just written" {
     );
     defer outer.deinit();
     const initialize = outer.children[0].children[0];
-    try testing.expectEqual(1, countInsn(initialize, .setiv));
-    try testing.expectEqual(0, countInsn(initialize, .getiv));
+    try testing.expectEqual(1, countInsn(initialize, .setselfiv));
+    try testing.expectEqual(0, countInsn(initialize, .getselfiv));
 }
 
 test "store to load forwarding walks past a store it can prove misses" {
@@ -6221,8 +6202,8 @@ test "store to load forwarding walks past a store it can prove misses" {
     );
     defer outer.deinit();
     const initialize = outer.children[0].children[0];
-    try testing.expectEqual(2, countInsn(initialize, .setiv));
-    try testing.expectEqual(0, countInsn(initialize, .getiv));
+    try testing.expectEqual(2, countInsn(initialize, .setselfiv));
+    try testing.expectEqual(0, countInsn(initialize, .getselfiv));
 }
 
 test "load to load forwarding reads an ivar once" {
@@ -6237,7 +6218,21 @@ test "load to load forwarding reads an ivar once" {
     );
     defer outer.deinit();
     const sum = outer.children[0].children[0];
-    try testing.expectEqual(1, countInsn(sum, .getiv));
+    try testing.expectEqual(1, countInsn(sum, .getselfiv));
+}
+
+test "self is loaded once, even across a call" {
+    const outer = try compileString(testing.allocator,
+        \\class Foo
+        \\  def f
+        \\    a = self
+        \\    bar
+        \\    [a, self]
+        \\  end
+        \\end
+    );
+    defer outer.deinit();
+    try testing.expectEqual(1, countInsn(outer.children[0].children[0], .loadself));
 }
 
 test "forwarding stops where the memory version does" {
@@ -6252,7 +6247,7 @@ test "forwarding stops where the memory version does" {
         \\end
     );
     defer clobbered.deinit();
-    try testing.expectEqual(1, countInsn(clobbered.children[0].children[0], .getiv));
+    try testing.expectEqual(1, countInsn(clobbered.children[0].children[0], .getselfiv));
 
     // Stores on both arms of a branch meet in a memory phi, and the walk stops at a
     // phi: the two arms store different values, so there is no single one to forward.
@@ -6265,7 +6260,7 @@ test "forwarding stops where the memory version does" {
         \\end
     );
     defer merged.deinit();
-    try testing.expectEqual(1, countInsn(merged.children[0].children[0], .getiv));
+    try testing.expectEqual(1, countInsn(merged.children[0].children[0], .getselfiv));
 }
 
 test "forwarding does not cross an exception edge" {
@@ -6296,7 +6291,7 @@ test "forwarding does not cross an exception edge" {
 
     // The read before the `begin`, plus one in each of the ensure body's two copies
     // (normal exit and exception path) — none of them folded into another.
-    try testing.expectEqual(3, countInsn(body, .getiv));
+    try testing.expectEqual(3, countInsn(body, .getselfiv));
 }
 
 fn locationOf(cfg: *function.Function, name: ir.InstructionName) !source.Location {
@@ -6336,13 +6331,13 @@ test "a parent's origin is restored once its children are compiled" {
     // call, so this is the case a set-without-restore gets wrong: the `call` would
     // inherit the argument's position and a backtrace would point at `1`.
     try testing.expectEqual(source.LineColumn{ .line = 1, .column = 5 }, (try locationOf(cfg, .loadi)).pos);
-    try testing.expectEqual(source.LineColumn{ .line = 1, .column = 0 }, (try locationOf(cfg, .call)).pos);
+    try testing.expectEqual(source.LineColumn{ .line = 1, .column = 0 }, (try locationOf(cfg, .callself)).pos);
 }
 
 test "instructions sharing an expression share one interned origin" {
-    // `x += 2` is one operator-write node that emits several instructions, so it is
+    // `x[0] += 2` is one operator-write node that emits several instructions, so it is
     // where sharing shows up: they all resolve to its one interned origin.
-    const cfg = try compileString(testing.allocator, "x = 1\nx += 2\nputs(x)\n");
+    const cfg = try compileString(testing.allocator, "x = foo\nx[0] += 2\nputs(x)\n");
     defer cfg.deinit();
 
     // The point of the side table: an `OriginId` on an instruction stays 4 bytes
@@ -6386,7 +6381,7 @@ test "a method body resolves through the same table as its caller" {
     // The body's `+`, on line 2.
     try testing.expectEqual(source.LineColumn{ .line = 2, .column = 2 }, (try locationOf(body, .call)).pos);
     // The call in the root, on line 4.
-    try testing.expectEqual(source.LineColumn{ .line = 4, .column = 0 }, (try locationOf(cfg, .call)).pos);
+    try testing.expectEqual(source.LineColumn{ .line = 4, .column = 0 }, (try locationOf(cfg, .callself)).pos);
 }
 
 test "a function's prologue is attributed to its definition" {

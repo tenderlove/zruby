@@ -107,6 +107,7 @@ pub const LirInsn = union(enum) {
     ldrslot: struct { dst: Reg, slot: Slot },
     strslot: struct { slot: Slot, src: Reg },
     ldrcref: struct { dst: Reg },
+    ldrself: struct { dst: Reg },
     ldrfrozencore: struct { dst: Reg },
     ldrrootcbase: struct { dst: Reg },
     ldrblock: struct { dst: Reg, maybe_bmethod: bool = false },
@@ -156,7 +157,7 @@ pub const LirInsn = union(enum) {
     invokeblock: struct { argc: u8, pair: bool, splat: bool = false, kwsplat: bool = false, saved: u16 = 0 },
 
     /// Receiver in `arg(0)`, arguments in `arg(1)..`, block in `blk_transfer`, result in `ret`.
-    call: struct { name: []const u8, argc: u8, has_block: bool = false, self_call: bool = true, super: bool = false, has_splat: bool = false, has_forward: bool = false, has_kwsplat: bool = false, dispatch: bool = false, kw_names: []const []const u8 = &.{}, saved: u16 = 0, static: ?[]const u8 = null, final: ?[]const u8 = null, simple: bool = false },
+    call: struct { name: []const u8, argc: u8, has_block: bool = false, self_call: bool = true, super: bool = false, has_splat: bool = false, has_forward: bool = false, has_kwsplat: bool = false, dispatch: bool = false, kw_names: []const []const u8 = &.{}, saved: u16 = 0, static: ?[]const u8 = null, final: ?[]const u8 = null, simple: bool = false, recv_self: bool = false },
 
     pushregs: RegMask,
     popregs: RegMask,
@@ -189,6 +190,9 @@ pub const LirInsn = union(enum) {
     alias: struct { cref: Reg, new_name: Reg, old_name: Reg },
     strivar: struct { recv: Reg, name: []const u8, src: Reg },
     ldrivar: struct { dst: Reg, recv: Reg, name: []const u8 },
+    /// `strivar` and `ldrivar` on the frame's `self`.
+    strselfivar: struct { name: []const u8, src: Reg },
+    ldrselfivar: struct { dst: Reg, name: []const u8 },
     strclsivar: struct { recv: Reg, name: []const u8, src: Reg },
     ldrclsivar: struct { dst: Reg, recv: Reg, name: []const u8 },
     invokebuiltin: struct { index: u16, argc: u8, saved: u16 = 0 },
@@ -272,6 +276,8 @@ pub const LirInsn = union(enum) {
                 op.writes(x.dst);
             },
             .strglobal => |x| op.read(x.src),
+            .strselfivar => |x| op.read(x.src),
+            .ldrselfivar => |x| op.writes(x.dst),
             .strlocal => |x| {
                 op.read(x.ep);
                 op.read(x.src);
@@ -427,6 +433,7 @@ pub const LirInsn = union(enum) {
             .getbackref,
             .ldrsym,
             .ldrcref,
+            .ldrself,
             .ldrfrozencore,
             .ldrrootcbase,
             .ldrblock,
@@ -437,7 +444,7 @@ pub const LirInsn = union(enum) {
             => |x| op.writes(x.dst),
 
             .call => |x| {
-                op.readArgs(0, @intCast(@min(x.argc, max_args)));
+                op.readArgs(@intFromBool(x.recv_self), @intCast(@min(x.argc, max_args)));
                 if (x.has_block) op.read(blk_transfer);
                 op.writes(ret);
             },
@@ -896,6 +903,9 @@ const LirAssembler = struct {
             .loadcref => try self.append(mem, insn, .{ .ldrcref = .{
                 .dst = site.write(insn),
             } }),
+            .loadself => try self.append(mem, insn, .{ .ldrself = .{
+                .dst = site.write(insn),
+            } }),
             .loadfrozencore => try self.append(mem, insn, .{ .ldrfrozencore = .{
                 .dst = site.write(insn),
             } }),
@@ -1049,6 +1059,10 @@ const LirAssembler = struct {
                 .name = x.name,
                 .src = try site.read(x.value),
             } }),
+            .setselfiv => |x| try self.append(mem, insn, .{ .strselfivar = .{
+                .name = x.name,
+                .src = try site.read(x.value),
+            } }),
             .setclassiv => |x| try self.append(mem, insn, .{ .strclsivar = .{
                 .recv = try site.read(x.recv),
                 .name = x.name,
@@ -1057,6 +1071,10 @@ const LirAssembler = struct {
             .getiv => |x| try self.append(mem, insn, .{ .ldrivar = .{
                 .dst = site.write(insn),
                 .recv = try site.read(x.recv),
+                .name = x.name,
+            } }),
+            .getselfiv => |x| try self.append(mem, insn, .{ .ldrselfivar = .{
+                .dst = site.write(insn),
                 .name = x.name,
             } }),
             .getclassiv => |x| try self.append(mem, insn, .{ .ldrclsivar = .{
@@ -1180,7 +1198,7 @@ const LirAssembler = struct {
             } }),
             .invokeblock => |x| try self.emitInvokeBlock(mem, insn, x),
             .invokebuiltin => |x| try self.emitInvokeBuiltin(mem, insn, x),
-            .call => |x| try self.emitCall(mem, insn, x),
+            inline .call, .callself => |x| try self.emitCall(mem, insn, x),
             .param_layout => try self.append(mem, insn, .{ .ldrlayout = .{
                 .dst = site.write(insn),
             } }),
@@ -1462,8 +1480,10 @@ const LirAssembler = struct {
         out: *LirAssembler,
         mem: std.mem.Allocator,
         insn: *Insn,
-        call: @FieldType(ir.Instruction, "call"),
+        /// A `call` or a `callself` payload.
+        call: anytype,
     ) !void {
+        const recv_self = !@hasField(@TypeOf(call), "recv");
         const pos = insn.resolve().id;
 
         const argc = call.params.len + 1; // +1 for the receiver
@@ -1493,7 +1513,7 @@ const LirAssembler = struct {
         var parallel: std.ArrayList(Move) = .empty;
         defer parallel.deinit(out.arena);
         var op: Op = .{};
-        try passArg(out.arena, &parallel, &op, out.layout, call.recv, arg(0));
+        if (!recv_self) try passArg(out.arena, &parallel, &op, out.layout, call.recv, arg(0));
         for (call.params[0..reg_params], 0..) |param, i| {
             try passArg(out.arena, &parallel, &op, out.layout, param, arg(@intCast(i + 1)));
         }
@@ -1521,6 +1541,7 @@ const LirAssembler = struct {
             .static = call.flags.static,
             .final = call.flags.final,
             .simple = call.flags.simple,
+            .recv_self = recv_self,
         } });
 
         if (overflow > 0) try out.append(mem, null, .{ .dropargs = .{ .count = @intCast(overflow) } });
@@ -2574,6 +2595,7 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try writeReg(x.src, w);
         },
         .ldrcref => |x| try writeReg(x.dst, w),
+        .ldrself => |x| try writeReg(x.dst, w),
         .ldrfrozencore => |x| try writeReg(x.dst, w),
         .ldrrootcbase => |x| try writeReg(x.dst, w),
         .ldrblock => |x| {
@@ -2815,6 +2837,7 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             if (x.static) |class| try w.print(", static={s}", .{class});
             if (x.final) |class| try w.print(", final={s}", .{class});
             if (x.simple) try w.print(", simple", .{});
+            if (x.recv_self) try w.print(", self", .{});
         },
         .invokebuiltin => |x| try w.print("#{d}, argc={d}", .{ x.index, x.argc }),
         .pushregs, .popregs => |x| {
@@ -2944,6 +2967,14 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try writeReg(x.dst, w);
             try w.print(", ", .{});
             try writeReg(x.recv, w);
+            try w.print(" (\"{s}\")", .{x.name});
+        },
+        .strselfivar => |x| {
+            try writeReg(x.src, w);
+            try w.print(" (\"{s}\")", .{x.name});
+        },
+        .ldrselfivar => |x| {
+            try writeReg(x.dst, w);
             try w.print(" (\"{s}\")", .{x.name});
         },
         .ldrclsivar => |x| {
@@ -3169,7 +3200,7 @@ test "compile sequentializes a phi swap through parcopy_spare" {
         }
     }
     try std.testing.expectEqual(4, spare_uses);
-    try std.testing.expectEqual(9, movs);
+    try std.testing.expectEqual(10, movs);
 }
 
 test "compile splits a critical edge into a stub" {
@@ -3298,6 +3329,58 @@ fn pushedRegs(insns: []const LirInsn, at: usize, buf: []Reg) []Reg {
     return expandMask(insns[at].pushregs.mask, buf);
 }
 
+test "a call on self takes its receiver from the frame" {
+    const allocator = std.testing.allocator;
+
+    const cfg = try function_mod.compileScope(allocator, "test",
+        \\ x = 1
+        \\ puts x
+    );
+    defer cfg.deinit();
+
+    const compiled = try compile(allocator, cfg);
+    defer compiled.deinit(allocator);
+    const insns = compiled.insns;
+
+    try std.testing.expect(insns[try indexOf(insns, .call)].call.recv_self);
+    try std.testing.expectError(error.TagNotFound, indexOf(insns, .ldrself));
+}
+
+test "an ivar of self is read and written through the frame" {
+    const allocator = std.testing.allocator;
+
+    const cfg = try function_mod.compileScope(allocator, "test",
+        \\ @x = 1
+        \\ foo
+        \\ @x
+    );
+    defer cfg.deinit();
+
+    const compiled = try compile(allocator, cfg);
+    defer compiled.deinit(allocator);
+    const insns = compiled.insns;
+
+    _ = try indexOf(insns, .strselfivar);
+    _ = try indexOf(insns, .ldrselfivar);
+    try std.testing.expectError(error.TagNotFound, indexOf(insns, .ldrself));
+}
+
+test "self used as a value is loaded from the frame" {
+    const allocator = std.testing.allocator;
+
+    const cfg = try function_mod.compileScope(allocator, "test",
+        \\ puts self
+    );
+    defer cfg.deinit();
+
+    const compiled = try compile(allocator, cfg);
+    defer compiled.deinit(allocator);
+    const insns = compiled.insns;
+
+    try std.testing.expect(insns[try indexOf(insns, .call)].call.recv_self);
+    _ = try indexOf(insns, .ldrself);
+}
+
 test "compile saves exactly the registers a call site would destroy" {
     const allocator = std.testing.allocator;
 
@@ -3315,9 +3398,9 @@ test "compile saves exactly the registers a call site would destroy" {
     var buf: [total_regs]Reg = undefined;
     const save = pushedRegs(insns, try indexOf(insns, .pushregs), &buf);
 
-    try std.testing.expectEqualSlices(Reg, &.{ 0, 1 }, save);
+    try std.testing.expectEqualSlices(Reg, &.{0}, save);
 
-    try std.testing.expectEqual(save[1], try dstOfConst(insns, try fixnum(1)));
+    try std.testing.expectEqual(save[0], try dstOfConst(insns, try fixnum(1)));
     try std.testing.expect(std.mem.indexOfScalar(Reg, save, try dstOfConst(insns, try fixnum(2))) == null);
 
     var runs: usize = 0;
@@ -3342,19 +3425,21 @@ fn builtinSaves(code: []const u8) !struct { saved: u16, x: Reg } {
 
 test "compile saves only the argument window around a leaf primitive" {
     const leaf = try builtinSaves(
+        \\ y = 2
         \\ x = 1
-        \\ Primitive.rb_class_superclass(x)
+        \\ Primitive.rb_class_superclass(y)
         \\ puts x
     );
     try std.testing.expect(leaf.x != 0);
-    try std.testing.expectEqual(1 << 0, leaf.saved);
+    try std.testing.expectEqual(0, leaf.saved);
 
     const reenters = try builtinSaves(
+        \\ y = 2
         \\ x = 1
-        \\ Primitive.rb_method_klass(x)
+        \\ Primitive.rb_method_klass(y)
         \\ puts x
     );
-    try std.testing.expectEqual((1 << 0) | (@as(u16, 1) << @intCast(reenters.x)), reenters.saved);
+    try std.testing.expectEqual(@as(u16, 1) << @intCast(reenters.x), reenters.saved);
 }
 
 test "compile pops a call's survivors in the call unless overflow args sit above them" {
@@ -3540,11 +3625,11 @@ test "dump renders scratch registers, register sets, and branch targets" {
 
     var linebuf: [64]u8 = undefined;
 
-    try std.testing.expect(std.mem.indexOf(u8, text, try insnLine(&linebuf, "mov", "reload_b, r1")) != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, try insnLine(&linebuf, "mov", "reload_b, r0")) != null);
     try std.testing.expect(std.mem.indexOf(u8, text, ", reload_a\n") != null);
 
-    try std.testing.expect(std.mem.indexOf(u8, text, try insnLine(&linebuf, "pushregs", "{r0, r1, r2}")) != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "pops={r0, r1, r2}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, try insnLine(&linebuf, "pushregs", "{r0, r1}")) != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "pops={r0, r1}") != null);
 
     const compiled = try compile(allocator, cfg);
     defer compiled.deinit(allocator);
@@ -3622,15 +3707,16 @@ test "a spilled call result is stored from ret_scratch once the call restores ov
     const allocator = std.testing.allocator;
 
     const cfg = try function_mod.compileScope(allocator, "test",
+        \\ s = foo
         \\ a = 1
         \\ b = 2
         \\ c = a + b
         \\ d = c + a
         \\ e = d + b
-        \\ puts a
-        \\ puts b
-        \\ puts c
-        \\ puts d
+        \\ s.x a
+        \\ s.x b
+        \\ s.x c
+        \\ s.x d
         \\ e + c
     );
     defer cfg.deinit();
@@ -3740,8 +3826,8 @@ test "a spilled call argument is reloaded straight into its argument register" {
         staged += 1;
         try std.testing.expect(dst < max_args);
     }
-    try std.testing.expectEqual(max_args, staged);
-    try std.testing.expectEqual(max_args - 1, loads);
+    try std.testing.expectEqual(max_args - 1, staged);
+    try std.testing.expectEqual(max_args - 2, loads);
 }
 
 test "Site hands out one scratch per distinct spilled operand and runs out loudly" {

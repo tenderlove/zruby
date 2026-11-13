@@ -236,7 +236,27 @@ pub const builtin_return_types: ReturnTable = .init(&annotated_rules);
 pub const Binding = struct {
     trusted: bool = false,
     sealed: bool = false,
+    /// What the function's `self` is known to be: the receiver type of a `callself`.
+    self: TypeSet = .top,
 };
+
+/// `call` is a `call` or a `callself` payload.
+pub fn recvType(call: anytype, types: []const TypeSet, self_type: TypeSet) TypeSet {
+    return if (@hasField(@TypeOf(call), "recv")) types[call.recv.resolve().id] else self_type;
+}
+
+/// A call's receiver as a value, loading `self` ahead of `site` for a `callself`.
+fn recvValue(arena: std.mem.Allocator, block: *BasicBlock, site: *Insn, call: anytype, self_type: TypeSet) !*Insn {
+    if (@hasField(@TypeOf(call), "recv")) return call.recv;
+    const loaded = try arena.create(Insn);
+    loaded.* = .{ .node = .{}, .id = 0, .data = .{ .loadself = .{} }, .origin = site.origin };
+    block.insns.insertBefore(&site.node, &loaded.node);
+    if (self_type.eql(.top)) return loaded;
+    const guard = try arena.create(Insn);
+    guard.* = .{ .node = .{}, .id = 0, .data = .{ .guardtype = .{ .in = loaded, .types = self_type } }, .origin = site.origin };
+    block.insns.insertBefore(&site.node, &guard.node);
+    return guard;
+}
 
 fn bindsTo(call: anytype, recv: TypeSet, bind: Binding) ?[]const u8 {
     if (call.flags.static) |class| return class;
@@ -247,19 +267,23 @@ fn bindsTo(call: anytype, recv: TypeSet, bind: Binding) ?[]const u8 {
 }
 
 fn staticCallType(insn: *Insn, types: []const TypeSet, returns: ReturnTable, bind: Binding) ?TypeSet {
-    const call = switch (insn.data) {
-        .call => |c| c,
-        else => return null,
+    return switch (insn.data) {
+        inline .call, .callself => |call| callType(call, types, returns, bind),
+        else => null,
     };
+}
+
+fn callType(call: anytype, types: []const TypeSet, returns: ReturnTable, bind: Binding) ?TypeSet {
     // A block is not part of the key, so a call that passes one is left to the
     // `.call` arm rather than answered from a rule that says nothing about it.
     if (call.block != null) return null;
     if (!returns.hasName(call.name)) return null;
 
-    if (types[call.recv.resolve().id].isBottom()) return .bottom;
+    const recv = recvType(call, types, bind.self);
+    if (recv.isBottom()) return .bottom;
     // A dispatched call runs whatever the program defined last, which the rule knows
     // nothing about.
-    const class = bindsTo(call, types[call.recv.resolve().id], bind) orelse return .top;
+    const class = bindsTo(call, recv, bind) orelse return .top;
     // The rules are positional-only, and these don't say how many positionals arrive.
     if (call.flags.has_splat or call.flags.has_forward or call.flags.has_kwsplat or call.flags.kw_names.len != 0) return .top;
     var args: [max_typed_args]TypeSet = undefined;
@@ -342,6 +366,7 @@ fn transfer(insn: *Insn, types: []const TypeSet, returns: ReturnTable, bind: Bin
         .cset,
         .cget,
         .call,
+        .callself,
         .define_method,
         .definesmethod,
         .define_module,
@@ -351,6 +376,7 @@ fn transfer(insn: *Insn, types: []const TypeSet, returns: ReturnTable, bind: Bin
         .blockself,
         .invokeblock,
         .getparam,
+        .loadself,
         .get_ep,
         .getlocal,
         .setlocal,
@@ -358,6 +384,8 @@ fn transfer(insn: *Insn, types: []const TypeSet, returns: ReturnTable, bind: Bin
         .set_global,
         .getiv,
         .setiv,
+        .getselfiv,
+        .setselfiv,
         .getclassiv,
         .setclassiv,
         .cond,
@@ -399,25 +427,26 @@ pub fn analyze(mem: std.mem.Allocator, rpo: []const *BasicBlock, insn_count: u64
 }
 
 /// `recv[key]` without dispatching `[]`, when the types prove whose `[]` it is.
-fn foldIndex(types: []const TypeSet, recv: *Insn, key: *Insn) ?ir.Instruction {
-    const recv_type = types[recv.resolve().id];
-    if (recv_type.isOnly(.array) and types[key.resolve().id].isOnly(.fixnum)) {
-        return .{ .aget = .{ .recv = recv, .key = key } };
-    }
-    if (recv_type.isOnly(.hash)) return .{ .hget = .{ .recv = recv, .key = key } };
+fn indexFold(recv: TypeSet, key: TypeSet) ?enum { aget, hget } {
+    if (recv.isOnly(.array) and key.isOnly(.fixnum)) return .aget;
+    if (recv.isOnly(.hash)) return .hget;
     return null;
+}
+
+fn indexInsn(op: @typeInfo(@typeInfo(@TypeOf(indexFold)).@"fn".return_type.?).optional.child, recv: *Insn, key: *Insn) ir.Instruction {
+    return switch (op) {
+        .aget => .{ .aget = .{ .recv = recv, .key = key } },
+        .hget => .{ .hget = .{ .recv = recv, .key = key } },
+    };
 }
 
 /// `Kernel#is_a?` and `Module#===` are final, so sealed code can fold a call to
 /// either whatever the receiver's class.
-fn foldsFinal(kind: CallFold, call: anytype, types: []const TypeSet) bool {
+fn foldsFinal(kind: CallFold, call: anytype, recv: TypeSet) bool {
     if (call.flags.super or call.flags.dispatch or call.flags.has_splat) return false;
     return switch (kind) {
         // A `BasicObject` has no `is_a?`, and has to raise.
-        .is_a => {
-            const recv = types[call.recv.resolve().id];
-            return !recv.isBottom() and !recv.contains(.object);
-        },
+        .is_a => !recv.isBottom() and !recv.contains(.object),
         // The receiver is the class `builtinTypes` finds, and `===` takes anything.
         .eqq => true,
         else => false,
@@ -550,7 +579,9 @@ fn newGuard(arena: std.mem.Allocator, branch: *BasicBlock, value: *Insn, types: 
 }
 
 /// `arena` is the function's instruction arena, for the constants a fold adds.
-pub fn fold(arena: std.mem.Allocator, rpo: []const *BasicBlock, types: []const TypeSet, trusted: bool, sealed: bool) !usize {
+pub fn fold(arena: std.mem.Allocator, rpo: []const *BasicBlock, types: []const TypeSet, bind: Binding) !usize {
+    const trusted = bind.trusted;
+    const sealed = bind.sealed;
     var folded: usize = 0;
 
     for (rpo) |block| {
@@ -598,82 +629,84 @@ pub fn fold(arena: std.mem.Allocator, rpo: []const *BasicBlock, types: []const T
                     folded += 1;
                 },
                 .cget => |x| if (trusted or (sealed and types[x.recv.resolve().id].exactClassName() != null)) {
-                    if (foldIndex(types, x.recv, x.key)) |data| {
-                        insn.data = data;
+                    if (indexFold(types[x.recv.resolve().id], types[x.key.resolve().id])) |op| {
+                        insn.data = indexInsn(op, x.recv, x.key);
                         folded += 1;
                     }
                 },
-                .call => |call| {
-                    const class = bindsTo(call, types[call.recv.resolve().id], .{ .trusted = trusted, .sealed = sealed });
+                inline .call, .callself => |call, tag| {
+                    const recv_type = recvType(call, types, bind.self);
+                    const class = bindsTo(call, recv_type, bind);
                     if (call.flags.static == null) if (class) |name| {
-                        insn.data.call.flags.static = name;
+                        @field(insn.data, @tagName(tag)).flags.static = name;
                         folded += 1;
                     };
                     if (call.block != null) continue;
                     const kind = call_folds.get(call.name) orelse continue;
-                    if (!trusted and !(sealed and class != null) and !(sealed and foldsFinal(kind, call, types))) continue;
+                    if (!trusted and !(sealed and class != null) and !(sealed and foldsFinal(kind, call, recv_type))) continue;
 
-                    // Each rewrite overwrites the `.call` with an op that doesn't own a
+                    // Each rewrite overwrites the call with an op that doesn't own a
                     // params slice; the discarded slice lives in the function arena, so
                     // it is reclaimed at teardown and nothing has to free it here.
                     switch (kind) {
                         .length => if (call.params.len == 0 and
-                            types[call.recv.resolve().id].isOnly(.array))
+                            recv_type.isOnly(.array))
                         {
-                            insn.data = .{ .alen = .{ .ary = call.recv } };
+                            insn.data = .{ .alen = .{ .ary = try recvValue(arena, block, insn, call, bind.self) } };
                             folded += 1;
                         },
                         .equal => if (call.params.len == 1) {
-                            insn.data = .{ .eql = .{ .lhs = call.recv, .rhs = call.params[0] } };
+                            insn.data = .{ .eql = .{ .lhs = try recvValue(arena, block, insn, call, bind.self), .rhs = call.params[0] } };
                             folded += 1;
                         },
                         .index => if (call.params.len == 1) {
-                            if (foldIndex(types, call.recv, call.params[0])) |data| {
-                                insn.data = data;
+                            if (indexFold(recv_type, types[call.params[0].resolve().id])) |op| {
+                                const recv = try recvValue(arena, block, insn, call, bind.self);
+                                insn.data = indexInsn(op, recv, call.params[0]);
                                 folded += 1;
                             }
                         },
-                        .succ => if (call.params.len == 0 and isInteger(types[call.recv.resolve().id])) {
+                        .succ => if (call.params.len == 0 and isInteger(recv_type)) {
                             const one = try arena.create(Insn);
                             one.* = .{ .node = .{}, .id = 0, .data = .{ .loadi = .{ .val = 1 } }, .origin = insn.origin };
                             block.insns.insertBefore(&insn.node, &one.node);
-                            insn.data = .{ .add = .{ .lhs = call.recv, .rhs = one } };
+                            insn.data = .{ .add = .{ .lhs = try recvValue(arena, block, insn, call, bind.self), .rhs = one } };
                             folded += 1;
                         },
                         .add => if (call.params.len == 1) {
-                            const lhs = types[call.recv.resolve().id];
+                            const lhs = recv_type;
                             const rhs = types[call.params[0].resolve().id];
                             if (lhs.isOnly(.string) and rhs.isOnly(.string)) {
-                                insn.data = .{ .concatstring = .{ .lhs = call.recv, .rhs = call.params[0] } };
+                                insn.data = .{ .concatstring = .{ .lhs = try recvValue(arena, block, insn, call, bind.self), .rhs = call.params[0] } };
                                 folded += 1;
                             } else if (isInteger(lhs) and isInteger(rhs)) {
-                                insn.data = .{ .add = .{ .lhs = call.recv, .rhs = call.params[0] } };
+                                insn.data = .{ .add = .{ .lhs = try recvValue(arena, block, insn, call, bind.self), .rhs = call.params[0] } };
                                 folded += 1;
                             }
                         },
-                        inline .sub, .mul, .div => |tag| if (call.params.len == 1 and
-                            isInteger(types[call.recv.resolve().id]) and
+                        inline .sub, .mul, .div => |op| if (call.params.len == 1 and
+                            isInteger(recv_type) and
                             isInteger(types[call.params[0].resolve().id]))
                         {
-                            insn.data = @unionInit(ir.Instruction, @tagName(tag), .{ .lhs = call.recv, .rhs = call.params[0] });
+                            insn.data = @unionInit(ir.Instruction, @tagName(op), .{ .lhs = try recvValue(arena, block, insn, call, bind.self), .rhs = call.params[0] });
                             folded += 1;
                         },
-                        inline .gte, .gt, .lte, .lt => |tag| if (call.params.len == 1 and
-                            isReal(types[call.recv.resolve().id]) and
+                        inline .gte, .gt, .lte, .lt => |op| if (call.params.len == 1 and
+                            isReal(recv_type) and
                             isReal(types[call.params[0].resolve().id]))
                         {
-                            insn.data = @unionInit(ir.Instruction, @tagName(tag), .{ .lhs = call.recv, .rhs = call.params[0] });
+                            insn.data = @unionInit(ir.Instruction, @tagName(op), .{ .lhs = try recvValue(arena, block, insn, call, bind.self), .rhs = call.params[0] });
                             folded += 1;
                         },
                         .is_a => if (call.params.len == 1) {
                             const arg = call.params[0].resolve();
                             if (arg.data == .get_constant) if (arg.data.get_constant.builtinTypes(trusted)) |set| {
-                                insn.data = .{ .istype = .{ .in = call.recv, .types = set } };
+                                insn.data = .{ .istype = .{ .in = try recvValue(arena, block, insn, call, bind.self), .types = set } };
                                 folded += 1;
                             };
                         },
                         .eqq => if (call.params.len == 1) {
-                            const recv = call.recv.resolve();
+                            const recv = if (@hasField(@TypeOf(call), "recv")) call.recv.resolve() else continue;
                             if (recv.data == .get_constant) if (recv.data.get_constant.builtinTypes(trusted)) |set| {
                                 insn.data = .{ .istype = .{ .in = call.params[0], .types = set } };
                                 folded += 1;

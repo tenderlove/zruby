@@ -14,6 +14,7 @@ pub const bits = struct {
     pub const Constant: Bits = 1 << 5; // constant table (get/set_constant, cbase)
     pub const Heap: Bits = 1 << 6; // object heap: ivars, array/hash elements
     pub const Reenter: Bits = 1 << 7;
+    pub const Self: Bits = 1 << 8;
 
     // Interior
     pub const Control: Bits = Branch | Raise | Errinfo | Reenter;
@@ -38,6 +39,7 @@ pub const AbstractHeap = struct {
     pub const Locals: AbstractHeap = .{ .b = bits.Locals };
     pub const Constant: AbstractHeap = .{ .b = bits.Constant };
     pub const Heap: AbstractHeap = .{ .b = bits.Heap };
+    pub const Self: AbstractHeap = .{ .b = bits.Self };
     pub const Memory: AbstractHeap = .{ .b = bits.Memory };
     pub const Any: AbstractHeap = .{ .b = bits.Any };
 
@@ -70,6 +72,7 @@ pub const TrackedHeap = enum {
     locals,
     constant,
     heap,
+    self,
 
     pub const count = @typeInfo(TrackedHeap).@"enum".field_names.len;
 
@@ -78,6 +81,7 @@ pub const TrackedHeap = enum {
             .locals => .Locals,
             .constant => .Constant,
             .heap => .Heap,
+            .self => .Self,
         };
     }
 };

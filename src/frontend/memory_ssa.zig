@@ -156,8 +156,9 @@ const Builder = struct {
     /// Record `insn`'s memory effect as the next thing that happens in `block`.
     fn recordEffect(self: *Builder, mem: std.mem.Allocator, block: *BasicBlock, insn: *Insn) !void {
         const eff = insn.data.effectsOf();
-        const writes = eff.write.intersect(.Memory);
-        const reads = eff.read.intersect(.Memory);
+        const tracked = AbstractHeap.Memory.unionWith(.Self);
+        const writes = eff.write.intersect(tracked);
+        const reads = eff.read.intersect(tracked);
 
         if (!writes.isEmpty()) {
             const access = try self.createMemoryAccess(mem, .def, writes, block, insn, null);
@@ -306,13 +307,29 @@ pub const MemoryAccess = struct {
     }
 };
 
+/// The object an ivar hangs off.
+const IvarBase = union(enum) {
+    self,
+    object: *Insn,
+
+    /// The frame's `self` however the instruction named it, or the value behind any guards.
+    fn canonical(base: IvarBase) IvarBase {
+        const obj = switch (base) {
+            .self => return .self,
+            .object => |o| o.object(),
+        };
+        return if (obj.data == .loadself) .self else .{ .object = obj };
+    }
+};
+
 /// A location in memory a load can read or a store can write.
 ///
 /// Two addresses that do not `mayAlias` are provably different storage
 pub const Address = union(enum) {
     local: struct { ep: *Insn, offset: u16 },
-    ivar: struct { recv: *Insn, name: []const u8 },
+    ivar: struct { base: IvarBase, name: []const u8 },
     global: struct { name: []const u8 },
+    self,
 
     /// Whether these two might name the same storage. Note what is *not* provable:
     /// the same ivar name on two different SSA receivers may well be one object, so
@@ -323,6 +340,7 @@ pub const Address = union(enum) {
             .local => |a| other == .local and a.offset == other.local.offset,
             .ivar => |a| other == .ivar and std.mem.eql(u8, a.name, other.ivar.name),
             .global => |a| other == .global and std.mem.eql(u8, a.name, other.global.name),
+            .self => other == .self,
         };
     }
 
@@ -334,9 +352,10 @@ pub const Address = union(enum) {
                 a.offset == other.local.offset and
                 a.ep.resolve() == other.local.ep.resolve(),
             .ivar => |a| other == .ivar and
-                a.recv.resolve() == other.ivar.recv.resolve() and
+                std.meta.eql(a.base.canonical(), other.ivar.base.canonical()) and
                 std.mem.eql(u8, a.name, other.ivar.name),
             .global => |a| other == .global and std.mem.eql(u8, a.name, other.global.name),
+            .self => other == .self,
         };
     }
 
@@ -349,11 +368,14 @@ pub const Address = union(enum) {
                 h.update(std.mem.asBytes(&a.offset));
             },
             .ivar => |a| {
-                const recv = a.recv.resolve();
-                h.update(std.mem.asBytes(&recv));
+                switch (a.base.canonical()) {
+                    .self => {},
+                    .object => |obj| h.update(std.mem.asBytes(&obj)),
+                }
                 h.update(a.name);
             },
             .global => |a| h.update(a.name),
+            .self => {},
         }
     }
 };
@@ -363,8 +385,10 @@ pub const Address = union(enum) {
 fn loadAddress(insn: *Insn) ?Address {
     return switch (insn.data) {
         .getlocal => |x| .{ .local = .{ .ep = x.ep, .offset = x.offset } },
-        .getiv => |x| .{ .ivar = .{ .recv = x.recv, .name = x.name } },
+        .getiv => |x| .{ .ivar = .{ .base = .{ .object = x.recv }, .name = x.name } },
+        .getselfiv => |x| .{ .ivar = .{ .base = .self, .name = x.name } },
         .get_global => |x| .{ .global = .{ .name = x.name } },
+        .loadself => .self,
         else => null,
     };
 }
@@ -381,8 +405,9 @@ const StoreTarget = union(enum) {
 fn storeTarget(insn: *Insn) ?StoreTarget {
     return switch (insn.data) {
         .setlocal => |x| .{ .slot = .{ .local = .{ .ep = x.ep, .offset = x.offset } } },
-        .setiv => |x| .{ .slot = .{ .ivar = .{ .recv = x.recv, .name = x.name } } },
-        .setclassiv => |x| .{ .slot = .{ .ivar = .{ .recv = x.recv, .name = x.name } } },
+        .setiv => |x| .{ .slot = .{ .ivar = .{ .base = .{ .object = x.recv }, .name = x.name } } },
+        .setselfiv => |x| .{ .slot = .{ .ivar = .{ .base = .self, .name = x.name } } },
+        .setclassiv => |x| .{ .slot = .{ .ivar = .{ .base = .{ .object = x.recv }, .name = x.name } } },
         .set_global => |x| .{ .slot = .{ .global = .{ .name = x.name } } },
         .aset, .hset => .element,
 
@@ -393,6 +418,7 @@ fn storeTarget(insn: *Insn) ?StoreTarget {
         .cget,
         .defined,
         .call,
+        .callself,
         .invokeblock,
         .invokebuiltin,
         .define_method,
@@ -421,6 +447,7 @@ fn storeTarget(insn: *Insn) ?StoreTarget {
         .get_ep,
         .getlocal,
         .getiv,
+        .getselfiv,
         .getclassiv,
         .get_global,
         .cond,
@@ -444,6 +471,7 @@ fn storeTarget(insn: *Insn) ?StoreTarget {
         .loadtrue,
         .loadfalse,
         .loadcref,
+        .loadself,
         .loadfrozencore,
         .loadrootcbase,
         .loadblock,
@@ -478,6 +506,7 @@ fn storedValue(insn: *Insn) ?*Insn {
     return switch (insn.data) {
         .setlocal => |x| x.value,
         .setiv => |x| x.value,
+        .setselfiv => |x| x.value,
         .set_global => |x| x.value,
         else => null,
     };
@@ -485,6 +514,7 @@ fn storedValue(insn: *Insn) ?*Insn {
 
 /// The value a load of `addr` is guaranteed to see, or null
 fn forwardableStore(access: *MemoryAccess, addr: Address) ?*Insn {
+    if (addr == .self) return null;
     var cur = (access.incoming orelse return null).resolve();
 
     while (cur.isDef()) {
