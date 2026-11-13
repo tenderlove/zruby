@@ -6772,3 +6772,30 @@ test "call target node in multiple write and for loop" {
     );
     try testing.expectEqualStrings("[99, 20, :xval, :yval]", v.cast(RString).slice());
 }
+
+test "begin-while with unconditionally terminating body returns cleanly" {
+    const Process = @import("../process.zig").Process;
+    const RString = @import("../string.zig").RString;
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\def f
+        \\  x = 1
+        \\  begin
+        \\    return 42
+        \\  end while x
+        \\end
+        \\
+        \\def g
+        \\  x = 1
+        \\  begin
+        \\    break 99
+        \\  end until x
+        \\end
+        \\
+        \\[f, g].inspect
+    );
+    try testing.expectEqualStrings("[42, 99]", v.cast(RString).slice());
+}

@@ -1037,8 +1037,24 @@ pub const Scope = struct {
         } else true;
 
         if (self.incomplete_phis.getPtr(block)) |inner| {
-            for (inner.items) |entry| {
-                _ = try self.addPhiOperands(entry.v, block, entry.phi);
+            if (block.predecessors.items.len == 0) {
+                std.debug.assert(block.dead);
+                for (inner.items) |entry| {
+                    // Unreachable block: replace the operandless phi with nil,
+                    // matching readVariableRecursive's sealed 0-pred path.
+                    const nil_insn = try self.makeInsn(.{ .loadnil = .{} });
+                    block.insns.prepend(&nil_insn.node);
+                    entry.phi.alias = nil_insn;
+                    block.insns.remove(&entry.phi.node);
+                    const i = @backingInt(entry.v);
+                    if (i < block.defs.items.len and block.defs.items[i] == entry.phi) {
+                        block.defs.items[i] = nil_insn;
+                    }
+                }
+            } else {
+                for (inner.items) |entry| {
+                    _ = try self.addPhiOperands(entry.v, block, entry.phi);
+                }
             }
             inner.deinit(self.allocator);
             _ = self.incomplete_phis.remove(block);
