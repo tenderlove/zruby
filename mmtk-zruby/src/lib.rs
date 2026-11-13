@@ -118,13 +118,13 @@ pub(crate) fn is_gc_worker() -> bool {
 // ---- stop-the-world handshake ----
 //
 // ZRuby's mutator triggers GC synchronously, either in MMTk's alloc slow path or
-// via an explicit `handle_user_collection_request`. MMTk then
-// calls `block_for_gc` on the mutator thread; the GC runs on a separate worker
-// thread and calls `resume_mutators` when done. These two rendezvous through a
-// monotonically increasing "completed collections" counter: the mutator records
-// the count on entry and waits for it to advance. A counter (not a bool) is
-// immune to the wake-before-wait race.
-pub(crate) static GC_COMPLETED: Mutex<usize> = Mutex::new(0);
+// via an explicit `handle_user_collection_request`. MMTk hands the request to a
+// worker and then calls `block_for_gc` on the mutator, so the worker can reach
+// `stop_all_mutators` before the mutator has parked, and can even finish the
+// whole collection first. The two rendezvous on `MUTATOR_PARKED`: the mutator
+// sets it and waits for it to clear; the worker waits for it to be set before
+// scanning, and clears it in `resume_mutators`.
+pub(crate) static MUTATOR_PARKED: Mutex<bool> = Mutex::new(false);
 pub(crate) static GC_CVAR: Condvar = Condvar::new();
 
 /// Weak slots found by `scan_object` this collection, on any worker, for
@@ -137,10 +137,19 @@ pub(crate) static FINALIZABLE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 /// Park the mutator until the in-progress collection finishes.
 pub(crate) fn block_until_gc_done() {
-    let mut completed = GC_COMPLETED.lock().unwrap();
-    let start = *completed;
-    while *completed == start {
-        completed = GC_CVAR.wait(completed).unwrap();
+    let mut parked = MUTATOR_PARKED.lock().unwrap();
+    *parked = true;
+    GC_CVAR.notify_all();
+    while *parked {
+        parked = GC_CVAR.wait(parked).unwrap();
+    }
+}
+
+/// Wait on a GC worker until the mutator has parked in `block_for_gc`.
+pub(crate) fn wait_for_mutator_parked() {
+    let mut parked = MUTATOR_PARKED.lock().unwrap();
+    while !*parked {
+        parked = GC_CVAR.wait(parked).unwrap();
     }
 }
 
@@ -162,8 +171,8 @@ pub(crate) fn total_gc_time_ns() -> u64 {
 
 /// Signal the parked mutator that the collection has finished.
 pub(crate) fn signal_gc_done() {
-    let mut completed = GC_COMPLETED.lock().unwrap();
-    *completed += 1;
+    let mut parked = MUTATOR_PARKED.lock().unwrap();
+    *parked = false;
     GC_CVAR.notify_all();
 }
 
