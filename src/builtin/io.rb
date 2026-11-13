@@ -202,6 +202,13 @@ class IO
   end
 
   # @frozen
+  #: (untyped) -> self
+  def << obj
+    Primitive.send(self, :write, if Primitive.rb_builtin_is_string(obj) then obj else obj.to_s end)
+    self
+  end
+
+  # @frozen
   #: (*untyped) -> nil
   def print *args
     args.each do |arg|

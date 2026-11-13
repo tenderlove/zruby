@@ -58,7 +58,10 @@ pub fn builtinStrerror(rt: *Runtime, errnum: Value) Error!Value {
 }
 
 /// Raises the `Errno` exception for `e`, as `Errno::E*.new(detail, func)` would build it.
-pub fn raise(rt: *Runtime, e: E, func: ?[]const u8, detail: ?[]const u8) Error {
+/// `detail` may point into a String; it is copied before anything can move it.
+pub fn raise(rt: *Runtime, e: E, func: ?[]const u8, heap_detail: ?[]const u8) Error {
+    const detail = if (heap_detail) |d| try rt.mem.dupe(u8, d) else null;
+    defer if (detail) |d| rt.mem.free(d);
     const scope = rt.newScope();
     defer scope.release();
     const cls = scope.holdRef((try classFor(rt, @intFromEnum(e))) orelse rt.eSystemCallError);

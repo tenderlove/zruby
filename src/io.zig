@@ -1990,6 +1990,20 @@ test "IO#puts and IO#print write to their receiver, and tty? asks the fd" {
     , v.cast(RString).slice());
 }
 
+test "IO#<< writes the to_s of its argument and returns the receiver" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\r, w = IO.pipe
+        \\same = (w << "a" << 1 << :b).equal?(w)
+        \\w.close
+        \\[r.read, same].inspect
+    );
+    try testing.expectEqualStrings("[\"a1b\", true]", v.cast(RString).slice());
+}
+
 test "printf writes the formatted string to $stdout, or to the IO it is given first" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
