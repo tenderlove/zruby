@@ -90,6 +90,7 @@ pub const Scheduler = struct {
 
     reactor: Reactor = .{},
     blocking: Blocking = .{},
+    dns_blocking: Blocking = .{},
 
     next_serial: u32 = 0,
     next_wait_key: u64 = 1,
@@ -289,7 +290,7 @@ pub const Scheduler = struct {
                 self.clearDeadline(t);
                 t.setStatus(.runnable);
             } else if (t.blocking_job) |job| {
-                self.blocking.interrupt(job);
+                job.pool.?.interrupt(job);
             },
             .runnable, .running, .finished => {},
         }
@@ -447,11 +448,20 @@ pub const Scheduler = struct {
     ///
     /// Like `parkOnFd`, this lets other threads run, so re-derive raw pointers after.
     pub fn runBlocking(self: *Scheduler, job: *Job) void {
+        self.runBlockingOn(&self.blocking, job);
+    }
+
+    pub fn runBlockingDns(self: *Scheduler, job: *Job) void {
+        self.runBlockingOn(&self.dns_blocking, job);
+    }
+
+    fn runBlockingOn(self: *Scheduler, pool: *Blocking, job: *Job) void {
         if (self.len < 2) return job.run(job);
         const me = self.current;
         self.reactor.enableWakeup(me.rt.mem) catch return job.run(job);
         job.waiter = me;
-        self.blocking.submit(job, &self.reactor) catch return job.run(job);
+        job.pool = pool;
+        pool.submit(job, &self.reactor) catch return job.run(job);
         me.blocking_job = job;
         me.setStatus(.io_wait);
         self.yieldToSched();
@@ -476,7 +486,7 @@ pub const Scheduler = struct {
                 self.clearDeadline(main);
                 main.setStatus(.runnable);
             } else if (main.blocking_job) |job| {
-                self.blocking.interrupt(job);
+                job.pool.?.interrupt(job);
             },
             .blocked, .sleeping => if (!main.uninterruptible) self.unpark(main),
             else => {},
@@ -584,6 +594,7 @@ pub const Scheduler = struct {
                     @panic("green threads: reactor poll failed");
             }
             self.blocking.wakeFinished();
+            self.dns_blocking.wakeFinished();
             self.serviceInterrupt();
             // `nearest` and `next` always come from the same pass over the threads: a
             // second `wakeExpired` here could wake a sleeper after `pickRunnable` had
@@ -598,17 +609,20 @@ pub const Scheduler = struct {
                 // `Kernel#sleep`: CRuby never counts a sleeper as deadlocked, since a
                 // signal may still come (`trap(:TERM) { exit }; sleep`), so
                 // `Thread.new { sleep }.join` waits forever there as well.
-                if (self.reactor.parked == 0 and self.blocking.pending == 0 and nearest == null and !self.anySleeping()) {
+                if (self.reactor.parked == 0 and self.blocking.pending == 0 and self.dns_blocking.pending == 0 and nearest == null and !self.anySleeping()) {
                     self.wakeForDeadlock();
                     next = self.pickRunnable() orelse self.main;
                     break;
                 }
                 var timeout: ?u64 = if (nearest) |d| d -| monotonicNs() else null;
                 // An interrupted job may have missed its signal; send it again soon.
-                if (self.blocking.kickInterrupted()) timeout = @min(timeout orelse Blocking.kick_interval_ns, Blocking.kick_interval_ns);
+                if (self.blocking.kickInterrupted() or self.dns_blocking.kickInterrupted()) {
+                    timeout = @min(timeout orelse Blocking.kick_interval_ns, Blocking.kick_interval_ns);
+                }
                 _ = self.reactor.poll(self.main.rt.mem, timeout) catch
                     @panic("green threads: reactor poll failed");
                 self.blocking.wakeFinished();
+                self.dns_blocking.wakeFinished();
                 self.serviceInterrupt();
                 nearest = self.wakeExpired();
                 next = self.pickRunnable();
@@ -641,6 +655,7 @@ pub const Scheduler = struct {
 
     pub fn deinit(self: *Scheduler, mem: std.mem.Allocator) void {
         self.blocking.deinit();
+        self.dns_blocking.deinit();
         if (self.timeslicer) |*ts| {
             ts.stop.store(true, .release);
             if (ts.thread) |t| t.join();
@@ -708,5 +723,6 @@ pub const Scheduler = struct {
 
         self.reactor.afterForkChild(rt.mem);
         self.blocking.afterForkChild();
+        self.dns_blocking.afterForkChild();
     }
 };

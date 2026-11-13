@@ -5,6 +5,7 @@ const Reactor = @import("reactor.zig").Reactor;
 pub const Job = struct {
     run: *const fn (*Job) void,
     waiter: *ThreadState = undefined,
+    pool: ?*Blocking = null,
     next: ?*Job = null,
     /// Set by `Blocking.interrupt` before the worker is signalled. `run` sees its
     /// syscall fail with `EINTR`; it retries unless this is set, then gives up with

@@ -119,7 +119,7 @@ fn resolveAddrInfo(
         .hints = hints,
     };
     try rt.checkThreadInterrupt(true);
-    rt.scheduler.runBlocking(&job.job);
+    rt.scheduler.runBlockingDns(&job.job);
     try rt.checkInterruptsBlocking();
 
     if (@intFromEnum(job.err) != 0) {
@@ -128,6 +128,51 @@ fn resolveAddrInfo(
         return raiseSocketError(rt, msg);
     }
     return job.res orelse raiseSocketError(rt, "getaddrinfo returned no addresses");
+}
+
+pub fn builtinSocketGetaddrinfo(
+    rt: *Runtime,
+    _: Value,
+    host_val: Value,
+    port_val: Value,
+    family_val: Value,
+    socktype_val: Value,
+    protocol_val: Value,
+    flags_val: Value,
+) Error!Value {
+    var host_buf: [256]u8 = undefined;
+    var port_buf: [32]u8 = undefined;
+    const node = try hostString(rt, host_val, &host_buf);
+    const service = try portString(rt, port_val, &port_buf);
+
+    var hints = std.mem.zeroes(std.c.addrinfo);
+    if (!family_val.isNil()) hints.family = try cIntArg(rt, family_val);
+    if (!socktype_val.isNil()) hints.socktype = try cIntArg(rt, socktype_val);
+    if (!protocol_val.isNil()) hints.protocol = try cIntArg(rt, protocol_val);
+    if (!flags_val.isNil()) hints.flags = @bitCast(try cIntArg(rt, flags_val));
+
+    const res = try resolveAddrInfo(rt, node, service, hints);
+    defer std.c.freeaddrinfo(res);
+
+    const scope = rt.newScope();
+    defer scope.release();
+    const out = scope.hold(RArray, try RArray.init(rt, 4, rt.cArray));
+    const entry_h = scope.hold(RArray, Value.qnil);
+    const sa_h = scope.holdRef(Value.qnil);
+
+    var cur: ?*std.c.addrinfo = res;
+    while (cur) |ai| : (cur = ai.next) {
+        const addr = ai.addr orelse continue;
+        const sa_bytes: [*]const u8 = @ptrCast(addr);
+        sa_h.set(try rt.newStringIn(sa_bytes[0..ai.addrlen], .ascii_8bit));
+        entry_h.set(try RArray.init(rt, 4, rt.cArray));
+        entry_h.ptr().pushPresized(rt.heap, Value.fromInt(@intCast(ai.family)));
+        entry_h.ptr().pushPresized(rt.heap, Value.fromInt(@intCast(ai.socktype)));
+        entry_h.ptr().pushPresized(rt.heap, Value.fromInt(@intCast(ai.protocol)));
+        entry_h.ptr().pushPresized(rt.heap, sa_h.get());
+        try out.ptr().push(rt, entry_h.get());
+    }
+    return out.get();
 }
 
 fn raiseSocketError(rt: *Runtime, msg: []const u8) Error {
@@ -208,7 +253,7 @@ fn formatIpAddrArray(
             .flags = .{ .NUMERICSERV = true },
         };
         try rt.checkThreadInterrupt(true);
-        rt.scheduler.runBlocking(&rev_job.job);
+        rt.scheduler.runBlockingDns(&rev_job.job);
         try rt.checkInterruptsBlocking();
         if (@intFromEnum(rev_job.err) == 0) {
             host_slice = std.mem.sliceTo(&host_buf, 0);

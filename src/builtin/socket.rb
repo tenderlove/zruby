@@ -26,6 +26,12 @@ class BasicSocket < IO
 
   # @frozen
   #: () -> bool
+  def sync
+    @sync.nil? ? true : @sync
+  end
+
+  # @frozen
+  #: () -> bool
   def do_not_reverse_lookup
     if @do_not_reverse_lookup.nil?
       BasicSocket.do_not_reverse_lookup
@@ -383,5 +389,169 @@ class Socket < BasicSocket
   #: (String, ?exception: bool) -> (Integer | Symbol)
   def connect_nonblock sockaddr, exception: true
     Primitive.rb_socket_connect_nonblock self, sockaddr, exception
+  end
+end
+
+class Addrinfo
+  # @frozen
+  #: (String | nil, String | Integer | nil, ?Integer?, ?Integer?, ?Integer?, ?Integer?) -> Array[Addrinfo]
+  def self.getaddrinfo nodename, service, family = nil, socktype = nil, protocol = nil, flags = nil
+    Primitive.rb_socket_getaddrinfo(self, nodename, service, family, socktype, protocol, flags).map do |entry|
+      new(entry[3], entry[0], entry[1], entry[2])
+    end
+  end
+
+  # @frozen
+  #: (String, String | Integer) -> Addrinfo
+  def self.tcp ip, port
+    getaddrinfo(ip, port, Socket::AF_UNSPEC, Socket::SOCK_STREAM, 0, 0).first
+  end
+
+  # @frozen
+  #: (String, String | Integer) -> Addrinfo
+  def self.udp ip, port
+    getaddrinfo(ip, port, Socket::AF_UNSPEC, Socket::SOCK_DGRAM, 0, 0).first
+  end
+
+  # @frozen
+  #: (String, ?Integer) -> Addrinfo
+  def self.unix path, socktype = Socket::SOCK_STREAM
+    new(Socket.pack_sockaddr_un(path), Socket::AF_UNIX, socktype, 0)
+  end
+
+  # @frozen
+  #: (String, ?Integer, ?Integer, ?Integer) -> void
+  def initialize sockaddr, family = Socket::AF_UNSPEC, socktype = 0, protocol = 0
+    @sockaddr = sockaddr
+    @afamily = family
+    @socktype = socktype
+    @protocol = protocol
+  end
+
+  # @frozen
+  #: () -> Integer
+  def afamily
+    @afamily
+  end
+  alias pfamily afamily
+
+  # @frozen
+  #: () -> Integer
+  def socktype
+    @socktype
+  end
+
+  # @frozen
+  #: () -> Integer
+  def protocol
+    @protocol
+  end
+
+  # @frozen
+  #: () -> String
+  def to_sockaddr
+    @sockaddr
+  end
+
+  # @frozen
+  #: () -> bool
+  def ipv4?
+    @afamily == Socket::AF_INET
+  end
+
+  # @frozen
+  #: () -> bool
+  def ipv6?
+    @afamily == Socket::AF_INET6
+  end
+
+  # @frozen
+  #: () -> bool
+  def ip?
+    ipv4? || ipv6?
+  end
+
+  # @frozen
+  #: () -> bool
+  def unix?
+    @afamily == Socket::AF_UNIX
+  end
+
+  # @frozen
+  #: () -> [String, Integer]
+  def ip_unpack
+    port, host = Socket.unpack_sockaddr_in(@sockaddr)
+    [host, port]
+  end
+
+  # @frozen
+  #: () -> String
+  def ip_address
+    ip_unpack[0]
+  end
+
+  # @frozen
+  #: () -> Integer
+  def ip_port
+    ip_unpack[1]
+  end
+
+  # @frozen
+  #: () -> String
+  def unix_path
+    Socket.unpack_sockaddr_un(@sockaddr)
+  end
+
+  # @frozen
+  #: () ?{ (Socket) -> untyped } -> untyped
+  def connect
+    sock = Socket.new(@afamily, @socktype, @protocol)
+    begin
+      sock.connect(@sockaddr)
+      return sock unless block_given?
+      yield sock
+    ensure
+      sock.close if block_given? && !sock.closed?
+    end
+  end
+
+  # @frozen
+  #: () ?{ (Socket) -> untyped } -> untyped
+  def bind
+    sock = Socket.new(@afamily, @socktype, @protocol)
+    begin
+      sock.bind(@sockaddr)
+      return sock unless block_given?
+      yield sock
+    ensure
+      sock.close if block_given? && !sock.closed?
+    end
+  end
+
+  # @frozen
+  #: (?Integer) ?{ (Socket) -> untyped } -> untyped
+  def listen backlog = 5
+    sock = Socket.new(@afamily, @socktype, @protocol)
+    begin
+      sock.bind(@sockaddr)
+      sock.listen(backlog)
+      return sock unless block_given?
+      yield sock
+    ensure
+      sock.close if block_given? && !sock.closed?
+    end
+  end
+
+  # @frozen
+  #: () -> String
+  def inspect
+    if unix?
+      "#<Addrinfo: #{unix_path}>"
+    elsif ip?
+      addr = ipv6? ? "[#{ip_address}]:#{ip_port}" : "#{ip_address}:#{ip_port}"
+      "#<Addrinfo: #{addr}>"
+    else
+      "#<Addrinfo: family=#{@afamily}>"
+    end
   end
 end

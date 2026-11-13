@@ -187,6 +187,58 @@ pub fn builtinIoRead(rt: *Runtime, recv: Value, len_arg: Value) Error!Value {
     return try rt.newStringIn(buf[0..len], .ascii_8bit);
 }
 
+pub fn builtinIoGets(rt: *Runtime, recv: Value, sep_val: Value, limit_val: Value) Error!Value {
+    _ = try castIO(rt, recv);
+    const sep = sep_val.cast(RString).slice();
+    const limit: ?usize = if (limit_val.isNil()) null else blk: {
+        if (!limit_val.isFixnum()) {
+            return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(limit_val)});
+        }
+        const n_i = limit_val.toInt();
+        if (n_i < 0) return rt.raisef(rt.eArgumentError, "negative length {d} given", .{n_i});
+        break :blk @intCast(n_i);
+    };
+
+    const scope = rt.newScope();
+    defer scope.release();
+    const io_h = scope.hold(RIO, recv);
+    const sep_h = scope.holdRef(sep_val);
+
+    if (limit == 0) return try rt.newStringIn("", .ascii_8bit);
+
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(rt.mem);
+
+    const paragraph = sep.len == 0;
+    while (true) {
+        if (limit) |lim| if (buf.items.len >= lim) break;
+        const rio = io_h.ptr();
+        if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+
+        var byte: [1]u8 = undefined;
+        const got = readOnce(rio.fd, &byte) catch
+            return rt.raiseWith(rt.eIOError, "IO read failed");
+        if (got) |n| {
+            if (n == 0) break;
+            if (paragraph and buf.items.len == 0 and byte[0] == '\n') continue;
+            try buf.append(rt.mem, byte[0]);
+            const s = sep_h.get().cast(RString).slice();
+            if (paragraph) {
+                if (std.mem.endsWith(u8, buf.items, "\n\n")) break;
+            } else if (buf.items.len >= s.len and std.mem.endsWith(u8, buf.items, s)) {
+                break;
+            }
+        } else {
+            try rt.checkThreadInterrupt(true);
+            rt.scheduler.parkOnFd(rio.fd, .read, rio.fifo) catch
+                return rt.raiseWith(rt.eIOError, "IO read failed");
+            try rt.checkInterruptsBlocking();
+        }
+    }
+    if (buf.items.len == 0) return Value.qnil;
+    return try rt.newString(buf.items);
+}
+
 pub fn raiseIoConstError(rt: *Runtime, name: []const u8, msg: []const u8) Error {
     const scope = rt.newScope();
     defer scope.release();

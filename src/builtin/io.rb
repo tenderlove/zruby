@@ -66,6 +66,20 @@ class IO
   end
 
   # @frozen
+  #: (?(String | Integer)?, ?Integer?) -> String?
+  def gets sep = $/, limit = nil
+    if sep.is_a?(Integer) && limit.nil?
+      limit = sep
+      sep = $/
+    end
+    return read(limit) if sep.nil?
+    unless Primitive.rb_builtin_is_string(sep)
+      sep = String.try_convert(sep) || raise(TypeError, "no implicit conversion of #{sep.class} into String")
+    end
+    Primitive.rb_builtin_io_gets(self, sep, limit)
+  end
+
+  # @frozen
   #: (Integer, ?String?, ?exception: bool) -> (String | Symbol | nil)
   def read_nonblock maxlen, outbuf = nil, exception: true
     Primitive.rb_builtin_io_read_nonblock(self, maxlen, outbuf, exception)
