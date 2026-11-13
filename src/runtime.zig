@@ -2009,7 +2009,7 @@ pub const Runtime = struct {
     fn checkInterruptsAt(self: *Runtime, blocking: bool) Error!void {
         if (self.interrupt.load(.acquire) & Interrupt.timeslice != 0) {
             _ = self.interrupt.fetchAnd(~Interrupt.timeslice, .acq_rel);
-            self.scheduler.pass();
+            self.scheduler.preempt();
         }
         try self.checkThreadInterrupt(blocking);
         if (!self.trapPending()) return;

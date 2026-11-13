@@ -97,6 +97,7 @@ pub const Scheduler = struct {
     wait_queues: std.AutoHashMapUnmanaged(u64, WaitQueue) = .empty,
 
     preemption: Preemption = .none,
+    preempted: bool = false,
     thread_stacks: FiberState.Sizes = .{},
     fiber_stacks: FiberState.Sizes = .{},
     pool: Pool = .{},
@@ -359,6 +360,11 @@ pub const Scheduler = struct {
         self.yieldToSched();
     }
 
+    pub fn preempt(self: *Scheduler) void {
+        self.preempted = true;
+        self.pass();
+    }
+
     /// Park the current thread until `fd` is ready for `wants`, running other threads
     /// meanwhile. Returns once the reactor has woken it; the caller retries its syscall.
     ///
@@ -589,7 +595,9 @@ pub const Scheduler = struct {
             // Drain runnable threads before hitting the reactor on every switch; still
             // poll periodically so a CPU-bound loop doesn't starve parked I/O waiters.
             poll_tick +%= 1;
-            if (self.reactor.parked > 0 and (self.run_head == null or (poll_tick & 63) == 0)) {
+            const preempted = self.preempted;
+            self.preempted = false;
+            if (self.reactor.parked > 0 and (self.run_head == null or preempted or (poll_tick & 63) == 0)) {
                 _ = self.reactor.poll(self.main.rt.mem, 0) catch
                     @panic("green threads: reactor poll failed");
             }
