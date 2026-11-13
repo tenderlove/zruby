@@ -427,12 +427,20 @@ pub const ThreadState = struct {
 
     status: Status = .runnable,
     serial: u32 = 0,
+    prev: ?*ThreadState = null,
     next: ?*ThreadState = null,
+    run_next: ?*ThreadState = null,
+    in_run_queue: bool = false,
     waiting_on: ?*ThreadState = null,
+    join_prev: ?*ThreadState = null,
+    join_next: ?*ThreadState = null,
+    join_head: ?*ThreadState = null,
     waiting_key: u64 = 0,
-    wait_seq: u64 = 0,
-    /// A `.sleeping` thread's deadline on the monotonic clock, in nanoseconds.
+    wait_prev: ?*ThreadState = null,
+    wait_next: ?*ThreadState = null,
+    /// A `.sleeping` / timed thread's deadline on the monotonic clock, in nanoseconds.
     wake_at: u64 = 0,
+    timer_idx: ?usize = null,
     waiting_fd: i32 = -1,
     /// What `Thread#kill` (as `Runtime.kill_token`) and `Thread#raise` sent, oldest
     /// first, until `checkThreadInterrupt` takes it. An Array, absent until used.
@@ -460,7 +468,10 @@ pub const ThreadState = struct {
 
     pub fn setStatus(self: *ThreadState, status: Status) void {
         if (self.rt.profiler) |p| p.threadStatusChange(self.serial, self.status, status);
+        if (self.status == .sleeping) self.rt.scheduler.sleeping_count -= 1;
+        if (status == .sleeping) self.rt.scheduler.sleeping_count += 1;
         self.status = status;
+        if (status == .runnable) self.rt.scheduler.enqueueRunnable(self);
     }
 
     pub fn deinit(self: *ThreadState, mem: std.mem.Allocator) void {

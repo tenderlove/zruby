@@ -18,6 +18,7 @@ const Value = @import("value.zig").Value;
 const runtime = @import("runtime.zig");
 const Error = runtime.Error;
 const Runtime = runtime.Runtime;
+const IndexedMinHeap = @import("utils/min_heap.zig").IndexedMinHeap;
 
 /// When a running thread is made to give way to the others.
 pub const Preemption = union(enum) {
@@ -50,14 +51,37 @@ const Timeslicer = struct {
 
 /// Cooperative on a single OS thread: threads run until they finish or yield, or
 /// until `preemption` makes them.
+///
+///   Ruby Thread yields / parks
+///     |
+///     +-- Thread.pass / timeslice -----------------> Runnable FIFO (run_head/run_tail)
+///     |                                                     ^
+///     +-- Thread#join / Mutex / CondVar ----------> .blocked (waiting_on / waiting_key)
+///     |                                                     |
+///     +-- sleep(n) / timed wait ------------------> Timer Min-Heap (timers)
+///     |                                                     |
+///     +-- Sockets, pipes, IO.select, waitpid -----> Reactor (kqueue / epoll, 1 OS thread)
+///     |                                                     |
+///     +-- Non-pollable blocking C calls ----------> Blocking Pool (up to 16 OS workers)
+///         (getaddrinfo, getnameinfo, open(2),               |
+///          Darwin named-FIFO select(2)) ---- pokes wakeup pipe -+
 pub const Scheduler = struct {
+    const WaitQueue = struct {
+        head: ?*ThreadState = null,
+        tail: ?*ThreadState = null,
+        len: usize = 0,
+    };
+
     initialized: bool = false,
     head: ?*ThreadState = null,
     tail: ?*ThreadState = null,
     len: usize = 0,
     main: *ThreadState = undefined,
     current: *ThreadState = undefined,
-    cursor: ?*ThreadState = null,
+    run_head: ?*ThreadState = null,
+    run_tail: ?*ThreadState = null,
+    sleeping_count: usize = 0,
+    timers: IndexedMinHeap(ThreadState, "wake_at", "timer_idx") = .{},
 
     /// The scheduler coroutine: a Zig-only loop on its own stack that every thread yields
     /// to. Created lazily on the first yield (many programs never spawn a thread).
@@ -69,9 +93,7 @@ pub const Scheduler = struct {
 
     next_serial: u32 = 0,
     next_wait_key: u64 = 1,
-    next_wait_seq: u64 = 0,
-    /// How many threads have a `wake_at` deadline armed.
-    timed: usize = 0,
+    wait_queues: std.AutoHashMapUnmanaged(u64, WaitQueue) = .empty,
 
     preemption: Preemption = .none,
     thread_stacks: FiberState.Sizes = .{},
@@ -82,9 +104,14 @@ pub const Scheduler = struct {
     /// Register the main thread as thread 0. Called at VM init, before bootstrap, so the
     /// main EC is a root from the first allocation. Its `Thread` object is wired later.
     pub fn setMain(self: *Scheduler, main: *ThreadState) void {
+        if (self.run_head == main) {
+            self.run_head = main.run_next;
+            if (self.run_head == null) self.run_tail = null;
+            main.run_next = null;
+            main.in_run_queue = false;
+        }
         self.main = main;
         self.current = main;
-        self.cursor = main;
         main.status = .running;
         self.initialized = true;
     }
@@ -109,12 +136,22 @@ pub const Scheduler = struct {
     }
 
     fn link(self: *Scheduler, ts: *ThreadState) void {
+        ts.prev = self.tail;
         ts.next = null;
         const at = if (self.tail) |t| &t.next else &self.head;
         @atomicStore(?*ThreadState, at, ts, .release);
         self.tail = ts;
         self.len += 1;
+        if (ts.status == .runnable) self.enqueueRunnable(ts);
         self.armTimeslices();
+    }
+
+    pub fn enqueueRunnable(self: *Scheduler, t: *ThreadState) void {
+        if (t.in_run_queue) return;
+        t.run_next = null;
+        if (self.run_tail) |tail| tail.run_next = t else self.run_head = t;
+        self.run_tail = t;
+        t.in_run_queue = true;
     }
 
     /// Timeslices only matter with another thread to switch to. The timer thread starts
@@ -163,6 +200,10 @@ pub const Scheduler = struct {
         const me = self.current;
         me.setStatus(.blocked);
         me.waiting_on = target;
+        me.join_prev = null;
+        me.join_next = target.join_head;
+        if (target.join_head) |h| h.join_prev = me;
+        target.join_head = me;
         if (deadline) |d| self.armDeadline(me, d);
         self.yieldToSched();
     }
@@ -180,32 +221,29 @@ pub const Scheduler = struct {
         const me = self.current;
         me.setStatus(.blocked);
         me.waiting_key = key;
-        me.wait_seq = self.next_wait_seq;
-        self.next_wait_seq += 1;
+        const gop = self.wait_queues.getOrPut(self.main.rt.mem, key) catch @panic("green threads: out of memory for wait queue");
+        if (!gop.found_existing) gop.value_ptr.* = .{};
+        const q = gop.value_ptr;
+        me.wait_prev = q.tail;
+        me.wait_next = null;
+        if (q.tail) |tail| tail.wait_next = me else q.head = me;
+        q.tail = me;
+        q.len += 1;
         if (deadline) |d| self.armDeadline(me, d);
         self.yieldToSched();
     }
 
     pub fn countWaiting(self: *const Scheduler, key: u64) usize {
-        var n: usize = 0;
-        var it = self.iterator();
-        while (it.next()) |t| {
-            if (t.status == .blocked and t.waiting_key == key) n += 1;
-        }
-        return n;
+        return if (self.wait_queues.getPtr(key)) |q| q.len else 0;
     }
 
     /// Make up to `count` longest-parked threads waiting on `key` runnable.
     pub fn wakeKey(self: *Scheduler, key: u64, count: usize) usize {
         var woken: usize = 0;
         while (woken < count) : (woken += 1) {
-            var pick: ?*ThreadState = null;
-            var it = self.iterator();
-            while (it.next()) |t| {
-                if (t.status != .blocked or t.waiting_key != key) continue;
-                if (pick == null or t.wait_seq < pick.?.wait_seq) pick = t;
-            }
-            self.unpark(pick orelse break);
+            const q = self.wait_queues.getPtr(key) orelse break;
+            const head = q.head orelse break;
+            self.unpark(head);
         }
         return woken;
     }
@@ -235,8 +273,9 @@ pub const Scheduler = struct {
 
     fn armDeadline(self: *Scheduler, t: *ThreadState, deadline: u64) void {
         std.debug.assert(t.wake_at == 0);
+        if (deadline == forever) return;
         t.wake_at = deadline;
-        self.timed += 1;
+        self.timers.push(self.main.rt.mem, t) catch @panic("green threads: out of memory for timer");
     }
 
     /// Get `t` up from whatever it waits on, so it takes the interrupt it was sent when
@@ -262,44 +301,55 @@ pub const Scheduler = struct {
     }
 
     fn clearDeadline(self: *Scheduler, t: *ThreadState) void {
-        if (t.wake_at != 0) {
-            t.wake_at = 0;
-            self.timed -= 1;
-        }
+        self.timers.remove(t);
+        t.wake_at = 0;
+    }
+
+    fn unlinkJoiner(t: *ThreadState) void {
+        const target = t.waiting_on orelse return;
+        if (t.join_prev) |p| p.join_next = t.join_next else target.join_head = t.join_next;
+        if (t.join_next) |n| n.join_prev = t.join_prev;
+        t.join_prev = null;
+        t.join_next = null;
+        t.waiting_on = null;
+    }
+
+    fn unlinkWaitKey(self: *Scheduler, t: *ThreadState) void {
+        const key = t.waiting_key;
+        if (key == 0) return;
+        t.waiting_key = 0;
+        const q = self.wait_queues.getPtr(key) orelse return;
+        if (t.wait_prev) |p| p.wait_next = t.wait_next else q.head = t.wait_next;
+        if (t.wait_next) |n| n.wait_prev = t.wait_prev else q.tail = t.wait_prev;
+        t.wait_prev = null;
+        t.wait_next = null;
+        q.len -= 1;
+        if (q.len == 0) _ = self.wait_queues.remove(key);
     }
 
     /// Make a `.blocked`, `.sleeping`, or `.io_wait` thread runnable, whatever it was waiting for.
     fn unpark(self: *Scheduler, t: *ThreadState) void {
         std.debug.assert(t.status == .blocked or t.status == .sleeping or t.status == .io_wait);
         self.clearDeadline(t);
-        t.waiting_on = null;
-        t.waiting_key = 0;
+        unlinkJoiner(t);
+        self.unlinkWaitKey(t);
         t.setStatus(.runnable);
     }
 
     /// Wake the threads whose deadline is due. Returns the nearest deadline still to come.
     fn wakeExpired(self: *Scheduler) ?u64 {
-        if (self.timed == 0) return null;
+        const first = self.timers.peek() orelse return null;
+        if (first.wake_at > monotonicNs()) return first.wake_at;
         const now = monotonicNs();
-        var nearest: ?u64 = null;
-        var it = self.iterator();
-        while (it.next()) |t| {
-            if (t.wake_at == 0) continue;
-            if (t.status == .runnable or t.status == .running) {
-                self.clearDeadline(t);
-                continue;
+        while (self.timers.peek()) |t| {
+            if (t.wake_at > now) return t.wake_at;
+            if (t.status == .io_wait and t.interruptible) {
+                self.reactor.cancel(t.rt.mem, t);
+                t.timed_out = true;
             }
-            if (t.wake_at <= now) {
-                if (t.status == .io_wait and t.interruptible) {
-                    self.reactor.cancel(t.rt.mem, t);
-                    t.timed_out = true;
-                }
-                self.unpark(t);
-            } else if (t.wake_at != forever) {
-                nearest = if (nearest) |n| @min(n, t.wake_at) else t.wake_at;
-            }
+            self.unpark(t);
         }
-        return nearest;
+        return null;
     }
 
     /// Yield the current thread, letting another runnable thread run before we resume.
@@ -491,15 +541,10 @@ pub const Scheduler = struct {
     }
 
     fn reap(self: *Scheduler, t: *ThreadState) void {
-        var prev: ?*ThreadState = null;
-        var it = self.iterator();
-        while (it.next()) |n| {
-            if (n == t) break;
-            prev = n;
-        }
-        @atomicStore(?*ThreadState, if (prev) |p| &p.next else &self.head, t.next, .release);
-        if (self.tail == t) self.tail = prev;
-        if (self.cursor == t) self.cursor = prev;
+        std.debug.assert(!t.in_run_queue);
+        self.clearDeadline(t);
+        @atomicStore(?*ThreadState, if (t.prev) |p| &p.next else &self.head, t.next, .release);
+        if (t.next) |n| n.prev = t.prev else self.tail = t.prev;
         self.len -= 1;
         self.armTimeslices();
         self.current = self.main;
@@ -511,9 +556,8 @@ pub const Scheduler = struct {
 
     /// Move any thread blocked on `target` back to runnable.
     fn wake(self: *Scheduler, target: *ThreadState) void {
-        var it = self.iterator();
-        while (it.next()) |t| {
-            if (t.status == .blocked and t.waiting_on == target) self.unpark(t);
+        while (target.join_head) |t| {
+            self.unpark(t);
         }
     }
 
@@ -530,10 +574,12 @@ pub const Scheduler = struct {
 
     fn schedLoop(_: *coroutine.Context, self_ctx: *coroutine.Context) callconv(.c) noreturn {
         const self: *Scheduler = @fieldParentPtr("sched_context", self_ctx);
+        var poll_tick: u8 = 0;
         while (true) {
-            // A thread that never blocks would otherwise keep the reactor from being
-            // polled, and whoever is parked on an fd or a child exit would never wake.
-            if (self.reactor.parked > 0) {
+            // Drain runnable threads before hitting the reactor on every switch; still
+            // poll periodically so a CPU-bound loop doesn't starve parked I/O waiters.
+            poll_tick +%= 1;
+            if (self.reactor.parked > 0 and (self.run_head == null or (poll_tick & 63) == 0)) {
                 _ = self.reactor.poll(self.main.rt.mem, 0) catch
                     @panic("green threads: reactor poll failed");
             }
@@ -554,7 +600,7 @@ pub const Scheduler = struct {
                 // `Thread.new { sleep }.join` waits forever there as well.
                 if (self.reactor.parked == 0 and self.blocking.pending == 0 and nearest == null and !self.anySleeping()) {
                     self.wakeForDeadlock();
-                    next = self.main;
+                    next = self.pickRunnable() orelse self.main;
                     break;
                 }
                 var timeout: ?u64 = if (nearest) |d| d -| monotonicNs() else null;
@@ -579,16 +625,15 @@ pub const Scheduler = struct {
     }
 
     fn anySleeping(self: *const Scheduler) bool {
-        var it = self.iterator();
-        while (it.next()) |t| if (t.status == .sleeping) return true;
-        return false;
+        return self.sleeping_count > 0;
     }
 
     fn pickRunnable(self: *Scheduler) ?*ThreadState {
-        var i: usize = 0;
-        while (i < self.len) : (i += 1) {
-            const t = if (self.cursor) |c| c.next orelse self.head.? else self.head.?;
-            self.cursor = t;
+        while (self.run_head) |t| {
+            self.run_head = t.run_next;
+            if (self.run_head == null) self.run_tail = null;
+            t.run_next = null;
+            t.in_run_queue = false;
             if (t.status == .runnable) return t;
         }
         return null;
@@ -607,6 +652,10 @@ pub const Scheduler = struct {
         }
         self.head = null;
         self.tail = null;
+        self.run_head = null;
+        self.run_tail = null;
+        self.timers.deinit(mem);
+        self.wait_queues.deinit(mem);
         if (self.sched_stack) |ss| ss.unmap();
         self.pool.deinit();
         self.reactor.deinit(mem);
@@ -627,14 +676,24 @@ pub const Scheduler = struct {
         }
         self.head = current;
         self.tail = current;
+        current.prev = null;
         current.next = null;
+        current.run_next = null;
+        current.in_run_queue = false;
+        current.timer_idx = null;
+        current.wake_at = 0;
         self.main = current;
-        self.cursor = current;
+        self.run_head = null;
+        self.run_tail = null;
         self.len = 1;
-        self.timed = 0;
+        self.sleeping_count = 0;
+        self.timers.clearRetainingCapacity();
+        self.wait_queues.clearRetainingCapacity();
 
         current.waiting_on = null;
         current.waiting_key = 0;
+        current.wait_prev = null;
+        current.wait_next = null;
         current.waiting_fd = -1;
         current.interruptible = false;
         current.uninterruptible = false;

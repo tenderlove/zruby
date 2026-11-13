@@ -819,6 +819,7 @@ test {
     _ = @import("fiber.zig");
     _ = @import("regexp.zig");
     _ = @import("marshal.zig");
+    _ = @import("utils/min_heap.zig");
     _ = @import("fmt/fmt.zig");
     // The Zig collector's own tests assert reclamation against its sweep list and
     // cell count, neither of which MMTk has. `gc.zig` selects the backend, so under
