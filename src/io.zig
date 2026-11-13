@@ -331,20 +331,33 @@ pub fn builtinIoWait(rt: *Runtime, recv: Value, wants_write: Value, timeout_val:
     return if (ready) io_h.get() else Value.qnil;
 }
 
-fn resolveIoList(rt: *Runtime, arg: Value, list: anytype, scope: anytype) Error!void {
-    if (arg.isNil()) return;
+fn resolveIoList(rt: *Runtime, arg: Value, scope: anytype) Error!?@import("handle.zig").Local(RArray) {
+    if (arg.isNil()) return null;
     if (!arg.isArray()) {
         return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Array", .{rt.nameOfClassOf(arg)});
     }
     const ary_h = scope.hold(RArray, arg);
-    const to_io_id = try rt.intern("to_io");
     const len = ary_h.ptr().slice().len;
+
+    // Fast path: all elements are already IO objects (no `to_io` calls needed).
+    var all_io = true;
+    for (ary_h.ptr().slice()) |elem| {
+        if (!elem.isIO()) {
+            all_io = false;
+            break;
+        }
+    }
+    if (all_io) return ary_h;
+
+    const out_h = scope.hold(RArray, try rt.newArray(len));
+    const to_io_id = try rt.intern("to_io");
     for (0..len) |i| {
         const elem = ary_h.ptr().slice()[i];
         const io_v = if (elem.isIO()) elem else try rt.funcall(elem, to_io_id, &.{});
         _ = try castIO(rt, io_v);
-        try list.append(rt.mem, scope.hold(RIO, io_v));
+        out_h.ptr().pushPresized(rt.heap, io_v);
     }
+    return out_h;
 }
 
 pub fn builtinIoSelect(rt: *Runtime, reads_arg: Value, writes_arg: Value, excepts_arg: Value, timeout_val: Value) Error!Value {
@@ -354,19 +367,15 @@ pub fn builtinIoSelect(rt: *Runtime, reads_arg: Value, writes_arg: Value, except
     const scope = rt.newScope();
     defer scope.release();
 
-    const IoHandle = @import("handle.zig").Local(RIO);
-    var reads: std.ArrayList(IoHandle) = .empty;
-    defer reads.deinit(rt.mem);
-    var writes: std.ArrayList(IoHandle) = .empty;
-    defer writes.deinit(rt.mem);
-    var excepts: std.ArrayList(IoHandle) = .empty;
-    defer excepts.deinit(rt.mem);
+    const reads_h = try resolveIoList(rt, reads_arg, scope);
+    const writes_h = try resolveIoList(rt, writes_arg, scope);
+    const excepts_h = try resolveIoList(rt, excepts_arg, scope);
 
-    try resolveIoList(rt, reads_arg, &reads, scope);
-    try resolveIoList(rt, writes_arg, &writes, scope);
-    try resolveIoList(rt, excepts_arg, &excepts, scope);
+    const r_len: usize = if (reads_h) |h| h.ptr().slice().len else 0;
+    const w_len: usize = if (writes_h) |h| h.ptr().slice().len else 0;
+    const e_len: usize = if (excepts_h) |h| h.ptr().slice().len else 0;
+    const total = r_len + w_len + e_len;
 
-    const total = reads.items.len + writes.items.len + excepts.items.len;
     if (total == 0) {
         if (timeout_ns) |ns| {
             if (ns > 0) {
@@ -380,59 +389,79 @@ pub fn builtinIoSelect(rt: *Runtime, reads_arg: Value, writes_arg: Value, except
 
     const pfds = try rt.mem.alloc(std.posix.pollfd, total);
     defer rt.mem.free(pfds);
-    const watches = try rt.mem.alloc(Reactor.Watch, reads.items.len + writes.items.len);
+    const watches = try rt.mem.alloc(Reactor.Watch, r_len + w_len);
     defer rt.mem.free(watches);
 
     while (true) {
         var idx: usize = 0;
         var w_idx: usize = 0;
-        for (reads.items) |h| {
-            const fd = h.ptr().fd;
-            if (fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
-            pfds[idx] = .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 };
-            watches[w_idx] = .{ .fd = fd, .wants = .read };
-            idx += 1;
-            w_idx += 1;
+        if (reads_h) |rh| {
+            for (rh.ptr().slice()) |v| {
+                const fd = v.cast(RIO).fd;
+                if (fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+                pfds[idx] = .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 };
+                watches[w_idx] = .{ .fd = fd, .wants = .read };
+                idx += 1;
+                w_idx += 1;
+            }
         }
-        for (writes.items) |h| {
-            const fd = h.ptr().fd;
-            if (fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
-            pfds[idx] = .{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 };
-            watches[w_idx] = .{ .fd = fd, .wants = .write };
-            idx += 1;
-            w_idx += 1;
+        if (writes_h) |wh| {
+            for (wh.ptr().slice()) |v| {
+                const fd = v.cast(RIO).fd;
+                if (fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+                pfds[idx] = .{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 };
+                watches[w_idx] = .{ .fd = fd, .wants = .write };
+                idx += 1;
+                w_idx += 1;
+            }
         }
-        for (excepts.items) |h| {
-            const fd = h.ptr().fd;
-            if (fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
-            pfds[idx] = .{ .fd = fd, .events = std.posix.POLL.PRI, .revents = 0 };
-            idx += 1;
+        if (excepts_h) |eh| {
+            for (eh.ptr().slice()) |v| {
+                const fd = v.cast(RIO).fd;
+                if (fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+                pfds[idx] = .{ .fd = fd, .events = std.posix.POLL.PRI, .revents = 0 };
+                idx += 1;
+            }
         }
 
         const ready_count = std.posix.poll(pfds, 0) catch return rt.raiseWith(rt.eIOError, "poll failed");
         if (ready_count > 0) {
-            const r_out = scope.holdRef(try rt.newArray(0));
-            const w_out = scope.holdRef(try rt.newArray(0));
-            const e_out = scope.holdRef(try rt.newArray(0));
+            var r_ready: usize = 0;
+            var w_ready: usize = 0;
+            var e_ready: usize = 0;
+            const r_mask = std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR;
+            const w_mask = std.posix.POLL.OUT | std.posix.POLL.ERR;
+            for (pfds[0..r_len]) |p| if (p.revents & r_mask != 0) {
+                r_ready += 1;
+            };
+            for (pfds[r_len..][0..w_len]) |p| if (p.revents & w_mask != 0) {
+                w_ready += 1;
+            };
+            for (pfds[r_len + w_len ..][0..e_len]) |p| if (p.revents & std.posix.POLL.PRI != 0) {
+                e_ready += 1;
+            };
 
-            var p_idx: usize = 0;
-            for (reads.items) |h| {
-                if (pfds[p_idx].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR) != 0) {
-                    try r_out.get().cast(RArray).push(rt, h.get());
+            const r_out = scope.holdRef(try rt.newArray(r_ready));
+            const w_out = scope.holdRef(try rt.newArray(w_ready));
+            const e_out = scope.holdRef(try rt.newArray(e_ready));
+
+            if (reads_h) |rh| {
+                const ra = r_out.get().cast(RArray);
+                for (rh.ptr().slice(), 0..) |v, i| {
+                    if (pfds[i].revents & r_mask != 0) ra.pushPresized(rt.heap, v);
                 }
-                p_idx += 1;
             }
-            for (writes.items) |h| {
-                if (pfds[p_idx].revents & (std.posix.POLL.OUT | std.posix.POLL.ERR) != 0) {
-                    try w_out.get().cast(RArray).push(rt, h.get());
+            if (writes_h) |wh| {
+                const wa = w_out.get().cast(RArray);
+                for (wh.ptr().slice(), 0..) |v, i| {
+                    if (pfds[r_len + i].revents & w_mask != 0) wa.pushPresized(rt.heap, v);
                 }
-                p_idx += 1;
             }
-            for (excepts.items) |h| {
-                if (pfds[p_idx].revents & std.posix.POLL.PRI != 0) {
-                    try e_out.get().cast(RArray).push(rt, h.get());
+            if (excepts_h) |eh| {
+                const ea = e_out.get().cast(RArray);
+                for (eh.ptr().slice(), 0..) |v, i| {
+                    if (pfds[r_len + w_len + i].revents & std.posix.POLL.PRI != 0) ea.pushPresized(rt.heap, v);
                 }
-                p_idx += 1;
             }
             const res = try rt.newArray(3);
             const ra = res.cast(RArray);

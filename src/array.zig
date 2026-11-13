@@ -179,12 +179,13 @@ pub const RArray = struct {
         const arr = scope.hold(Self, recv);
         const target = scope.holdRef(item);
         const last = scope.holdRef(Value.qnil);
+        const elem = scope.holdRef(Value.qnil);
         var found = false;
 
         var src: usize = 0;
         var dst: usize = 0;
         while (src < arr.ptr().len()) : (src += 1) {
-            const elem = scope.holdRef(arr.ptr().buffer().get(src));
+            elem.set(arr.ptr().buffer().get(src));
             if (try rt.equal(elem.get(), target.get())) {
                 // Checked here, not up front: a miss on a frozen array is legal.
                 if (arr.get().isFrozen()) return rt.raiseFrozen(arr.get());
@@ -207,10 +208,11 @@ pub const RArray = struct {
         defer scope.release();
         const arr = scope.hold(Self, recv);
         const target = scope.holdRef(item);
+        const elem = scope.holdRef(Value.qnil);
 
         var i: usize = 0;
         while (i < arr.ptr().len()) : (i += 1) {
-            const elem = scope.holdRef(arr.ptr().buffer().get(i));
+            elem.set(arr.ptr().buffer().get(i));
             if (try rt.equal(elem.get(), target.get())) return Value.qtrue;
         }
         return Value.qfalse;
