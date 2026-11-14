@@ -25,7 +25,8 @@ extern "c" fn localtime_r(clock: *const std.c.time_t, result: *Tm) ?*Tm;
 extern "c" fn gmtime_r(clock: *const std.c.time_t, result: *Tm) ?*Tm;
 
 /// `Primitive.rb_time_fields(sec, utc)` -> `[year, mon, mday, hour, min, sec, utc_offset,
-/// wday, yday, isdst]` for the epoch second `sec`, in UTC or the process's local zone.
+/// wday, yday, isdst, zone]` for the epoch second `sec`, in UTC or the process's local
+/// zone. `yday` counts from 0; `zone` is the abbreviation, or nil when libc has none.
 pub fn builtinTimeFields(rt: *Runtime, sec_arg: Value, utc: Value) Error!Value {
     if (!sec_arg.isFixnum()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(sec_arg)});
     const clock: std.c.time_t = std.math.cast(std.c.time_t, sec_arg.toInt()) orelse return rt.raiseWith(rt.eArgumentError, "time out of range");
@@ -34,8 +35,12 @@ pub fn builtinTimeFields(rt: *Runtime, sec_arg: Value, utc: Value) Error!Value {
     if (got == null) return rt.raiseWith(rt.eArgumentError, "time out of range");
 
     const fields = [_]i64{ tm.year + 1900, tm.mon + 1, tm.mday, tm.hour, tm.min, tm.sec, tm.gmtoff, tm.wday, tm.yday, @intFromBool(tm.isdst > 0) };
-    const ary = try RArray.init(rt, fields.len, rt.cArray);
+    const scope = rt.newScope();
+    defer scope.release();
+    const zone = scope.holdRef(if (tm.zone) |z| try rt.newString(std.mem.span(z)) else Value.qnil);
+    const ary = try RArray.init(rt, fields.len + 1, rt.cArray);
     for (fields) |f| ary.cast(RArray).pushPresized(rt.heap, Value.fromInt(f));
+    ary.cast(RArray).pushPresized(rt.heap, zone.get());
     return ary;
 }
 
@@ -123,4 +128,25 @@ test "Time.utc and Time.gm construct UTC time from calendar components" {
         \\[t1.to_i, t1.utc?, t1 == t2, t1 == t6, t3.to_i, t3.nsec, t4.nsec, t5.to_s].inspect
     );
     try testing.expectEqualStrings("[1700000000, true, true, true, 946684801, 500000000, 500000000, \"2000-01-01 00:00:00 UTC\"]", out.cast(RString).slice());
+}
+
+test "Time#strftime formats directives with flags, widths and zone offsets" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\t = Time.utc(2004, 12, 31, 13, 5, 9) + 0.25
+        \\bad = begin
+        \\  t.strftime("abc%")
+        \\rescue ArgumentError => e
+        \\  e.message
+        \\end
+        \\[t.strftime("%F %T.%L %z %Z"), t.strftime("%a %^b %e %-d %_m %j %I%P %s"),
+        \\ t.strftime("%c|%10A|%010a|%-10d|%:z|%::z|%:::z|%-z"), t.strftime("%G-W%V-%u %U %W %y %C"),
+        \\ t.strftime("%3N %12N %Ey %Ed %q %:d %::::z %5%"), t.zone, bad].inspect
+    );
+    try testing.expectEqualStrings(
+        \\["2004-12-31 13:05:09.250 +0000 UTC", "Fri DEC 31 31 12 366 01pm 1104498309", "Fri Dec 31 13:05:09 2004|    Friday|0000000Fri|31|+00:00|+00:00:00|+00|-0000", "2004-W53-5 52 52 04 20", "250 250000000000 04 %Ed %q %:d %::::z     %", "UTC", "invalid format: abc%"]
+    , out.cast(RString).slice());
 }
