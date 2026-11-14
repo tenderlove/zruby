@@ -5,9 +5,23 @@ const RArray = @import("array.zig").RArray;
 const RHash = @import("hash.zig").RHash;
 const RData = @import("data.zig").RData;
 const DataType = @import("data.zig").DataType;
+const RRegexp = @import("regexp.zig").RRegexp;
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const Error = runtime.Error;
+
+// std.c doesn't expose nl_langinfo / CODESET, and std.c.LC has a duplicate `.serenity` prong in this Zig build.
+extern "c" fn setlocale(category: c_int, locale: ?[*:0]const u8) ?[*:0]const u8;
+extern "c" fn nl_langinfo(item: c_int) ?[*:0]const u8;
+const LC_CTYPE: c_int = switch (@import("builtin").os.tag) {
+    .macos, .ios, .tvos, .watchos, .visionos, .freebsd, .openbsd, .netbsd, .dragonfly => 2,
+    else => 0,
+};
+const CODESET: c_int = switch (@import("builtin").os.tag) {
+    .macos, .ios, .tvos, .watchos, .visionos, .freebsd, .openbsd, .netbsd, .dragonfly => 0,
+    .linux => 14,
+    else => 0,
+};
 
 pub const table = @import("encoding/table.zig");
 pub const coderange = @import("encoding/coderange.zig");
@@ -127,17 +141,140 @@ pub const REncoding = struct {
 
     /// `Encoding.find(name)`
     fn find(rt: *Runtime, _: Value, arg: Value) Error!Value {
-        return of(rt, try coerce(rt, arg));
+        if (indexOf(arg)) |idx| return of(rt, idx);
+        const s = try coerceToStr(rt, arg);
+        const n = s.cast(RString).slice();
+        if (std.ascii.eqlIgnoreCase(n, "locale")) {
+            const charmap = rt.locale_charmap_str.cast(RString).slice();
+            return of(rt, fromName(charmap) orelse .us_ascii);
+        }
+        if (std.ascii.eqlIgnoreCase(n, "external") or std.ascii.eqlIgnoreCase(n, "filesystem")) {
+            return rt.default_external_encoding;
+        }
+        if (std.ascii.eqlIgnoreCase(n, "internal")) {
+            return rt.default_internal_encoding;
+        }
+        return of(rt, fromName(n) orelse
+            return rt.raisef(rt.eArgumentError, "unknown encoding name - {s}", .{n}));
+    }
+
+    fn coerceToStr(rt: *Runtime, arg: Value) Error!Value {
+        if (arg.isString()) return arg;
+        const scope = rt.newScope();
+        defer scope.release();
+        const held = scope.holdRef(arg);
+        const id_to_str = try rt.intern("to_str");
+        if (rt.findMethod(held.get(), id_to_str) != null) {
+            const converted = try rt.dispatch(id_to_str, held.get(), &.{});
+            if (!converted.isString()) {
+                return rt.raisef(rt.eTypeError, "can't convert {s} into String ({s}#to_str gives {s})", .{
+                    rt.nameOfClassOf(held.get()),
+                    rt.nameOfClassOf(held.get()),
+                    rt.nameOfClassOf(converted),
+                });
+            }
+            return converted;
+        }
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(held.get())});
     }
 
     pub fn coerce(rt: *Runtime, arg: Value) Error!Index {
         if (indexOf(arg)) |idx| return idx;
-        if (!arg.isString()) {
-            return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(arg)});
-        }
-        const n = arg.cast(RString).slice();
+        const s = try coerceToStr(rt, arg);
+        const n = s.cast(RString).slice();
         return fromName(n) orelse
             rt.raisef(rt.eArgumentError, "unknown encoding name - {s}", .{n});
+    }
+
+    fn localeCharmap(rt: *Runtime, _: Value) Error!Value {
+        return rt.newString(rt.locale_charmap_str.cast(RString).slice());
+    }
+
+    fn defaultExternal(rt: *Runtime, _: Value) Error!Value {
+        return rt.default_external_encoding;
+    }
+
+    fn setDefaultExternal(rt: *Runtime, _: Value, arg: Value) Error!Value {
+        if (arg.isNil()) {
+            return rt.raisef(rt.eArgumentError, "default external cannot be nil", .{});
+        }
+        const enc = try find(rt, Value.qnil, arg);
+        rt.default_external_encoding = enc;
+        return arg;
+    }
+
+    fn defaultInternal(rt: *Runtime, _: Value) Error!Value {
+        return rt.default_internal_encoding;
+    }
+
+    fn setDefaultInternal(rt: *Runtime, _: Value, arg: Value) Error!Value {
+        if (arg.isNil()) {
+            rt.default_internal_encoding = Value.qnil;
+            return Value.qnil;
+        }
+        const enc = try find(rt, Value.qnil, arg);
+        rt.default_internal_encoding = enc;
+        return arg;
+    }
+
+    const EncInfo = struct {
+        idx: Index,
+        empty: bool,
+        seven_bit: bool,
+    };
+
+    fn encInfoOf(rt: *Runtime, v: Value) ?EncInfo {
+        if (v.isString()) {
+            return .{
+                .idx = v.encodingIndex(),
+                .empty = v.cast(RString).byteLen() == 0,
+                .seven_bit = v.coderange() == .seven_bit,
+            };
+        }
+        if (v.isSymbol()) {
+            const bytes = rt.symbols.nameOf(v.toSymbolId());
+            const seven_bit = coderange.searchNonAscii(bytes) == null;
+            return .{
+                .idx = if (seven_bit) .us_ascii else .utf_8,
+                .empty = bytes.len == 0,
+                .seven_bit = seven_bit,
+            };
+        }
+        if (v.isHeapObject() and v.header().bits.layout == .regexp) {
+            const re = v.cast(RRegexp);
+            const src = re.src;
+            return .{
+                .idx = re.encIndex(),
+                .empty = src.cast(RString).byteLen() == 0,
+                .seven_bit = src.coderange() == .seven_bit,
+            };
+        }
+        if (indexOf(v)) |idx| {
+            return .{
+                .idx = idx,
+                .empty = false,
+                .seven_bit = idx == .us_ascii,
+            };
+        }
+        return null;
+    }
+
+    fn encCompatible(rt: *Runtime, _: Value, a: Value, b: Value) Error!Value {
+        const ia = encInfoOf(rt, a) orelse return Value.qnil;
+        const ib = encInfoOf(rt, b) orelse return Value.qnil;
+
+        const res: ?Index = blk: {
+            if (ia.idx == ib.idx) break :blk ia.idx;
+            if (ib.empty) break :blk ia.idx;
+            if (ia.empty) {
+                break :blk if (get(ia.idx).asciiCompatible() and ib.seven_bit) ia.idx else ib.idx;
+            }
+            if (!get(ia.idx).asciiCompatible() or !get(ib.idx).asciiCompatible()) break :blk null;
+            if (ia.seven_bit != ib.seven_bit) break :blk if (ia.seven_bit) ib.idx else ia.idx;
+            if (ib.seven_bit) break :blk ia.idx;
+            break :blk null;
+        };
+        return if (res) |idx| of(rt, idx) else Value.qnil;
     }
 
     /// `Encoding.list`
@@ -157,7 +294,8 @@ pub const REncoding = struct {
         defer scope.release();
         const out = scope.holdRef(try rt.newArray(table.names.len));
         for (table.names) |n| {
-            try out.get().cast(RArray).push(rt, try rt.newString(n.name));
+            const s = try rt.newString(n.name);
+            try out.get().cast(RArray).push(rt, s);
         }
         return out.get();
     }
@@ -166,10 +304,27 @@ pub const REncoding = struct {
     fn aliasHash(rt: *Runtime, _: Value) Error!Value {
         const scope = rt.newScope();
         defer scope.release();
-        const h = scope.holdRef(try RHash.init(rt, table.aliases.len, rt.cHash));
+        const h = scope.holdRef(try RHash.init(rt, table.aliases.len + 4, rt.cHash));
         for (table.aliases) |a| {
             const k = scope.holdRef(try rt.newString(a.name));
             const v = try rt.newString(name(a.index));
+            try h.get().cast(RHash).put(rt, k.get(), v);
+        }
+        const locale_idx = fromName(rt.locale_charmap_str.cast(RString).slice()) orelse .us_ascii;
+        const ext_name = name(indexOf(rt.default_external_encoding).?);
+        const specials = [_]struct { []const u8, []const u8 }{
+            .{ "locale", name(locale_idx) },
+            .{ "external", ext_name },
+            .{ "filesystem", ext_name },
+        };
+        for (specials) |sp| {
+            const k = scope.holdRef(try rt.newString(sp[0]));
+            const v = try rt.newString(sp[1]);
+            try h.get().cast(RHash).put(rt, k.get(), v);
+        }
+        if (indexOf(rt.default_internal_encoding)) |int_idx| {
+            const k = scope.holdRef(try rt.newString("internal"));
+            const v = try rt.newString(name(int_idx));
             try h.get().cast(RHash).put(rt, k.get(), v);
         }
         return h.get();
@@ -185,10 +340,12 @@ pub const REncoding = struct {
         const scope = rt.newScope();
         defer scope.release();
         const out = scope.holdRef(try rt.newArray(4));
-        try out.get().cast(RArray).push(rt, try rt.newString(name(idx)));
+        const first = try rt.newString(name(idx));
+        try out.get().cast(RArray).push(rt, first);
         for (table.aliases) |a| {
             if (a.index != idx) continue;
-            try out.get().cast(RArray).push(rt, try rt.newString(a.name));
+            const s = try rt.newString(a.name);
+            try out.get().cast(RArray).push(rt, s);
         }
         return out.get();
     }
@@ -266,15 +423,30 @@ pub const REncoding = struct {
             _ = try rt.constSet(rt.cEncoding, try rt.intern(c.name), of(rt, c.index));
         }
 
+        _ = setlocale(LC_CTYPE, "");
+        const codeset_z = nl_langinfo(CODESET);
+        const codeset = if (codeset_z) |p| std.mem.span(p) else "US-ASCII";
+        const charmap = if (codeset.len == 0) "US-ASCII" else codeset;
+        rt.locale_charmap_str = try rt.newString(charmap);
+        const locale_idx = fromName(charmap) orelse .us_ascii;
+        rt.default_external_encoding = of(rt, locale_idx);
+        rt.default_internal_encoding = Value.qnil;
+
         const meta = scope.holdRef(try rt.singletonClassOf(rt.cEncoding));
         try rt.defineFrozenMethod(meta.get(), "find", find);
         try rt.defineFrozenMethod(meta.get(), "list", list);
         try rt.defineFrozenMethod(meta.get(), "name_list", nameList);
         try rt.defineFrozenMethod(meta.get(), "aliases", aliasHash);
+        try rt.defineFrozenMethod(meta.get(), "locale_charmap", localeCharmap);
+        try rt.defineFrozenMethod(meta.get(), "default_external", defaultExternal);
+        try rt.defineFrozenMethod(meta.get(), "default_external=", setDefaultExternal);
+        try rt.defineFrozenMethod(meta.get(), "default_internal", defaultInternal);
+        try rt.defineFrozenMethod(meta.get(), "default_internal=", setDefaultInternal);
+        try rt.defineFrozenMethod(meta.get(), "compatible?", encCompatible);
         try rt.defineFrozenMethod(meta.get(), "_load", find);
 
         try rt.defineFrozenMethod(rt.cEncoding, "name", encName);
-        try rt.defineFrozenMethod(rt.cEncoding, "to_s", encName);
+        try rt.aliasMethod(rt.cEncoding, try rt.intern("to_s"), try rt.intern("name"));
         try rt.defineFrozenMethod(rt.cEncoding, "names", encNames);
         try rt.defineFrozenMethod(rt.cEncoding, "inspect", inspect);
         try rt.defineFrozenMethod(rt.cEncoding, "dummy?", isDummy);

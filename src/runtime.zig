@@ -201,6 +201,9 @@ pub const Runtime = struct {
     /// The 103 immortal `Encoding` objects, indexed by `encoding.Index`. A
     /// `Value` field, so `forEachRoot` keeps them alive by reflection.
     encodings: Value = Value.absent,
+    default_external_encoding: Value = Value.absent,
+    default_internal_encoding: Value = Value.qnil,
+    locale_charmap_str: Value = Value.absent,
 
     cException: Value = Value.absent,
     eStandardError: Value = Value.absent,
