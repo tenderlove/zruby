@@ -454,24 +454,36 @@ pub const Scheduler = struct {
     ///
     /// Like `parkOnFd`, this lets other threads run, so re-derive raw pointers after.
     pub fn runBlocking(self: *Scheduler, job: *Job) void {
-        self.runBlockingOn(&self.blocking, job);
+        _ = self.runBlockingOn(&self.blocking, job);
     }
 
-    pub fn runBlockingDns(self: *Scheduler, job: *Job) void {
-        self.runBlockingOn(&self.dns_blocking, job);
+    /// Returns false if an interrupt detached `job` (see `Job.destroy`): it is the
+    /// worker's now.
+    pub fn runBlockingDns(self: *Scheduler, job: *Job) bool {
+        return self.runBlockingOn(&self.dns_blocking, job);
     }
 
-    fn runBlockingOn(self: *Scheduler, pool: *Blocking, job: *Job) void {
-        if (self.len < 2) return job.run(job);
+    fn runBlockingOn(self: *Scheduler, pool: *Blocking, job: *Job) bool {
+        // A job that can be detached always goes to a worker, so a lone main thread can
+        // still be interrupted out of it.
+        if (self.len < 2 and job.destroy == null) return runInline(job);
         const me = self.current;
-        self.reactor.enableWakeup(me.rt.mem) catch return job.run(job);
+        self.reactor.enableWakeup(me.rt.mem) catch return runInline(job);
         job.waiter = me;
         job.pool = pool;
-        pool.submit(job, &self.reactor) catch return job.run(job);
+        pool.submit(job, &self.reactor) catch return runInline(job);
         me.blocking_job = job;
         me.setStatus(.io_wait);
         self.yieldToSched();
+        // `Blocking.interrupt` clears it when it detaches the job.
+        const done = me.blocking_job != null;
         me.blocking_job = null;
+        return done;
+    }
+
+    fn runInline(job: *Job) bool {
+        job.run(job);
+        return true;
     }
 
     pub fn yieldForInterrupt(self: *Scheduler) void {

@@ -11,6 +11,7 @@ pub const Job = struct {
     /// syscall fail with `EINTR`; it retries unless this is set, then gives up with
     /// `EINTR` for the waiter to take its interrupt on.
     interrupted: std.atomic.Value(bool) = .init(false),
+    destroy: ?*const fn (*Job) void = null,
 
     pub fn isInterrupted(self: *const Job) bool {
         return self.interrupted.load(.acquire);
@@ -41,10 +42,14 @@ pub const Blocking = struct {
     /// How often a job that was interrupted but hasn't come back gets signalled again.
     pub const kick_interval_ns: u64 = 10 * std.time.ns_per_ms;
 
+    /// Heap-allocated, so an orphaned worker can outlive the pool.
     const Worker = struct {
-        thread: std.Thread,
+        thread: std.Thread = undefined,
         /// What it's running now. Under `mutex`.
         job: ?*Job = null,
+        /// Whichever of the worker finishing and the pool orphaning it moves this off
+        /// `.busy` first wins.
+        state: std.atomic.Value(enum(u8) { idle, busy, orphaned }) = .init(.idle),
     };
 
     mutex: std.c.pthread_mutex_t = .{},
@@ -53,7 +58,7 @@ pub const Blocking = struct {
     tail: ?*Job = null,
     idle: usize = 0,
     stop: bool = false,
-    workers: [max_workers]Worker = undefined,
+    workers: [max_workers]*Worker = undefined,
     started: usize = 0,
 
     /// Finished jobs, pushed by workers and taken by the scheduler.
@@ -74,12 +79,20 @@ pub const Blocking = struct {
             _ = std.c.pthread_sigmask(std.c.SIG.BLOCK, &workerMask(), &old);
             defer _ = std.c.pthread_sigmask(std.c.SIG.SETMASK, &old, &old);
 
-            const t = std.Thread.spawn(.{}, work, .{ self, reactor, self.started }) catch |e| {
-                if (self.started == 0) return e;
-                return self.enqueue(job);
-            };
-            self.workers[self.started] = .{ .thread = t };
-            self.started += 1;
+            spawn: {
+                const w = std.heap.c_allocator.create(Worker) catch |e| {
+                    if (self.started == 0) return e;
+                    break :spawn;
+                };
+                w.* = .{};
+                w.thread = std.Thread.spawn(.{}, work, .{ self, reactor, w }) catch |e| {
+                    std.heap.c_allocator.destroy(w);
+                    if (self.started == 0) return e;
+                    break :spawn;
+                };
+                self.workers[self.started] = w;
+                self.started += 1;
+            }
         }
         self.enqueue(job);
     }
@@ -116,12 +129,11 @@ pub const Blocking = struct {
         return set;
     }
 
-    fn work(self: *Blocking, reactor: *Reactor, index: usize) void {
+    fn work(self: *Blocking, reactor: *Reactor, me: *Worker) void {
         var old: std.c.sigset_t = undefined;
         _ = std.c.pthread_sigmask(std.c.SIG.SETMASK, &workerMask(), &old);
 
         _ = std.c.pthread_mutex_lock(&self.mutex);
-        const me = &self.workers[index];
         while (true) {
             while (self.head == null and !self.stop) {
                 self.idle += 1;
@@ -133,9 +145,17 @@ pub const Blocking = struct {
             self.head = job.next;
             if (self.head == null) self.tail = null;
             me.job = job;
+            me.state.store(.busy, .release);
             _ = std.c.pthread_mutex_unlock(&self.mutex);
 
             job.run(job);
+
+            if (me.state.cmpxchgStrong(.busy, .idle, .acq_rel, .acquire) != null) {
+                // Orphaned: the pool has forgotten us and may be gone already.
+                job.destroy.?(job);
+                std.heap.c_allocator.destroy(me);
+                return;
+            }
 
             // Off the record before it's published: once it's on `done`, the waiter can
             // resume and drop it, and nobody should be signalling us over it.
@@ -172,15 +192,34 @@ pub const Blocking = struct {
     /// Get `job` to finish early with `EINTR`, so its waiter can take an interrupt. A job
     /// still queued finishes at once; a running one has its worker signalled. The signal
     /// can land before the syscall starts and be lost, which is what `kickInterrupted`
-    /// is for.
+    /// is for. A running job with `destroy` is orphaned with its worker instead, and its
+    /// waiter woken.
     pub fn interrupt(self: *Blocking, job: *Job) void {
         _ = std.c.pthread_mutex_lock(&self.mutex);
         defer _ = std.c.pthread_mutex_unlock(&self.mutex);
         job.interrupted.store(true, .release);
         if (self.unlink(job)) return self.pushDone(job);
-        for (self.workers[0..self.started]) |*w| {
-            if (w.job == job) return self.kick(w);
+        for (self.workers[0..self.started], 0..) |w, i| {
+            if (w.job != job) continue;
+            if (!self.orphan(i)) return self.kick(w);
+            self.pending -= 1;
+            job.waiter.blocking_job = null;
+            job.waiter.setStatus(.runnable);
+            return;
         }
+    }
+
+    /// Let go of worker `i` and its detachable job, unless it's already finishing.
+    /// Under `mutex`.
+    fn orphan(self: *Blocking, i: usize) bool {
+        const w = self.workers[i];
+        const job = w.job orelse return false;
+        if (job.destroy == null) return false;
+        if (w.state.cmpxchgStrong(.busy, .orphaned, .acq_rel, .acquire) != null) return false;
+        self.started -= 1;
+        self.workers[i] = self.workers[self.started];
+        w.thread.detach();
+        return true;
     }
 
     /// Signal again every worker whose interrupted job hasn't come back. Returns whether
@@ -190,7 +229,7 @@ pub const Blocking = struct {
         _ = std.c.pthread_mutex_lock(&self.mutex);
         defer _ = std.c.pthread_mutex_unlock(&self.mutex);
         var any = false;
-        for (self.workers[0..self.started]) |*w| {
+        for (self.workers[0..self.started]) |w| {
             const j = w.job orelse continue;
             if (!j.isInterrupted()) continue;
             any = true;
@@ -204,14 +243,18 @@ pub const Blocking = struct {
     }
 
     /// Gets the running jobs back and waits for the workers, so no job outlives the
-    /// stack it lives on.
+    /// stack it lives on. A detachable job is left to finish on its own.
     pub fn deinit(self: *Blocking) void {
         _ = std.c.pthread_mutex_lock(&self.mutex);
         self.stop = true;
         _ = std.c.pthread_cond_broadcast(&self.cond);
         while (true) {
             var busy = false;
-            for (self.workers[0..self.started]) |*w| {
+            var i = self.started;
+            while (i > 0) {
+                i -= 1;
+                if (self.orphan(i)) continue;
+                const w = self.workers[i];
                 const j = w.job orelse continue;
                 busy = true;
                 j.interrupted.store(true, .release);
@@ -223,7 +266,10 @@ pub const Blocking = struct {
             _ = std.c.pthread_mutex_lock(&self.mutex);
         }
         _ = std.c.pthread_mutex_unlock(&self.mutex);
-        for (self.workers[0..self.started]) |w| w.thread.join();
+        for (self.workers[0..self.started]) |w| {
+            w.thread.join();
+            std.heap.c_allocator.destroy(w);
+        }
         self.started = 0;
     }
 

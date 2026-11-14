@@ -93,17 +93,43 @@ fn hostString(rt: *Runtime, host_val: Value, buf: *[256]u8) Error!?[*:0]const u8
     return @ptrCast(buf);
 }
 
+/// Heap-allocated and detachable: it owns copies of its strings, and frees whatever
+/// it resolved if nobody takes it.
 const AddrInfoJob = struct {
-    job: Job = .{ .run = run },
-    node: ?[*:0]const u8,
-    service: ?[*:0]const u8,
+    job: Job = .{ .run = run, .destroy = destroy },
+    node_buf: [256]u8 = undefined,
+    service_buf: [32]u8 = undefined,
+    node: ?[*:0]const u8 = null,
+    service: ?[*:0]const u8 = null,
     hints: std.c.addrinfo,
     res: ?*std.c.addrinfo = null,
     err: std.c.EAI = @enumFromInt(0),
+    ran: bool = false,
+
+    fn create(node: ?[*:0]const u8, service: ?[*:0]const u8, hints: std.c.addrinfo) Error!*AddrInfoJob {
+        const self = try std.heap.c_allocator.create(AddrInfoJob);
+        self.* = .{ .hints = hints };
+        if (node) |n| self.node = copyZ(&self.node_buf, std.mem.span(n));
+        if (service) |sv| self.service = copyZ(&self.service_buf, std.mem.span(sv));
+        return self;
+    }
+
+    fn copyZ(buf: []u8, s: []const u8) [*:0]const u8 {
+        @memcpy(buf[0..s.len], s);
+        buf[s.len] = 0;
+        return @ptrCast(buf.ptr);
+    }
+
+    fn destroy(j: *Job) void {
+        const self: *AddrInfoJob = @fieldParentPtr("job", j);
+        if (self.res) |r| std.c.freeaddrinfo(r);
+        std.heap.c_allocator.destroy(self);
+    }
 
     fn run(j: *Job) void {
         const self: *AddrInfoJob = @fieldParentPtr("job", j);
         self.err = std.c.getaddrinfo(self.node, self.service, &self.hints, &self.res);
+        self.ran = true;
     }
 };
 
@@ -113,21 +139,25 @@ fn resolveAddrInfo(
     service: ?[*:0]const u8,
     hints: std.c.addrinfo,
 ) Error!*std.c.addrinfo {
-    var job: AddrInfoJob = .{
-        .node = node,
-        .service = service,
-        .hints = hints,
-    };
-    try rt.checkThreadInterrupt(true);
-    rt.scheduler.runBlockingDns(&job.job);
-    try rt.checkInterruptsBlocking();
+    while (true) {
+        try rt.checkThreadInterrupt(true);
+        const job = try AddrInfoJob.create(node, service, hints);
+        if (!rt.scheduler.runBlockingDns(&job.job)) {
+            try rt.checkInterruptsBlocking();
+            continue;
+        }
+        defer AddrInfoJob.destroy(&job.job);
+        try rt.checkInterruptsBlocking();
+        if (!job.ran) continue;
 
-    if (@intFromEnum(job.err) != 0) {
-        if (job.res) |r| std.c.freeaddrinfo(r);
-        const msg = std.mem.span(std.c.gai_strerror(job.err));
-        return raiseSocketError(rt, msg);
+        if (@intFromEnum(job.err) != 0) {
+            const msg = std.mem.span(std.c.gai_strerror(job.err));
+            return raiseSocketError(rt, msg);
+        }
+        const res = job.res orelse return raiseSocketError(rt, "getaddrinfo returned no addresses");
+        job.res = null;
+        return res;
     }
-    return job.res orelse raiseSocketError(rt, "getaddrinfo returned no addresses");
 }
 
 pub fn builtinSocketGetaddrinfo(
@@ -187,26 +217,47 @@ fn raiseSocketError(rt: *Runtime, msg: []const u8) Error {
 
 const RClass = @import("class.zig").RClass;
 
+/// Detachable when heap-allocated through `create`: it owns a copy of the address.
 const NameInfoJob = struct {
     job: Job = .{ .run = run },
-    addr: *const std.c.sockaddr,
+    addr: std.c.sockaddr.storage = undefined,
     addrlen: std.c.socklen_t,
-    host: *[1025]u8,
-    serv: *[32]u8,
+    host: [1025]u8 = undefined,
+    serv: [32]u8 = undefined,
     flags: std.c.NI,
     err: std.c.EAI = @enumFromInt(0),
+    ran: bool = false,
+
+    fn init(sa: *const std.c.sockaddr, len: std.c.socklen_t, flags: std.c.NI) NameInfoJob {
+        var self: NameInfoJob = .{ .addrlen = len, .flags = flags };
+        const n = @min(@as(usize, @intCast(len)), @sizeOf(std.c.sockaddr.storage));
+        @memcpy(std.mem.asBytes(&self.addr)[0..n], @as([*]const u8, @ptrCast(sa))[0..n]);
+        return self;
+    }
+
+    fn create(sa: *const std.c.sockaddr, len: std.c.socklen_t, flags: std.c.NI) Error!*NameInfoJob {
+        const self = try std.heap.c_allocator.create(NameInfoJob);
+        self.* = .init(sa, len, flags);
+        self.job.destroy = destroy;
+        return self;
+    }
+
+    fn destroy(j: *Job) void {
+        std.heap.c_allocator.destroy(@as(*NameInfoJob, @fieldParentPtr("job", j)));
+    }
 
     fn run(j: *Job) void {
         const self: *NameInfoJob = @fieldParentPtr("job", j);
         self.err = std.c.getnameinfo(
-            self.addr,
+            @ptrCast(&self.addr),
             self.addrlen,
-            self.host,
+            &self.host,
             self.host.len,
-            self.serv,
+            &self.serv,
             self.serv.len,
             self.flags,
         );
+        self.ran = true;
     }
 };
 
@@ -224,39 +275,34 @@ fn formatIpAddrArray(
         else => "AF_UNSPEC",
     };
 
-    var ip_buf: [1025]u8 = undefined;
-    var serv_buf: [32]u8 = undefined;
-    var num_job: NameInfoJob = .{
-        .addr = sa,
-        .addrlen = len,
-        .host = &ip_buf,
-        .serv = &serv_buf,
-        .flags = .{ .NUMERICHOST = true, .NUMERICSERV = true },
-    };
+    var num_job: NameInfoJob = .init(sa, len, .{ .NUMERICHOST = true, .NUMERICSERV = true });
     NameInfoJob.run(&num_job.job);
     if (@intFromEnum(num_job.err) != 0) {
         return raiseSocketError(rt, std.mem.span(std.c.gai_strerror(num_job.err)));
     }
-    const ip_slice = std.mem.sliceTo(&ip_buf, 0);
-    const serv_slice = std.mem.sliceTo(&serv_buf, 0);
+    const ip_slice = std.mem.sliceTo(&num_job.host, 0);
+    const serv_slice = std.mem.sliceTo(&num_job.serv, 0);
     const port_num = std.fmt.parseInt(i64, serv_slice, 10) catch 0;
 
     var host_buf: [1025]u8 = undefined;
     var host_slice: []const u8 = ip_slice;
     if (reverse) {
-        var rev_serv: [32]u8 = undefined;
-        var rev_job: NameInfoJob = .{
-            .addr = sa,
-            .addrlen = len,
-            .host = &host_buf,
-            .serv = &rev_serv,
-            .flags = .{ .NUMERICSERV = true },
-        };
-        try rt.checkThreadInterrupt(true);
-        rt.scheduler.runBlockingDns(&rev_job.job);
-        try rt.checkInterruptsBlocking();
-        if (@intFromEnum(rev_job.err) == 0) {
-            host_slice = std.mem.sliceTo(&host_buf, 0);
+        while (true) {
+            try rt.checkThreadInterrupt(true);
+            const job = try NameInfoJob.create(sa, len, .{ .NUMERICSERV = true });
+            if (!rt.scheduler.runBlockingDns(&job.job)) {
+                try rt.checkInterruptsBlocking();
+                continue;
+            }
+            defer NameInfoJob.destroy(&job.job);
+            try rt.checkInterruptsBlocking();
+            if (!job.ran) continue;
+            if (@intFromEnum(job.err) == 0) {
+                const h = std.mem.sliceTo(&job.host, 0);
+                @memcpy(host_buf[0..h.len], h);
+                host_slice = host_buf[0..h.len];
+            }
+            break;
         }
     }
 
@@ -1045,21 +1091,13 @@ pub fn builtinSocketUnpackSockaddrIn(rt: *Runtime, addr_val: Value) Error!Value 
         return rt.raiseWith(rt.eArgumentError, "not an AF_INET/AF_INET6 sockaddr");
     }
 
-    var ip_buf: [1025]u8 = undefined;
-    var serv_buf: [32]u8 = undefined;
-    var job: NameInfoJob = .{
-        .addr = sa,
-        .addrlen = @intCast(bytes.len),
-        .host = &ip_buf,
-        .serv = &serv_buf,
-        .flags = .{ .NUMERICHOST = true, .NUMERICSERV = true },
-    };
+    var job: NameInfoJob = .init(sa, @intCast(bytes.len), .{ .NUMERICHOST = true, .NUMERICSERV = true });
     NameInfoJob.run(&job.job);
     if (@intFromEnum(job.err) != 0) {
         return raiseSocketError(rt, std.mem.span(std.c.gai_strerror(job.err)));
     }
-    const ip_slice = std.mem.sliceTo(&ip_buf, 0);
-    const serv_slice = std.mem.sliceTo(&serv_buf, 0);
+    const ip_slice = std.mem.sliceTo(&job.host, 0);
+    const serv_slice = std.mem.sliceTo(&job.serv, 0);
     const port_num = std.fmt.parseInt(i64, serv_slice, 10) catch 0;
 
     const scope = rt.newScope();
@@ -1318,6 +1356,29 @@ test "sockets are always O_NONBLOCK and Thread#kill interrupts a blocked accept"
         \\[r, t.status].inspect
     );
     try testing.expectEqualStrings("[nil, false]", v.cast(RString).slice());
+}
+
+test "Thread#raise and #kill reach a thread in a slow getaddrinfo, and teardown doesn't wait for it" {
+    // mDNSResponder takes about five seconds to give up on a `.local` name nobody has.
+    if (!builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        \\t = Thread.new { Addrinfo.getaddrinfo("zruby-no-such-host-1.local", 80) rescue $!.message }
+        \\sleep 0.1
+        \\t.raise "boom"
+        \\u = Thread.new { Addrinfo.getaddrinfo("zruby-no-such-host-2.local", 80) }
+        \\sleep 0.1
+        \\u.kill
+        \\u.join
+        \\Thread.new { Addrinfo.getaddrinfo("zruby-no-such-host-3.local", 80) }
+        \\sleep 0.1
+        \\[t.value, u.alive?, Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0 < 2].inspect
+    );
+    try testing.expectEqualStrings("[\"boom\", false, true]", v.cast(RString).slice());
 }
 
 test "*_nonblock methods return :wait_readable/:wait_writable or raise IO::Wait* without blocking" {

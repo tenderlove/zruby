@@ -245,6 +245,73 @@ pub const RNumeric = struct {
         return newFloat(rt, intToF64(recv));
     }
 
+    /// `Primitive.rb_float_round(f, ndigits, mode)` for a nonzero `f` and `ndigits >= 0`,
+    /// finite unless `ndigits` is 0. `mode` is 0 (half up), 1 (half even) or 2 (half
+    /// down). Returns nil when the digits are past what a power of ten can scale
+    /// exactly, for the caller to round through a Rational.
+    pub fn builtinFloatRound(rt: *Runtime, f: Value, nd: Value, mode_v: Value) Error!Value {
+        const x = f.floatValue();
+        const ndigits = nd.toInt();
+        const mode = mode_v.toInt();
+        if (ndigits == 0) return newFloat(rt, roundHalf(mode, x, 1.0));
+
+        // A double carries `dbl_dig + 2` significant digits at most; past them,
+        // `x * 10**ndigits` is already whole.
+        const dbl_dig = 15;
+        const binexp = std.math.frexp(x).exponent;
+        if (ndigits >= dbl_dig + 2 - (if (binexp > 0) @divTrunc(binexp, 4) else @divTrunc(binexp, 3) - 1)) return f;
+        if (ndigits < -(if (binexp > 0) @divTrunc(binexp, 3) + 1 else @divTrunc(binexp, 4))) return newFloat(rt, 0.0);
+        if (ndigits >= dbl_dig) return Value.qnil;
+        const s = std.math.pow(f64, 10, @floatFromInt(ndigits));
+        return newFloat(rt, roundHalf(mode, x, s) / s);
+    }
+
+    /// `x * s` rounded to a whole number, with the halfway check made against `x`
+    /// rather than the inexact product.
+    fn roundHalf(mode: i64, x: f64, s: f64) f64 {
+        return switch (mode) {
+            1 => roundHalfEven(x, s),
+            2 => blk: {
+                var r = @round(x * s);
+                if (x > 0) {
+                    if ((r - 0.5) / s >= x) r -= 1;
+                } else {
+                    if ((r + 0.5) / s <= x) r += 1;
+                }
+                break :blk r;
+            },
+            else => blk: {
+                var r = @round(x * s);
+                if (s == 1.0) break :blk r;
+                if (x > 0) {
+                    if ((r + 0.5) / s <= x) r += 1;
+                } else {
+                    if ((r - 0.5) / s >= x) r -= 1;
+                }
+                break :blk r;
+            },
+        };
+    }
+
+    fn roundHalfEven(x: f64, s: f64) f64 {
+        const parts = std.math.modf(x);
+        const us = parts.ipart * s;
+        const vs = parts.fpart * s;
+        var r: f64 = 0;
+        if (x > 0.0) {
+            const f = @floor(vs);
+            const uf = us + f;
+            const d = vs - f;
+            r = f + if (d > 0.5) 1.0 else if (d == 0.5 or (uf + 0.5) / s <= x) @rem(uf, 2.0) else 0.0;
+        } else if (x < 0.0) {
+            const f = @ceil(vs);
+            const uf = us + f;
+            const d = f - vs;
+            r = f - if (d > 0.5) 1.0 else if (d == 0.5 or (uf - 0.5) / s >= x) @rem(-uf, 2.0) else 0.0;
+        }
+        return us + r;
+    }
+
     pub fn builtinInt2Str(rt: *Runtime, recv: Value, base_arg: Value) Error!Value {
         const base = try shiftWidth(rt, base_arg);
         if (base < 2 or base > 36) return rt.raisef(rt.eArgumentError, "invalid radix {d}", .{base});
@@ -736,5 +803,18 @@ test "a Float no flonum can hold is boxed and behaves like any other" {
         \\ (begin; 1.0 % 0.0; rescue ZeroDivisionError; :zerodiv; end)].inspect
     ,
         "[Infinity, -Infinity, true, -0.0, 5.0e-324, 0.0, 0.9999999999999999, false, false, nil, 1, 0.0, -0.5, :zero, :inf, \"1.0e+300\", \"Infinity\", :zerodiv]",
+    );
+}
+
+test "Float#round and Integer#round take digits and a half: mode" {
+    try expectInspect(
+        \\[2.5.round, (-2.5).round, 2.5.round(half: :even), 2.5.round(half: "down"),
+        \\ 12345.6789.round(2), 12345.6789.round(-2), 2.675.round(2), 1.005.round(2),
+        \\ 1.23e-10.round(20), 1e20.round(5), (-0.0).round(1), 0.0.round, 1e30.round,
+        \\ 25.round(-1), 25.round(-1, half: :even), -25.round(-1, half: :down), 15.round(-30),
+        \\ (begin; (0.0 / 0).round; rescue FloatDomainError => e; e.message; end),
+        \\ (begin; 1.5.round(half: :bogus); rescue ArgumentError => e; e.message; end)].inspect
+    ,
+        "[3, -3, 2, 2, 12345.68, 12300, 2.68, 1.01, 1.23e-10, 1.0e+20, -0.0, 0, 1000000000000000019884624838656, 30, 20, -20, 0, \"NaN\", \"invalid rounding mode: bogus\"]",
     );
 }

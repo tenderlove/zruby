@@ -107,6 +107,18 @@ class IO
   end
 
   # @frozen
+  #: () -> Integer
+  def pos
+    Primitive.rb_builtin_io_pos(self)
+  end
+
+  # @frozen
+  #: () -> Integer
+  def tell
+    Primitive.rb_builtin_io_pos(self)
+  end
+
+  # @frozen
   #: () -> nil
   def close
     Primitive.rb_builtin_io_close(self)

@@ -34,6 +34,18 @@ class String
   #   def intern: () -> Symbol
 
   # @frozen
+  #: (untyped) -> String?
+  def self.try_convert obj
+    return obj if Primitive.rb_builtin_is_string(obj)
+    return nil unless Primitive.rb_respond_to(obj, :to_str)
+    res = obj.to_str
+    unless res.nil? || Primitive.rb_builtin_is_string(res)
+      raise TypeError, "can't convert #{obj.class} into String (#{obj.class}#to_str gives #{res.class})"
+    end
+    res
+  end
+
+  # @frozen
   #: () -> String
   def to_s
     self

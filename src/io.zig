@@ -802,6 +802,17 @@ pub fn builtinIoFileno(rt: *Runtime, recv: Value) Error!Value {
     return Value.fromInt(rio.fd);
 }
 
+/// Reads and writes on a regular file go through `pread`/`pwrite`, so its position is
+/// `offset`, not the kernel's. Append writes do move the kernel's.
+pub fn builtinIoPos(rt: *Runtime, recv: Value) Error!Value {
+    const rio = try castIO(rt, recv);
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    if (rio.regular and !rio.append) return Value.fromInt(rio.offset);
+    const rc = std.c.lseek(rio.fd, 0, std.c.SEEK.CUR);
+    if (rc < 0) return errno.raise(rt, std.c.errno(rc), "rb_io_tell", null);
+    return Value.fromInt(rc);
+}
+
 pub fn builtinIoDup(rt: *Runtime, recv: Value) Error!Value {
     const rio = try castIO(rt, recv);
     if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
@@ -1191,12 +1202,18 @@ pub fn builtinFileStat(rt: *Runtime, path_arg: Value) Error!Value {
     defer scope.release();
     const path_h = scope.holdRef(path_arg);
 
-    var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
-    _ = try cPath(rt, path_h.get(), &pathbuf);
-
     var st: Stat = undefined;
-    const e = try statBlocking(rt, .{ .path = @ptrCast(&pathbuf) }, &st);
-    if (e != .SUCCESS) return errno.raise(rt, e, "rb_file_s_stat", path_h.get().cast(RString).slice());
+    if (path_h.get().isIO()) {
+        const rio = path_h.get().cast(RIO);
+        if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+        const e = try statBlocking(rt, .{ .fd = rio.fd }, &st);
+        if (e != .SUCCESS) return errno.raise(rt, e, "rb_io_stat", null);
+    } else {
+        var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
+        _ = try cPath(rt, path_h.get(), &pathbuf);
+        const e = try statBlocking(rt, .{ .path = @ptrCast(&pathbuf) }, &st);
+        if (e != .SUCCESS) return errno.raise(rt, e, "rb_file_s_stat", path_h.get().cast(RString).slice());
+    }
 
     return tuple(rt, &.{
         try statNum(rt, "dev", st.dev),
@@ -1578,6 +1595,34 @@ test "File.write replaces or appends, stringifies, and returns the bytes written
 
     const out = try vm.evalString(mem, src);
     try testing.expectEqualStrings("[5, \"bye42\"]", out.cast(RString).slice());
+}
+
+test "IO#pos tracks reads and writes, and File.size reads a path or an IO" {
+    const mem = testing.allocator;
+    var scratch = try Scratch.init(mem);
+    defer scratch.deinit();
+    try scratch.write("f", "hello world");
+
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const path = try scratch.lit("f");
+    defer mem.free(path);
+    const src = try std.fmt.allocPrint(mem,
+        \\out = [File.size({0s})]
+        \\File.open({0s}) {{ |io| out << io.pos; io.read(3); out << io.tell << File.size(io) }}
+        \\File.open({0s}, "w") {{ |io| io.write "abcdef"; out << io.pos }}
+        \\File.open({0s}, "a") {{ |io| out << io.pos; io.write "gh"; out << io.pos }}
+        \\out << File.size({0s})
+        \\out.inspect
+    , .{path});
+    defer mem.free(src);
+
+    const out = try vm.evalString(mem, src);
+    try testing.expectEqualStrings("[11, 0, 3, 11, 6, 0, 8, 8]", out.cast(RString).slice());
+
+    _ = try vm.expectRaises(mem, vm.eIOError(), "r, w = IO.pipe; r.close; r.pos");
+    _ = try vm.expectRaises(mem, vm.eTypeError(), "File.size(42)");
 }
 
 test "File.stat answers the fields of the file it names" {

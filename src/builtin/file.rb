@@ -131,6 +131,13 @@ class File < IO
   end
 
   # @frozen
+  #: (String | IO) -> Integer
+  def self.size file
+    file = path_of(file) unless file.is_a?(IO)
+    Stat.new(file).size
+  end
+
+  # @frozen
   #: (String | IO, String | IO) -> bool
   def self.identical? file1, file2
     return false unless exist?(file1) && exist?(file2)
@@ -207,7 +214,7 @@ class File < IO
     S_IXUGO = 0o111
 
     # @frozen
-    #: (String) -> void
+    #: (String | IO) -> void
     def initialize(path)
       raw = Primitive.rb_file_stat(path)
       @dev = raw[0]

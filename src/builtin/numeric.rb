@@ -165,6 +165,25 @@ class Integer
     self
   end
 
+  # @frozen
+  #: (?Integer, ?half: (Symbol | String)?) -> Integer
+  def round ndigits = 0, half: nil
+    ndigits = Primitive.coerce_to(ndigits, :long)
+    mode = rounding_mode half
+    return self if ndigits >= 0
+    # 10**-ndigits / 2 is past anything this many bytes holds.
+    return 0 if -0.415241 * ndigits - 0.125 > size
+
+    f = 10 ** -ndigits
+    r = self % f
+    n = self - r
+    c = r <=> f / 2
+    if c > 0 || (c == 0 && (mode == 0 ? self > 0 : mode == 2 ? self < 0 : (n / f).odd?))
+      n += f
+    end
+    n
+  end
+
   #: () -> Integer
   def -@
     0 - self
@@ -307,6 +326,18 @@ class Float
     self < i ? i - 1 : i
   end
 
+  # @frozen
+  #: (?Integer, ?half: (Symbol | String)?) -> (Integer | Float)
+  def round ndigits = 0, half: nil
+    ndigits = Primitive.coerce_to(ndigits, :long)
+    mode = rounding_mode half
+    return ndigits > 0 ? self : 0 if self == 0.0
+    return to_i.round(ndigits, half: half) if ndigits < 0
+    return Primitive.rb_float_round(self, 0, mode).to_i if ndigits == 0
+    return self unless finite?
+    Primitive.rb_float_round(self, ndigits, mode) || to_r.round(ndigits, half: half).to_f
+  end
+
   # @rbs!
   #   def +: (Integer | Float | Rational) -> Float
   #        | (Complex) -> Complex
@@ -397,5 +428,21 @@ class Numeric
   #: () -> self
   def dup
     self
+  end
+
+  private
+
+  # 0, 1 or 2 for half up, even or down, from `round`'s `half:`.
+  # @frozen
+  #: ((Symbol | String)?) -> Integer
+  def rounding_mode half
+    return 0 if half.nil?
+    s = half.is_a?(Symbol) ? half.to_s : String.try_convert(half)
+    case s&.downcase
+    when "up" then 0
+    when "even" then 1
+    when "down" then 2
+    else raise ArgumentError, "invalid rounding mode: #{half}"
+    end
   end
 end
