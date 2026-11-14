@@ -1431,3 +1431,22 @@ test "IO#wait_readable and IO.select support timeouts and multi-fd readiness acr
     );
     try testing.expectEqualStrings("[nil, nil, 1, true, true, \"ready\"]", v.cast(RString).slice());
 }
+
+test "Socket.new and Socket.pair accept Symbol and String domains and types" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\s1 = Socket.new(:INET, :DGRAM)
+        \\s2 = Socket.new("AF_INET", "SOCK_STREAM")
+        \\a, b = Socket.pair(:UNIX, :STREAM)
+        \\a.write("ok")
+        \\got = b.read(2)
+        \\[s1, s2, a, b].each(&:close)
+        \\[s1.is_a?(Socket), s2.is_a?(Socket), got].inspect
+    );
+    try testing.expectEqualStrings("[true, true, \"ok\"]", v.cast(RString).slice());
+
+    _ = try vm.expectRaises(mem, vm.eTypeError(), "Socket.new(:INET, :STREAM, :TCP)");
+}

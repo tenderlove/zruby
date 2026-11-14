@@ -24,6 +24,54 @@ class BasicSocket < IO
     Primitive.rb_socket_for_fd self, fd
   end
 
+  class << self
+    private
+
+    # @frozen
+    #: (Integer | Symbol | String) -> Integer
+    def coerce_domain domain
+      return domain if Primitive.rb_builtin_is_fixnum(domain)
+      name = if domain.is_a?(Symbol)
+        domain.to_s
+      elsif Primitive.rb_builtin_is_string(domain)
+        domain
+      elsif Primitive.rb_respond_to(domain, :to_str)
+        Primitive.coerce_to(domain, :str)
+      else
+        return Primitive.coerce_to(domain, :int)
+      end
+      case name
+      when "UNSPEC", "AF_UNSPEC", "PF_UNSPEC" then Socket::AF_UNSPEC
+      when "UNIX", "AF_UNIX", "PF_UNIX", "LOCAL", "AF_LOCAL", "PF_LOCAL" then Socket::AF_UNIX
+      when "INET", "AF_INET", "PF_INET" then Socket::AF_INET
+      when "INET6", "AF_INET6", "PF_INET6" then Socket::AF_INET6
+      else
+        raise SocketError, "unknown socket domain: #{name}"
+      end
+    end
+
+    # @frozen
+    #: (Integer | Symbol | String) -> Integer
+    def coerce_socktype socktype
+      return socktype if Primitive.rb_builtin_is_fixnum(socktype)
+      name = if socktype.is_a?(Symbol)
+        socktype.to_s
+      elsif Primitive.rb_builtin_is_string(socktype)
+        socktype
+      elsif Primitive.rb_respond_to(socktype, :to_str)
+        Primitive.coerce_to(socktype, :str)
+      else
+        return Primitive.coerce_to(socktype, :int)
+      end
+      case name
+      when "STREAM", "SOCK_STREAM" then Socket::SOCK_STREAM
+      when "DGRAM", "SOCK_DGRAM" then Socket::SOCK_DGRAM
+      else
+        raise SocketError, "unknown socket type: #{name}"
+      end
+    end
+  end
+
   # @frozen
   #: () -> bool
   def sync
@@ -183,9 +231,9 @@ end
 
 class UDPSocket < IPSocket
   # @frozen
-  #: (?Integer) -> UDPSocket
+  #: (?(Integer | Symbol | String)) -> UDPSocket
   def self.new address_family = Socket::AF_INET
-    Primitive.rb_socket_create self, address_family, Socket::SOCK_DGRAM, 0
+    Primitive.rb_socket_create self, coerce_domain(address_family), Socket::SOCK_DGRAM, 0
   end
 
   class << self
@@ -227,9 +275,10 @@ class UNIXSocket < BasicSocket
   end
 
   # @frozen
-  #: (?Integer, ?Integer) -> [UNIXSocket, UNIXSocket]
+  #: (?(Integer | Symbol | String), ?Integer?) -> [UNIXSocket, UNIXSocket]
   def self.pair type = Socket::SOCK_STREAM, protocol = 0
-    Primitive.rb_socket_pair self, Socket::AF_UNIX, type, protocol
+    protocol = protocol.nil? ? 0 : Primitive.coerce_to(protocol, :int)
+    Primitive.rb_socket_pair self, Socket::AF_UNIX, coerce_socktype(type), protocol
   end
 
   class << self
@@ -304,9 +353,10 @@ class Socket < BasicSocket
   include Constants
 
   # @frozen
-  #: (Integer, Integer, ?Integer) -> Socket
+  #: ((Integer | Symbol | String), (Integer | Symbol | String), ?Integer?) -> Socket
   def self.new domain, socktype, protocol = 0
-    Primitive.rb_socket_create self, domain, socktype, protocol
+    protocol = protocol.nil? ? 0 : Primitive.coerce_to(protocol, :int)
+    Primitive.rb_socket_create self, coerce_domain(domain), coerce_socktype(socktype), protocol
   end
 
   class << self
@@ -314,9 +364,10 @@ class Socket < BasicSocket
   end
 
   # @frozen
-  #: (Integer, Integer, ?Integer) -> [Socket, Socket]
+  #: ((Integer | Symbol | String), (Integer | Symbol | String), ?Integer?) -> [Socket, Socket]
   def self.pair domain, type, protocol = 0
-    Primitive.rb_socket_pair self, domain, type, protocol
+    protocol = protocol.nil? ? 0 : Primitive.coerce_to(protocol, :int)
+    Primitive.rb_socket_pair self, coerce_domain(domain), coerce_socktype(type), protocol
   end
 
   class << self
