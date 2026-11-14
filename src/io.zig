@@ -1,5 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const transcode = @import("transcode.zig");
+const encoding = @import("encoding.zig");
 const object = @import("object.zig");
 const ObjectHeader = object.ObjectHeader;
 const Heap = @import("heap.zig").Heap;
@@ -998,11 +1000,29 @@ fn setNonblockUnlessRegular(fd: i32) enum { regular, fifo, other } {
     return if (st.mode & std.c.S.IFMT == std.c.S.IFIFO) .fifo else .other;
 }
 
+const os_path_is_utf8 = builtin.os.tag.isDarwin() or builtin.os.tag == .windows;
+
+/// The bytes a syscall should see for path string `v`. macOS and Windows name
+/// files in UTF-8, so a path in another encoding is converted there; one that
+/// won't convert is passed through as it is. A conversion lands in `converted`,
+/// which the caller frees.
+pub fn osPath(rt: *Runtime, v: Value, converted: *?[]u8) Error![]const u8 {
+    const bytes = v.cast(RString).slice();
+    if (!os_path_is_utf8) return bytes;
+    const idx = v.encodingIndex();
+    if (idx == .ascii_8bit or idx == .utf_8) return bytes;
+    if (encoding.get(idx).asciiCompatible() and v.coderange() == .seven_bit) return bytes;
+    converted.* = try transcode.allocateConvertedString(rt.mem, &rt.transcoders, encoding.name(idx), "UTF-8", v.cast(RString).slice());
+    return converted.* orelse v.cast(RString).slice();
+}
+
 /// A path argument copied into `buf` with the NUL a syscall needs. Answers the slice
 /// for the message an error carries; the syscall takes `@ptrCast(buf)`.
 pub fn cPath(rt: *Runtime, v: Value, buf: *[std.fs.max_path_bytes]u8) Error![]const u8 {
     if (!v.isString()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(v)});
-    const path = v.cast(RString).slice();
+    var converted: ?[]u8 = null;
+    defer if (converted) |c| rt.mem.free(c);
+    const path = try osPath(rt, v, &converted);
     if (path.len >= buf.len) return rt.raiseWith(rt.eArgumentError, "path too long");
     @memcpy(buf[0..path.len], path);
     buf[path.len] = 0;
@@ -1297,7 +1317,9 @@ pub fn builtinFileStatMode(rt: *Runtime, file: Value, follow: Value) Error!Value
     // The type check is `cPath`'s, but not its length check: a path too long to hold
     // is a path that cannot exist, so it answers false rather than raising.
     if (!file.isString()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(file)});
-    const path = file.cast(RString).slice();
+    var converted: ?[]u8 = null;
+    defer if (converted) |c| rt.mem.free(c);
+    const path = try osPath(rt, file, &converted);
     var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
     if (path.len >= pathbuf.len) return Value.qnil;
     @memcpy(pathbuf[0..path.len], path);
@@ -1346,9 +1368,13 @@ pub fn builtinFileRealpath(rt: *Runtime, path_arg: Value, dir_arg: Value) Error!
     // Both arguments are copied into the buffer before anything allocates, so the
     // result String cannot move what is still being read.
     var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = path_arg.cast(RString).slice();
+    var path_conv: ?[]u8 = null;
+    defer if (path_conv) |c| rt.mem.free(c);
+    var dir_conv: ?[]u8 = null;
+    defer if (dir_conv) |c| rt.mem.free(c);
+    const path = try osPath(rt, path_arg, &path_conv);
     const base: ?[]const u8 = if (dir_arg.isString() and !std.fs.path.isAbsolute(path))
-        dir_arg.cast(RString).slice()
+        try osPath(rt, dir_arg, &dir_conv)
     else
         null;
 
@@ -1632,10 +1658,14 @@ pub fn builtinIoPopen(
         .{ .explicit = .{ .dir = std.Io.Dir.cwd(), .path = exe_h.get().cast(RString).slice() } }
     else
         .detect;
-    const cwd_opt: std.process.Child.Cwd = if (chdir_h.get().isString())
-        .{ .path = chdir_h.get().cast(RString).slice() }
-    else
-        .inherit;
+    // Copied, so it survives `gcForFd` below without being re-derived.
+    var chdir_conv: ?[]u8 = null;
+    defer if (chdir_conv) |c| rt.mem.free(c);
+    if (chdir_h.get().isString()) {
+        const p = try osPath(rt, chdir_h.get(), &chdir_conv);
+        if (chdir_conv == null) chdir_conv = try rt.mem.dupe(u8, p);
+    }
+    const cwd_opt: std.process.Child.Cwd = if (chdir_conv) |dir| .{ .path = dir } else .inherit;
     const child_file: std.Io.File = .{ .handle = child_fd, .flags = .{ .nonblocking = false } };
     const err_to_out = err_to_out_arg.isTruthy();
 
@@ -1647,15 +1677,11 @@ pub fn builtinIoPopen(
             .{ .explicit = .{ .dir = std.Io.Dir.cwd(), .path = exe_h.get().cast(RString).slice() } }
         else
             exe_opt;
-        const cwd_cur: std.process.Child.Cwd = if (chdir_h.get().isString())
-            .{ .path = chdir_h.get().cast(RString).slice() }
-        else
-            cwd_opt;
 
         break std.process.spawn(rt.io, .{
             .exe = exe_cur,
             .argv = argv,
-            .cwd = cwd_cur,
+            .cwd = cwd_opt,
             .environ_map = if (has_custom_env) &env_map else &rt.environ_map,
             .stdin = if (writable) .{ .file = child_file } else .inherit,
             .stdout = if (readable) .{ .file = child_file } else .inherit,
@@ -2599,4 +2625,44 @@ test "system returns true, false, or nil and sets $?" {
         \\[ok, bad, code, missing, pair, shell, raised].inspect
     );
     try testing.expectEqualStrings("[true, false, 3, nil, true, true, \"Command failed with exit 1: false\"]", out.cast(RString).slice());
+}
+
+test "a path in another encoding names the same file where paths are UTF-8" {
+    if (!os_path_is_utf8) return error.SkipZigTest;
+    const mem = testing.allocator;
+    var scratch = try Scratch.init(mem);
+    defer scratch.deinit();
+    try scratch.write("\u{3042}.txt", "hi");
+
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const path = try scratch.lit("\u{3042}.txt");
+    defer mem.free(path);
+    const src = try std.fmt.allocPrint(mem,
+        \\s = {s}.encode("Windows-31J")
+        \\[File.exist?(s), File.size(s), File.chmod(0600, s)].inspect
+    , .{path});
+    defer mem.free(src);
+    const out = try vm.evalString(mem, src);
+    try testing.expectEqualStrings("[true, 2, 1]", out.cast(RString).slice());
+}
+
+test "a chdir: in another encoding finds the directory where paths are UTF-8" {
+    if (!os_path_is_utf8) return error.SkipZigTest;
+    const mem = testing.allocator;
+    var scratch = try Scratch.init(mem);
+    defer scratch.deinit();
+    try scratch.makeDir("\u{3042}");
+
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const path = try scratch.lit("\u{3042}");
+    defer mem.free(path);
+    const src = try std.fmt.allocPrint(mem,
+        \\IO.popen(["pwd"], chdir: {s}.encode("EUC-JP"), &:read).chomp.end_with?("あ")
+    , .{path});
+    defer mem.free(src);
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, src));
 }

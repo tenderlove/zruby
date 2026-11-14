@@ -1,4 +1,5 @@
 const std = @import("std");
+const encoding = @import("encoding.zig");
 const Value = @import("value.zig").Value;
 const object = @import("object.zig");
 const ObjectHeader = object.ObjectHeader;
@@ -1059,6 +1060,85 @@ pub const RClass = struct {
         return Value.qtrue;
     }
 
+    /// One step of `const_get`: `id` in `mod` as far as `reach` allows, running an
+    /// autoload on the way and asking `const_missing` when it isn't there.
+    fn constGetIn(rt: *Runtime, mod_in: Value, id: SymbolId, reach: ConstReach) Error!Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const mod = scope.holdRef(mod_in);
+        while (true) {
+            const node = scope.holdRef(constNodeFor(rt, mod.get(), id, reach) orelse break);
+            if (node.get().cast(RClass).isAutoload(id)) {
+                if (!try rt.autoloadConst(node.get(), id)) break;
+                continue;
+            }
+            return node.get().cast(RClass).constGet(id) orelse break;
+        }
+        const missing = try rt.intern("const_missing");
+        return rt.funcall(mod.get(), missing, &.{Value.fromSymbolId(id)});
+    }
+
+    fn modConstGet(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        if (args.len < 1 or args.len > 2) {
+            return rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 1..2)", .{args.len});
+        }
+        const inherit = args.len < 2 or args[1].isTruthy();
+
+        const scope = rt.newScope();
+        defer scope.release();
+        var mod = scope.holdRef(recv);
+
+        if (args[0].isSymbol()) {
+            const id = args[0].toSymbolId();
+            if (!isConstName(rt.symbols.nameOf(id))) return wrongConstName(rt, rt.symbols.nameOf(id));
+            return constGetIn(rt, mod.get(), id, if (inherit) .ancestry_or_object else .here);
+        }
+        if (!args[0].isString()) {
+            return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(args[0])});
+        }
+        const path = scope.hold(RString, args[0]);
+        if (!encoding.get(args[0].encodingIndex()).asciiCompatible()) {
+            return rt.raiseWith(rt.eArgumentError, "invalid class path encoding (non ASCII)");
+        }
+
+        const pend = path.ptr().slice().len;
+        var p: usize = 0;
+        var pbeg: usize = 0;
+        if (pend == 0) return wrongConstName(rt, "");
+        if (pend > 2 and std.mem.startsWith(u8, path.ptr().slice(), "::")) {
+            mod = scope.holdRef(rt.cObject);
+            p = 2;
+            pbeg = 2;
+        }
+
+        while (p < pend) {
+            const bytes = path.ptr().slice();
+            while (p < pend and bytes[p] != ':') p += 1;
+            if (pbeg == p) return wrongConstName(rt, bytes);
+            const seg_start = pbeg;
+            const seg_end = p;
+            if (p < pend and bytes[p] == ':') {
+                if (p + 2 >= pend or bytes[p + 1] != ':') return wrongConstName(rt, bytes);
+                p += 2;
+                pbeg = p;
+            }
+            if (!mod.get().isClass() and !mod.get().isModule()) {
+                return rt.raisef(rt.eTypeError, "{s} does not refer to class/module", .{bytes});
+            }
+            if (!isConstName(bytes[seg_start..seg_end])) return wrongConstName(rt, bytes[seg_start..seg_end]);
+            const id = try rt.intern(bytes[seg_start..seg_end]);
+
+            const reach: ConstReach = if (!inherit)
+                .here
+            else if (seg_start == 0)
+                .ancestry_or_object
+            else
+                .ancestry_below_object;
+            mod = scope.holdRef(try constGetIn(rt, mod.get(), id, reach));
+        }
+        return mod.get();
+    }
+
     fn modConstSet(rt: *Runtime, recv: Value, name: Value, value: Value) Error!Value {
         const scope = rt.newScope();
         defer scope.release();
@@ -1107,6 +1187,7 @@ pub const RClass = struct {
         try rt.defineFrozenMethod(rt.cClass, "allocate", classAllocate);
         try rt.defineFrozenMethod(rt.cModule, "const_defined?", modConstDefined);
         try rt.defineFrozenMethod(rt.cModule, "const_set", modConstSet);
+        try rt.defineFrozenMethod(rt.cModule, "const_get", modConstGet);
         try rt.defineFrozenMethod(rt.cModule, "include", modInclude);
         // Final so the compiler can fold `::String === x` into a type test.
         try rt.defineFinalMethod(rt.cModule, "===", modEqq);
@@ -2392,4 +2473,18 @@ test "Object#extend calls extend_object and extended in reverse argument order" 
     try testing.expectEqualStrings(
         \\[true, :m1, [[:eo2, "x"], [:ex2, "x"], [:eo1, "x"], [:ex1, "x"]], "wrong number of arguments (given 0, expected 1+)", "wrong argument type Class (expected Module)", false]
     , v.cast(RString).slice());
+}
+
+test "const_get follows a path, searches ancestors, and falls back to const_missing" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\module M; X = 1; end
+        \\class A; include M; class B; Z = 3; end; end
+        \\class D; def self.const_missing(n) = n; end
+        \\[Object.const_get("A::B::Z"), A.const_get(:X), (A.const_get(:X, false) rescue "no"), D.const_get("Q")].inspect
+    );
+    try testing.expectEqualStrings("[3, 1, \"no\", :Q]", out.cast(RString).slice());
 }
