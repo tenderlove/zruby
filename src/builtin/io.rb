@@ -56,6 +56,164 @@ class IO
   end
 
   # @frozen
+  #: (untyped, ?(String | Integer | nil), ?(Integer | nil)) -> Integer
+  def self.sysopen path, mode = "r", perm = 0o666
+    path = File.path(path)
+    mode = "r" if mode.nil?
+    perm = 0o666 if perm.nil?
+    mode = Primitive.coerce_to(mode, :str) unless Primitive.rb_builtin_is_fixnum(mode)
+    perm = Primitive.coerce_to(perm, :long)
+    Primitive.rb_builtin_file_open(path, mode, perm, true)
+  end
+
+  # @frozen
+  #: (Integer, ?(String | Integer | nil), ?autoclose: bool) -> IO
+  def self.for_fd fd, mode = "r", autoclose: true
+    fd = Primitive.coerce_to(fd, :int)
+    mode = "r" if mode.nil?
+    mode = Primitive.coerce_to(mode, :str) unless Primitive.rb_builtin_is_fixnum(mode)
+    Primitive.rb_builtin_io_for_fd(self, fd, mode, autoclose, -1)
+  end
+
+  # @frozen
+  #: (*untyped, **untyped) ?{ (IO?) -> untyped } -> (IO | untyped)
+  def self.popen *args, **opts
+    raise ArgumentError, "wrong number of arguments (given 0, expected 1..3)" if args.empty?
+
+    env = nil
+    if args.size >= 2 && (args[0].is_a?(Hash) || Primitive.rb_respond_to(args[0], :to_hash))
+      h = args.shift
+      env = h.is_a?(Hash) ? h : h.to_hash
+    end
+
+    cmd = args.shift
+    mode = "r"
+    unless args.empty?
+      if args.size == 1 && (args[0].is_a?(Hash) || Primitive.rb_respond_to(args[0], :to_hash))
+        h = args.shift
+        opts = (h.is_a?(Hash) ? h : h.to_hash).merge(opts)
+      else
+        mode = args.shift
+        mode = "r" if mode.nil?
+        mode = Primitive.coerce_to(mode, :str) unless Primitive.rb_builtin_is_fixnum(mode)
+        unless args.empty?
+          h = args.shift
+          raise ArgumentError, "wrong number of arguments" unless args.empty?
+          raise TypeError, "no implicit conversion of #{h.class} into Hash" unless h.is_a?(Hash) || Primitive.rb_respond_to(h, :to_hash)
+          opts = (h.is_a?(Hash) ? h : h.to_hash).merge(opts)
+        end
+      end
+    end
+
+    exe = nil
+    argv = nil
+    cmd_str = nil
+    if Primitive.rb_builtin_is_array(cmd) || Primitive.rb_respond_to(cmd, :to_ary)
+      cmd_ary = Primitive.coerce_to(cmd, :array).dup
+      raise ArgumentError, "empty command" if cmd_ary.empty?
+      if cmd_ary.size >= 2 && (cmd_ary[0].is_a?(Hash) || Primitive.rb_respond_to(cmd_ary[0], :to_hash))
+        h = cmd_ary.shift
+        inner_env = h.is_a?(Hash) ? h : h.to_hash
+        env = env ? env.merge(inner_env) : inner_env
+      end
+      if cmd_ary.size >= 2 && (cmd_ary[-1].is_a?(Hash) || Primitive.rb_respond_to(cmd_ary[-1], :to_hash))
+        h = cmd_ary.pop
+        opts = (h.is_a?(Hash) ? h : h.to_hash).merge(opts)
+      end
+      prog = cmd_ary.shift
+      if Primitive.rb_builtin_is_array(prog) || Primitive.rb_respond_to(prog, :to_ary)
+        pair = Primitive.coerce_to(prog, :array)
+        raise ArgumentError, "wrong first element" unless pair.size == 2
+        exe = Primitive.coerce_to(pair[0], :str)
+        argv0 = Primitive.coerce_to(pair[1], :str)
+      else
+        argv0 = Primitive.coerce_to(prog, :str)
+      end
+      argv = [argv0]
+      i = 0
+      while i < cmd_ary.size
+        argv << Primitive.coerce_to(cmd_ary[i], :str)
+        i += 1
+      end
+    else
+      cmd_str = Primitive.coerce_to(cmd, :str)
+    end
+
+    if opts.key?(:unsetenv_others)
+      v = opts[:unsetenv_others]
+      raise ArgumentError, "expected true or false" unless v.nil? || v == true || v == false
+      unsetenv = v == true
+    else
+      unsetenv = false
+    end
+    if opts.key?(:close_others)
+      v = opts[:close_others]
+      raise ArgumentError, "expected true or false" unless v.nil? || v == true || v == false
+    end
+    chdir = opts[:chdir].nil? ? nil : File.path(opts[:chdir])
+    err_to_out = opts[:err] == [:child, :out]
+
+    if cmd_str == "-"
+      r, w = IO.pipe
+      pid = Process.fork
+      if pid.nil?
+        writable = if Primitive.rb_builtin_is_fixnum(mode)
+          (mode & 0x3) != 0
+        else
+          mode.start_with?("w") || mode.start_with?("a")
+        end
+        if writable
+          w.close
+          $stdin.reopen(r)
+          r.close
+        else
+          r.close
+          $stdout.reopen(w)
+          w.close
+        end
+        return block_given? ? yield(nil) : nil
+      else
+        writable = if Primitive.rb_builtin_is_fixnum(mode)
+          (mode & 0x3) != 0
+        else
+          mode.start_with?("w") || mode.start_with?("a")
+        end
+        if writable
+          r.close
+          io = Primitive.rb_builtin_io_for_fd(self, w, mode, true, pid)
+        else
+          w.close
+          io = Primitive.rb_builtin_io_for_fd(self, r, mode, true, pid)
+        end
+        return io unless block_given?
+        begin
+          return yield(io)
+        ensure
+          io.close unless io.closed?
+        end
+      end
+    end
+
+    argv ||= ["/bin/sh", "-c", cmd_str]
+    env_pairs = nil
+    if env
+      env_pairs = []
+      env.each do |k, v|
+        env_pairs << Primitive.coerce_to(k, :str)
+        env_pairs << (v.nil? ? nil : Primitive.coerce_to(v, :str))
+      end
+    end
+
+    io = Primitive.rb_builtin_io_popen(self, argv, exe, env_pairs, mode, chdir, err_to_out, unsetenv)
+    return io unless block_given?
+    begin
+      yield io
+    ensure
+      io.close unless io.closed?
+    end
+  end
+
+  # @frozen
   #: () ?{ (IO, IO) -> untyped } -> (Array[IO] | untyped)
   def self.pipe
     ios = Primitive.rb_builtin_io_pipe
@@ -121,7 +279,15 @@ class IO
   # @frozen
   #: () -> nil
   def close
-    Primitive.rb_builtin_io_close(self)
+    res = Primitive.rb_builtin_io_close(self)
+    $? = Process::Status.new(res[0], res[1]) if res
+    nil
+  end
+
+  # @frozen
+  #: () -> Integer?
+  def pid
+    Primitive.rb_builtin_io_pid(self)
   end
 
   # @frozen

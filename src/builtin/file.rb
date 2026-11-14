@@ -6,7 +6,7 @@ class File < IO
   # @frozen
   #: (String, ?(String | Integer), ?Integer) ?{ (IO) -> untyped } -> (IO | untyped)
   def self.open path, mode = "r", perm = 0o666
-    f = Primitive.rb_builtin_file_open(path, mode, perm)
+    f = Primitive.rb_builtin_file_open(path, mode, perm, false)
     return f unless block_given?
     begin
       yield f

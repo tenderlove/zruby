@@ -26,6 +26,9 @@ pub const RIO = struct {
     regular: bool = false,
     append: bool = false,
     offset: i64 = 0,
+    pid: std.c.pid_t = -1,
+    readable: bool = true,
+    writable: bool = true,
 
     pub fn init(rt: *Runtime, class: Value, fd: i32, autoclose: bool) !Value {
         const scope = rt.newScope();
@@ -124,6 +127,7 @@ pub fn builtinIoWrite(rt: *Runtime, recv: Value, str: Value) Error!Value {
         // Both re-derived every pass: a park below may have let a collection move them.
         const rio = io_h.ptr();
         if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+        if (!rio.writable) return rt.raiseWith(rt.eIOError, "not opened for writing");
         const bytes = str_h.ptr().slice();
         if (off >= bytes.len) break;
 
@@ -395,6 +399,7 @@ pub fn builtinIoRead(rt: *Runtime, recv: Value, len_arg: Value) Error!Value {
         }
         const rio = io_h.ptr();
         if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+        if (!rio.readable) return rt.raiseWith(rt.eIOError, "not opened for reading");
 
         if (rio.regular) {
             const n = try preadBlocking(rt, rio.fd, buf[len..cap], rio.offset);
@@ -448,6 +453,7 @@ pub fn builtinIoGets(rt: *Runtime, recv: Value, sep_val: Value, limit_val: Value
         if (limit) |lim| if (buf.items.len >= lim) break;
         const rio = io_h.ptr();
         if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+        if (!rio.readable) return rt.raiseWith(rt.eIOError, "not opened for reading");
 
         var byte: [1]u8 = undefined;
         const got: ?usize = if (rio.regular) blk: {
@@ -491,6 +497,7 @@ pub fn raiseIoConstError(rt: *Runtime, name: []const u8, msg: []const u8) Error 
 pub fn builtinIoReadNonblock(rt: *Runtime, recv: Value, len_arg: Value, outbuf_arg: Value, exception_arg: Value) Error!Value {
     const rio = try castIO(rt, recv);
     if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    if (!rio.readable) return rt.raiseWith(rt.eIOError, "not opened for reading");
     if (!len_arg.isFixnum()) {
         return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(len_arg)});
     }
@@ -553,6 +560,7 @@ pub fn builtinIoReadNonblock(rt: *Runtime, recv: Value, len_arg: Value, outbuf_a
 pub fn builtinIoWriteNonblock(rt: *Runtime, recv: Value, str: Value, exception_arg: Value) Error!Value {
     const rio = try castIO(rt, recv);
     if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    if (!rio.writable) return rt.raiseWith(rt.eIOError, "not opened for writing");
     if (!str.isString()) {
         return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(str)});
     }
@@ -782,8 +790,36 @@ pub fn builtinIoSelect(rt: *Runtime, reads_arg: Value, writes_arg: Value, except
 }
 
 pub fn builtinIoClose(rt: *Runtime, recv: Value) Error!Value {
-    (try castIO(rt, recv)).closeFd();
-    return Value.qnil;
+    const scope = rt.newScope();
+    defer scope.release();
+    const io_h = scope.hold(RIO, recv);
+    _ = try castIO(rt, recv);
+    io_h.ptr().closeFd();
+    const pid = io_h.ptr().pid;
+    if (pid <= 0) return Value.qnil;
+    io_h.ptr().pid = -1;
+    rt.scheduler.parkOnExit(pid) catch {};
+    var status: c_int = 0;
+    while (true) {
+        const reaped = std.c.waitpid(pid, &status, 0);
+        if (reaped >= 0) break;
+        if (std.c.errno(reaped) == .INTR) {
+            try rt.checkInterruptsBlocking();
+            continue;
+        }
+        return Value.qnil;
+    }
+    const ary = try RArray.init(rt, 2, rt.cArray);
+    ary.cast(RArray).pushPresized(rt.heap, Value.fromInt(pid));
+    ary.cast(RArray).pushPresized(rt.heap, Value.fromInt(status));
+    return ary;
+}
+
+pub fn builtinIoPid(rt: *Runtime, recv: Value) Error!Value {
+    const rio = try castIO(rt, recv);
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    if (rio.pid <= 0) return Value.qnil;
+    return Value.fromInt(rio.pid);
 }
 
 pub fn builtinIoIsatty(rt: *Runtime, recv: Value) Error!Value {
@@ -881,7 +917,7 @@ pub fn builtinIoAccessMode(rt: *Runtime, recv: Value) Error!Value {
 
 /// `mode` is a String like "r+" or an Integer of `File::Constants` flags; `perm`
 /// is the Integer mode a created file gets.
-pub fn builtinFileOpen(rt: *Runtime, path_arg: Value, mode_arg: Value, perm_arg: Value) Error!Value {
+pub fn builtinFileOpen(rt: *Runtime, path_arg: Value, mode_arg: Value, perm_arg: Value, raw_fd_arg: Value) Error!Value {
     const oflag: std.c.O = if (mode_arg.isFixnum())
         @bitCast(std.math.cast(u32, mode_arg.toInt()) orelse return rt.raiseWith(rt.eArgumentError, "invalid access mode"))
     else if (mode_arg.isString())
@@ -890,6 +926,7 @@ pub fn builtinFileOpen(rt: *Runtime, path_arg: Value, mode_arg: Value, perm_arg:
         return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(mode_arg)});
     if (!perm_arg.isFixnum()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(perm_arg)});
     const perm: std.c.mode_t = @intCast(perm_arg.toInt() & 0o7777);
+    const raw_fd = raw_fd_arg.isTruthy();
 
     var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
     const path = try cPath(rt, path_arg, &pathbuf);
@@ -901,12 +938,15 @@ pub fn builtinFileOpen(rt: *Runtime, path_arg: Value, mode_arg: Value, perm_arg:
         try rt.checkThreadInterrupt(true);
         rt.scheduler.runBlocking(&job.job);
         if (job.fd >= 0) {
+            if (raw_fd) return Value.fromInt(job.fd);
             const kind = setNonblockUnlessRegular(job.fd);
             const file = try RIO.init(rt, rt.cFile, job.fd, true);
             const r = file.cast(RIO);
             r.fifo = kind == .fifo;
             r.regular = kind == .regular;
             r.append = oflag.APPEND;
+            r.readable = oflag.ACCMODE != .WRONLY;
+            r.writable = oflag.ACCMODE != .RDONLY;
             return file;
         }
 
@@ -1444,8 +1484,10 @@ pub fn builtinIoPipe(rt: *Runtime) Error!Value {
 
     // Each `init` allocates, so the earlier end has to be held across the later one.
     const r = scope.holdRef(try RIO.init(rt, rt.cIO, fds[0], true));
+    r.get().cast(RIO).writable = false;
     wrapped = 1;
     const w = scope.holdRef(try RIO.init(rt, rt.cIO, fds[1], true));
+    w.get().cast(RIO).readable = false;
     wrapped = 2;
 
     const ary = try rt.newArray(2);
@@ -1454,6 +1496,192 @@ pub fn builtinIoPipe(rt: *Runtime) Error!Value {
     a.pushPresized(rt.heap, r.get());
     a.pushPresized(rt.heap, w.get());
     return ary;
+}
+
+fn parseModeVal(rt: *Runtime, mode_arg: Value) Error!std.c.O {
+    if (mode_arg.isFixnum()) {
+        return @bitCast(std.math.cast(u32, mode_arg.toInt()) orelse return rt.raiseWith(rt.eArgumentError, "invalid access mode"));
+    }
+    if (mode_arg.isString()) {
+        return parseMode(mode_arg.cast(RString).slice()) orelse
+            return rt.raisef(rt.eArgumentError, "invalid access mode {s}", .{mode_arg.cast(RString).slice()});
+    }
+    return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(mode_arg)});
+}
+
+pub fn builtinIoForFd(rt: *Runtime, klass: Value, fd_or_io: Value, mode_arg: Value, autoclose_arg: Value, pid_arg: Value) Error!Value {
+    const oflag = try parseModeVal(rt, mode_arg);
+    const pid: std.c.pid_t = if (pid_arg.isFixnum()) @intCast(pid_arg.toInt()) else -1;
+    const autoclose = autoclose_arg.isTruthy();
+
+    var fd: i32 = -1;
+    if (fd_or_io.isIO()) {
+        const src = fd_or_io.cast(RIO);
+        if (src.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+        fd = src.fd;
+        src.fd = -1;
+        src.autoclose = false;
+    } else if (fd_or_io.isFixnum()) {
+        fd = std.math.cast(i32, fd_or_io.toInt()) orelse return rt.raiseWith(rt.eArgumentError, "invalid file descriptor");
+        if (fd < 0) return rt.raiseWith(rt.eArgumentError, "invalid file descriptor");
+    } else {
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(fd_or_io)});
+    }
+
+    const kind = setNonblockUnlessRegular(fd);
+    const io_v = try RIO.init(rt, klass, fd, autoclose);
+    const rio = io_v.cast(RIO);
+    rio.fifo = kind == .fifo;
+    rio.regular = kind == .regular;
+    rio.append = oflag.APPEND;
+    rio.readable = oflag.ACCMODE != .WRONLY;
+    rio.writable = oflag.ACCMODE != .RDONLY;
+    rio.pid = pid;
+    return io_v;
+}
+
+pub fn builtinIoPopen(
+    rt: *Runtime,
+    klass: Value,
+    argv_arg: Value,
+    exe_arg: Value,
+    env_arg: Value,
+    mode_arg: Value,
+    chdir_arg: Value,
+    err_to_out_arg: Value,
+    unsetenv_arg: Value,
+) Error!Value {
+    const oflag = try parseModeVal(rt, mode_arg);
+    const readable = oflag.ACCMODE != .WRONLY;
+    const writable = oflag.ACCMODE != .RDONLY;
+
+    const scope = rt.newScope();
+    defer scope.release();
+    const klass_h = scope.holdRef(klass);
+    const argv_h = scope.hold(RArray, argv_arg);
+    const exe_h = scope.holdRef(exe_arg);
+    const env_h = scope.holdRef(env_arg);
+    const chdir_h = scope.holdRef(chdir_arg);
+
+    const argc = argv_h.ptr().slice().len;
+    if (argc == 0) return rt.raiseWith(rt.eArgumentError, "empty command");
+    const argv = try rt.mem.alloc([]const u8, argc);
+    defer rt.mem.free(argv);
+    for (argv_h.ptr().slice(), 0..) |item, i| {
+        if (!item.isString()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(item)});
+        argv[i] = item.cast(RString).slice();
+    }
+
+    const unsetenv = unsetenv_arg.isTruthy();
+    const has_custom_env = unsetenv or !env_h.get().isNil();
+    var env_map: std.process.Environ.Map = undefined;
+    if (has_custom_env) {
+        env_map = if (unsetenv)
+            std.process.Environ.Map.init(rt.mem)
+        else
+            try rt.environ_map.clone(rt.mem);
+        errdefer env_map.deinit();
+        if (!env_h.get().isNil()) {
+            const pairs = env_h.get().cast(RArray).slice();
+            var i: usize = 0;
+            while (i + 1 < pairs.len) : (i += 2) {
+                const k = pairs[i].cast(RString).slice();
+                if (pairs[i + 1].isNil()) {
+                    _ = env_map.swapRemove(k);
+                } else {
+                    try env_map.put(k, pairs[i + 1].cast(RString).slice());
+                }
+            }
+        }
+    }
+    defer if (has_custom_env) env_map.deinit();
+
+    var fds: [2]i32 = undefined;
+    var attempt: u8 = 0;
+    while (true) {
+        const rc = if (readable and writable)
+            std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds)
+        else
+            std.c.pipe(&fds);
+        if (rc == 0) break;
+        const e = std.c.errno(rc);
+        if ((e == .MFILE or e == .NFILE) and attempt < 3) {
+            attempt += 1;
+            rt.gcForFd();
+            continue;
+        }
+        return errno.raise(rt, e, null, null);
+    }
+
+    const parent_fd = if (readable) fds[0] else fds[1];
+    const child_fd = if (readable) fds[1] else fds[0];
+    _ = std.c.fcntl(parent_fd, std.c.F.SETFD, @as(c_int, std.posix.FD_CLOEXEC));
+    _ = std.c.fcntl(child_fd, std.c.F.SETFD, @as(c_int, std.posix.FD_CLOEXEC));
+    var child_closed = false;
+    var parent_wrapped = false;
+    errdefer {
+        if (!child_closed) _ = std.c.close(child_fd);
+        if (!parent_wrapped) _ = std.c.close(parent_fd);
+    }
+
+    const exe_opt: std.process.ReplaceOptions.Exe = if (exe_h.get().isString())
+        .{ .explicit = .{ .dir = std.Io.Dir.cwd(), .path = exe_h.get().cast(RString).slice() } }
+    else
+        .detect;
+    const cwd_opt: std.process.Child.Cwd = if (chdir_h.get().isString())
+        .{ .path = chdir_h.get().cast(RString).slice() }
+    else
+        .inherit;
+    const child_file: std.Io.File = .{ .handle = child_fd, .flags = .{ .nonblocking = false } };
+    const err_to_out = err_to_out_arg.isTruthy();
+
+    attempt = 0;
+    const child = while (true) {
+        // Re-derive slices in case `gcForFd` moved Ruby strings.
+        for (argv_h.ptr().slice(), 0..) |item, i| argv[i] = item.cast(RString).slice();
+        const exe_cur: std.process.ReplaceOptions.Exe = if (exe_h.get().isString())
+            .{ .explicit = .{ .dir = std.Io.Dir.cwd(), .path = exe_h.get().cast(RString).slice() } }
+        else
+            exe_opt;
+        const cwd_cur: std.process.Child.Cwd = if (chdir_h.get().isString())
+            .{ .path = chdir_h.get().cast(RString).slice() }
+        else
+            cwd_opt;
+
+        break std.process.spawn(rt.io, .{
+            .exe = exe_cur,
+            .argv = argv,
+            .cwd = cwd_cur,
+            .environ_map = if (has_custom_env) &env_map else &rt.environ_map,
+            .stdin = if (writable) .{ .file = child_file } else .inherit,
+            .stdout = if (readable) .{ .file = child_file } else .inherit,
+            .stderr = if (err_to_out) .{ .file = if (readable) child_file else std.Io.File.stdout() } else .inherit,
+        }) catch |err| switch (err) {
+            error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => {
+                if (attempt < 3) {
+                    attempt += 1;
+                    rt.gcForFd();
+                    continue;
+                }
+                return errno.raise(rt, if (err == error.ProcessFdQuotaExceeded) .MFILE else .NFILE, null, argv[0]);
+            },
+            error.FileNotFound => return errno.raise(rt, .NOENT, null, argv[0]),
+            error.AccessDenied => return errno.raise(rt, .ACCES, null, argv[0]),
+            else => return rt.raisef(rt.eIOError, "cannot spawn {s} ({s})", .{ argv[0], @errorName(err) }),
+        };
+    };
+
+    _ = std.c.close(child_fd);
+    child_closed = true;
+
+    setNonblock(parent_fd) catch return rt.raiseWith(rt.eIOError, "could not set O_NONBLOCK on pipe");
+    const io_v = try RIO.init(rt, klass_h.get(), parent_fd, true);
+    parent_wrapped = true;
+    const rio = io_v.cast(RIO);
+    rio.pid = @intCast(child.id.?);
+    rio.readable = readable;
+    rio.writable = writable;
+    return io_v;
 }
 
 pub fn castIO(rt: *Runtime, v: Value) Error!*RIO {
@@ -2270,4 +2498,48 @@ test "IO#read with a length parks until the bytes arrive" {
         \\[status, still, t.value].inspect
     );
     try testing.expectEqualStrings("[\"sleep\", true, \"abcd\"]", out.cast(RString).slice());
+}
+
+test "IO.sysopen returns a file descriptor and IO.for_fd wraps it" {
+    const mem = testing.allocator;
+    var scratch = try Scratch.init(mem);
+    defer scratch.deinit();
+
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const path = try scratch.lit("sysopen.txt");
+    defer mem.free(path);
+    const src = try std.fmt.allocPrint(mem,
+        \\fd = IO.sysopen({0s}, "w", 0o600)
+        \\io = IO.for_fd(fd, "w")
+        \\io.write("hello")
+        \\io.close
+        \\[fd.is_a?(Integer), fd > 2, File.read({0s})].inspect
+    , .{path});
+    defer mem.free(src);
+
+    const out = try vm.evalString(mem, src);
+    try testing.expectEqualStrings("[true, true, \"hello\"]", out.cast(RString).slice());
+}
+
+test "IO.popen runs a command, tracks pid, sets $? on close, and supports r+" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\r = IO.popen("echo hi")
+        \\pid = r.pid
+        \\body = r.read
+        \\r.close
+        \\s1 = $?.exitstatus
+        \\rw = IO.popen(["/bin/cat"], "r+")
+        \\rw.write("ping")
+        \\got = rw.read(4)
+        \\rw.close
+        \\e = IO.popen({"FOO" => "bar"}, ["/bin/sh", "-c", "echo $FOO"], &:read)
+        \\[pid.is_a?(Integer), body, s1, got, e].inspect
+    );
+    try testing.expectEqualStrings("[true, \"hi\\n\", 0, \"ping\", \"bar\\n\"]", out.cast(RString).slice());
 }
