@@ -4120,6 +4120,57 @@ test "a block binds optional keywords, defaulting the ones not passed" {
     );
 }
 
+test "a block binds optional positionals, defaulting the ones not passed" {
+    try expectEvalString(
+        \\[[1, 2, 4], [1, 5, 6], [1, 5, 2], [1, 2, [3], 4], [1, 5, [], 2], "wrong number of arguments (given 0, expected 1..3)", "wrong number of arguments (given 4, expected 1..3)", [-2, 1], [[:req, :a], [:opt, :b], [:opt, :c]], [1, 2, []]]
+    ,
+        \\l = lambda { |a, b = (a + 1), c = (b * 2)| [a, b, c] }
+        \\errors = [-> { l.call }, -> { l.call(1, 2, 3, 4) }].map do |f|
+        \\  begin
+        \\    f.call
+        \\  rescue ArgumentError => e
+        \\    e.message
+        \\  end
+        \\end
+        \\class Opt
+        \\  define_method(:dm) { |a, b = 2, *r| [a, b, r] }
+        \\end
+        \\[
+        \\  l.call(1),
+        \\  l.call(1, 5, 6),
+        \\  lambda { |a, b = 5, c| [a, b, c] }.call(1, 2),
+        \\  lambda { |a, b = 5, *r, z| [a, b, r, z] }.call(1, 2, 3, 4),
+        \\  lambda { |a, b = 5, *r, z| [a, b, r, z] }.call(1, 2),
+        \\  *errors,
+        \\  [l.arity, proc { |a, b = 1| }.arity],
+        \\  l.parameters,
+        \\  Opt.new.dm(1),
+        \\].inspect
+    );
+}
+
+test "a proc with optional positionals spreads one Array, pads with nil, and drops extras" {
+    try expectEvalString(
+        \\[[nil, 10], [1, 2], [1, 2], [1, 10], [nil, 5, nil], [1, 5, 2], [1, 2, [3]], [1, 5, [], nil], [[1, 2], [3, 9]], [1, 2], [1, 2]]
+    ,
+        \\x = 10
+        \\pr = proc { |a, b = x| [a, b] }
+        \\[
+        \\  pr.call,
+        \\  pr.call(1, 2, 3),
+        \\  pr.call([1, 2, 3]),
+        \\  pr.call([1]),
+        \\  proc { |a, b = 5, c| [a, b, c] }.call,
+        \\  proc { |a, b = 5, c| [a, b, c] }.call([1, 2]),
+        \\  proc { |a, b = 5, *r| [a, b, r] }.call([1, 2, 3]),
+        \\  proc { |a, b = 5, *r, z| [a, b, r, z] }.call(1),
+        \\  [[1, 2], [3]].map { |a, b = 9| [a, b] },
+        \\  Thread.new(1) { |a, b = 2| [a, b] }.value,
+        \\  Fiber.new { |a, b = 2| [a, b] }.resume(1),
+        \\].inspect
+    );
+}
+
 test "a proc with keywords spreads one Array, pads with nil, and drops extras" {
     try expectEvalString(
         \\[[[1, 2], 1], [1, 2, 1], [[1, 2], nil, 2], [1, 4], [nil, 7], [1, [2], 1], [1, nil, [], 1, {z: 2}], [1, [], nil, 9]]

@@ -2610,8 +2610,8 @@ pub const Compiler = struct {
 
             // `def foo(a, b = 1)`: read every optional's argument slot
             if (params.*.optionals.size > 0) {
-                if (forwarding or scope.is_block)
-                    return cc.notImplemented(@ptrCast(params), "optional parameters with `...` or in a block");
+                if (forwarding)
+                    return cc.notImplemented(@ptrCast(params), "optional parameters with `...`");
 
                 const list = params.*.optionals.nodes[0..params.*.optionals.size];
                 const first_opt = param_base + params.*.requireds.size;

@@ -1517,7 +1517,7 @@ pub const VM = struct {
                 def_inout.* = target_inout.cast(RMethod).body();
                 v.reload();
                 try bound;
-            } else if (def_inout.*.kind == .iseq and hasOptionalTail(ar)) {
+            } else if ((def_inout.*.kind == .iseq or def_inout.*.kind == .bmethod) and hasOptionalTail(ar)) {
                 if (!self.rest_prebuilt) {
                     std.debug.assert(kw_count == 0);
                     vm.ec.sp = self.sp;
@@ -1530,7 +1530,7 @@ pub const VM = struct {
                     v.reload();
                     try bound;
                 }
-            } else if (def_inout.*.kind == .iseq and !kw_named and !kw_splat) {
+            } else if ((def_inout.*.kind == .iseq or def_inout.*.kind == .bmethod) and !kw_named and !kw_splat) {
                 if (ar.optional > 0 or ar.argc() > lir.max_args) {
                     try self.fillAbsentParams(ar, self.given);
                 }
@@ -1556,7 +1556,7 @@ pub const VM = struct {
             const scope = self.rt.newScope();
             defer scope.release();
             const held = scope.holdRef(blk);
-            if (!lambda) try self.adjustProcPositionals(&cc, ar, kwsplat);
+            if (!lambda) try self.adjustProcPositionals(&cc, ar, kwsplat, !kwsplat);
             const callee_kw = method_mod.codeIseq(held.get()).cast(RISeq).kwNameSlice();
             try cc.bindKeywordTail(ar, callee_kw, null, kwsplat);
             return cc;
@@ -1595,6 +1595,17 @@ pub const VM = struct {
             }
             return cc;
         }
+        if (ar.optional > 0) {
+            if (lambda) {
+                if (!ar.acceptsPositional(cc.given)) return self.rt.raiseArityFor(ar, cc.given);
+            } else {
+                try self.adjustProcPositionals(&cc, ar, false, !kwsplat);
+            }
+            if (!cc.rest_prebuilt) {
+                if (hasOptionalTail(ar)) try cc.bindOptionalTail(ar, cc.given) else try cc.fillAbsentParams(ar, cc.given);
+            }
+            return cc;
+        }
         if (ar.packs) {
             if (cc.given == 1) {
                 regs[lir.arg(2)] = Value.fromInt(1);
@@ -1610,7 +1621,8 @@ pub const VM = struct {
         }
         if (lambda) {
             if (!ar.acceptsPositional(cc.given)) return self.rt.raiseArityFor(ar, cc.given);
-        } else if (cc.given == 1) {
+        } else if (cc.given == 1 and !(kwsplat and ar.has_rest)) {
+            // A call that passes keywords, even none, keeps an Array whole for a rest.
             if (blockAutosplatLen(ar, regs[lir.arg(1)])) |n| {
                 if (n + 1 <= lir.max_args or !ar.has_rest) {
                     // A rest-less block discards what it has no parameter for.
@@ -1658,7 +1670,7 @@ pub const VM = struct {
     /// A proc's forgiving positionals ahead of keyword binding: one Array spread over
     /// the parameters, missing ones nil, and extras dropped when no rest takes them.
     /// A trailing keyword Hash stays last.
-    fn adjustProcPositionals(self: *VM, cc: *CallConv, ar: Arity, kwsplat: bool) RtError!void {
+    fn adjustProcPositionals(self: *VM, cc: *CallConv, ar: Arity, kwsplat: bool, autosplat: bool) RtError!void {
         const regs = &self.ec.regs;
         const window = CallConv.window;
         const kw: ?Value = if (kwsplat and cc.given > 0) cc.get(cc.given - 1) else null;
@@ -1671,11 +1683,15 @@ pub const VM = struct {
             return self.rt.raiseWith(self.rt.eNotImplementedError, "a block with keywords and more positionals than the argument registers hold");
         }
 
-        if (kw == null and pos == 1) {
+        if (autosplat and pos == 1) {
             if (blockAutosplatLen(ar, regs[lir.arg(1)])) |n| {
                 if (ar.has_rest and n > window) {
                     if (n + 1 > FrameCall.max_argc) return self.overflow();
-                    const lead: usize = ar.required;
+                    const opt_end: usize = ar.required + ar.optional;
+                    if (opt_end > window or n < min) {
+                        return self.rt.raiseWith(self.rt.eNotImplementedError, "a block with keywords and more positionals than the argument registers hold");
+                    }
+                    const lead: usize = ar.required + @min(n - min, ar.optional);
                     const scope = self.rt.newScope();
                     defer scope.release();
                     const held = scope.hold(RArray, regs[lir.arg(1)]);
@@ -1683,6 +1699,7 @@ pub const VM = struct {
                     const rest = scope.hold(RArray, try RArray.init(self.rt, n - lead, self.rt.cArray));
                     for (lead..n) |i| try rest.ptr().push(self.rt, held.ptr().get(@intCast(i)) catch unreachable);
                     for (0..lead) |i| regs[lir.arg(@intCast(i + 1))] = held.ptr().get(@intCast(i)) catch unreachable;
+                    cc.fill(lead, opt_end, Value.absent);
                     self.ec.pending_rest = rest.get();
                     cc.rest_prebuilt = true;
                     cc.given = @intCast(n);
@@ -3734,8 +3751,14 @@ pub const VM = struct {
                     given = n;
                 }
             }
-            const fill_to = @min(ar.required, lir.max_args - 1);
+            // With optionals the posts need their nils too, and a rest-less proc
+            // drops what it has no parameter for.
+            const wanted: usize = if (ar.optional > 0) ar.minPositional() else ar.required;
+            const fill_to = @min(wanted, lir.max_args - 1);
             while (given < fill_to) : (given += 1) staged[given + 1] = .qnil;
+            if (ar.optional > 0 and !ar.lambda) {
+                if (ar.maxPositional()) |max| given = @min(given, max);
+            }
         }
 
         const entry_sp = self.ec.sp;
@@ -3786,8 +3809,8 @@ pub const VM = struct {
         if (kw_tail) {
             if ((!method.isLayout(.block) or ar.lambda) and !ar.acceptsPositional(given)) return self.rt.raiseArityFor(ar, given);
             try cc.bindKeywordTail(ar, callee_kw, null, false);
-        } else if (!method.isLayout(.block) and hasOptionalTail(ar)) {
-            if (!ar.acceptsPositional(given)) return self.rt.raiseArityFor(ar, given);
+        } else if (hasOptionalTail(ar)) {
+            if ((!method.isLayout(.block) or ar.lambda) and !ar.acceptsPositional(given)) return self.rt.raiseArityFor(ar, given);
             try cc.bindOptionalTail(ar, given);
         } else {
             try cc.fillAbsentParams(ar, given);
@@ -11732,18 +11755,6 @@ test "a forwarded call counts the arguments that landed, not the ones written" {
         \\def two(...); one(...); end
         \\send(:two, 1, 2)
     ));
-}
-
-test "optional parameters the calling convention cannot place yet are rejected" {
-    const mem = testing.allocator;
-    const vm = try Process.init(mem);
-    defer vm.deinit(mem);
-
-    for ([_][]const u8{
-        "[1].each { |x, y = 5| x }", // a block's arity is checked against `required`
-    }) |src| {
-        try testing.expectError(error.NotImplementedError, vm.evalString(mem, src));
-    }
 }
 
 test "optionals fill left to right between the requireds, the posts and a rest" {
