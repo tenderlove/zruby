@@ -1496,6 +1496,19 @@ pub fn builtinFileUnlink(rt: *Runtime, path_arg: Value) Error!Value {
     return Value.qnil;
 }
 
+pub fn builtinFileUmask(rt: *Runtime, mask_arg: Value) Error!Value {
+    if (mask_arg.isNil()) {
+        const cur = std.c.umask(0);
+        _ = std.c.umask(cur);
+        return Value.fromInt(@intCast(cur));
+    }
+    const mode = std.math.cast(std.c.mode_t, mask_arg.toInt()) orelse {
+        return rt.raiseWith(rt.eRangeError, "integer out of range");
+    };
+    const prev = std.c.umask(mode);
+    return Value.fromInt(@intCast(prev));
+}
+
 fn parseMode(mode: []const u8) ?std.c.O {
     const m = if (mode.len > 0 and mode[mode.len - 1] == 'b') mode[0 .. mode.len - 1] else mode;
     const eql = std.mem.eql;

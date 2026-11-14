@@ -192,6 +192,14 @@ class File < IO
   end
 
   # @frozen
+  #: (?Integer) -> Integer
+  def self.umask *args
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..1)" if args.size > 1
+    mask = args.empty? ? nil : Primitive.coerce_to(args[0], :long)
+    Primitive.rb_file_umask(mask)
+  end
+
+  # @frozen
   #: (untyped) -> bool
   def self.directory?(file)
     file = path_of(file) unless file.is_a?(IO)
