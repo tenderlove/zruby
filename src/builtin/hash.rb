@@ -150,6 +150,7 @@ class Hash
     end
     self
   end
+  alias each_pair each
 
   # @frozen
   #: () ?{ (untyped) -> void } -> (Hash | Enumerator)
