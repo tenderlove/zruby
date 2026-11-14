@@ -201,6 +201,8 @@ pub const Runtime = struct {
     cException: Value = Value.absent,
     eStandardError: Value = Value.absent,
     eSystemExit: Value = Value.absent,
+    eSignalException: Value = Value.absent,
+    eInterrupt: Value = Value.absent,
     eRuntimeError: Value = Value.absent,
     eFrozenError: Value = Value.absent,
     eNoMethodError: Value = Value.absent,
@@ -370,6 +372,8 @@ pub const Runtime = struct {
         self.cException = try self.defineClass("Exception", self.cObject);
         self.eStandardError = try self.defineClass("StandardError", self.cException);
         self.eSystemExit = try self.defineClass("SystemExit", self.cException);
+        self.eSignalException = try self.defineClass("SignalException", self.cException);
+        self.eInterrupt = try self.defineClass("Interrupt", self.eSignalException);
         self.eRuntimeError = try self.defineClass("RuntimeError", self.eStandardError);
         self.eFrozenError = try self.defineClass("FrozenError", self.eRuntimeError);
         self.eArgumentError = try self.defineClass("ArgumentError", self.eStandardError);
@@ -2109,11 +2113,45 @@ pub const Runtime = struct {
             while (takeOne(count)) {
                 // Re-read each time: a handler can re-trap, and the call can move the Array.
                 const h = self.trapHandler(s);
-                // Arrived before a re-trap took the Ruby handler away.
-                if (h.isNil()) continue;
-                _ = try self.callRuby(h, "call", &.{Value.fromInt(@intCast(s))});
+                if (h.isNil()) switch (signal.actionFor(self, s)) {
+                    // Arrived before a re-trap took the Ruby handler away.
+                    .none => continue,
+                    .raise => return self.raiseSignal(s),
+                    .exit => {
+                        const msg = try self.newString("exit");
+                        self.errinfo = try self.callRuby(self.eSystemExit, "new", &.{msg});
+                        return error.RubyException;
+                    },
+                };
+                try self.runTrapHandler(h, s);
             }
         }
+    }
+
+    /// Ruby's default for an untrapped signal: `Interrupt` (with no message, as CRuby
+    /// has it) for `INT`, `SignalException` for the rest.
+    fn raiseSignal(self: *Runtime, signo: usize) Error {
+        if (signo == @backingInt(std.c.SIG.INT)) {
+            const empty = try self.newString("");
+            self.errinfo = try self.callRuby(self.eInterrupt, "new", &.{empty});
+        } else {
+            self.errinfo = try self.callRuby(self.eSignalException, "new", &.{Value.fromInt(@intCast(signo))});
+        }
+        return error.RubyException;
+    }
+
+    /// A String command is Ruby code, run at the top level.
+    fn runTrapHandler(self: *Runtime, h: Value, signo: usize) Error!void {
+        if (h.isString()) {
+            const scope = self.newScope();
+            defer scope.release();
+            const code = scope.holdRef(h);
+            const id = try self.intern("TOPLEVEL_BINDING");
+            const top = self.cObject.cast(RClass).constGet(id) orelse return;
+            _ = try self.callRuby(top, "eval", &.{code.get()});
+            return;
+        }
+        _ = try self.callRuby(h, "call", &.{Value.fromInt(@intCast(signo))});
     }
 
     pub fn trapHandler(self: *const Runtime, signo: usize) Value {
@@ -2178,6 +2216,24 @@ pub const Runtime = struct {
 
     pub fn runEndProcs(self: *Runtime, report: RescueFn, data: Value) bool {
         var ok = true;
+        // `trap("EXIT")` runs first, once.
+        const trap_exit = self.trapHandler(0);
+        if (!trap_exit.isNil()) {
+            const scope = self.newScope();
+            defer scope.release();
+            const h = scope.holdRef(trap_exit);
+            const saved = scope.holdRef(self.errinfo);
+            self.setTrapHandler(0, Value.qnil) catch {};
+            self.runTrapHandler(h.get(), 0) catch |err| {
+                ok = false;
+                if (err == error.RubyException) {
+                    const exc = self.errinfo;
+                    self.errinfo = Value.qnil;
+                    _ = report(self, exc, data) catch {};
+                }
+            };
+            self.errinfo = saved.get();
+        }
         while (self.end_procs.isArray()) {
             const scope = self.newScope();
             defer scope.release();
@@ -3705,6 +3761,23 @@ test "a handler that raises is reported once and does not cancel the others" {
     // Reported, not left standing: the exception that ended the program is what
     // `errinfo` has to still hold once teardown is over.
     try testing.expectEqual(Value.qnil, vm.runtime().errinfo);
+}
+
+test "trap(\"EXIT\") runs once at teardown, before the at_exit handlers" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    _ = try vm.evalString(mem,
+        \\ $log = []
+        \\ at_exit { $log << :at_exit }
+        \\ trap("EXIT") { |signo| $log << signo }
+    );
+
+    var reported: Reported = .{};
+    try testing.expect(vm.runEndProcs(Reported.report, reported.data()));
+    try testing.expect(vm.runEndProcs(Reported.report, reported.data()));
+    try testing.expectEqualStrings("[0, :at_exit]", (try vm.evalString(mem, "$log.inspect")).cast(RString).slice());
 }
 
 test "at_exit needs a block, and answers the Proc it registered" {

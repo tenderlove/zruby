@@ -23,6 +23,7 @@ module Signal
     else
       command = args[0]
     end
+    sig = String.try_convert(sig) || sig unless sig.is_a?(Integer) || sig.is_a?(Symbol)
     signo = Primitive.rb_signal_number(sig)
 
     kind = :ruby
@@ -37,9 +38,7 @@ module Signal
       elsif command == "SYSTEM_DEFAULT"
         kind = :system_default
       elsif command == "EXIT"
-        raise NotImplementedError, "trap with \"EXIT\" needs SystemExit"
-      else
-        raise NotImplementedError, "trap with a String of Ruby code"
+        kind = :exit
       end
     end
     Primitive.rb_signal_trap(signo, kind, command)
@@ -61,7 +60,21 @@ module Process
   #: (untyped, *Integer) -> Integer
   def self.kill sig, *pids
     raise ArgumentError, "wrong number of arguments (given 1, expected 2+)" if pids.empty?
+    # A negative signal goes to the process groups `pids` name.
+    negative = false
+    if sig.is_a?(Integer)
+      negative = sig < 0
+      sig = -sig if negative
+    else
+      sig = sig.to_s if sig.is_a?(Symbol)
+      sig = String.try_convert(sig) || sig
+      if Primitive.rb_builtin_is_string(sig) && sig.start_with?("-")
+        negative = true
+        sig = sig[1..]
+      end
+    end
     signo = Primitive.rb_signal_number(sig)
+    signo = -signo if negative
     pids.each { |pid| Primitive.rb_process_kill(signo, Primitive.coerce_to(pid, :long)) }
     pids.size
   end

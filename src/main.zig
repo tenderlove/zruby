@@ -28,6 +28,7 @@ const version = @import("version.zig");
 const build_options = @import("build_options");
 const load = @import("load.zig");
 const symbol = @import("symbol.zig");
+const signal = @import("signal.zig");
 const SymbolTable = symbol.SymbolTable;
 const Profiler = @import("profiler.zig").Profiler;
 const profile_server = @import("utils/profile_server.zig");
@@ -510,6 +511,7 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
 
     const vm = try Process.initWithEnviron(gpa, io, environ);
     defer vm.deinit(gpa);
+    signal.installDefaults(vm.runtime());
 
     if (res.args.@"enable-frozen-string-literal" != 0) vm.runtime().frozen_string_literal = true;
     if (res.args.@"disable-frozen-string-literal" != 0) vm.runtime().frozen_string_literal = false;
@@ -550,6 +552,15 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
         raised: bool = false,
         status: u8 = 0,
         reported: bool = false,
+        /// Set by an uncaught `SignalException`: the process dies by it.
+        signo: ?u8 = null,
+
+        /// Only a plain `SignalException` (not `Interrupt`) dies without a message.
+        fn signalled(self: *@This(), rt: *Runtime, err: Value) bool {
+            const s = RException.signalNumber(rt, err) orelse return false;
+            self.signo = s;
+            return rt.classOf(err) == rt.eSignalException and s != @backingInt(std.c.SIG.SEGV);
+        }
 
         fn print(self: *const @This(), rt: *Runtime, err: Value) void {
             var out: std.Io.Writer.Allocating = .init(rt.mem);
@@ -584,6 +595,7 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
                 self.status = st;
                 return Value.qnil;
             }
+            if (self.signalled(rt, err)) return Value.qnil;
             self.print(rt, err);
             self.status = 1;
             return Value.qnil;
@@ -598,6 +610,7 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
                 self.status = st;
                 return err;
             }
+            if (self.signalled(rt, err)) return err;
             self.raised = true;
             self.status = 1;
             return err;
@@ -662,6 +675,7 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
     if (!handlers_ok and !e.reported) e.status = 1;
     // Last, since it serves until Ctrl-C ends the process.
     if (profile and res.args.open != 0) try openProfile(io, gpa, profiler);
+    if (e.signo) |s| signal.killSelf(s);
     if (e.status != 0) std.process.exit(e.status);
 }
 
@@ -737,7 +751,12 @@ fn showUncaught(w: *std.Io.Writer, exc: Value, syms: *SymbolTable, path: []const
         try w.print("{s}: ", .{path});
     }
     if (msg.isHeapObject() and msg.cast(RString).slice().len == 0) {
-        try w.writeAll("unhandled exception\n");
+        // Only an empty RuntimeError gets a stock message; anything else shows its class.
+        if (std.mem.eql(u8, name, "RuntimeError")) {
+            try w.writeAll("unhandled exception\n");
+        } else {
+            try w.print("{s}\n", .{name});
+        }
     } else if (msg.isHeapObject()) {
         try w.print("{s} ({s})\n", .{ msg.cast(RString).slice(), name });
     } else {

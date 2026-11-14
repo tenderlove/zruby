@@ -99,6 +99,15 @@ pub const RException = struct {
         return @truncate(@as(u64, @bitCast(status.toInt())));
     }
 
+    /// The signal an uncaught `SignalException` ends the process with.
+    pub fn signalNumber(rt: *Runtime, exc: Value) ?u8 {
+        if (!rt.isExceptionInstance(exc) or !rt.isKindOf(exc, rt.eSignalException)) return null;
+        const id = rt.intern("@signo") catch return null;
+        const signo = exc.ivarGet(rt, id);
+        if (!signo.isFixnum()) return null;
+        return std.math.cast(u8, signo.toInt());
+    }
+
     fn excInitialize(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
         if (args.len > 1) {
             return rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 0..1)", .{args.len});

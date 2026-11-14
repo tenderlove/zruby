@@ -85,6 +85,49 @@ class SystemExit
   end
 end
 
+class SignalException
+  # @frozen
+  #: (*untyped) -> void
+  def initialize *args
+    raise ArgumentError, "wrong number of arguments (given 0, expected 1)" if args.empty?
+    sig = args[0]
+    sig = sig.to_int if !sig.is_a?(Integer) && Primitive.rb_respond_to(sig, :to_int)
+    if sig.is_a?(Integer)
+      raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 1..2)" if args.size > 2
+      @signo = Primitive.rb_signal_number(sig)
+      msg = args.size > 1 ? args[1] : "SIG#{Signal.signame(sig) || sig}"
+    else
+      raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 1)" if args.size > 1
+      sig = sig.to_s if sig.is_a?(Symbol)
+      sig = String.try_convert(sig) || sig
+      @signo = Primitive.rb_signal_number(sig)
+      msg = sig.start_with?("SIG") ? sig : "SIG#{sig}"
+    end
+    super(msg)
+  end
+
+  # @frozen
+  #: () -> Integer
+  def signo
+    @signo
+  end
+
+  # @frozen
+  #: () -> String
+  def signm
+    message
+  end
+end
+
+class Interrupt
+  # @frozen
+  #: (*untyped) -> void
+  def initialize *args
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..1)" if args.size > 1
+    super(Signal.list["INT"], args[0])
+  end
+end
+
 class SystemCallError
   # Given a number with an `Errno` class, builds that class instead.
   # @frozen

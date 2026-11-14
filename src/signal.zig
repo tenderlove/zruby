@@ -16,8 +16,8 @@ pub const nsig: usize = blk: {
 };
 
 /// What `trap` last set a signal to. `untouched` means whatever the process had when
-/// the Runtime started, which `saved` restores on teardown.
-pub const Disposition = enum { untouched, ruby, ignore, ignore_nil, default, system_default };
+/// the Runtime started, which `saved` restores on teardown. `exit` raises `SystemExit`.
+pub const Disposition = enum { untouched, ruby, ignore, ignore_nil, default, system_default, exit };
 
 pub const State = struct {
     disposition: [nsig]Disposition = @splat(.untouched),
@@ -34,7 +34,7 @@ pub const State = struct {
     }
 
     fn restore(self: *State) void {
-        for (self.disposition, 0..) |d, s| {
+        for (self.disposition[1..], 1..) |d, s| {
             if (d != .untouched) _ = setAction(s, &self.saved[s]) catch {};
         }
         self.* = .{};
@@ -58,10 +58,55 @@ fn handle(sig: SIG) callconv(.c) void {
 /// Make `rt` the Runtime this process's signals go to. The wakeup pipe exists before
 /// `target` is published, so the first signal `handle` sees has somewhere to write.
 fn claim(rt: *Runtime) Error!void {
+    tryClaim(rt) catch |e| return switch (e) {
+        error.Wakeup => rt.raiseWith(rt.eRuntimeError, "could not set up signal wakeup"),
+        error.Taken => rt.raiseWith(rt.eRuntimeError, "another Runtime in this process already traps signals"),
+    };
+}
+
+fn tryClaim(rt: *Runtime) error{ Wakeup, Taken }!void {
     if (target.load(.acquire) == rt) return;
-    rt.enableSignalWakeup() catch return rt.raiseWith(rt.eRuntimeError, "could not set up signal wakeup");
-    if (target.cmpxchgStrong(null, rt, .acq_rel, .acquire) != null)
-        return rt.raiseWith(rt.eRuntimeError, "another Runtime in this process already traps signals");
+    rt.enableSignalWakeup() catch return error.Wakeup;
+    if (target.cmpxchgStrong(null, rt, .acq_rel, .acquire) != null) return error.Taken;
+}
+
+/// Ruby's boot-time handlers: the signals that raise by default do, unless the process
+/// started with them ignored (`nohup`). Skipped if another Runtime has the signals.
+pub fn installDefaults(rt: *Runtime) void {
+    tryClaim(rt) catch return;
+    for (1..nsig) |signo| {
+        if (!raisesByDefault(signo)) continue;
+        const cur = currentAction(signo) orelse continue;
+        if (cur.handler.handler != SIG.DFL) continue;
+        const old = install(signo, .default) catch continue;
+        rt.signals.record(signo, .default, old);
+    }
+}
+
+/// What a signal with no Ruby handler does once it reaches the main thread.
+pub const Action = enum { none, raise, exit };
+
+pub fn actionFor(rt: *const Runtime, signo: usize) Action {
+    return switch (rt.signals.get(signo)) {
+        .exit => .exit,
+        .default => if (raisesByDefault(signo)) .raise else .none,
+        else => .none,
+    };
+}
+
+/// Die by `signo`, so whoever waits on us sees the signal and not an exit status.
+pub fn killSelf(signo: u8) noreturn {
+    const dfl: std.posix.Sigaction = .{
+        .handler = .{ .handler = SIG.DFL },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    _ = setAction(signo, &dfl) catch {};
+    var set = std.posix.sigemptyset();
+    std.posix.sigaddset(&set, @fromBackingInt(signo));
+    std.posix.sigprocmask(SIG.UNBLOCK, &set, null);
+    _ = std.c.kill(std.c.getpid(), @fromBackingInt(signo));
+    std.process.exit(128 +| signo);
 }
 
 /// Put back every disposition this Runtime changed and give up the process's signals.
@@ -78,11 +123,10 @@ fn install(signo: usize, kind: Disposition) error{InvalidSignal}!std.posix.Sigac
     const act: std.posix.Sigaction = .{
         .handler = .{
             .handler = switch (kind) {
-                .ruby => handle,
+                .ruby, .exit => handle,
                 .ignore, .ignore_nil => SIG.IGN,
-                // "DEFAULT" is the OS default until Ruby's own defaults (raising
-                // `Interrupt` and `SignalException`) exist.
-                .default, .system_default => SIG.DFL,
+                .default => if (raisesByDefault(signo)) handle else SIG.DFL,
+                .system_default => SIG.DFL,
                 .untouched => unreachable,
             },
         },
@@ -156,6 +200,15 @@ fn reserved(signo: usize) bool {
     return false;
 }
 
+/// The signals Ruby's default handler turns into `Interrupt` or `SignalException`.
+fn raisesByDefault(signo: usize) bool {
+    inline for (.{ "HUP", "INT", "QUIT", "ALRM", "TERM", "USR1", "USR2" }) |nm| {
+        if (@hasField(SIG, nm) and signo == @backingInt(@field(SIG, nm))) return true;
+    }
+    return false;
+}
+
+/// The ones `trap` reports as "DEFAULT" rather than "SYSTEM_DEFAULT".
 fn rubyDefault(signo: usize) bool {
     inline for (.{ "HUP", "INT", "QUIT", "ALRM", "TERM", "USR1", "USR2", "CHLD" }) |nm| {
         if (@hasField(SIG, nm) and signo == @backingInt(@field(SIG, nm))) return true;
@@ -205,16 +258,16 @@ pub fn primSigname(rt: *Runtime, signo: Value) Error!Value {
 }
 
 /// `Primitive.rb_signal_trap(signo, kind, handler)`: install `kind` (one of `:ruby`,
-/// `:ignore`, `:ignore_nil`, `:default`, `:system_default`) for `signo`, `handler`
-/// being the callable for `:ruby`. Returns what CRuby's `trap` returns: the previous
-/// handler, or the string naming the previous disposition.
+/// `:ignore`, `:ignore_nil`, `:default`, `:system_default`, `:exit`) for `signo`,
+/// `handler` being the callable or String of code for `:ruby`. Returns what CRuby's
+/// `trap` returns: the previous handler, or the string naming the previous disposition.
 pub fn primTrap(rt: *Runtime, signo_v: Value, kind_v: Value, handler: Value) Error!Value {
     const signo: usize = @intCast(signo_v.toInt());
     const name = nameOf(signo) orelse "?";
-    if (signo == 0) return rt.raiseWith(rt.eNotImplementedError, "trap(\"EXIT\") is not supported yet");
     if (reserved(signo)) return rt.raisef(rt.eArgumentError, "can't trap reserved signal: SIG{s}", .{name});
     const kind = std.meta.stringToEnum(Disposition, rt.id2name(kind_v.toSymbolId())) orelse unreachable;
     std.debug.assert(kind != .untouched);
+    if (signo == 0) return trapExit(rt, kind, handler);
 
     const scope = rt.newScope();
     defer scope.release();
@@ -233,8 +286,27 @@ pub fn primTrap(rt: *Runtime, signo_v: Value, kind_v: Value, handler: Value) Err
     return prev.get();
 }
 
+/// `trap("EXIT")`: nothing at the OS level, just the handler teardown runs.
+fn trapExit(rt: *Runtime, kind: Disposition, handler: Value) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const h = scope.holdRef(handler);
+    const prev = scope.holdRef(switch (rt.signals.get(0)) {
+        .ruby => rt.trapHandler(0),
+        .exit => try rt.newString("EXIT"),
+        else => Value.qnil,
+    });
+    try rt.setTrapHandler(0, if (kind == .ruby) h.get() else Value.qnil);
+    rt.signals.disposition[0] = switch (kind) {
+        .ruby, .exit => kind,
+        else => .untouched,
+    };
+    return prev.get();
+}
+
 fn previous(rt: *Runtime, signo: usize) Error!Value {
     return switch (rt.signals.get(signo)) {
+        .exit => rt.newString("EXIT"),
         .ruby => rt.trapHandler(signo),
         .ignore => rt.newString("IGNORE"),
         .ignore_nil => Value.qnil,
@@ -252,16 +324,23 @@ fn previous(rt: *Runtime, signo: usize) Error!Value {
     };
 }
 
-/// `Primitive.rb_process_kill(signo, pid)`: send `signo` to `pid`. A signal sent to
-/// ourselves is handled before this returns, as in CRuby's `rb_f_kill`.
+/// `Primitive.rb_process_kill(signo, pid)`: send `signo` to `pid`, or to process group
+/// `pid` for a negative `signo`. A signal that reaches us is handled before this
+/// returns, as in CRuby's `rb_f_kill`.
 pub fn primKill(rt: *Runtime, signo: Value, pid: Value) Error!Value {
     if (!pid.isFixnum()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(pid)});
-    const p: std.c.pid_t = @intCast(pid.toInt());
-    const rc = std.c.kill(p, @fromBackingInt(@intCast(@as(u32, @intCast(signo.toInt())))));
+    const n = signo.toInt();
+    var p: std.c.pid_t = @intCast(pid.toInt());
+    // `killpg` as `kill(-pgid)`: std has no `killpg`. Group 0 is our own.
+    if (n < 0) {
+        if (p < 0) return errno.raise(rt, .INVAL, null, null);
+        p = -p;
+    }
+    const rc = std.c.kill(p, @fromBackingInt(@intCast(@abs(n))));
     if (rc != 0) {
         return errno.raise(rt, std.c.errno(rc), null, null);
     }
-    if (p == std.c.getpid()) try rt.checkInterrupts();
+    if (n != 0) try rt.checkInterrupts();
     return Value.qnil;
 }
 
@@ -398,4 +477,69 @@ test "only one Runtime traps at a time, and teardown hands the signals back" {
     a.deinit(mem);
     // The OS action is back to what it was, so `b` sees an untouched signal.
     try testing.expectEqualStrings("\"DEFAULT\"", try evalInspect(b, "trap(:USR1) {}.inspect"));
+}
+
+test "SignalException and Interrupt take a signal by name or number" {
+    const mem = testing.allocator;
+    const proc = try Process.init(mem);
+    defer proc.deinit(mem);
+
+    const usr1 = @backingInt(SIG.USR1);
+    const expected = try std.fmt.allocPrint(mem,
+        \\[["SIGINT", 2], ["SIGHUP", 1], ["custom", 15], ["SIGUSR1", {d}], ["Interrupt", 2], ["hey", 2], true, [ArgumentError, "unsupported signal 'SIGFOO'"], [ArgumentError, "wrong number of arguments (given 2, expected 1)"], [ArgumentError, "wrong number of arguments (given 0, expected 1)"]]
+    , .{usr1});
+    defer mem.free(expected);
+    try testing.expectEqualStrings(expected, try evalInspect(proc,
+        \\def t; yield; rescue Exception => e; [e.class, e.message]; end
+        \\o = Object.new
+        \\def o.to_str = "USR1"
+        \\[[SignalException.new("INT").message, SignalException.new("SIGINT").signo],
+        \\ [SignalException.new(:HUP).signm, SignalException.new(:HUP).signo],
+        \\ [SignalException.new(15, "custom").message, SignalException.new(15).signo],
+        \\ [SignalException.new(o).message, SignalException.new(o).signo],
+        \\ [Interrupt.new.message, Interrupt.new.signo], [Interrupt.new("hey").message, Interrupt.new.signo],
+        \\ Interrupt.ancestors[1] == SignalException,
+        \\ t { SignalException.new("FOO") }, t { SignalException.new("INT", "x") }, t { SignalException.new }].inspect
+    ));
+}
+
+test "an untrapped default signal raises on the main thread, and EXIT and String commands run" {
+    const mem = testing.allocator;
+    const proc = try Process.init(mem);
+    defer proc.deinit(mem);
+
+    // A negative signal goes to a process group; a real one would reach the test
+    // runner too, so only the refusal of a negative group is checked.
+    try testing.expectEqualStrings(
+        \\[[Interrupt, "", 2], [SignalException, "SIGUSR1"], [SystemExit, "exit", 0], [:ran, "$ran = :ran"], "EXIT", Errno::EINVAL]
+    , try evalInspect(proc,
+        \\def t; yield; rescue Exception => e; e; end
+        \\trap(:INT, "DEFAULT")
+        \\a = t { Process.kill(:INT, $$); :not_reached }
+        \\trap(:USR1, "DEFAULT")
+        \\b = t { Process.kill(:USR1, $$); :not_reached }
+        \\trap(:USR1, "EXIT")
+        \\c = t { Process.kill(:USR1, $$); :not_reached }
+        \\trap(:USR1, "$ran = :ran")
+        \\Process.kill(:USR1, $$)
+        \\d = trap(:USR1, "EXIT")
+        \\o = Object.new
+        \\def o.to_str = "-USR2"
+        \\e = t { Process.kill(o, -1) }
+        \\[[a.class, a.message, a.signo], [b.class, b.message], [c.class, c.message, c.status],
+        \\ [$ran, d], trap(:USR1, "DEFAULT"), e.class].inspect
+    ));
+}
+
+test "trap(\"EXIT\") answers its previous handler and keeps nothing at the OS level" {
+    const mem = testing.allocator;
+    const proc = try Process.init(mem);
+    defer proc.deinit(mem);
+
+    try testing.expectEqualStrings(
+        \\[nil, true, nil, "EXIT", nil]
+    , try evalInspect(proc,
+        \\p1 = proc {}
+        \\[trap("EXIT", p1), trap(0, "IGNORE").equal?(p1), trap("EXIT", "EXIT"), trap(:EXIT) {}, trap("EXIT", nil).class.name == "Proc" ? nil : :wrong].inspect
+    ));
 }

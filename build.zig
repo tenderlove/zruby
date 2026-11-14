@@ -744,6 +744,17 @@ pub fn build(b: *std.Build) void {
     const btest_step = b.step("btest", "Run CRuby's bootstrap tests against zruby");
     btest_step.dependOn(&btest_cmd.step);
 
+    // Run ruby/spec via mspec against zruby. Pass paths or mspec flags after `--`,
+    // e.g. `zig build spec -Doptimize=ReleaseSafe -- spec/ruby/language/and_spec.rb`.
+    const spec_cmd = b.addRunArtifact(exe);
+    spec_cmd.addArgs(&.{ "run", "-Ispec/mspec/lib", "spec/mspec/bin/mspec-run" });
+    spec_cmd.addPassthruArgs();
+    spec_cmd.setEnvironmentVariable("ZRUBY_ALLOW_REDEF", "1");
+    spec_cmd.stdio = .inherit;
+    spec_cmd.step.dependOn(b.getInstallStep());
+    const spec_step = b.step("spec", "Run ruby/spec with mspec against zruby");
+    spec_step.dependOn(&spec_cmd.step);
+
     // Creates a step for unit testing. This only builds the test executable
     // but does not run it.
     const test_filter = b.option([]const u8, "test-filter", "Only run tests whose name contains this substring");
