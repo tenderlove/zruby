@@ -11,16 +11,80 @@ class Hash
   alias length size
 
   # @frozen
-  #: (*untyped) ?{ (Hash, untyped) -> untyped } -> Hash
-  def initialize *args, &block
+  #: (*untyped, ?capacity: Integer?) ?{ (Hash, untyped) -> untyped } -> self
+  def initialize *args, capacity: nil, &block
+    if args.length > 1
+      raise ArgumentError, "wrong number of arguments (given #{args.length}, expected 0..1)"
+    end
     if block
       raise ArgumentError, "wrong number of arguments (given #{args.length}, expected 0)" unless args.empty?
-      Primitive.rb_hash_set_default self, block, true
-    else
-      raise ArgumentError, "wrong number of arguments (given #{args.length}, expected 0..1)" if args.length > 1
-      Primitive.rb_hash_set_default self, args[0], false if args.length == 1
+      self.default_proc = block
+    elsif args.length == 1
+      raise FrozenError, "can't modify frozen #{self.class}" if frozen?
+      Primitive.rb_hash_set_default(self, args[0], false)
     end
     self
+  end
+
+  # @frozen
+  #: (*untyped) -> untyped
+  def default *args
+    if args.length > 1
+      raise ArgumentError, "wrong number of arguments (given #{args.length}, expected 0..1)"
+    end
+    if (p = Primitive.rb_hash_get_default(self, true))
+      return nil if args.empty?
+      p.call(self, args[0])
+    else
+      Primitive.rb_hash_get_default(self, false)
+    end
+  end
+
+  # @frozen
+  #: (untyped) -> untyped
+  def default= value
+    raise FrozenError, "can't modify frozen #{self.class}" if frozen?
+    Primitive.rb_hash_set_default(self, value, false)
+  end
+
+  # @frozen
+  #: () -> Proc?
+  def default_proc
+    Primitive.rb_hash_get_default(self, true)
+  end
+
+  # @frozen
+  #: (untyped) -> untyped
+  def default_proc= proc_or_nil
+    raise FrozenError, "can't modify frozen #{self.class}" if frozen?
+    if proc_or_nil.nil?
+      Primitive.rb_hash_set_default(self, nil, false)
+      return nil
+    end
+
+    p = if proc_or_nil.is_a?(Proc)
+      proc_or_nil
+    elsif Primitive.rb_respond_to(proc_or_nil, :to_proc)
+      converted = proc_or_nil.to_proc
+      unless converted.is_a?(Proc)
+        raise TypeError, "can't convert #{proc_or_nil.class} to Proc (#{proc_or_nil.class}#to_proc gives #{converted.class})"
+      end
+      converted
+    else
+      raise TypeError, "wrong default_proc type #{proc_or_nil.class} (expected Proc)"
+    end
+
+    if p.lambda?
+      arity = p.arity
+      if arity >= 0 && arity != 2
+        raise TypeError, "default_proc takes two arguments (2 for #{arity})"
+      elsif arity < 0 && (-arity - 1) > 2
+        raise TypeError, "default_proc takes two arguments (2 for #{-arity - 1})"
+      end
+    end
+
+    Primitive.rb_hash_set_default(self, p, true)
+    proc_or_nil
   end
 
   # @frozen

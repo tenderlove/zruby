@@ -623,15 +623,6 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             return Self.init(rt, 0, class);
         }
 
-        /// `Hash#initialize`: `Hash.new` leaves the default `nil`, `Hash.new(obj)`
-        /// stores `obj`. No `Hash.new { |h, k| ... }` — a `NativeFn` gets receiver and
-        /// arguments, so it cannot see a block at all.
-        /// `Hash#default`: what a miss answers with.
-        fn hashDefault(_: *Runtime, recv: Value) Error!Value {
-            const self = recv.cast(Self);
-            return if (self.has_default_proc) Value.qnil else self.ifnone;
-        }
-
         /// `Hash#size`.
         fn hashSize(_: *Runtime, recv: Value) Error!Value {
             return Value.fromInt(@intCast(recv.cast(Self).size()));
@@ -775,7 +766,6 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             // `RHash` only — the generic also backs classless tables like `SymbolIdHash`.
             comptime std.debug.assert(Self == RHash);
             try rt.defineAllocFunc(rt.cHash, hashAlloc);
-            try rt.defineFrozenMethod(rt.cHash, "default", hashDefault);
             try rt.defineFrozenMethod(rt.cHash, "size", hashSize);
             try rt.defineFrozenMethod(rt.cHash, "[]", aref);
             try rt.defineFrozenMethod(rt.cHash, "[]=", hashAset);
@@ -1308,11 +1298,21 @@ pub fn primKwsplatMerge(rt: *Runtime, dst_arg: Value, src_arg: Value) Error!Valu
     return out.get();
 }
 
+pub fn primHashGetDefault(rt: *Runtime, recv: Value, proc_p: Value) Error!Value {
+    const h = (try expectHash(rt, recv)).cast(RHash);
+    if (proc_p.isTruthy()) {
+        return if (h.has_default_proc) h.ifnone else Value.qnil;
+    }
+    return if (h.has_default_proc) Value.qnil else h.ifnone;
+}
+
 pub fn primHashSetDefault(rt: *Runtime, recv: Value, val: Value, is_proc: Value) Error!Value {
-    if (recv.isFrozen()) return rt.raiseFrozen(recv);
-    rt.heap.writeRef(recv, &recv.cast(RHash).ifnone, val);
-    recv.cast(RHash).has_default_proc = is_proc.isTruthy();
-    return Value.qnil;
+    const h_val = try expectHash(rt, recv);
+    if (h_val.isFrozen()) return rt.raiseFrozen(h_val);
+    const h = h_val.cast(RHash);
+    h.has_default_proc = is_proc.isTruthy();
+    rt.heap.writeRef(h_val, &h.ifnone, val);
+    return val;
 }
 
 pub fn primHashDup(rt: *Runtime, h: Value) Error!Value {
