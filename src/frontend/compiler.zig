@@ -2614,10 +2614,6 @@ pub const Compiler = struct {
 
                 const first = kw_first;
 
-                const slides = kw_optional > 0 or params.*.optionals.size > 0;
-                if (slides and scope.is_block)
-                    return cc.notImplemented(@ptrCast(params), "optional keywords or positionals in a block");
-
                 const KwNode = @typeInfo(@TypeOf(kws)).pointer.child;
                 const sorted = try cc.allocator.alloc(KwNode, kws.len);
                 defer cc.allocator.free(sorted);

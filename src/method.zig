@@ -434,24 +434,26 @@ pub const RMethod = struct {
         );
     }
 
-    fn pushParam(rt: *Runtime, out: Value, tag: Value, name: ?Value) !void {
-        const p = try RArray.init(rt, if (name != null) 2 else 1, rt.cArray);
-        p.cast(RArray).pushPresized(rt.heap, tag);
-        if (name) |n| p.cast(RArray).pushPresized(rt.heap, n);
-        try out.cast(RArray).push(rt, p);
-    }
-
-    fn getParameters(rt: *Runtime, recv: Value) runtime.Error!Value {
+    /// `tag` and `name` are Symbols or nil, which don't move.
+    fn pushParam(rt: *Runtime, out_v: Value, tag: Value, name: ?Value) !void {
         const scope = rt.newScope();
         defer scope.release();
+        const out = scope.holdRef(out_v);
+        const p = scope.holdRef(try RArray.init(rt, if (name != null) 2 else 1, rt.cArray));
+        p.get().cast(RArray).pushPresized(rt.heap, tag);
+        if (name) |n| p.get().cast(RArray).pushPresized(rt.heap, n);
+        try out.get().cast(RArray).push(rt, p.get());
+    }
 
-        const m = recv.cast(RMethodObj);
-        const entry = m.entry.cast(RMethod);
-        const def = entry.body();
+    /// Appends an ISeq's parameter list to `out`. Outside a lambda a positional
+    /// that isn't optional is still reported `:opt`: a proc doesn't insist on it.
+    pub fn pushIseqParams(rt: *Runtime, out_v: Value, iseq_v: Value, strict: bool) !void {
+        const scope = rt.newScope();
+        defer scope.release();
+        const out = scope.holdRef(out_v);
+        const seq = scope.holdRef(iseq_v);
 
-        const out = scope.holdRef(try RArray.init(rt, 0, rt.cArray));
-
-        const sym_req = Value.fromSymbolId(try rt.intern("req"));
+        const sym_req = Value.fromSymbolId(try rt.intern(if (strict) "req" else "opt"));
         const sym_opt = Value.fromSymbolId(try rt.intern("opt"));
         const sym_rest = Value.fromSymbolId(try rt.intern("rest"));
         const sym_keyreq = Value.fromSymbolId(try rt.intern("keyreq"));
@@ -459,69 +461,62 @@ pub const RMethod = struct {
         const sym_keyrest = Value.fromSymbolId(try rt.intern("keyrest"));
         const sym_block = Value.fromSymbolId(try rt.intern("block"));
 
+        const arity = seq.get().cast(RISeq).arity;
+        if (arity.forwards) {
+            try pushParam(rt, out.get(), sym_rest, Value.fromSymbolId(try rt.intern("*")));
+            try pushParam(rt, out.get(), sym_keyrest, Value.fromSymbolId(try rt.intern("**")));
+            try pushParam(rt, out.get(), sym_block, Value.fromSymbolId(try rt.intern("&")));
+            return;
+        }
+
+        var local_idx: usize = 0;
+        const positional = [_]struct { count: usize, tag: Value }{
+            .{ .count = arity.required, .tag = sym_req },
+            .{ .count = arity.optional, .tag = sym_opt },
+            .{ .count = @intFromBool(arity.has_rest), .tag = sym_rest },
+            .{ .count = arity.post, .tag = sym_req },
+        };
+        for (positional) |group| {
+            for (0..group.count) |_| {
+                try pushParam(rt, out.get(), group.tag, localName(seq.get(), local_idx));
+                local_idx += 1;
+            }
+        }
+
+        const kw_count = seq.get().cast(RISeq).kwNameSlice().len;
+        for (0..kw_count) |j| {
+            const tag = if (arity.kwRequiredAt(j)) sym_keyreq else sym_key;
+            try pushParam(rt, out.get(), tag, seq.get().cast(RISeq).kwNameSlice()[j]);
+        }
+        local_idx += kw_count;
+
+        if (arity.kw_rest) {
+            try pushParam(rt, out.get(), sym_keyrest, localName(seq.get(), local_idx));
+            local_idx += 1;
+        }
+        if (arity.has_block) try pushParam(rt, out.get(), sym_block, localName(seq.get(), local_idx));
+    }
+
+    fn localName(iseq: Value, index: usize) Value {
+        const ids = iseq.cast(RISeq).localIds();
+        return if (index < ids.len) Value.fromSymbolId(ids[index]) else Value.qnil;
+    }
+
+    fn getParameters(rt: *Runtime, recv: Value) runtime.Error!Value {
+        const scope = rt.newScope();
+        defer scope.release();
+
+        const held = scope.holdRef(recv);
+        const out = scope.holdRef(try RArray.init(rt, 0, rt.cArray));
+
+        const sym_req = Value.fromSymbolId(try rt.intern("req"));
+        const sym_rest = Value.fromSymbolId(try rt.intern("rest"));
+
+        // Read after the allocations above: they move the entry.
+        const def = held.get().cast(RMethodObj).entry.cast(RMethod).body();
+
         if (def.kind == .iseq or def.kind == .bmethod) {
-            const iseq = def.code.iseq.cast(RISeq);
-
-            if (iseq.arity.forwards) {
-                const sym_star = Value.fromSymbolId(try rt.intern("*"));
-                const sym_starstar = Value.fromSymbolId(try rt.intern("**"));
-                const sym_amp = Value.fromSymbolId(try rt.intern("&"));
-                try pushParam(rt, out.get(), sym_rest, sym_star);
-                try pushParam(rt, out.get(), sym_keyrest, sym_starstar);
-                try pushParam(rt, out.get(), sym_block, sym_amp);
-                return out.get();
-            }
-
-            const local_ids = iseq.localIds();
-            var local_idx: usize = 0;
-
-            var i: usize = 0;
-            while (i < iseq.arity.required) : (i += 1) {
-                const name = if (local_idx < local_ids.len) Value.fromSymbolId(local_ids[local_idx]) else Value.qnil;
-                local_idx += 1;
-                try pushParam(rt, out.get(), sym_req, name);
-            }
-
-            i = 0;
-            while (i < iseq.arity.optional) : (i += 1) {
-                const name = if (local_idx < local_ids.len) Value.fromSymbolId(local_ids[local_idx]) else Value.qnil;
-                local_idx += 1;
-                try pushParam(rt, out.get(), sym_opt, name);
-            }
-
-            if (iseq.arity.has_rest) {
-                const name = if (local_idx < local_ids.len) Value.fromSymbolId(local_ids[local_idx]) else Value.qnil;
-                local_idx += 1;
-                try pushParam(rt, out.get(), sym_rest, name);
-            }
-
-            i = 0;
-            while (i < iseq.arity.post) : (i += 1) {
-                const name = if (local_idx < local_ids.len) Value.fromSymbolId(local_ids[local_idx]) else Value.qnil;
-                local_idx += 1;
-                try pushParam(rt, out.get(), sym_req, name);
-            }
-
-            const kws = iseq.kwNameSlice();
-            for (kws, 0..) |kw_val, j| {
-                const is_req = iseq.arity.kwRequiredAt(j);
-                const tag = if (is_req) sym_keyreq else sym_key;
-                try pushParam(rt, out.get(), tag, kw_val);
-            }
-            local_idx += kws.len;
-
-            if (iseq.arity.kw_rest) {
-                const name = if (local_idx < local_ids.len) Value.fromSymbolId(local_ids[local_idx]) else Value.qnil;
-                local_idx += 1;
-                try pushParam(rt, out.get(), sym_keyrest, name);
-            }
-
-            if (iseq.arity.has_block) {
-                const name = if (local_idx < local_ids.len) Value.fromSymbolId(local_ids[local_idx]) else Value.qnil;
-                local_idx += 1;
-                try pushParam(rt, out.get(), sym_block, name);
-            }
-
+            try pushIseqParams(rt, out.get(), def.code.iseq, true);
             return out.get();
         }
 
@@ -721,6 +716,16 @@ pub fn primitiveInstanceExec(rt: *Runtime, obj: Value, blk: Value, args: Value) 
 
 /// `Primitive.rb_proc_new(klass, blk)`: `blk` as an instance of `klass`, which is
 /// `blk` itself when it already is one.
+/// `Primitive.rb_proc_parameters(proc, strict)`: `strict` reports them as a lambda would.
+pub fn primitiveProcParameters(rt: *Runtime, blk: Value, strict: Value) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const b = scope.holdRef(blk);
+    const out = scope.holdRef(try RArray.init(rt, 0, rt.cArray));
+    try RMethod.pushIseqParams(rt, out.get(), b.get().cast(RBlock).iseq, strict.isTruthy());
+    return out.get();
+}
+
 pub fn primitiveProcNew(rt: *Runtime, klass: Value, blk: Value) Error!Value {
     if (!blk.isLayout(.block)) return rt.raiseWith(rt.eArgumentError, "tried to create Proc object without a block");
     if (blk.header().class == klass) return blk;
@@ -815,7 +820,12 @@ pub const RBlock = struct {
     }
 
     fn procArity(_: *Runtime, self: Value) Value {
-        return Value.fromInt(self.cast(RBlock).arity().dispatchArity());
+        const blk = self.cast(RBlock);
+        const ar = blk.arity();
+        const n = ar.dispatchArity();
+        // Only a rest makes a proc's count a range; optionals just go unfilled.
+        if (blk.isLambda() or ar.has_rest or n >= 0) return Value.fromInt(n);
+        return Value.fromInt(-n - 1);
     }
 
     pub fn initialize(rt: *Runtime) !void {

@@ -4079,6 +4079,90 @@ test "block and define_method support rest and keyword parameters" {
     );
 }
 
+test "Proc#parameters reports a proc's positionals as optional unless asked as a lambda" {
+    try expectEvalString(
+        \\[[[:opt, :x], [:opt, :y]], [[:req, :x], [:req, :y]], [[:req, :x], [:req, :y]], [[:opt, :x]], [[:req, :a], [:rest, :r], [:keyreq, :k], [:keyrest, :kw], [:block, :b]], []]
+    ,
+        \\[
+        \\  proc { |x, y| }.parameters,
+        \\  lambda { |x, y| }.parameters,
+        \\  proc { |x, y| }.parameters(lambda: true),
+        \\  lambda { |x| }.parameters(lambda: false),
+        \\  ->(a, *r, k:, **kw, &b) {}.parameters,
+        \\  proc { }.parameters,
+        \\].inspect
+    );
+}
+
+test "a block binds optional keywords, defaulting the ones not passed" {
+    try expectEvalString(
+        \\[[1, 1], [1, 2], [1, 2, 3], [1, 0], "unknown keyword: :z", "wrong number of arguments (given 2, expected 1)", [13, 17], [1, 2]]
+    ,
+        \\def pass(*a, **k) = yield(*a, **k)
+        \\l = lambda { |x, k: 1| [x, k] }
+        \\errors = [-> { l.call(1, z: 2) }, -> { l.call(1, 2) }].map do |f|
+        \\  begin
+        \\    f.call
+        \\  rescue ArgumentError => e
+        \\    e.message
+        \\  end
+        \\end
+        \\[
+        \\  l.call(1),
+        \\  l.call(1, k: 2),
+        \\  pass(1, 2) { |a, b, k: (a + b)| [a, b, k] },
+        \\  pass(j: 0) { |k: 1, j: (k + 1)| [k, j] },
+        \\  *errors,
+        \\  [[1, 2], [3, 4]].map { |a, b, k: 10| a + b + k },
+        \\  [proc { |a, k: 1| }.arity, lambda { |a, k:| }.arity],
+        \\].inspect
+    );
+}
+
+test "a proc with keywords spreads one Array, pads with nil, and drops extras" {
+    try expectEvalString(
+        \\[[[1, 2], 1], [1, 2, 1], [[1, 2], nil, 2], [1, 4], [nil, 7], [1, [2], 1], [1, nil, [], 1, {z: 2}], [1, [], nil, 9]]
+    ,
+        \\[
+        \\  proc { |a, k: 1| [a, k] }.call([1, 2]),
+        \\  proc { |a, b, k: 1| [a, b, k] }.call([1, 2]),
+        \\  proc { |a, b, k: 1| [a, b, k] }.call([1, 2], k: 2),
+        \\  proc { |a, k: 1| [a, k] }.call(1, 2, 3, k: 4),
+        \\  proc { |a, k: 1| [a, k] }.call(k: 7),
+        \\  proc { |a, *r, k: 1| [a, r, k] }.call([1, 2]),
+        \\  proc { |a, b, *r, k: 1, **kw| [a, b, r, k, kw] }.call(1, z: 2),
+        \\  proc { |a, *r, z, k: 1| [a, r, z, k] }.call(1, k: 9),
+        \\].inspect
+    );
+}
+
+test "Proc#curry returns lambdas that collect arguments until the arity is met" {
+    try expectEvalString(
+        \\[6, 6, 6, true, [1, 2], [1, [2, 3]], false, "wrong number of arguments (given 2, expected 3)", "wrong number of arguments (given 0, expected 1+)"]
+    ,
+        \\add = lambda { |x, y, z| x + y + z }
+        \\rest = lambda { |x, *r| [x, r] }
+        \\with_block = lambda { |x, y, &b| b }
+        \\errors = [[add, 2], [rest, 0]].map do |l, n|
+        \\  begin
+        \\    l.curry(n)
+        \\  rescue ArgumentError => e
+        \\    e.message
+        \\  end
+        \\end
+        \\[
+        \\  add.curry[1][2][3],
+        \\  add.curry[1, 2][3],
+        \\  add.curry[1, 2, 3],
+        \\  add.curry[1].lambda?,
+        \\  proc { |x, y| [x, y] }.curry[1][2],
+        \\  rest.curry(3)[1][2][3],
+        \\  with_block.curry[1].call(2) {}.nil?,
+        \\  *errors,
+        \\].inspect
+    );
+}
+
 test "rescue *list matches any class in the list" {
     try expectEvalString(
         \\[:ok, TypeError, :second, :bare, "class or module required for rescue clause", :single, :fallthrough]

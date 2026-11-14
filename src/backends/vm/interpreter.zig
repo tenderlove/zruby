@@ -1553,17 +1553,47 @@ pub const VM = struct {
                 const pos = if (cc.given >= kw_count) cc.given - kw_count else 0;
                 if (!ar.acceptsPositional(pos)) return self.rt.raiseArityFor(ar, pos);
             }
-            const callee_kw = iseq.kwNameSlice();
+            const scope = self.rt.newScope();
+            defer scope.release();
+            const held = scope.holdRef(blk);
+            if (!lambda) try self.adjustProcPositionals(&cc, ar, kwsplat);
+            const callee_kw = method_mod.codeIseq(held.get()).cast(RISeq).kwNameSlice();
             try cc.bindKeywordTail(ar, callee_kw, null, kwsplat);
             return cc;
         }
         if (ar.keywords() > 0) {
             const callee_kw = iseq.kwNameSlice();
-            if (kwsplat) {
+            const kw: ?Value = if (kwsplat and cc.given > 0) cc.get(cc.given - 1) else null;
+            var pos: usize = cc.given - @intFromBool(kw != null);
+            if (lambda) {
+                if (!ar.acceptsPositional(pos)) return self.rt.raiseArityFor(ar, pos);
+            } else {
+                const slots: usize = ar.argc() - 1;
+                if (slots > CallConv.window) try cc.setCalleeSlots(slots);
+                const max: usize = ar.required + ar.optional;
+                if (kw == null and pos == 1) {
+                    if (blockAutosplatLen(ar, regs[lir.arg(1)])) |n| {
+                        // Nothing here allocates, so the Array in `arg(1)` stays good.
+                        const arr = regs[lir.arg(1)].cast(RArray);
+                        pos = @min(n, max);
+                        for (0..pos) |i| cc.set(i, arr.slice()[i]);
+                    }
+                }
+                pos = @min(pos, max);
+                if (pos < ar.required) {
+                    cc.fill(pos, ar.required, .qnil);
+                    pos = ar.required;
+                }
+            }
+            if (kw) |hash| {
+                cc.set(pos, hash);
+                cc.given = @intCast(pos + 1);
                 try cc.bindKeywordHash(ar, callee_kw);
             } else {
-                try cc.bindKeywords(ar, cc.given, &.{}, callee_kw);
+                cc.given = @intCast(pos);
+                try cc.bindKeywords(ar, pos, &.{}, callee_kw);
             }
+            return cc;
         }
         if (ar.packs) {
             if (cc.given == 1) {
@@ -1625,6 +1655,55 @@ pub const VM = struct {
         return cc;
     }
 
+    /// A proc's forgiving positionals ahead of keyword binding: one Array spread over
+    /// the parameters, missing ones nil, and extras dropped when no rest takes them.
+    /// A trailing keyword Hash stays last.
+    fn adjustProcPositionals(self: *VM, cc: *CallConv, ar: Arity, kwsplat: bool) RtError!void {
+        const regs = &self.ec.regs;
+        const window = CallConv.window;
+        const kw: ?Value = if (kwsplat and cc.given > 0) cc.get(cc.given - 1) else null;
+        var pos: usize = cc.given - @intFromBool(kw != null);
+        const min: usize = ar.minPositional();
+        if (!ar.has_rest) {
+            const slots: usize = ar.argc() - 1;
+            if (slots > window) try cc.setCalleeSlots(slots);
+        } else if (min + 1 > window) {
+            return self.rt.raiseWith(self.rt.eNotImplementedError, "a block with keywords and more positionals than the argument registers hold");
+        }
+
+        if (kw == null and pos == 1) {
+            if (blockAutosplatLen(ar, regs[lir.arg(1)])) |n| {
+                if (ar.has_rest and n > window) {
+                    if (n + 1 > FrameCall.max_argc) return self.overflow();
+                    const lead: usize = ar.required;
+                    const scope = self.rt.newScope();
+                    defer scope.release();
+                    const held = scope.hold(RArray, regs[lir.arg(1)]);
+                    // Posts ride on the end; the prologue pops them back off.
+                    const rest = scope.hold(RArray, try RArray.init(self.rt, n - lead, self.rt.cArray));
+                    for (lead..n) |i| try rest.ptr().push(self.rt, held.ptr().get(@intCast(i)) catch unreachable);
+                    for (0..lead) |i| regs[lir.arg(@intCast(i + 1))] = held.ptr().get(@intCast(i)) catch unreachable;
+                    self.ec.pending_rest = rest.get();
+                    cc.rest_prebuilt = true;
+                    cc.given = @intCast(n);
+                    return;
+                }
+                // Nothing here allocates, so the Array in `arg(1)` stays good.
+                const arr = regs[lir.arg(1)].cast(RArray);
+                pos = if (ar.maxPositional()) |max| @min(n, max) else n;
+                for (0..pos) |i| cc.set(i, arr.slice()[i]);
+            }
+        }
+
+        if (ar.maxPositional()) |max| pos = @min(pos, max);
+        if (pos < min) {
+            cc.fill(pos, min, .qnil);
+            pos = min;
+        }
+        if (kw) |hash| cc.set(pos, hash);
+        cc.given = @intCast(pos + @intFromBool(kw != null));
+    }
+
     /// A packing block's value: the one argument, nil for none, or an Array of several.
     /// `args` must be rooted: it is read after the Array is allocated.
     fn packArgs(self: *VM, args: []const Value) RtError!Value {
@@ -1647,6 +1726,8 @@ pub const VM = struct {
         const ambiguous = ar.required == 1 and ar.optional == 0 and
             ar.post == 0 and !ar.has_rest and ar.keywords() == 0;
         if (!wants_many or ambiguous) return null;
+        // One positional beside keywords keeps the Array whole.
+        if ((ar.keywords() > 0 or ar.kw_rest) and ar.maxPositional() == 1) return null;
         return only.cast(RArray).len();
     }
 
@@ -10470,19 +10551,6 @@ test "optional positionals past the argument-register window slide across regist
         \\  foo(10, 20, 30, 40, 50, 60, 70, 80, kw: 42)
         \\].inspect
     , "[[1, 2, 3, 4, 5, 6, 7, 8, 99], [1, 2, 3, 4, 5, 6, 7, 8, 42], [10, 2, 3, 4, 5, 6, 7, 8, 42], [10, 20, 30, 40, 50, 60, 70, 8, 42], [10, 20, 30, 40, 50, 60, 70, 80, 42]]");
-}
-
-test "optional keywords the calling convention cannot place yet are rejected" {
-    const mem = testing.allocator;
-    const vm = try Process.init(mem);
-    defer vm.deinit(mem);
-
-    for ([_][]const u8{
-        "[1].each { |x, a: 1| }", // a block's arity is checked against `required`
-        "->(a: 1) { a }.call", // same frame shape as a block
-    }) |src| {
-        try testing.expectError(error.NotImplementedError, vm.evalString(mem, src));
-    }
 }
 
 test "a `**` parameter sweeps up the keywords the method does not declare" {

@@ -253,6 +253,7 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_instance_exec", method.primitiveInstanceExec, .top),
     Builtin.of("rb_module_exec", method.primitiveModuleExec, .top),
     Builtin.of("rb_proc_new", method.primitiveProcNew, .top),
+    Builtin.of("rb_proc_parameters", method.primitiveProcParameters, .initOne(.array)),
     Builtin.of("rb_class_new", @import("class.zig").RClass.primitiveClassNew, .initOne(.class)),
     Builtin.of("rb_module_new", @import("class.zig").RClass.primitiveModuleNew, .initOne(.module)),
     Builtin.of("rb_mod_dup", @import("class.zig").RClass.primitiveModDup, .top),
