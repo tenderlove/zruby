@@ -166,6 +166,14 @@ class Hash
   end
 
   # @frozen
+  #: () -> Array
+  def values
+    out = []
+    each_value { |v| out << v }
+    out
+  end
+
+  # @frozen
   #: () ?{ (untyped, untyped) -> untyped } -> (Hash | Enumerator)
   def select
     return to_enum(:select) { size } unless block_given?
