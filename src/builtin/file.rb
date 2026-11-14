@@ -208,6 +208,14 @@ class File < IO
     (mode & Stat::S_IFMT) == Stat::S_IFDIR
   end
 
+  # @frozen
+  #: (untyped) -> bool
+  def self.symlink? file
+    mode = Primitive.rb_file_stat_mode(path_of(file), false)
+    return false if mode.nil?
+    (mode & Stat::S_IFMT) == Stat::S_IFLNK
+  end
+
   class Stat
     include Comparable
 

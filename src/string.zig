@@ -651,6 +651,8 @@ pub const RString = struct {
         try rt.defineFrozenMethod(rt.cString, "dedup", strUminus);
         try rt.defineFrozenMethod(rt.cString, "succ", strSucc);
         try rt.defineFrozenMethod(rt.cString, "next", strSucc);
+        try rt.defineFrozenMethod(rt.cString, "succ!", strSuccBang);
+        try rt.defineFrozenMethod(rt.cString, "next!", strSuccBang);
         try rt.defineFrozenMethod(rt.cString, "<<", strConcatBang);
         try rt.defineFrozenMethod(rt.cString, "concat", strConcatBang);
         try rt.defineFrozenMethod(rt.cString, "length", strLength);
@@ -837,6 +839,24 @@ pub const RString = struct {
         try buf.appendSlice(rt.mem, recv.cast(RString).slice());
         try succInPlace(rt.mem, &buf, enc, encoding.get(idx).asciiCompatible());
         return rt.newStringIn(buf.items, idx);
+    }
+
+    fn strSuccBang(rt: *Runtime, recv: Value) Error!Value {
+        if (recv.isFrozen()) return rt.raiseFrozen(recv);
+        const idx = recv.encodingIndex();
+        const enc = encoding.onig.encodingFor(idx).?;
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(rt.mem);
+        try buf.appendSlice(rt.mem, recv.cast(RString).slice());
+        try succInPlace(rt.mem, &buf, enc, encoding.get(idx).asciiCompatible());
+
+        const scope = rt.newScope();
+        defer scope.release();
+        const held = scope.hold(RString, recv);
+        if (held.ptr().isEvacuated()) held.ptr().ext().len = 0 else held.ptr().len = 0;
+        try RString.appendRaw(rt, held.get(), buf.items);
+        if (held.get().cachedCoderange() != .unknown) held.get().setCoderange(.unknown);
+        return held.get();
     }
 
     fn strSplit(rt: *Runtime, recv: Value, args: []const Value) Error!Value {

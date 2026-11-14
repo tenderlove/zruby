@@ -333,6 +333,19 @@ class String
   end
 
   # @frozen
+  #: (Integer, String) -> self
+  def insert index, other
+    raise FrozenError, "can't modify frozen String: #{inspect}" if frozen?
+    idx = Primitive.coerce_to(index, :long)
+    str = Primitive.coerce_to(other, :str)
+    len = length
+    idx += len + 1 if idx < 0
+    raise IndexError, "index #{index} out of string" if idx < 0 || idx > len
+    self[idx, 0] = str
+    self
+  end
+
+  # @frozen
   #: () -> bool
   def empty?
     bytesize == 0
