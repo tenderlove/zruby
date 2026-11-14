@@ -192,6 +192,12 @@ class File < IO
   end
 
   # @frozen
+  #: (untyped, untyped) -> Integer
+  def self.symlink old_name, new_name
+    Primitive.rb_file_symlink(path_of(old_name), path_of(new_name))
+  end
+
+  # @frozen
   #: (?Integer) -> Integer
   def self.umask *args
     raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..1)" if args.size > 1

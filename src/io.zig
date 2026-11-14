@@ -1496,6 +1496,16 @@ pub fn builtinFileUnlink(rt: *Runtime, path_arg: Value) Error!Value {
     return Value.qnil;
 }
 
+pub fn builtinFileSymlink(rt: *Runtime, old_arg: Value, new_arg: Value) Error!Value {
+    var oldbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const old_path = try cPath(rt, old_arg, &oldbuf);
+    var newbuf: [std.fs.max_path_bytes]u8 = undefined;
+    _ = try cPath(rt, new_arg, &newbuf);
+    const rc = std.c.symlink(@ptrCast(&oldbuf), @ptrCast(&newbuf));
+    if (rc != 0) return errno.raise(rt, std.c.errno(rc), "symlink_s", old_path);
+    return Value.fromInt(0);
+}
+
 pub fn builtinFileUmask(rt: *Runtime, mask_arg: Value) Error!Value {
     if (mask_arg.isNil()) {
         const cur = std.c.umask(0);

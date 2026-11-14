@@ -23,6 +23,22 @@ pub fn builtinDirMkdir(rt: *Runtime, path_arg: Value, mode_arg: Value) Error!Val
     return Value.fromInt(0);
 }
 
+pub fn builtinDirRmdir(rt: *Runtime, path_arg: Value) Error!Value {
+    var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try io.cPath(rt, path_arg, &pathbuf);
+    const rc = std.c.rmdir(@ptrCast(&pathbuf));
+    if (rc != 0) return errno.raise(rt, std.c.errno(rc), "rmdir", path);
+    return Value.fromInt(0);
+}
+
+pub fn builtinDirChdir(rt: *Runtime, path_arg: Value) Error!Value {
+    var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try io.cPath(rt, path_arg, &pathbuf);
+    const rc = std.c.chdir(@ptrCast(&pathbuf));
+    if (rc != 0) return errno.raise(rt, std.c.errno(rc), "chdir", path);
+    return Value.fromInt(0);
+}
+
 pub fn builtinDirEntries(rt: *Runtime, path_arg: Value, quiet: Value) Error!Value {
     if (!path_arg.isString()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(path_arg)});
 

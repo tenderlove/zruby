@@ -28,17 +28,199 @@ class File
 end
 
 class Dir
+  include Enumerable
+
   # @frozen
   #: () -> String
   def self.pwd
     Primitive.rb_dir_getwd
   end
 
-  # CRuby hangs `getwd` on the same C function under its POSIX name.
+  class << self
+    alias getwd pwd
+  end
+
+  # @frozen
+  #: (String) -> Integer
+  def self.rmdir dirname
+    path = dirname.respond_to?(:to_path) ? dirname.to_path : dirname
+    Primitive.rb_dir_rmdir(Primitive.coerce_to(path, :str))
+  end
+
+  class << self
+    alias delete rmdir
+    alias unlink rmdir
+  end
+
+  # @frozen
+  #: (String) -> bool
+  def self.empty? dirname
+    children(dirname).empty?
+  rescue Errno::ENOTDIR
+    false
+  end
+
+  # @frozen
+  #: (?String) -> Integer
+  #: (?String) { (String) -> untyped } -> untyped
+  def self.chdir path = nil
+    if path.nil?
+      path = ENV["HOME"] || raise(ArgumentError, "HOME/LOGDIR not set")
+    else
+      path = path.respond_to?(:to_path) ? path.to_path : path
+      path = Primitive.coerce_to(path, :str)
+    end
+    if block_given?
+      prev = pwd
+      Primitive.rb_dir_chdir(path)
+      begin
+        yield path
+      ensure
+        Primitive.rb_dir_chdir(prev)
+      end
+    else
+      Primitive.rb_dir_chdir(path)
+    end
+  end
+
+  # @frozen
+  #: (?String) -> String
+  def self.home user = nil
+    if user.nil?
+      h = ENV["HOME"]
+      return h.dup if h
+      raise ArgumentError, "couldn't find HOME environment -- expanding '~'"
+    end
+    raise ArgumentError, "user #{user} doesn't exist"
+  end
+
+  # @frozen
+  #: (String) -> Dir
+  #: (String) { (Dir) -> untyped } -> untyped
+  def self.open dirname, encoding: nil
+    dir = new(dirname, encoding: encoding)
+    return dir unless block_given?
+    begin
+      yield dir
+    ensure
+      dir.close
+    end
+  end
+
+  # @frozen
+  #: (String) { (String) -> void } -> nil
+  def self.foreach dirname, encoding: nil
+    return to_enum(:foreach, dirname, encoding: encoding) unless block_given?
+    open(dirname, encoding: encoding) { |dir| dir.each { |e| yield e } }
+    nil
+  end
+
+  # @frozen
+  #: (String, ?encoding: Encoding | String | nil) -> void
+  def initialize dirname, encoding: nil
+    path = dirname.respond_to?(:to_path) ? dirname.to_path : dirname
+    @path = Primitive.coerce_to(path, :str).dup
+    @entries = Dir.entries(@path)
+    @pos = 0
+    @closed = false
+  end
+
+  # @frozen
+  #: () -> String?
+  def read
+    raise IOError, "closed directory" if @closed
+    return nil if @pos >= @entries.size
+    entry = @entries[@pos]
+    @pos += 1
+    entry
+  end
+
+  # @frozen
+  #: () { (String) -> void } -> self
+  def each
+    return to_enum(:each) unless block_given?
+    raise IOError, "closed directory" if @closed
+    while (entry = read)
+      yield entry
+    end
+    self
+  end
+
+  # @frozen
+  #: () { (String) -> void } -> self
+  def each_child
+    return to_enum(:each_child) unless block_given?
+    raise IOError, "closed directory" if @closed
+    while (entry = read)
+      next if entry == "." || entry == ".."
+      yield entry
+    end
+    self
+  end
+
+  # @frozen
+  #: () -> Array[String]
+  def children
+    raise IOError, "closed directory" if @closed
+    out = []
+    while (entry = read)
+      out << entry unless entry == "." || entry == ".."
+    end
+    out
+  end
+
+  # @frozen
+  #: () -> nil
+  def close
+    @closed = true
+    nil
+  end
+
+  # @frozen
+  #: () -> self
+  def rewind
+    raise IOError, "closed directory" if @closed
+    @pos = 0
+    self
+  end
+
+  # @frozen
+  #: () -> Integer
+  def tell
+    raise IOError, "closed directory" if @closed
+    @pos
+  end
+
+  alias pos tell
+
+  # @frozen
+  #: (Integer) -> self
+  def seek pos
+    raise IOError, "closed directory" if @closed
+    p = Primitive.coerce_to(pos, :long)
+    @pos = p < 0 ? 0 : (p > @entries.size ? @entries.size : p)
+    self
+  end
+
+  # @frozen
+  #: (Integer) -> Integer
+  def pos= pos
+    seek(pos)
+    pos
+  end
+
   # @frozen
   #: () -> String
-  def self.getwd
-    Primitive.rb_dir_getwd
+  def path
+    @path
+  end
+
+  alias to_path path
+
+  # @frozen
+  #: () -> String
+  def inspect
+    "#<#{self.class}:#{@path}>"
   end
 
   # @frozen
