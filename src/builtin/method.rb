@@ -3,7 +3,9 @@ class Method
   #: () -> Proc
   def to_proc
     m = self
-    proc { |*args, &block| m.call(*args, &block) }
+    pr = lambda { |*args, **kw, &block| m.call(*args, **kw, &block) }
+    Primitive.rb_setiv(pr, :__method__, m)
+    pr
   end
 
   # @frozen
@@ -54,7 +56,17 @@ class Proc
   # @frozen
   #: (?lambda: bool?) -> Array
   def parameters lambda: nil
+    m = Primitive.rb_getiv(self, :__method__)
+    return m.parameters unless m.nil?
+    return [[:req], [:rest]] if Primitive.rb_getiv(self, :__symbol__)
     Primitive.rb_proc_parameters(self, lambda.nil? ? lambda? : lambda)
+  end
+
+  # @frozen
+  #: () -> Integer
+  def arity
+    m = Primitive.rb_getiv(self, :__method__)
+    m.nil? ? Primitive.rb_proc_arity(self) : m.arity
   end
 
   # @frozen
@@ -67,8 +79,17 @@ class Proc
       arity = required
     else
       arity = Primitive.coerce_to(arity, :long)
-      if lambda? && (variadic ? arity < required : arity != required)
-        raise ArgumentError, "wrong number of arguments (given #{arity}, expected #{required}#{"+" if variadic})"
+      if lambda?
+        params = parameters
+        max = nil
+        if params.none? { |type, _| type == :rest }
+          max = params.count { |type, _| type == :req || type == :opt }
+          max += 1 if params.any? { |type, _| type == :key || type == :keyreq || type == :keyrest }
+        end
+        if arity < required || (max && arity > max)
+          expected = max.nil? ? "#{required}+" : (max == required ? required.to_s : "#{required}..#{max}")
+          raise ArgumentError, "wrong number of arguments (given #{arity}, expected #{expected})"
+        end
       end
     end
 

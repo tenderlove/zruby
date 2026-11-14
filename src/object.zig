@@ -1230,7 +1230,7 @@ pub fn forEachReference(
                 if (d.block.isHeapObject()) visit(ctx, &d.block);
             },
             // A code address, a symbol id, or no body at all; none has a cref.
-            .native, .block_given, .block_call, .zsuper, .send, .public_send, .ivar_get, .ivar_set, .struct_aref, .struct_aset, .binding => {},
+            .native, .block_given, .block_call, .zsuper, .send, .public_send, .method_call, .ivar_get, .ivar_set, .struct_aref, .struct_aset, .binding => {},
         },
         // `entry` is the one that fails silently: unvisited, a live `Method` has its
         // def and bytecode swept from under it.

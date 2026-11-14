@@ -1131,7 +1131,64 @@ pub const Compiler = struct {
     }
 
     /// A local no source names, for a parameter Prism gives none.
+    fn appendParamLocals(cc: *Compiler, out: *std.ArrayList(Local), params: *const c.pm_parameters_node_t) !void {
+        const positional = [_]struct { list: c.pm_node_list_t, rest: bool = false }{
+            .{ .list = params.*.requireds },
+            .{ .list = params.*.optionals },
+            .{ .list = .{}, .rest = true },
+            .{ .list = params.*.posts },
+            .{ .list = params.*.keywords },
+        };
+        for (positional) |group| {
+            if (group.rest) {
+                const rest = params.*.rest orelse continue;
+                const local: Local = switch (c.PM_NODE_TYPE(rest)) {
+                    c.PM_REST_PARAMETER_NODE => blk: {
+                        const rp: *const c.pm_rest_parameter_node_t = @ptrCast(@alignCast(rest));
+                        break :blk if (rp.*.name != 0) .{ .name = cc.stringFromId(rp.*.name), .id = rp.*.name } else .{ .name = "*" };
+                    },
+                    else => .{ .name = implicit_rest },
+                };
+                try out.append(cc.allocator, local);
+                continue;
+            }
+            if (group.list.size == 0) continue;
+            for (group.list.nodes[0..group.list.size]) |param| {
+                // `name` sits at the same offset in every named parameter node.
+                const named: *const c.pm_required_parameter_node_t = @ptrCast(@alignCast(param));
+                try out.append(cc.allocator, if (c.PM_NODE_TYPE(param) == c.PM_MULTI_TARGET_NODE)
+                    .{ .name = "%destructured" }
+                else
+                    .{ .name = cc.stringFromId(named.*.name), .id = named.*.name });
+            }
+        }
+        if (params.*.keyword_rest) |kr| {
+            if (c.PM_NODE_TYPE(kr) == c.PM_KEYWORD_REST_PARAMETER_NODE) {
+                const kp: *const c.pm_keyword_rest_parameter_node_t = @ptrCast(@alignCast(kr));
+                try out.append(cc.allocator, if (kp.*.name != 0) .{ .name = cc.stringFromId(kp.*.name), .id = kp.*.name } else .{ .name = "**" });
+            }
+        }
+        if (params.*.block) |blk| {
+            if (c.PM_NODE_TYPE(blk) == c.PM_BLOCK_PARAMETER_NODE) {
+                const bp: *const c.pm_block_parameter_node_t = @ptrCast(@alignCast(blk));
+                try out.append(cc.allocator, if (bp.*.name != 0) .{ .name = cc.stringFromId(bp.*.name), .id = bp.*.name } else .{ .name = "&" });
+            }
+        }
+    }
+
+    /// The rest `|a,|` implies, which `parameters` and `arity` leave out.
+    pub const implicit_rest = "%*";
+
+    /// Binds a positional parameter, unless an earlier one of the same name
+    /// (`|_, _|`) already did.
+    fn bindParam(cc: *Compiler, scope: *Scope, bound: *std.ArrayList(Var), v: Var, value: *Insn) !void {
+        for (bound.items) |b| if (std.meta.eql(b, v)) return;
+        try bound.append(cc.allocator, v);
+        try scope.writeVariable(v, scope.currentBlock(), value);
+    }
+
     fn hiddenLocal(scope: *Scope, name: []const u8) !Var {
+        if (scope.localSlotNamed(name)) |found| return scope.local_vars[found];
         const slot = scope.locals.len;
         try scope.appendLocals(&.{.{ .name = name }});
         return scope.local_vars[slot];
@@ -2433,14 +2490,19 @@ pub const Compiler = struct {
             },
         }
 
-        var locals: []const Local = &.{};
+        // Parameters lead the table in declaration order, which is how
+        // `parameters` finds their names; the body's own locals follow.
+        var local_list: std.ArrayList(Local) = .empty;
+        defer local_list.deinit(cc.allocator);
+        if (parameters_node) |params| try cc.appendParamLocals(&local_list, params);
+        const param_locals = local_list.items.len;
         if (node.*.locals.size > 0) {
-            const ids = node.*.locals.ids[0..node.*.locals.size];
-            const buf = try cc.allocator.alloc(Local, ids.len);
-            for (ids, buf) |id, *l| l.* = .{ .name = cc.stringFromId(id), .id = id };
-            locals = buf;
+            ids: for (node.*.locals.ids[0..node.*.locals.size]) |id| {
+                for (local_list.items[0..param_locals]) |l| if (l.id == id) continue :ids;
+                try local_list.append(cc.allocator, .{ .name = cc.stringFromId(id), .id = id });
+            }
         }
-        defer if (locals.len > 0) cc.allocator.free(locals);
+        const locals: []const Local = local_list.items;
 
         const scope = try Scope.init(cc.allocator, cc.scope_ids, scope_name, parent, locals);
         errdefer scope.deinit();
@@ -2481,6 +2543,8 @@ pub const Compiler = struct {
 
         var destructures: std.ArrayList(struct { node: *const c.pm_multi_target_node_t, value: *Insn }) = .empty;
         defer destructures.deinit(cc.allocator);
+        var bound: std.ArrayList(Var) = .empty;
+        defer bound.deinit(cc.allocator);
 
         if (parameters_node) |params| {
             requireds_list = &params.*.requireds;
@@ -2524,7 +2588,7 @@ pub const Compiler = struct {
                                 const p: *const c.pm_required_parameter_node_t = @ptrCast(@alignCast(param));
                                 req_names[i] = cc.stringFromId(p.*.name);
                                 req_vars[i] = try cc.localVar(scope, p.*.name);
-                                try scope.writeVariable(req_vars[i], scope.currentBlock(), value);
+                                try cc.bindParam(scope, &bound, req_vars[i], value);
                             },
                             // `do |(a, b), i|`: the slot itself gets a hidden name, so a
                             // bare `super` forwards the argument as it was passed rather
@@ -2584,7 +2648,7 @@ pub const Compiler = struct {
                     const pp: *const c.pm_required_parameter_node_t = @ptrCast(@alignCast(pnode));
                     name.* = cc.stringFromId(pp.*.name);
                     v.* = try cc.localVar(scope, pp.*.name);
-                    try scope.writeVariable(v.*, scope.currentBlock(), try scope.pushGetParam(idx));
+                    try cc.bindParam(scope, &bound, v.*, try scope.pushGetParam(idx));
                 }
                 scope.post_names = post_names;
                 scope.post_vars = post_vars;
@@ -2714,7 +2778,7 @@ pub const Compiler = struct {
                             if (rp.*.name != 0) break :blk .{ cc.stringFromId(rp.*.name), try cc.localVar(scope, rp.*.name) };
                             break :blk .{ "*", try hiddenLocal(scope, "*") };
                         },
-                        c.PM_IMPLICIT_REST_NODE => .{ "*", try hiddenLocal(scope, "*") },
+                        c.PM_IMPLICIT_REST_NODE => .{ implicit_rest, try hiddenLocal(scope, implicit_rest) },
                         else => return cc.notImplemented(rest_node, "a rest parameter of this kind"),
                     };
 
@@ -2724,6 +2788,8 @@ pub const Compiler = struct {
                         const posts = params.*.posts.nodes[0..params.*.posts.size];
                         const post_names = try scope.arena.allocator().alloc([]const u8, posts.len);
                         const post_vars = try scope.arena.allocator().alloc(Var, posts.len);
+                        const post_values = try scope.arena.allocator().alloc(?*Insn, posts.len);
+                        @memset(post_values, null);
                         var pi = posts.len;
                         while (pi > 0) {
                             pi -= 1;
@@ -2743,8 +2809,10 @@ pub const Compiler = struct {
                                 },
                                 else => return cc.notImplemented(posts[pi], null),
                             }
-                            try scope.writeVariable(post_vars[pi], scope.currentBlock(), popped);
+                            if (c.PM_NODE_TYPE(posts[pi]) == c.PM_REQUIRED_PARAMETER_NODE) post_values[pi] = popped else try scope.writeVariable(post_vars[pi], scope.currentBlock(), popped);
                         }
+                        // Bound in declaration order: the first of a repeated `_` keeps its value.
+                        for (post_vars, post_values) |v, value| if (value) |val| try cc.bindParam(scope, &bound, v, val);
                         scope.post_names = post_names;
                         scope.post_vars = post_vars;
                     }

@@ -1876,6 +1876,10 @@ pub const Runtime = struct {
                 }
                 return self.dispatchEntryWithBlock(found, target, recv, args[1..], blk);
             },
+            .method_call => {
+                const m = recv.cast(@import("method.zig").RMethodObj);
+                return self.dispatchEntryWithBlock(m.entry, m.entry.cast(RMethod).name, m.recv, args, blk);
+            },
             .zsuper => unreachable, // `resolveZSuper` returns no such entry
         }
     }

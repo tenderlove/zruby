@@ -36,6 +36,8 @@ class Symbol
     cached = Primitive.rb_sym_proc_lookup(self)
     return cached unless cached.nil?
     sym = self
-    Primitive.rb_sym_proc_store(self, ->(recv, *args, &blk) { recv.public_send(sym, *args, &blk) })
+    pr = ->(recv, *args, &blk) { recv.public_send(sym, *args, &blk) }
+    Primitive.rb_setiv(pr, :__symbol__, true)
+    Primitive.rb_sym_proc_store(self, pr)
   end
 end

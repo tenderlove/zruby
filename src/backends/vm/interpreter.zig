@@ -2703,7 +2703,14 @@ pub const VM = struct {
                     };
                 }
 
-                while (def.kind == .send or def.kind == .public_send) {
+                while (def.kind == .send or def.kind == .public_send or def.kind == .method_call) {
+                    if (def.kind == .method_call) {
+                        const bound = regs[0].cast(RMethodObj);
+                        target = bound.entry;
+                        regs[0] = bound.recv;
+                        def = target.cast(RMethod).body();
+                        continue;
+                    }
                     const public_only = def.kind == .public_send;
                     if (cc.given == 0) {
                         self.ec.sp = cc.sp;
@@ -2938,7 +2945,7 @@ pub const VM = struct {
                         continue :vm v.step(publish, pc);
                     },
                     .zsuper => unreachable,
-                    .send, .public_send => unreachable,
+                    .send, .public_send, .method_call => unreachable,
                 }
             },
             .defmethod => {

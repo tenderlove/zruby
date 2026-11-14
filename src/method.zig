@@ -41,6 +41,8 @@ pub const RMethodDef = struct {
     /// `.struct_aref` and `.struct_aset` are a struct member's reader and writer: the
     /// body is the member's index, and the `.call` opcode indexes the values directly.
     /// `.binding` is `Kernel#binding`
+    /// `.method_call` is `Method#call`: the call goes on to the bound entry with the
+    /// arguments, keywords and block as the site passed them.
     pub const Kind = enum(u8) {
         native,
         iseq,
@@ -50,6 +52,7 @@ pub const RMethodDef = struct {
         zsuper,
         send,
         public_send,
+        method_call,
         ivar_get,
         ivar_set,
         binding,
@@ -100,7 +103,7 @@ pub const RMethodDef = struct {
     /// A frame-special method (see `Kind`). Holds no references and no code of
     /// its own — the kind byte is the entire payload.
     pub fn initFrameSpecial(rt: *Runtime, kind: Kind, arty: i32, original_id: SymbolId) !Value {
-        std.debug.assert(kind == .block_given or kind == .block_call or kind == .send or kind == .public_send or kind == .binding);
+        std.debug.assert(kind == .block_given or kind == .block_call or kind == .send or kind == .public_send or kind == .method_call or kind == .binding);
         return Value.fromHeapPtr(try alloc(rt, kind, .{ .none = 0 }, arty, original_id));
     }
 
@@ -251,7 +254,9 @@ pub const RMethod = struct {
     pub fn initialize(rt: *Runtime) !void {
         rt.cMethod = try rt.defineClass("Method", rt.cObject);
         try rt.undefAllocFunc(rt.cMethod);
-        try rt.defineFrozenMethod(rt.cMethod, "call", doCall);
+        for ([_][]const u8{ "call", "()", "[]", "===" }) |name| {
+            try rt.defineEntry(rt.cMethod, try rt.intern(name), .{ .frame_special = .{ .kind = .method_call, .arity = -1, .lock = .frozen } }, .public);
+        }
         try rt.defineFrozenMethod(rt.cMethod, "arity", getArity);
         try rt.defineFrozenMethod(rt.cMethod, "name", getName);
         try rt.defineFrozenMethod(rt.cMethod, "owner", getOwner);
@@ -279,15 +284,6 @@ pub const RMethod = struct {
 
     /// Both are read out of the cell and held: the body can collect, and the bound
     /// receiver may be reachable through this cell and nowhere else.
-    fn doCall(rt: *Runtime, recv: Value, args: []const Value) runtime.Error!Value {
-        const scope = rt.newScope();
-        defer scope.release();
-        const target = scope.holdRef(recv.cast(RMethodObj).recv);
-        const entry = scope.holdRef(recv.cast(RMethodObj).entry);
-        const id = entry.get().cast(RMethod).name;
-        return rt.dispatchEntry(entry.get(), id, target.get(), args);
-    }
-
     fn getArity(_: *Runtime, recv: Value) runtime.Error!Value {
         return Value.fromInt(recv.cast(RMethodObj).entry.cast(RMethod).body().arity().dispatchArity());
     }
@@ -478,28 +474,36 @@ pub const RMethod = struct {
         };
         for (positional) |group| {
             for (0..group.count) |_| {
-                try pushParam(rt, out.get(), group.tag, localName(seq.get(), local_idx));
+                const name = localName(rt, seq.get(), local_idx);
                 local_idx += 1;
+                // The rest `|a,|` implies is not a parameter anyone declared.
+                if (name == null and group.tag == sym_rest) continue;
+                try pushParam(rt, out.get(), group.tag, name);
             }
         }
 
+        // The locals keep declaration order; the keyword table is sorted by name.
         const kw_count = seq.get().cast(RISeq).kwNameSlice().len;
-        for (0..kw_count) |j| {
-            const tag = if (arity.kwRequiredAt(j)) sym_keyreq else sym_key;
-            try pushParam(rt, out.get(), tag, seq.get().cast(RISeq).kwNameSlice()[j]);
+        for (0..kw_count) |_| {
+            const name = localName(rt, seq.get(), local_idx) orelse Value.qnil;
+            local_idx += 1;
+            const j = std.mem.indexOfScalar(Value, seq.get().cast(RISeq).kwNameSlice(), name) orelse continue;
+            try pushParam(rt, out.get(), if (arity.kwRequiredAt(j)) sym_keyreq else sym_key, name);
         }
-        local_idx += kw_count;
 
         if (arity.kw_rest) {
-            try pushParam(rt, out.get(), sym_keyrest, localName(seq.get(), local_idx));
+            try pushParam(rt, out.get(), sym_keyrest, localName(rt, seq.get(), local_idx));
             local_idx += 1;
         }
-        if (arity.has_block) try pushParam(rt, out.get(), sym_block, localName(seq.get(), local_idx));
+        if (arity.has_block) try pushParam(rt, out.get(), sym_block, localName(rt, seq.get(), local_idx));
     }
 
-    fn localName(iseq: Value, index: usize) Value {
+    /// The parameter's name, or null for one the compiler named itself.
+    fn localName(rt: *Runtime, iseq: Value, index: usize) ?Value {
         const ids = iseq.cast(RISeq).localIds();
-        return if (index < ids.len) Value.fromSymbolId(ids[index]) else Value.qnil;
+        if (index >= ids.len) return null;
+        if (std.mem.startsWith(u8, rt.id2name(ids[index]), "%")) return null;
+        return Value.fromSymbolId(ids[index]);
     }
 
     fn getParameters(rt: *Runtime, recv: Value) runtime.Error!Value {
@@ -819,9 +823,10 @@ pub const RBlock = struct {
         return Value.fromBool(self.cast(RBlock).isLambda());
     }
 
-    fn procArity(_: *Runtime, self: Value) Value {
+    pub fn procArity(rt: *Runtime, self: Value) Error!Value {
         const blk = self.cast(RBlock);
-        const ar = blk.arity();
+        var ar = blk.arity();
+        if (ar.has_rest and RMethod.localName(rt, blk.iseq, ar.required + ar.optional) == null) ar.has_rest = false;
         const n = ar.dispatchArity();
         // Only a rest makes a proc's count a range; optionals just go unfilled.
         if (blk.isLambda() or ar.has_rest or n >= 0) return Value.fromInt(n);
@@ -830,7 +835,6 @@ pub const RBlock = struct {
 
     pub fn initialize(rt: *Runtime) !void {
         rt.cProc = try rt.defineClass("Proc", rt.cObject);
-        try rt.defineFrozenMethod(rt.cProc, "arity", procArity);
         try rt.defineFrozenMethod(rt.cProc, "lambda?", procLambdaP);
         try rt.undefAllocFunc(rt.cProc);
         // Frame-special, public, variadic (the receiver block's own arity governs;

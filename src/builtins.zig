@@ -3506,11 +3506,12 @@ test "a re-entrant call wider than the argument convention raises rather than wr
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
-    // `Method#call` is a re-entrant caller: it stages straight into the register window
-    // with no spilling, so it tops out at `max_args` — receiver + 7. `seven` at the
-    // boundary goes through. The direct compiled call to `eight` spills its overflow to
-    // the stack and works, but reaching `eight` *re-entrantly* is one past the window,
-    // so it raises rather than writing out of bounds.
+    // `UnboundMethod#bind_call` is a re-entrant caller: it stages straight into the
+    // register window with no spilling, so it tops out at `max_args` — receiver + 7.
+    // `seven` at the boundary goes through. A compiled call to `eight`, direct or
+    // through `Method#call`, spills its overflow to the stack and works, but reaching
+    // `eight` *re-entrantly* is one past the window, so it raises rather than writing
+    // out of bounds.
     try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
         \\class Wide
         \\  def seven(a, b, c, d, e, f, g)
@@ -3521,10 +3522,10 @@ test "a re-entrant call wider than the argument convention raises rather than wr
         \\  end
         \\end
         \\w = Wide.new
-        \\boundary = w.method(:seven).call(1, 2, 3, 4, 5, 6, 7) == 28
-        \\direct = w.eight(1, 2, 3, 4, 5, 6, 7, 8) == 36
+        \\boundary = Wide.instance_method(:seven).bind_call(w, 1, 2, 3, 4, 5, 6, 7) == 28
+        \\direct = w.eight(1, 2, 3, 4, 5, 6, 7, 8) == 36 && w.method(:eight).call(1, 2, 3, 4, 5, 6, 7, 8) == 36
         \\guarded = begin
-        \\  w.method(:eight).call(1, 2, 3, 4, 5, 6, 7, 8)
+        \\  Wide.instance_method(:eight).bind_call(w, 1, 2, 3, 4, 5, 6, 7, 8)
         \\  false
         \\rescue ArgumentError => e
         \\  e.message == "too many arguments for a re-entrant call"
@@ -4133,6 +4134,72 @@ test "a proc with keywords spreads one Array, pads with nil, and drops extras" {
         \\  proc { |a, b, *r, k: 1, **kw| [a, b, r, k, kw] }.call(1, z: 2),
         \\  proc { |a, *r, z, k: 1| [a, r, z, k] }.call(1, k: 9),
         \\].inspect
+    );
+}
+
+test "parameters names each parameter in declaration order and leaves hidden ones unnamed" {
+    try expectEvalString(
+        \\[[[:opt], [:opt, :c]], [[:opt, :a]], 1, [[:rest, :*], [:keyrest, :**], [:block, :&]], [[:req, :a], [:rest, :*], [:req, :b], [:keyreq, :z], [:key, :k]], [[:req], [:req, :c]], [[:opt, :_], [:opt, :_]], 1]
+    ,
+        \\def anon(*, **, &) = nil
+        \\def mixed(a, *, b, z:, k: 1) = nil
+        \\def apart((a, b), c) = nil
+        \\[
+        \\  proc { |(a, b), c| }.parameters,
+        \\  proc { |a,| }.parameters,
+        \\  proc { |a,| }.arity,
+        \\  method(:anon).parameters,
+        \\  method(:mixed).parameters,
+        \\  method(:apart).parameters,
+        \\  proc { |_, _| }.parameters,
+        \\  proc { |_, _| _ }.call(1, 2),
+        \\].inspect
+    );
+}
+
+test "Method#call and Method#to_proc pass keywords and a block on to the method" {
+    try expectEvalString(
+        \\[[1, 2, [3], 4, 5], [1, 1, [], 2, nil], [1, 2, [], 9, nil], true, -2, [[:req, :a], [:opt, :b], [:rest, :r], [:key, :k], [:block, :blk]], [[[1, 2], 1, [], 2, nil]]]
+    ,
+        \\def m(a, b = 1, *r, k: 2, &blk) = [a, b, r, k, blk&.call]
+        \\meth = method(:m)
+        \\pr = meth.to_proc
+        \\[
+        \\  meth.call(1, 2, 3, k: 4) { 5 },
+        \\  meth[1],
+        \\  pr.call(1, 2, k: 9),
+        \\  pr.lambda?,
+        \\  pr.arity,
+        \\  pr.parameters,
+        \\  [[1, 2]].map(&meth),
+        \\].inspect
+    );
+}
+
+test "a Symbol's proc reports one required parameter and a rest, both unnamed" {
+    try expectEvalString(
+        \\[[[:req], [:rest]], -2, true]
+    ,
+        \\pr = :upcase.to_proc
+        \\[pr.parameters, pr.arity, pr.lambda?].inspect
+    );
+}
+
+test "Proc#curry checks an explicit arity against a lambda's optional parameters" {
+    try expectEvalString(
+        \\[[1, 2], [1, 2], "wrong number of arguments (given 0, expected 1..2)", "wrong number of arguments (given 3, expected 1..2)", "wrong number of arguments (given 0, expected 1+)"]
+    ,
+        \\def two(a, b = 2) = [a, b]
+        \\def many(a, *r) = [a, r]
+        \\pr = method(:two).to_proc
+        \\errors = [[pr, 0], [pr, 3], [method(:many).to_proc, 0]].map do |l, n|
+        \\  begin
+        \\    l.curry(n)
+        \\  rescue ArgumentError => e
+        \\    e.message
+        \\  end
+        \\end
+        \\[pr.curry[1], pr.curry(2)[1][2], *errors].inspect
     );
 }
 
