@@ -78,6 +78,7 @@ fn rbconfigSource(b: *std.Build, target: std.Build.ResolvedTarget, platform: Rub
         .windows => "dll",
         else => "so",
     };
+    const dldflags = if (target.result.os.tag.isDarwin()) "-Wl,-undefined,dynamic_lookup" else "";
 
     return b.fmt(
         \\# frozen_string_literal: false
@@ -139,11 +140,30 @@ fn rbconfigSource(b: *std.Build, target: std.Build.ResolvedTarget, platform: Rub
         \\  CONFIG["CPP"] = {[cpp]s}
         \\  CONFIG["CXX"] = {[cxx]s}
         \\  CONFIG["CFLAGS"] = ""
+        \\  CONFIG["CCDLFLAGS"] = "-fPIC"
         \\  CONFIG["CXXFLAGS"] = ""
         \\  CONFIG["ARCH_FLAG"] = ""
         \\  CONFIG["CPPFLAGS"] = ""
-        \\  CONFIG["LDFLAGS"] = ""
-        \\  CONFIG["DLDFLAGS"] = ""
+        \\  CONFIG["LDFLAGS"] = {[dldflags]s}
+        \\  CONFIG["DLDFLAGS"] = {[dldflags]s}
+        \\  CONFIG["LDSHARED"] = CONFIG["CC"] + " -shared"
+        \\  CONFIG["LDSHAREDXX"] = CONFIG["CXX"] + " -shared"
+        \\  CONFIG["OUTFLAG"] = "-o "
+        \\  CONFIG["COUTFLAG"] = "-o "
+        \\  CONFIG["CSRCFLAG"] = ""
+        \\  CONFIG["CPPOUTFILE"] = "-o conftest.i"
+        \\  CONFIG["NULLCMD"] = ":"
+        \\  CONFIG["PATH_SEPARATOR"] = ":"
+        \\  CONFIG["AR"] = CONFIG["ZIG"] + " ar"
+        \\  CONFIG["RANLIB"] = CONFIG["ZIG"] + " ranlib"
+        \\  CONFIG["RM"] = "rm -f"
+        \\  CONFIG["RMALL"] = "rm -fr"
+        \\  CONFIG["RMDIRS"] = "rmdir -p"
+        \\  CONFIG["MAKEDIRS"] = "mkdir -p"
+        \\  CONFIG["INSTALL"] = "install -c"
+        \\  CONFIG["INSTALL_PROG"] = "$(INSTALL) -m 0755"
+        \\  CONFIG["INSTALL_DATA"] = "$(INSTALL) -m 0644"
+        \\  CONFIG["CP"] = "cp"
         \\  CONFIG["LIBEXT"] = "a"
         \\  CONFIG["OBJEXT"] = "o"
         \\  CONFIG["LIBS"] = ""
@@ -167,6 +187,21 @@ fn rbconfigSource(b: *std.Build, target: std.Build.ResolvedTarget, platform: Rub
         \\
         \\  def RbConfig.expand val, config = CONFIG
         \\    return val unless val.is_a?(String) && (val.include?('$(') || val.include?('${{'))
+        \\    newval = val.gsub(/\$\$|\$\(([^()]+)\)|\$\{{([^{{}}]+)\}}/) do
+        \\      var = $&
+        \\      if !(v = $1 || $2)
+        \\        '$'
+        \\      elsif key = config[v = v[/\A[^:]+(?=(?::(.*?)=(.*))?\z)/]]
+        \\        pat, sub = $1, $2
+        \\        config[v] = false
+        \\        config[v] = RbConfig.expand(key, config)
+        \\        key = key.gsub(/#{{Regexp.quote(pat)}}(?=\s|\z)/) {{ sub }} if pat
+        \\        key
+        \\      else
+        \\        var
+        \\      end
+        \\    end
+        \\    val.replace(newval) unless newval == val
         \\    val
         \\  end
         \\
@@ -195,6 +230,7 @@ fn rbconfigSource(b: *std.Build, target: std.Build.ResolvedTarget, platform: Rub
         .api_version = rubyString(b, b.fmt("{s}.{s}", .{ major, minor })),
         .exeext = rubyString(b, target.result.exeFileExt()),
         .dlext = rubyString(b, dlext),
+        .dldflags = rubyString(b, dldflags),
         .arch = rubyString(b, arch),
         .cpu = rubyString(b, platform.cpu),
         .os = rubyString(b, platform.os),
