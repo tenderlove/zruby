@@ -268,6 +268,7 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_random_urandom", @import("random.zig").builtinRandomUrandom, .top),
     Builtin.of("rb_random_int", @import("random.zig").builtinRandomInt, .initOne(.fixnum)),
     Builtin.of("rb_random_float", @import("random.zig").builtinRandomFloat, .top),
+    Builtin.of("rb_random_srand", @import("random.zig").builtinRandomSrand, .top),
     Builtin.of("rb_catch_push", catchPush, .top),
     Builtin.of("rb_catch_pop", catchPop, .initOne(.nil)),
     Builtin.of("rb_throw", primThrow, .bottom),

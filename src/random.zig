@@ -4,6 +4,7 @@ const Runtime = runtime.Runtime;
 const Error = runtime.Error;
 const Value = @import("value.zig").Value;
 const RNumeric = @import("numeric.zig").RNumeric;
+const RBignum = @import("bignum.zig").RBignum;
 
 /// `Primitive.rb_random_urandom(n)` -> an `n`-byte binary String from the OS.
 pub fn builtinRandomUrandom(rt: *Runtime, n_arg: Value) Error!Value {
@@ -33,6 +34,28 @@ pub fn builtinRandomInt(rt: *Runtime, max_arg: Value) Error!Value {
 /// `Primitive.rb_random_float()` -> a Float in `0.0...1.0`.
 pub fn builtinRandomFloat(rt: *Runtime) Error!Value {
     return RNumeric.newFloat(rt, rt.prng.random().float(f64));
+}
+
+/// `Primitive.rb_random_srand(seed)` -> the previous seed, after reseeding the
+/// default generator from the Integer `seed`.
+pub fn builtinRandomSrand(rt: *Runtime, seed: Value) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const s = scope.holdRef(seed);
+    const prev = if (rt.random_seed.isNil()) try RBignum.fromI128(rt, rt.boot_seed) else rt.random_seed;
+    rt.random_seed = s.get();
+    rt.prng = .init(seedBits(s.get()));
+    return prev;
+}
+
+/// A seed that fits a u64 is used as is, so reseeding with the boot seed `srand`
+/// returns replays the boot sequence.
+fn seedBits(seed: Value) u64 {
+    if (seed.isFixnum()) return @bitCast(seed.toInt());
+    const big = seed.cast(RBignum);
+    const ds = big.digits();
+    if (ds.len == 1 and !big.isNegative()) return ds[0];
+    return std.hash.Wyhash.hash(@intFromBool(big.isNegative()), std.mem.sliceAsBytes(ds));
 }
 
 const testing = std.testing;
@@ -83,4 +106,29 @@ test "rand returns an Integer below its bound or a Float below 1.0" {
 
     const neg = try vm.expectRaises(mem, vm.eArgumentError(), "rand(-3)");
     try testing.expectEqualStrings("invalid argument - -3", neg.getMessage().?.slice());
+}
+
+test "srand returns the previous seed and replays the sequence a seed starts" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\boot = srand(7)
+        \\a = 5.times.map { rand(1000) }
+        \\srand(7)
+        \\b = 5.times.map { rand(1000) }
+        \\srand(boot)
+        \\c = rand
+        \\srand(boot)
+        \\bad = begin
+        \\  srand("x")
+        \\rescue TypeError => e
+        \\  e.message
+        \\end
+        \\[boot.is_a?(Integer), a == b, c == rand, Random.srand(2**100) == boot, Random.srand(1.9), srand, bad].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[true, true, true, true, 1267650600228229401496703205376, 1, "no implicit conversion of String into Integer"]
+    , out.cast(RString).slice());
 }

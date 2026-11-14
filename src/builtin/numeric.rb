@@ -354,6 +354,7 @@ class Float
   #         | (Complex) -> Complex
   #   def to_s: () -> String
   #   def to_i: () -> Integer
+  #   def to_int: () -> Integer
   #   def >=: (Integer | Float) -> bool
   #   def <=: (Integer | Float) -> bool
   #   def %: (Integer | Float) -> Float
@@ -368,6 +369,8 @@ class Float
   #   def finite?: () -> bool
   #   def hash: () -> fix
   #   def eql?: (untyped) -> bool
+
+  alias to_int to_i
 
   # NaN is none of the three, which leaves nil.
   #: (untyped) -> fix?

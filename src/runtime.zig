@@ -144,6 +144,10 @@ pub const Runtime = struct {
 
     scheduler: Scheduler = .{},
     prng: std.Random.DefaultPrng,
+    /// The Integer `prng` was last seeded from; nil until `srand` first asks, when it
+    /// is built from `boot_seed`.
+    random_seed: Value = Value.qnil,
+    boot_seed: u64,
 
     profiler: ?*Profiler = null,
 
@@ -293,6 +297,7 @@ pub const Runtime = struct {
             .heap = heap,
             .io = io,
             .prng = .init(@bitCast(seed)),
+            .boot_seed = @bitCast(seed),
             .scheduler = .{ .preemption = preemption },
             .shapes = try ShapeTree.init(),
             .vm = undefined,
