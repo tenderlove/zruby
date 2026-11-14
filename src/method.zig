@@ -359,7 +359,7 @@ pub const RMethod = struct {
         if (!other.isLayout(.bound_method) or other.header().class != recv.header().class) return Value.qfalse;
         const a = recv.cast(RMethodObj);
         const b = other.cast(RMethodObj);
-        return Value.fromBool(a.recv == b.recv and a.owner == b.owner and a.entry == b.entry);
+        return Value.fromBool(a.recv == b.recv and a.owner == b.owner and a.entry.cast(RMethod).def == b.entry.cast(RMethod).def);
     }
 
     fn unboundBind(rt: *Runtime, recv: Value, obj: Value) runtime.Error!Value {

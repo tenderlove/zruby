@@ -53,6 +53,13 @@ end
 
 module Kernel
   # @frozen
+  #: (Module) -> bool
+  def instance_of? mod
+    raise TypeError, "class or module required" unless mod.is_a?(Module)
+    self.class.equal?(mod)
+  end
+
+  # @frozen
   #: () -> self
   def dup
     return self unless Primitive.rb_builtin_is_heap_object self
