@@ -35,6 +35,7 @@ pub const RClass = struct {
     constants: Value = Value.absent,
     method_table: Value = Value.absent,
     alloc_func: ?runtime.AllocFn = null,
+    cext_alloc_func: ?*const fn (usize) callconv(.c) usize = null,
     attached: Value = Value.absent,
     includers: Value = Value.absent,
     /// A `WeakList` of the classes made with this one as their superclass, so an
@@ -338,6 +339,7 @@ pub const RClass = struct {
 
         if (o.get().isClass()) {
             d.ptr().alloc_func = o.ptr().alloc_func;
+            d.ptr().cext_alloc_func = o.ptr().cext_alloc_func;
             d.ptr().size_estimate = o.ptr().size_estimate;
             const sup = d.ptr().super;
             if (sup.isClass()) try rt.appendWeak(sup, "subclasses", d.get());

@@ -116,7 +116,7 @@ pub fn check(rt: *Runtime, a: Value, b: Value) Error!Index {
 /// One cell per encoding, so an `Encoding` object can carry its index in
 /// `RData.data` as a pointer to a real object rather than an integer smuggled
 /// through a pointer field.
-const index_cells: [count]Index = blk: {
+pub const index_cells: [count]Index = blk: {
     var a: [count]Index = undefined;
     for (&a, 0..) |*e, i| e.* = @fromBackingInt(@intCast(i));
     break :blk a;

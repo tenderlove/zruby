@@ -1,46 +1,49 @@
 # C Extension Support and Stable Handle Design
 
-> **Status: PROTOTYPED ON WORKTREE `cext`** (2026-10-31). Tested against normal C extensions and `strlen`.
+> **Status: PROTOTYPED ON WORKTREE `cext`**. Tested against normal C extensions and `strlen`.
 
 ## Problem
 
-CRuby C extensions expect:
-1. **Stable object addresses**: `VALUE` is treated as a direct machine pointer to object data. Extensions store `VALUE` on the C stack, in C structs (`malloc`), and in global variables.
-2. **Direct struct field access**: Macros like `RSTRING_PTR(v)` and `RSTRING_LEN(v)` directly dereference fields (`((struct RString *)v)->as.heap.ptr`).
+C extensions expect:
+1. **Stable `VALUE` handles**: Extensions store `VALUE` on the C stack, in C structs (`malloc`), and in global variables, and compare `VALUE`s with `==`.
+2. **Macro accessors**: Macros like `RSTRING_PTR(v)`, `RSTRING_LEN(v)`, `RARRAY_LEN(v)`, and `RB_TYPE_P(v, t)` are used pervasively in C extension code.
 3. **C stack root discovery**: Extensions leave temporary `VALUE` locals on the native CPU stack without explicit root registration.
 
-ZRuby uses a **moving/compacting collector** (both in MMTk and `-Dgc-compact`). Moving objects invalidates raw C pointers, and direct struct offsets into ZRuby's internal `RString` or `ObjectHeader` cells do not match CRuby's C struct layout.
+ZRuby uses a **moving/compacting collector** (MMTk and the in-Zig semi-space collector), where heap object addresses change on collection. Because users compile C extensions against ZRuby's headers (`src/capi/include/ruby.h`), we do not need binary layout compatibility with CRuby's internal structs (`struct RBasic` / `struct RString`).
 
-## The Design: Slabs of Stable Handles (Option A)
+## The Design: Curated `ruby.h` + Slabs of Index-Based Handles
 
-Rather than pinning heap cells in place or disabling compaction, ZRuby hands C extensions **stable handles** allocated from dedicated 64KB slabs.
+Rather than pinning heap cells in place or duplicating object fields inside a fake `RString` struct, ZRuby provides a curated `ruby.h` whose macros call into `bridge.zig` functions, and hands C extensions **index-based handles** backed by 24-byte `HandleSlot`s in 48KB slabs.
 
 ```
-       C extension land                     ZRuby VM
- +--------------------------+      +-------------------------+
- | VALUE (HandleSlot *)     | ---> | HandleSlot (64 bytes)   |
- |                          |      |   flags: T_STRING...    |
- | RSTRING_PTR(v) --------+ |      |   klass: String class   |
- | RSTRING_LEN(v) -------+| |      |   len:   11             |
- +-----------------------||-+      |   ptr:   ---------------> [ "hello world\0" ]
-                         ||        |   value: Value ---------> (Moving Heap Cell)
-                         ++------> |   slot_flags: IN_USE    |
-                                   +-------------------------+
+        C extension land                        ZRuby VM (HandlePool)
+  +---------------------------+        +-----------------------------------+
+  | VALUE = HANDLE_TAG        |        | Slab (2048 slots = 48KB)          |
+  |       | (slot_idx << 3)   | -----> | HandleSlot (24 bytes)             |
+  |                           |  O(1)  |   value: Value -----> (Heap Cell) |
+  | RSTRING_PTR(v)            | index  |   cstr_buf: usize                 |
+  |   -> rb_rstring_ptr(v)    |        |   cstr_len: u32                   |
+  | RSTRING_LEN(v)            |        |   slot_flags: IN_USE | MARKED     |
+  |   -> rb_rstring_len(v)    |        +-----------------------------------+
+  +---------------------------+
 ```
 
-### 1. Value Mapping
-- **Immediates**: Fixnums, Flonums, `true`, `false`, `nil`, and static symbols map directly between ZRuby `Value` and CRuby `VALUE` encoding without allocating a handle.
-- **Heap Objects**: Allocated a 64-byte `HandleSlot` whose layout matches CRuby's `struct RBasic` / `struct RString`.
-- **String compatibility**: When C requests a null-terminated pointer (`StringValueCStr`), the slot caches a null-terminated buffer (`FLAG_OWN_BUF`), automatically cleaned up when the slot is swept or deinitialized.
+### 1. Value & Handle Encoding
+- **Immediates**: Fixnums, Flonums, `true` (`0x14`), `false` (`0x04`), `nil` (`0x24`), `undef` (`0x1c1c...`), and static symbols pass through **verbatim** between ZRuby `Value` and C `VALUE` without allocating a handle or branching on special constants.
+- **Heap Objects**: Encoded as `HANDLE_TAG | (slot_index << 3)`, where `HANDLE_TAG = 0x8000_0000_0000_0000`:
+  - The low 3 bits are `0b000` (`Value.TAG_MASK`), keeping handles completely disjoint from immediates.
+  - Bit 63 (`HANDLE_TAG`) is set, which is never set on user-space native pointers or small stack integers on 64-bit platforms, avoiding false positives during conservative C stack scanning.
+  - Looking up or validating a handle is **O(1)** (`idx = (c_val & ~HANDLE_TAG) >> 3`, `slab = slabs[idx >> 11]`, `slot = &slab[idx & 2047]`) with no linear scan over slab address ranges.
+- **Deduplication (`by_value` map)**: `HandlePool` maps live heap `Value`s to their `slot_index` (re-keyed on GC move in `forEachRoot`), so handing the same Ruby object to C twice returns the exact same `VALUE` handle and `v1 == v2` works in C.
+- **String compatibility**: `RSTRING_PTR(v)` and `RSTRING_LEN(v)` read directly from the live `RString` via `rb_rstring_ptr` / `rb_rstring_len`—so mutating a string never leaves stale length/pointer fields in a handle. When C requests a NUL-terminated pointer (`StringValueCStr`), the slot caches an owned NUL-terminated buffer (`FLAG_OWN_BUF`), automatically freed when the slot is swept or deinitialized.
 
 ### 2. Stack Scanning & Frame Tracking
 When the VM calls into C (via `Init_<ext>` or a C method dispatch):
 1. A lightweight `CCallFrame` records the entry CPU stack pointer (`readSp()`).
 2. When GC visits roots:
    - The active C stack region (between current `readSp()` and `c_call_frame.entry_sp`) is scanned word-by-word.
-   - If a word falls within a handle slab range and matches an in-use slot, the handle is marked (`FLAG_MARKED`).
-   - All marked handles have their underlying `slot.value` traced and updated by the collector.
-   - If a moving collection relocated an object, `updateSlot` synchronizes the `HandleSlot`'s fields (`klass`, `len`, `ptr`) to point to the object's new location.
+   - `markHandleValue(word)` decodes the handle index in O(1) and marks the slot (`FLAG_MARKED`) if it is in use.
+   - All marked handles have their underlying `slot.value` traced and updated by the collector, and `by_value` is updated with the new moved address.
 
 ### 3. Handle Lifecycle Beyond the C Stack
 Handles can escape the C stack in three ways:
@@ -48,10 +51,10 @@ Handles can escape the C stack in three ways:
 1. **Returned to Ruby or passed to Ruby collections**:
    - Functions like `callCExt`, `rb_ary_push`, or `rb_hash_aset` unwrap the handle to native `Value` via `toValue(c_val)`.
    - Ruby arrays, hashes, and registers store the native `Value`, not the handle.
-   - Once the C call returns, the handle address is no longer on the C stack. The slot is not marked during the next GC and is reclaimed by `sweep()`.
+   - Once the C call returns, the handle is no longer on the C stack. The slot is not marked during the next GC and is reclaimed by `sweep()`.
 2. **C globals / static variables**:
    - `rb_gc_register_mark_object(val)` sets `FLAG_GLOBAL`, preventing `clearMarks()` from clearing the slot's mark bit.
-   - `rb_gc_register_address(&val)` registers the address as a global root. On every GC, the address is dereferenced and the slot marked.
+   - `rb_gc_register_address(&val)` registers the address as a global root.
 3. **C structs (`Data_Wrap_Struct` / `TypedData`)**:
    - During GC tracing, the wrapper `T_DATA` object calls the extension's `dmark` callback, which calls `rb_gc_mark(val)`.
    - `rb_gc_mark` marks the handle slot. Once the parent `T_DATA` object is collected, the callback is no longer called, and the slot is swept.
@@ -67,22 +70,20 @@ Handles can escape the C stack in three ways:
 ### When C Extensions Are Active
 1. **Stack Scan Cost**:
    - Only the delta between `readSp()` and `c_call_frame.entry_sp` is scanned.
-   - For typical C call depths (50 to 500 words), this is a few microseconds in L1 cache.
-   - Slab range checks are simple pointer comparisons (`addr >= start and addr < end`).
+   - Validating a stack word is a bitmask check and O(1) slab array lookup (`getSlot`), independent of the number of slabs.
 2. **Handle Sweep Cost**:
-   - Sweeping runs over the handle pool slabs (1024 slots per 64KB slab).
-   - Unlike full heap sweeps that inspect variable-sized cells across megabytes of memory, handle sweeping is a dense linear scan of a 64KB array that fits entirely in CPU cache.
+   - Sweeping runs over 24-byte `HandleSlot`s (2048 slots per 48KB slab).
    - Bounded by the number of active handles allocated to C, completely independent of the size of the Ruby object heap.
 
 ---
 
 ## Dynamic Linking & Mach-O Exports
 
-On macOS (Darwin), dynamically loaded `.bundle` libraries resolve symbols against the host executable at runtime using `dyld` two-level or dynamic lookup.
+On macOS (Darwin), dynamically loaded `.bundle` libraries resolve symbols against the host executable at runtime using `dyld` dynamic lookup.
 
 1. **`-export_dynamic` alone is insufficient** on Darwin: ld64 dead-strips unused symbols (`-dead_strip`) from executables unless they are considered roots or explicitly marked.
 2. In `src/capi/c_bridge.c`, an array `zruby_keep_symbols` is marked `__attribute__((used))`. This sets `N_NO_DEAD_STRIP` on the symbol table entry, forcing the linker to retain all C API functions in the Mach-O export trie.
-3. C extensions are compiled with `-bundle -undefined dynamic_lookup`.
+3. C extensions are compiled against `zig-out/include/zruby-4.1.0` with `-bundle -undefined dynamic_lookup`.
 
 ---
 

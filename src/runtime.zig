@@ -516,7 +516,6 @@ pub const Runtime = struct {
         // and a `Kernel` to inherit, so everything above has to be standing first.
         try self.initTopSelf();
         try @import("eval.zig").initialize(self);
-        try bridge.initGlobals(self);
     }
 
     pub fn makeMainThread(self: *Runtime, mem: std.mem.Allocator, vm: *VM) !*ThreadState {
@@ -901,6 +900,7 @@ pub const Runtime = struct {
             self.global_variables = try hash.SymbolIdHash.init(self, 4, Value.absent);
         }
         try self.global_variables.cast(hash.SymbolIdHash).put(&self.symbols, self, id, held.get());
+        bridge.onGlobalSet(self, id, held.get());
     }
 
     /// Append one command-line argument to `ARGV`, as a String the program is free
@@ -1893,7 +1893,7 @@ pub const Runtime = struct {
                 return func(self, recv, args);
             },
             .cext => {
-                return bridge.callCExt(self.vm, def, recv, args);
+                return self.vm.callCExtMethodWithBlock(mv, def, recv, args, blk);
             },
             .iseq, .bmethod => {
                 const vm = self.vm;

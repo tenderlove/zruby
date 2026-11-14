@@ -248,6 +248,79 @@ pub const RString = struct {
         return held.get();
     }
 
+    pub fn concatBang(rt: *Runtime, recv: Value, other: Value) Error!Value {
+        return strConcatBang(rt, recv, other);
+    }
+
+    pub fn modify(rt: *Runtime, recv: Value) Error!void {
+        if (recv.isFrozen()) return rt.raiseFrozen(recv);
+        recv.setCoderange(.unknown);
+    }
+
+    pub fn modifyExpand(rt: *Runtime, recv: Value, expand: usize) Error!void {
+        if (recv.isFrozen()) return rt.raiseFrozen(recv);
+        const scope = rt.newScope();
+        defer scope.release();
+        const held = scope.hold(RString, recv);
+
+        const used = held.ptr().byteLen();
+        const need = used + expand;
+        if (!held.ptr().isEvacuated()) {
+            if (held.ptr().capa < need) {
+                const orig_len = held.ptr().len;
+                const buf = scope.holdRef(try RString.initBuffer(rt, held.get(), grownCapacity(held.ptr().capa, need)));
+                const obj = held.ptr();
+                obj.setOrigLen(orig_len);
+                rt.heap.writeRef(held.get(), @ptrCast(&obj.len), buf.get());
+                obj.header.bits.payload.string.evacuated = 1;
+            }
+        } else {
+            const buf = held.ptr().ext();
+            if (buf.capa < need) {
+                const fresh = scope.holdRef(try RString.initBuffer(rt, held.get(), grownCapacity(buf.capa, need)));
+                rt.heap.writeRef(held.get(), @ptrCast(&held.ptr().len), fresh.get());
+            }
+        }
+        held.get().setCoderange(.unknown);
+    }
+
+    pub fn resize(rt: *Runtime, recv: Value, new_len: usize) Error!void {
+        if (recv.isFrozen()) return rt.raiseFrozen(recv);
+        const scope = rt.newScope();
+        defer scope.release();
+        const held = scope.hold(RString, recv);
+
+        const old_len = held.ptr().byteLen();
+        if (new_len > old_len) {
+            try modifyExpand(rt, held.get(), new_len - old_len);
+            const ptr = held.ptr().mutablePtr();
+            @memset(ptr[old_len..new_len], 0);
+        }
+        if (held.ptr().isEvacuated()) {
+            held.ptr().ext().len = new_len;
+        } else {
+            held.ptr().len = new_len;
+        }
+        held.get().setCoderange(.unknown);
+    }
+
+    pub fn setLen(rt: *Runtime, recv: Value, new_len: usize) Error!void {
+        if (recv.isFrozen()) return rt.raiseFrozen(recv);
+        const str = recv.cast(RString);
+        if (str.isEvacuated()) {
+            str.ext().len = new_len;
+        } else {
+            str.len = new_len;
+        }
+        recv.setCoderange(.unknown);
+    }
+
+    pub fn mutablePtr(self: *RString) [*]u8 {
+        if (self.isEvacuated()) return self.ext().mutablePtr();
+        const base: [*]u8 = @ptrCast(self);
+        return base + @sizeOf(RString);
+    }
+
     /// Append `bytes` to `recv` as they are, keeping its encoding. `bytes` must not
     /// point into the Ruby heap: growing the buffer allocates.
     pub fn appendRaw(rt: *Runtime, recv: Value, bytes: []const u8) Error!void {

@@ -186,6 +186,12 @@ pub const RMethodDef = struct {
     pub fn arity(self: RMethodDef) Arity {
         return switch (self.kind) {
             .iseq, .bmethod => self.code.iseq.cast(RISeq).arity,
+            .cext => if (self._arity < 0) .{
+                .required = 0,
+                .has_rest = true,
+            } else .{
+                .required = @intCast(self._arity),
+            },
             else => if (self._arity < 0) .{
                 .required = @intCast(-self._arity - 1),
                 .has_rest = true,

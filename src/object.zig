@@ -365,13 +365,14 @@ pub const ObjectHeader = extern struct {
 
     pub const Payload = bitpack union {
         raw: u16,
-        string: bitpack struct(u16) { encoding: u8, coderange: CodeRange = .unknown, evacuated: u1 = 0, _rest: u5 = 0 },
+        string: bitpack struct(u16) { encoding: u8, coderange: CodeRange = .unknown, evacuated: u1 = 0, user_flags: u5 = 0 },
         fields: bitpack struct(u16) { cap: u8, _rest: u8 = 0 },
         /// `enc` is what the compiled pattern was built for, which `prepare` can
         /// change; the source string keeps the literal's own encoding.
         regexp: bitpack struct(u16) { options: u8, enc: u8 },
         bignum: bitpack struct(u16) { negative: u1, _rest: u15 = 0 },
         block: bitpack struct(u16) { lambda: u1 = 0, proc: u1 = 0, _rest: u14 = 0 },
+        data: bitpack struct(u16) { cext: u1 = 0, user_flags: u15 = 0 },
     };
 
     comptime {
@@ -438,14 +439,14 @@ pub const ObjectHeader = extern struct {
             .block => try @as(*RBlock, @ptrCast(self)).prepareFields(rt),
             .method => try @as(*RMethod, @ptrCast(self)).prepareFields(rt),
             .array => @as(*RArray, @ptrCast(self)).prepareFields(),
-            .hash, .set, .io, .regexp, .match_data, .exception, .struct_, .range => self.prepareEmbeddedField(),
+            .hash, .set, .io, .regexp, .match_data, .exception, .struct_, .range, .data => self.prepareEmbeddedField(),
             else => return rt.raisef(rt.eNotImplementedError, "instance variables on {s} are not supported yet", .{rt.nameOfClassOf(Value.fromHeapPtr(self))}),
         }
     }
 
     comptime {
         // `fieldSlots` finds an embedded ivar at the first word past the header.
-        for (.{ hash.RHash, hash.RSet, RIO, RRegexp, RMatchData, RException, RStruct, RRange }) |T| {
+        for (.{ hash.RHash, hash.RSet, RIO, RRegexp, RMatchData, RException, RStruct, RRange, RData }) |T| {
             std.debug.assert(@offsetOf(T, "fields") == @sizeOf(ObjectHeader));
         }
     }

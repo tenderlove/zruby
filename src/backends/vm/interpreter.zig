@@ -417,10 +417,7 @@ pub const VM = struct {
                 var ptr = cur_bottom;
                 while (ptr < frame.entry_sp) : (ptr += @sizeOf(usize)) {
                     const word = @as(*const usize, @ptrFromInt(ptr)).*;
-                    if (rt.c_handles.isHandleSlot(word)) {
-                        const slot: *HandleSlot = @ptrFromInt(word);
-                        rt.c_handles.markHandle(slot);
-                    }
+                    rt.c_handles.markHandleValue(word);
                 }
             }
             cur_bottom = frame.entry_sp;
@@ -1846,6 +1843,47 @@ pub const VM = struct {
     /// The block passed to the native method currently running, or `qnil`
     pub fn block(self: *VM) Value {
         return self.ec.passed_block;
+    }
+
+    pub fn cextBlock(self: *VM) Value {
+        const fp = self.ec.fp orelse return .qnil;
+        return self.ec.stack[fp + frame_block];
+    }
+
+    pub fn cextMethod(self: *VM) Value {
+        const fp = self.ec.fp orelse return .qnil;
+        return self.ec.stack[fp + frame_method];
+    }
+
+    pub fn cextSelf(self: *VM) Value {
+        const fp = self.ec.fp orelse return .qnil;
+        return self.ec.stack[fp + frame_self];
+    }
+
+    pub fn callCExtMethodWithBlock(self: *VM, method: Value, def: *RMethodDef, recv: Value, args: []const Value, blk: Value) RtError!Value {
+        const entry_sp = self.ec.sp;
+        const entry_fp = self.ec.fp;
+        const entry_blk = self.ec.passed_block;
+        if (entry_sp + frame_header_len + args.len + 1 > self.ec.stack.len) return self.overflow();
+        defer {
+            self.ec.sp = entry_sp;
+            self.ec.fp = entry_fp;
+            self.ec.passed_block = entry_blk;
+        }
+        self.ec.stack[entry_sp + frame_prev_fp] = if (entry_fp) |prev| Value.fromInt(@intCast(prev)) else .qnil;
+        self.ec.stack[entry_sp + frame_ret_pc] = (FrameCall{ .argc = @intCast(args.len + 1) }).toValue();
+        self.ec.stack[entry_sp + frame_method] = method;
+        self.ec.stack[entry_sp + frame_block] = blk;
+        self.ec.stack[entry_sp + frame_env] = Value.fromInt(@intCast(entry_sp + frame_header_len));
+        self.ec.stack[entry_sp + frame_self] = recv;
+        const nbase = entry_sp + frame_header_len;
+        for (args, 0..) |a, i| {
+            self.ec.stack[nbase + i] = a;
+        }
+        self.ec.fp = entry_sp;
+        self.ec.sp = nbase + args.len;
+        self.ec.passed_block = blk;
+        return bridge.callCExt(self, def, recv, self.ec.stack[nbase .. nbase + args.len]);
     }
 
     /// True if `fp`'s pushed method is a native — the frames `callerCref`/`callerIseq`

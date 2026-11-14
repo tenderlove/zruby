@@ -131,7 +131,7 @@ fn rbconfigSource(b: *std.Build, target: std.Build.ResolvedTarget, platform: Rub
         \\  CONFIG["DLEXT"] = {[dlext]s}
         \\  CONFIG["includedir"] = CONFIG["prefix"] + "/include"
         \\  CONFIG["rubyhdrdir"] = CONFIG["includedir"] + "/zruby-" + CONFIG["ruby_version"]
-        \\  CONFIG["rubyarchhdrdir"] = CONFIG["rubyhdrdir"] + "/" + CONFIG["arch"]
+        \\  CONFIG["rubyarchhdrdir"] = CONFIG["rubyhdrdir"]
         \\  CONFIG["UNICODE_VERSION"] = {[unicode]s}
         \\  CONFIG["UNICODE_EMOJI_VERSION"] = {[unicode_emoji]s}
         \\  # The Zig that built zruby, which builds C and Zig extensions alike.
@@ -186,6 +186,10 @@ fn rbconfigSource(b: *std.Build, target: std.Build.ResolvedTarget, platform: Rub
         \\  end
         \\
         \\  def RbConfig.expand val, config = CONFIG
+        \\    if defined?(MakeMakefile) && RUBY_ENGINE != "ruby"
+        \\      Object.send(:remove_const, :RUBY_ENGINE)
+        \\      Object.const_set(:RUBY_ENGINE, "ruby")
+        \\    end
         \\    return val unless val.is_a?(String) && (val.include?('$(') || val.include?('${{'))
         \\    newval = val.gsub(/\$\$|\$\(([^()]+)\)|\$\{{([^{{}}]+)\}}/) do
         \\      var = $&
@@ -493,6 +497,7 @@ fn builtinsDataSource(
     addPrismSource(b, builtins_mod, prism_src);
     addOnigmoSource(b, builtins_mod);
     addRbsSource(b, builtins_mod);
+    builtins_mod.addCSourceFile(.{ .file = b.path("src/capi/c_bridge.c") });
 
     const mod = b.createModule(.{
         .root_source_file = b.path("tool/genbuiltins/main.zig"),
@@ -741,6 +746,7 @@ pub fn build(b: *std.Build) void {
     addPrismSource(b, exe_mod, prism_src);
     addOnigmoSource(b, exe_mod);
     addRbsSource(b, exe_mod);
+    exe_mod.addCSourceFile(.{ .file = b.path("src/capi/c_bridge.c") });
 
     const exe = b.addExecutable(.{
         .name = "zruby",
@@ -752,6 +758,7 @@ pub fn build(b: *std.Build) void {
         // already defaults to LLVM, so pinning it here just makes x86_64 match.
         .use_llvm = true,
     });
+    exe.rdynamic = true;
 
     // This declares intent for the executable to be installed into the
     // standard location when the user invokes the "install" step (the default
@@ -767,7 +774,7 @@ pub fn build(b: *std.Build) void {
         .install_subdir = "",
     });
     b.installDirectory(.{
-        .source_dir = b.path("test/cruby/include"),
+        .source_dir = b.path("src/capi/include"),
         .install_dir = .{ .custom = "include/zruby-" ++ ruby_version },
         .install_subdir = "",
     });
@@ -847,6 +854,7 @@ pub fn build(b: *std.Build) void {
     addPrismSource(b, exe_test_mod, prism_src);
     addOnigmoSource(b, exe_test_mod);
     addRbsSource(b, exe_test_mod);
+    exe_test_mod.addCSourceFile(.{ .file = b.path("src/capi/c_bridge.c") });
 
     const exe_unit_tests = b.addTest(.{
         .root_module = exe_test_mod,

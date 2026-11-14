@@ -28,8 +28,25 @@ pub const DataType = extern struct {
     size: ?*const fn (data: *const anyopaque) callconv(.c) usize = null,
 };
 
+pub const CRbDataTypeFunction = extern struct {
+    dmark: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    dfree: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    dsize: ?*const fn (?*const anyopaque) callconv(.c) usize = null,
+    dcompact: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    reserved: [1]?*anyopaque = .{null},
+};
+
+pub const CRbDataType = extern struct {
+    wrap_struct_name: [*:0]const u8,
+    function: CRbDataTypeFunction,
+    parent: ?*const CRbDataType = null,
+    data: ?*anyopaque = null,
+    flags: usize = 0,
+};
+
 pub const RData = extern struct {
     header: ObjectHeader,
+    fields: Value = .qundef,
     dtype: *const DataType,
     data: ?*anyopaque,
 
@@ -51,10 +68,42 @@ pub const RData = extern struct {
         return v;
     }
 
+    pub fn initCExt(rt: *Runtime, class: Value, c_dtype: *const CRbDataType, data: ?*anyopaque) !Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const cls = scope.holdRef(class);
+
+        const words = try rt.heap.allocCell(@sizeOf(RData));
+        const d: *RData = @ptrCast(words.ptr);
+        d.* = .{
+            .header = .{
+                .bits = .{
+                    .layout = .data,
+                    .payload = .{ .data = .{ .cext = 1, .user_flags = 0 } },
+                },
+                .class = cls.get(),
+            },
+            .dtype = @ptrCast(c_dtype),
+            .data = data,
+        };
+        const v = Value.fromHeapPtr(d);
+        if (c_dtype.function.dfree != null) rt.heap.registerFinalizer(v);
+        return v;
+    }
+
+    pub fn isCExt(self: *const RData) bool {
+        return self.header.bits.payload.data.cext == 1;
+    }
+
+    pub fn cDataType(self: *const RData) *const CRbDataType {
+        std.debug.assert(self.isCExt());
+        return @ptrCast(self.dtype);
+    }
+
     pub fn unwrap(v: Value, dtype: *const DataType) ?*anyopaque {
         if (!v.isData()) return null;
         const d = v.cast(RData);
-        if (d.dtype != dtype) return null;
+        if (d.isCExt() or d.dtype != dtype) return null;
         return d.data;
     }
 
@@ -62,14 +111,29 @@ pub const RData = extern struct {
         const d = v.cast(RData);
         const payload = d.data orelse return;
         d.data = null;
+        if (d.isCExt()) {
+            const c_dtype = d.cDataType();
+            if (c_dtype.function.dfree) |dfree| {
+                if (@intFromPtr(dfree) == std.math.maxInt(usize)) {
+                    std.c.free(payload);
+                } else {
+                    dfree(payload);
+                }
+            }
+            return;
+        }
         if (d.dtype.free) |f| f(payload);
     }
 
     /// Bytes of native memory the payload owns. Zero when the type does not say.
     pub fn memsize(v: Value) usize {
         const d = v.cast(RData);
-        const f = d.dtype.size orelse return 0;
         const payload = d.data orelse return 0;
+        if (d.isCExt()) {
+            const f = d.cDataType().function.dsize orelse return 0;
+            return f(payload);
+        }
+        const f = d.dtype.size orelse return 0;
         return f(payload);
     }
 
@@ -79,8 +143,23 @@ pub const RData = extern struct {
         comptime visit: fn (@TypeOf(ctx), *Value) void,
     ) void {
         const d = v.cast(RData);
-        const mark = d.dtype.mark orelse return;
+        if (d.fields.isHeapObject()) visit(ctx, &d.fields);
         const payload = d.data orelse return;
+        if (d.isCExt()) {
+            const dmark = d.cDataType().function.dmark orelse return;
+            const bridge_mod = @import("capi/bridge.zig");
+            const CBridge = struct {
+                inner: @TypeOf(ctx),
+                fn f(erased: *anyopaque, slot: *Value) void {
+                    const self: *@This() = @ptrCast(@alignCast(erased));
+                    if (slot.isHeapObject()) visit(self.inner, slot);
+                }
+            };
+            var cb = CBridge{ .inner = ctx };
+            bridge_mod.runCExtMark(dmark, payload, &cb, CBridge.f);
+            return;
+        }
+        const mark = d.dtype.mark orelse return;
 
         const Bridge = struct {
             inner: @TypeOf(ctx),
