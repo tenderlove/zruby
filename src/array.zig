@@ -1668,6 +1668,7 @@ test "Array#fetch returns the element at the index or handles defaults, blocks, 
     defer vm.deinit(mem);
 
     const out = try vm.evalString(mem,
+        \\$VERBOSE = nil
         \\a = [10, 20, 30]
         \\class CustomInt; def to_int; 1; end; end
         \\errs = []
