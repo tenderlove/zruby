@@ -120,4 +120,149 @@ class Range
   def to_s
     self.begin.to_s + (exclude_end? ? "..." : "..") + self.end.to_s
   end
+
+  # @frozen
+  #: (?Integer?) ?{ (untyped, untyped) -> untyped } -> untyped
+  def min n = nil, &blk
+    b = self.begin
+    e = self.end
+    unless n.nil?
+      n = coerce_count(n)
+      raise ArgumentError, "negative size" if n < 0
+      raise RangeError, "cannot get the minimum of beginless range" if b.nil?
+      if block_given?
+        raise RangeError, "cannot get the minimum of endless range with custom comparison method" if e.nil?
+        return to_a.sort(&blk).first(n)
+      end
+      if b.is_a?(Integer)
+        if e.nil?
+          res = []
+          i = 0
+          while i < n
+            res << b + i
+            i += 1
+          end
+          return res
+        end
+        c = b <=> e
+        return [] if c.nil? || c > 0 || (c == 0 && exclude_end?)
+        len = if e.is_a?(Integer)
+          e - b + (exclude_end? ? 0 : 1)
+        else
+          ef = e.floor
+          ef - b + (exclude_end? && e == ef ? 0 : 1)
+        end
+        count = len < n ? len : n
+        res = []
+        i = 0
+        while i < count
+          res << b + i
+          i += 1
+        end
+        return res
+      end
+      raise TypeError, "cannot iterate from #{b.class}" unless b.respond_to?(:succ)
+      raise TypeError, "cannot iterate from #{b.class}" if e.nil?
+      res = []
+      each do |item|
+        res << item
+        break if res.size >= n
+      end
+      return res
+    end
+
+    if block_given?
+      raise RangeError, "cannot get the minimum of endless range with custom comparison method" if e.nil?
+      raise RangeError, "cannot get the minimum of beginless range" if b.nil?
+      return super
+    end
+
+    raise RangeError, "cannot get the minimum of beginless range" if b.nil?
+    return b if e.nil?
+    c = b <=> e
+    return nil if c.nil? || c > 0
+    return nil if c == 0 && exclude_end?
+    b
+  end
+
+  # @frozen
+  #: (?Integer?) ?{ (untyped, untyped) -> untyped } -> untyped
+  def max n = nil, &blk
+    b = self.begin
+    e = self.end
+    unless n.nil?
+      n = coerce_count(n)
+      raise ArgumentError, "negative size" if n < 0
+      raise RangeError, "cannot get the maximum of endless range" if e.nil?
+      if block_given?
+        raise RangeError, "cannot get the maximum of beginless range with custom comparison method" if b.nil?
+        return to_a.sort { |x, y| yield(y, x) }.first(n)
+      end
+      if b.nil?
+        raise TypeError, "cannot iterate from NilClass" unless e.is_a?(Integer)
+        start = exclude_end? ? e - 1 : e
+        res = []
+        i = 0
+        while i < n
+          res << start - i
+          i += 1
+        end
+        return res
+      end
+      if b.is_a?(Integer) && e.is_a?(Integer)
+        last = exclude_end? ? e - 1 : e
+        return [] if last < b
+        len = last - b + 1
+        count = len < n ? len : n
+        res = []
+        i = 0
+        while i < count
+          res << last - i
+          i += 1
+        end
+        return res
+      end
+      return to_a.reverse.first(n)
+    end
+
+    if block_given?
+      raise RangeError, "cannot get the maximum of beginless range with custom comparison method" if b.nil?
+      raise RangeError, "cannot get the maximum of endless range" if e.nil?
+      return super
+    end
+
+    raise RangeError, "cannot get the maximum of endless range" if e.nil?
+    if b.nil?
+      if exclude_end?
+        return e - 1 if e.is_a?(Integer)
+        raise TypeError, "cannot exclude non Integer end value"
+      end
+      return e
+    end
+    c = b <=> e
+    return nil if c.nil? || c > 0
+    return nil if c == 0 && exclude_end?
+    if exclude_end?
+      if b.is_a?(Integer)
+        return e - 1 if e.is_a?(Integer)
+        raise TypeError, "cannot exclude non Integer end value"
+      end
+      raise TypeError, "cannot exclude end value with non Integer begin value" if e.is_a?(Integer)
+      return super if b.respond_to?(:succ)
+      raise TypeError, "cannot exclude non Integer end value"
+    end
+    e
+  end
+
+  private def coerce_count n
+    return n if n.is_a?(Integer)
+    unless Primitive.rb_respond_to(n, :to_int)
+      raise TypeError, "no implicit conversion of #{n.class} into Integer"
+    end
+    res = n.to_int
+    unless res.is_a?(Integer)
+      raise TypeError, "can't convert #{n.class} into Integer (#{n.class}#to_int gives #{res.class})"
+    end
+    res
+  end
 end
