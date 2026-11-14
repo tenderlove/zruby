@@ -152,6 +152,20 @@ class Hash
   end
 
   # @frozen
+  #: () ?{ (untyped) -> void } -> (Hash | Enumerator)
+  def each_value
+    return to_enum(:each_value) { size } unless block_given?
+    bound = Primitive.rb_hash_entry_bound(self)
+    rebuilds = Primitive.rb_hash_rebuilds(self)
+    i = 0
+    while (at = Primitive.rb_hash_entry_next(self, i, bound, rebuilds))
+      i = at.saturating_succ
+      yield Primitive.rb_hash_entry_value(self, at)
+    end
+    self
+  end
+
+  # @frozen
   #: () ?{ (untyped, untyped) -> untyped } -> (Hash | Enumerator)
   def select
     return to_enum(:select) { size } unless block_given?
