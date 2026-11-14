@@ -397,11 +397,373 @@ pub const REncoding = struct {
         return Value.fromBool(recv.asciiOnly());
     }
 
+    const EncodeOpts = struct {
+        invalid_replace: bool = false,
+        undef_replace: bool = false,
+        replace_str: ?[]const u8 = null,
+        newline_mode: enum { none, cr, crlf, universal } = .none,
+    };
+
+    fn isHashLike(rt: *Runtime, v: Value) Error!?Value {
+        if (v.isHash()) return v;
+        const id = try rt.intern("to_hash");
+        if (rt.findMethod(v, id) != null) {
+            const h = try rt.dispatch(id, v, &.{});
+            if (!h.isHash()) {
+                return rt.raisef(rt.eTypeError, "can't convert {s} into Hash ({s}#to_hash gives {s})", .{
+                    rt.nameOfClassOf(v),
+                    rt.nameOfClassOf(v),
+                    rt.nameOfClassOf(h),
+                });
+            }
+            return h;
+        }
+        return null;
+    }
+
+    fn parseEncodeOpts(rt: *Runtime, hash_val: Value) Error!EncodeOpts {
+        const scope = rt.newScope();
+        defer scope.release();
+        const held_h = scope.holdRef(hash_val);
+        var opts: EncodeOpts = .{};
+        const sym_invalid = Value.fromSymbolId(try rt.intern("invalid"));
+        if (try held_h.get().cast(RHash).get(rt, sym_invalid)) |v| {
+            if (v.isSymbol() and std.mem.eql(u8, rt.symbols.nameOf(v.toSymbolId()), "replace")) {
+                opts.invalid_replace = true;
+            }
+        }
+        const sym_undef = Value.fromSymbolId(try rt.intern("undef"));
+        if (try held_h.get().cast(RHash).get(rt, sym_undef)) |v| {
+            if (v.isSymbol() and std.mem.eql(u8, rt.symbols.nameOf(v.toSymbolId()), "replace")) {
+                opts.undef_replace = true;
+            }
+        }
+        const sym_replace = Value.fromSymbolId(try rt.intern("replace"));
+        if (try held_h.get().cast(RHash).get(rt, sym_replace)) |v| {
+            if (!v.isNil()) {
+                const rs = try coerceToStr(rt, v);
+                opts.replace_str = rs.cast(RString).slice();
+            }
+        }
+        const sym_cr = Value.fromSymbolId(try rt.intern("cr_newline"));
+        if (try held_h.get().cast(RHash).get(rt, sym_cr)) |v| {
+            if (v.isTruthy()) opts.newline_mode = .cr;
+        }
+        const sym_crlf = Value.fromSymbolId(try rt.intern("crlf_newline"));
+        if (try held_h.get().cast(RHash).get(rt, sym_crlf)) |v| {
+            if (v.isTruthy()) opts.newline_mode = .crlf;
+        }
+        const sym_univ = Value.fromSymbolId(try rt.intern("universal_newline"));
+        if (try held_h.get().cast(RHash).get(rt, sym_univ)) |v| {
+            if (v.isTruthy()) opts.newline_mode = .universal;
+        }
+        return opts;
+    }
+
+    fn resolveEncodeTarget(rt: *Runtime, arg: Value) Error!Index {
+        if (indexOf(arg)) |idx| return idx;
+        const s = try coerceToStr(rt, arg);
+        const n = s.cast(RString).slice();
+        if (std.ascii.eqlIgnoreCase(n, "locale")) {
+            return fromName(rt.locale_charmap_str.cast(RString).slice()) orelse .us_ascii;
+        }
+        if (std.ascii.eqlIgnoreCase(n, "external") or std.ascii.eqlIgnoreCase(n, "filesystem")) {
+            return indexOf(rt.default_external_encoding).?;
+        }
+        if (std.ascii.eqlIgnoreCase(n, "internal")) {
+            return indexOf(rt.default_internal_encoding) orelse
+                rt.raisef(rt.eConverterNotFoundError, "code converter not found (internal)", .{});
+        }
+        return fromName(n) orelse
+            rt.raisef(rt.eConverterNotFoundError, "code converter not found ({s})", .{n});
+    }
+
+    fn isUnicodeFamily(idx: Index) bool {
+        return switch (idx) {
+            .utf_8, .utf_16be, .utf_16le, .utf_32be, .utf_32le, .us_ascii, .ascii_8bit, .iso_8859_1 => true,
+            else => false,
+        };
+    }
+
+    fn decodeCodepoint(bytes: []const u8, idx: Index) struct { cp: ?u21, len: usize } {
+        switch (idx) {
+            .us_ascii => {
+                const b = bytes[0];
+                return .{ .cp = if (b < 0x80) b else null, .len = 1 };
+            },
+            .ascii_8bit => {
+                const b = bytes[0];
+                return .{ .cp = if (b < 0x80) b else null, .len = 1 };
+            },
+            .iso_8859_1 => {
+                return .{ .cp = bytes[0], .len = 1 };
+            },
+            .utf_8 => {
+                const seq_len = std.unicode.utf8ByteSequenceLength(bytes[0]) catch return .{ .cp = null, .len = 1 };
+                if (bytes.len < seq_len) return .{ .cp = null, .len = bytes.len };
+                const cp = std.unicode.utf8Decode(bytes[0..seq_len]) catch return .{ .cp = null, .len = 1 };
+                return .{ .cp = cp, .len = seq_len };
+            },
+            .utf_16be, .utf_16le => {
+                if (bytes.len < 2) return .{ .cp = null, .len = bytes.len };
+                const endian: std.builtin.Endian = if (idx == .utf_16be) .big else .little;
+                const w1 = std.mem.readInt(u16, bytes[0..2], endian);
+                if (w1 >= 0xD800 and w1 <= 0xDBFF) {
+                    if (bytes.len < 4) return .{ .cp = null, .len = 2 };
+                    const w2 = std.mem.readInt(u16, bytes[2..4], endian);
+                    if (w2 >= 0xDC00 and w2 <= 0xDFFF) {
+                        const cp: u21 = 0x10000 + ((@as(u21, w1 - 0xD800) << 10) | @as(u21, w2 - 0xDC00));
+                        return .{ .cp = cp, .len = 4 };
+                    }
+                    return .{ .cp = null, .len = 2 };
+                }
+                if (w1 >= 0xDC00 and w1 <= 0xDFFF) return .{ .cp = null, .len = 2 };
+                return .{ .cp = w1, .len = 2 };
+            },
+            .utf_32be, .utf_32le => {
+                if (bytes.len < 4) return .{ .cp = null, .len = bytes.len };
+                const endian: std.builtin.Endian = if (idx == .utf_32be) .big else .little;
+                const u = std.mem.readInt(u32, bytes[0..4], endian);
+                if (u > 0x10FFFF or (u >= 0xD800 and u <= 0xDFFF)) return .{ .cp = null, .len = 4 };
+                return .{ .cp = @intCast(u), .len = 4 };
+            },
+            else => unreachable,
+        }
+    }
+
+    fn appendCodepoint(mem: std.mem.Allocator, out: *std.ArrayList(u8), cp: u21, idx: Index) !bool {
+        switch (idx) {
+            .us_ascii, .ascii_8bit => {
+                if (cp >= 0x80) return false;
+                try out.append(mem, @intCast(cp));
+                return true;
+            },
+            .iso_8859_1 => {
+                if (cp > 0xFF) return false;
+                try out.append(mem, @intCast(cp));
+                return true;
+            },
+            .utf_8 => {
+                var buf: [4]u8 = undefined;
+                const n = std.unicode.utf8Encode(cp, &buf) catch return false;
+                try out.appendSlice(mem, buf[0..n]);
+                return true;
+            },
+            .utf_16be, .utf_16le => {
+                const endian: std.builtin.Endian = if (idx == .utf_16be) .big else .little;
+                var buf: [4]u8 = undefined;
+                if (cp < 0x10000) {
+                    std.mem.writeInt(u16, buf[0..2], @intCast(cp), endian);
+                    try out.appendSlice(mem, buf[0..2]);
+                } else {
+                    const adj = cp - 0x10000;
+                    std.mem.writeInt(u16, buf[0..2], @intCast(0xD800 + (adj >> 10)), endian);
+                    std.mem.writeInt(u16, buf[2..4], @intCast(0xDC00 + (adj & 0x3FF)), endian);
+                    try out.appendSlice(mem, buf[0..4]);
+                }
+                return true;
+            },
+            .utf_32be, .utf_32le => {
+                const endian: std.builtin.Endian = if (idx == .utf_32be) .big else .little;
+                var buf: [4]u8 = undefined;
+                std.mem.writeInt(u32, &buf, cp, endian);
+                try out.appendSlice(mem, &buf);
+                return true;
+            },
+            else => unreachable,
+        }
+    }
+
+    fn applyNewlines(mem: std.mem.Allocator, bytes: []const u8, mode: @TypeOf(@as(EncodeOpts, undefined).newline_mode)) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(mem);
+        var i: usize = 0;
+        while (i < bytes.len) {
+            switch (mode) {
+                .none => unreachable,
+                .cr => {
+                    if (bytes[i] == '\n') {
+                        try out.append(mem, '\r');
+                    } else {
+                        try out.append(mem, bytes[i]);
+                    }
+                    i += 1;
+                },
+                .crlf => {
+                    if (bytes[i] == '\n') {
+                        try out.appendSlice(mem, "\r\n");
+                    } else {
+                        try out.append(mem, bytes[i]);
+                    }
+                    i += 1;
+                },
+                .universal => {
+                    if (bytes[i] == '\r') {
+                        if (i + 1 < bytes.len and bytes[i + 1] == '\n') i += 1;
+                        try out.append(mem, '\n');
+                    } else {
+                        try out.append(mem, bytes[i]);
+                    }
+                    i += 1;
+                },
+            }
+        }
+        return out.toOwnedSlice(mem);
+    }
+
+    fn encodeImpl(rt: *Runtime, recv: Value, args: []const Value, in_place: bool) Error!Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const held_recv = scope.holdRef(recv);
+
+        if (in_place and held_recv.get().isFrozen()) {
+            return rt.raisef(rt.eFrozenError, "can't modify frozen String", .{});
+        }
+        if (args.len > 3) {
+            return rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 0..3)", .{args.len});
+        }
+
+        var pos_args = args;
+        var opts_hash: ?@TypeOf(scope.holdRef(recv)) = null;
+        if (pos_args.len > 0) {
+            if (try isHashLike(rt, pos_args[pos_args.len - 1])) |h| {
+                opts_hash = scope.holdRef(h);
+                pos_args = pos_args[0 .. pos_args.len - 1];
+            }
+        }
+        if (pos_args.len > 2) {
+            return rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 0..2)", .{args.len});
+        }
+
+        const orig_idx = held_recv.get().encodingIndex();
+        const from_idx: Index = if (pos_args.len == 2) try resolveEncodeTarget(rt, pos_args[1]) else orig_idx;
+        const to_idx: Index = if (pos_args.len >= 1)
+            try resolveEncodeTarget(rt, pos_args[0])
+        else if (indexOf(rt.default_internal_encoding)) |def_int|
+            def_int
+        else
+            from_idx;
+
+        const opts: EncodeOpts = if (opts_hash) |oh| try parseEncodeOpts(rt, oh.get()) else .{};
+
+        const src_bytes = held_recv.get().cast(RString).slice();
+        var result_bytes: []u8 = undefined;
+        var owned_buf: ?[]u8 = null;
+        defer if (owned_buf) |b| rt.mem.free(b);
+
+        if (from_idx == to_idx and !opts.invalid_replace and !opts.undef_replace) {
+            if (opts.newline_mode != .none and get(to_idx).asciiCompatible()) {
+                owned_buf = try applyNewlines(rt.mem, src_bytes, opts.newline_mode);
+                result_bytes = owned_buf.?;
+            } else {
+                owned_buf = try rt.mem.dupe(u8, src_bytes);
+                result_bytes = owned_buf.?;
+            }
+        } else if (held_recv.get().coderange() == .seven_bit and get(from_idx).asciiCompatible() and get(to_idx).asciiCompatible()) {
+            if (opts.newline_mode != .none) {
+                owned_buf = try applyNewlines(rt.mem, src_bytes, opts.newline_mode);
+                result_bytes = owned_buf.?;
+            } else {
+                owned_buf = try rt.mem.dupe(u8, src_bytes);
+                result_bytes = owned_buf.?;
+            }
+        } else if (isUnicodeFamily(from_idx) and isUnicodeFamily(to_idx)) {
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(rt.mem);
+            const repl_cp: u21 = if (to_idx == .utf_8 or to_idx == .utf_16be or to_idx == .utf_16le or to_idx == .utf_32be or to_idx == .utf_32le)
+                0xFFFD
+            else
+                '?';
+
+            var i: usize = 0;
+            while (i < src_bytes.len) {
+                const dec = decodeCodepoint(src_bytes[i..], from_idx);
+                i += dec.len;
+                if (dec.cp) |cp| {
+                    if (opts.newline_mode != .none and (cp == '\n' or cp == '\r')) {
+                        switch (opts.newline_mode) {
+                            .none => unreachable,
+                            .cr => {
+                                _ = try appendCodepoint(rt.mem, &out, '\r', to_idx);
+                                continue;
+                            },
+                            .crlf => {
+                                if (cp == '\n') {
+                                    _ = try appendCodepoint(rt.mem, &out, '\r', to_idx);
+                                    _ = try appendCodepoint(rt.mem, &out, '\n', to_idx);
+                                } else {
+                                    _ = try appendCodepoint(rt.mem, &out, '\r', to_idx);
+                                }
+                                continue;
+                            },
+                            .universal => {
+                                if (cp == '\r') {
+                                    if (i < src_bytes.len) {
+                                        const next_dec = decodeCodepoint(src_bytes[i..], from_idx);
+                                        if (next_dec.cp == '\n') i += next_dec.len;
+                                    }
+                                    _ = try appendCodepoint(rt.mem, &out, '\n', to_idx);
+                                } else {
+                                    _ = try appendCodepoint(rt.mem, &out, '\n', to_idx);
+                                }
+                                continue;
+                            },
+                        }
+                    }
+                    if (!try appendCodepoint(rt.mem, &out, cp, to_idx)) {
+                        if (opts.undef_replace) {
+                            if (opts.replace_str) |rs| {
+                                try out.appendSlice(rt.mem, rs);
+                            } else {
+                                _ = try appendCodepoint(rt.mem, &out, repl_cp, to_idx);
+                            }
+                        } else {
+                            return rt.raisef(rt.eUndefinedConversionError, "U+{X:0>4} from {s} to {s}", .{ cp, name(from_idx), name(to_idx) });
+                        }
+                    }
+                } else {
+                    if (opts.invalid_replace) {
+                        if (opts.replace_str) |rs| {
+                            try out.appendSlice(rt.mem, rs);
+                        } else {
+                            _ = try appendCodepoint(rt.mem, &out, repl_cp, to_idx);
+                        }
+                    } else {
+                        return rt.raisef(rt.eInvalidByteSequenceError, "invalid byte sequence in {s}", .{name(from_idx)});
+                    }
+                }
+            }
+            owned_buf = try out.toOwnedSlice(rt.mem);
+            result_bytes = owned_buf.?;
+        } else {
+            return rt.raisef(rt.eConverterNotFoundError, "code converter not found ({s} to {s})", .{ name(from_idx), name(to_idx) });
+        }
+
+        if (in_place) {
+            _ = try RString.builtinStrSetLen(rt, held_recv.get(), Value.fromInt(0));
+            try RString.appendRaw(rt, held_recv.get(), result_bytes);
+            held_recv.get().forceEncoding(to_idx);
+            return held_recv.get();
+        }
+        return RString.initIn(rt, result_bytes, rt.cString, to_idx);
+    }
+
+    fn strEncode(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        return encodeImpl(rt, recv, args, false);
+    }
+
+    fn strEncodeBang(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        return encodeImpl(rt, recv, args, true);
+    }
+
     pub fn initialize(rt: *Runtime) !void {
         rt.cEncoding = try rt.defineClass("Encoding", rt.cObject);
         try rt.undefAllocFunc(rt.cEncoding);
         rt.eEncodingError = try rt.defineClass("EncodingError", rt.eStandardError);
         rt.eCompatibilityError = try rt.defineClassUnder(rt.cEncoding, "CompatibilityError", rt.eEncodingError);
+        rt.eConverterNotFoundError = try rt.defineClassUnder(rt.cEncoding, "ConverterNotFoundError", rt.eEncodingError);
+        rt.eInvalidByteSequenceError = try rt.defineClassUnder(rt.cEncoding, "InvalidByteSequenceError", rt.eEncodingError);
+        rt.eUndefinedConversionError = try rt.defineClassUnder(rt.cEncoding, "UndefinedConversionError", rt.eEncodingError);
 
         const scope = rt.newScope();
         defer scope.release();
@@ -457,6 +819,8 @@ pub const REncoding = struct {
         try rt.defineFrozenMethod(rt.cString, "force_encoding", strForceEncoding);
         try rt.defineFrozenMethod(rt.cString, "valid_encoding?", strValidEncoding);
         try rt.defineFrozenMethod(rt.cString, "ascii_only?", strAsciiOnly);
+        try rt.defineFrozenMethod(rt.cString, "encode", strEncode);
+        try rt.defineFrozenMethod(rt.cString, "encode!", strEncodeBang);
     }
 };
 

@@ -245,6 +245,9 @@ pub const Runtime = struct {
     /// `Encoding::CompatibilityError` — nested, so it is defined in `encoding.zig`
     /// alongside the class it lives under.
     eCompatibilityError: Value = Value.absent,
+    eConverterNotFoundError: Value = Value.absent,
+    eInvalidByteSequenceError: Value = Value.absent,
+    eUndefinedConversionError: Value = Value.absent,
 
     /// The in flight exception or `nil`
     errinfo: Value = Value.qnil,
