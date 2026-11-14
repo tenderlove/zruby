@@ -54,25 +54,48 @@ pub const SymbolTable = struct {
     /// Names past `preset`, in id order: id `preset.names.len + i` is `names[i]`.
     /// Ids are dense, which is what makes `nameOf` a load.
     names: std.ArrayList([]const u8) = .empty,
+    /// Encoding index for each symbol past `preset`, parallel to `names`.
+    encodings: std.ArrayList(u8) = .empty,
 
     pub fn deinit(self: *SymbolTable, mem: Allocator) void {
         for (self.names.items) |n| mem.free(n);
         self.names.deinit(mem);
+        self.encodings.deinit(mem);
         self.ids.deinit(mem);
     }
 
     pub fn intern(self: *SymbolTable, mem: Allocator, name: []const u8) !SymbolId {
+        return self.internWithEncoding(mem, name, null);
+    }
+
+    pub fn internWithEncoding(self: *SymbolTable, mem: Allocator, name: []const u8, enc: ?u8) !SymbolId {
         if (self.lookup(name)) |id| return id;
 
         const owned = try mem.dupe(u8, name);
         errdefer mem.free(owned);
 
+        const enc_byte: u8 = blk: {
+            for (name) |b| {
+                if (b & 0x80 != 0) break :blk enc orelse 1; // 1 = utf_8, 0 = us_ascii
+            }
+            break :blk 0;
+        };
+
         const id: SymbolId = @fromBackingInt(@intCast(self.count()));
         try self.names.append(mem, owned);
         errdefer _ = self.names.pop();
+        try self.encodings.append(mem, enc_byte);
+        errdefer _ = self.encodings.pop();
 
         try self.ids.put(mem, owned, id);
         return id;
+    }
+
+    pub fn encodingOf(self: *const SymbolTable, id: SymbolId) u8 {
+        std.debug.assert(self.isInterned(id));
+        const i: usize = @backingInt(id);
+        const preset = self.preset.names;
+        return if (i < preset.len) 0 else self.encodings.items[i - preset.len];
     }
 
     pub fn nameOf(self: *const SymbolTable, id: SymbolId) []const u8 {

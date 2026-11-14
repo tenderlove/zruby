@@ -221,6 +221,8 @@ pub const REncoding = struct {
         idx: Index,
         empty: bool,
         seven_bit: bool,
+        is_regexp: bool = false,
+        is_str: bool = false,
     };
 
     fn encInfoOf(rt: *Runtime, v: Value) ?EncInfo {
@@ -229,13 +231,16 @@ pub const REncoding = struct {
                 .idx = v.encodingIndex(),
                 .empty = v.cast(RString).byteLen() == 0,
                 .seven_bit = v.coderange() == .seven_bit,
+                .is_str = true,
             };
         }
         if (v.isSymbol()) {
-            const bytes = rt.symbols.nameOf(v.toSymbolId());
+            const sym_id = v.toSymbolId();
+            const bytes = rt.symbols.nameOf(sym_id);
             const seven_bit = coderange.searchNonAscii(bytes) == null;
+            const idx: Index = if (seven_bit) .us_ascii else @fromBackingInt(rt.symbols.encodingOf(sym_id));
             return .{
-                .idx = if (seven_bit) .us_ascii else .utf_8,
+                .idx = idx,
                 .empty = bytes.len == 0,
                 .seven_bit = seven_bit,
             };
@@ -247,6 +252,7 @@ pub const REncoding = struct {
                 .idx = re.encIndex(),
                 .empty = src.cast(RString).byteLen() == 0,
                 .seven_bit = src.coderange() == .seven_bit,
+                .is_regexp = true,
             };
         }
         if (indexOf(v)) |idx| {
@@ -265,11 +271,12 @@ pub const REncoding = struct {
 
         const res: ?Index = blk: {
             if (ia.idx == ib.idx) break :blk ia.idx;
-            if (ib.empty) break :blk ia.idx;
-            if (ia.empty) {
+            if (ib.is_str and ib.empty) break :blk ia.idx;
+            if (ia.is_str and ia.empty) {
                 break :blk if (get(ia.idx).asciiCompatible() and ib.seven_bit) ia.idx else ib.idx;
             }
             if (!get(ia.idx).asciiCompatible() or !get(ib.idx).asciiCompatible()) break :blk null;
+            if (ia.is_regexp and ib.is_str and ib.seven_bit) break :blk ib.idx;
             if (ia.seven_bit != ib.seven_bit) break :blk if (ia.seven_bit) ib.idx else ia.idx;
             if (ib.seven_bit) break :blk ia.idx;
             break :blk null;
