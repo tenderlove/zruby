@@ -166,10 +166,19 @@ pub const RArray = struct {
         return arr.get();
     }
 
-    /// `Array#[]=`
+    /// `Array#[]=` (2-arg fast path, also called directly by VM)
     pub fn arraySet(rt: *Runtime, recv: Value, index: Value, v: Value) Error!Value {
         if (recv.isFrozen()) return rt.raiseFrozen(recv);
         return recv.cast(Self).put(rt, index, v);
+    }
+
+    fn arrayAset(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        if (recv.isFrozen()) return rt.raiseFrozen(recv);
+        return switch (args.len) {
+            2 => recv.cast(Self).put(rt, args[0], args[1]),
+            3 => recv.cast(Self).putSlice(rt, args[0], args[1], args[2]),
+            else => rt.raiseArityRange(args.len, 2, 3),
+        };
     }
 
     /// `Array#delete`
@@ -304,7 +313,7 @@ pub const RArray = struct {
         try rt.defineAllocFunc(rt.cArray, arrayAlloc);
         try rt.defineFrozenMethod(rt.cArray, "length", arrayLength);
         try rt.defineFrozenMethod(rt.cArray, "[]", arrayAref);
-        try rt.defineFrozenMethod(rt.cArray, "[]=", arraySet);
+        try rt.defineFrozenMethod(rt.cArray, "[]=", arrayAset);
         try rt.defineFrozenMethod(rt.cArray, "<<", arrayPush);
         try rt.defineFrozenMethod(rt.cArray, "dup", arrayDup);
         try rt.defineFrozenMethod(rt.cArray, "pop", arrayPop);
@@ -409,6 +418,104 @@ pub const RArray = struct {
         // Re-derive: growth (and rooting `v`) may have collected and moved cells.
         arr.ptr().buffer().put(rt.heap, i, hv.get());
         return hv.get();
+    }
+
+    pub fn putSlice(self: *const RArray, rt: *Runtime, start_val: Value, len_val: Value, v: Value) Error!Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const arr = scope.hold(RArray, Value.fromHeapPtr(@constCast(self)));
+        const hv = scope.holdRef(v);
+
+        var start = try indexArg(rt, start_val);
+        const len_arg = try indexArg(rt, len_val);
+        if (len_arg < 0) return rt.raisef(rt.eIndexError, "negative length ({d})", .{len_arg});
+
+        const cur_len = arr.ptr().len();
+        const orig_start = start;
+        if (start < 0) start += @intCast(cur_len);
+        if (start < 0) return rt.raisef(rt.eIndexError, "index {d} too small for array; minimum: -{d}", .{ orig_start, cur_len });
+
+        const start_u: usize = @intCast(start);
+        const len_u: usize = @intCast(len_arg);
+
+        // Coerce RHS via `to_ary` if available; non-arrays (including nil) wrap as [v].
+        const repl_arr = scope.holdRef(Value.qnil);
+        if (hv.get().isLayout(.array)) {
+            repl_arr.set(hv.get());
+        } else {
+            const to_ary_id = try rt.intern("to_ary");
+            if (rt.findMethod(hv.get(), to_ary_id)) |found| {
+                if (rt.resolveZSuper(rt.classOf(hv.get()), found) != null) {
+                    const coerced = try rt.dispatch(to_ary_id, hv.get(), &.{});
+                    if (!coerced.isNil()) {
+                        if (!coerced.isLayout(.array)) {
+                            return rt.raisef(rt.eTypeError, "can't convert {s} into Array ({s}#to_ary gives {s})", .{
+                                rt.nameOfClassOf(hv.get()),
+                                rt.nameOfClassOf(hv.get()),
+                                rt.nameOfClassOf(coerced),
+                            });
+                        }
+                        repl_arr.set(coerced);
+                    }
+                }
+            }
+        }
+
+        // Self-assignment (`a[1, 2] = a`) would overwrite the source slice while shifting.
+        if (repl_arr.get().raw() == arr.get().raw()) {
+            const copy = try RArray.dup(rt, arr.get());
+            repl_arr.set(copy);
+        }
+
+        const repl_len: usize = if (repl_arr.get().isLayout(.array)) repl_arr.get().cast(RArray).len() else 1;
+        const old_len = arr.ptr().len();
+
+        if (start_u > old_len) {
+            const new_len = start_u + repl_len;
+            try arr.ptr().ensureCapacity(rt, new_len);
+            const buf = arr.ptr().buffer();
+            const slots = buf.items();
+            var i = old_len;
+            while (i < start_u) : (i += 1) slots[buf.start + i] = Value.qnil;
+            writeSlice(rt.heap, buf, start_u, repl_arr.get(), hv.get());
+            buf.len = new_len;
+        } else {
+            const del_len = @min(len_u, old_len - start_u);
+            const new_len = old_len - del_len + repl_len;
+            if (new_len > old_len) try arr.ptr().ensureCapacity(rt, new_len);
+            const buf = arr.ptr().buffer();
+            const slots = buf.items();
+            const tail_len = old_len - (start_u + del_len);
+            if (tail_len > 0 and repl_len != del_len) {
+                const dst = slots[buf.start + start_u + repl_len ..][0..tail_len];
+                const src = slots[buf.start + start_u + del_len ..][0..tail_len];
+                if (repl_len > del_len) {
+                    std.mem.copyBackwards(Value, dst, src);
+                } else {
+                    std.mem.copyForwards(Value, dst, src);
+                }
+            }
+            writeSlice(rt.heap, buf, start_u, repl_arr.get(), hv.get());
+            if (new_len < old_len) {
+                var i = new_len;
+                while (i < old_len) : (i += 1) slots[buf.start + i] = Value.qnil;
+            }
+            buf.len = new_len;
+        }
+
+        return hv.get();
+    }
+
+    fn writeSlice(heap: *Heap, buf: *ArrayBuffer, start: usize, repl_arr: Value, single: Value) void {
+        const slots = buf.items();
+        const buf_val = Value.fromHeapPtr(buf);
+        if (repl_arr.isLayout(.array)) {
+            for (repl_arr.cast(RArray).slice(), 0..) |elem, i| {
+                heap.writeRef(buf_val, &slots[buf.start + start + i], elem);
+            }
+        } else {
+            heap.writeRef(buf_val, &slots[buf.start + start], single);
+        }
     }
 
     fn ensureCapacity(self: *const RArray, rt: *Runtime, min_cap: usize) !void {

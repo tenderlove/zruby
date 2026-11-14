@@ -11,9 +11,38 @@ class Hash
   alias length size
 
   # @frozen
+  #: (*untyped) ?{ (Hash, untyped) -> untyped } -> Hash
+  def initialize *args, &block
+    if block
+      raise ArgumentError, "wrong number of arguments (given #{args.length}, expected 0)" unless args.empty?
+      Primitive.rb_hash_set_default self, block, true
+    else
+      raise ArgumentError, "wrong number of arguments (given #{args.length}, expected 0..1)" if args.length > 1
+      Primitive.rb_hash_set_default self, args[0], false if args.length == 1
+    end
+    self
+  end
+
+  # @frozen
   #: () -> bool
   def empty?
     size.equal? 0
+  end
+
+  # @frozen
+  #: (untyped) -> bool
+  def == other
+    return true if equal? other
+    unless other.is_a? Hash
+      return false unless other.respond_to? :to_hash
+      return other == self
+    end
+    return false unless size == other.size
+    each do |k, v|
+      return false unless other.key? k
+      return false unless v == other[k]
+    end
+    true
   end
 
   # @frozen

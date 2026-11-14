@@ -254,6 +254,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         table: Value = Value.absent,
         ifnone: Value = Value.qnil,
         by_identity: bool = false,
+        has_default_proc: bool = false,
 
         const Self = @This();
 
@@ -606,7 +607,10 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             const new = fresh.get().cast(StHash);
             rebuildWith(new, old, old.entries_start, old.entries_bound);
             new.num_entries = old.num_entries;
-            if (comptime dispatches) dest.ptr().by_identity = orig.ptr().by_identity;
+            if (comptime dispatches) {
+                dest.ptr().by_identity = orig.ptr().by_identity;
+                dest.ptr().has_default_proc = orig.ptr().has_default_proc;
+            }
             rt.heap.writeRef(dest.get(), &dest.ptr().table, fresh.get());
             if (comptime !is_set) {
                 rt.heap.writeRef(dest.get(), &dest.ptr().ifnone, orig.ptr().ifnone);
@@ -622,24 +626,10 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         /// `Hash#initialize`: `Hash.new` leaves the default `nil`, `Hash.new(obj)`
         /// stores `obj`. No `Hash.new { |h, k| ... }` — a `NativeFn` gets receiver and
         /// arguments, so it cannot see a block at all.
-        fn hashInitialize(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
-            if (args.len > 1) {
-                return rt.raisef(
-                    rt.eArgumentError,
-                    "wrong number of arguments (given {d}, expected 0..1)",
-                    .{args.len},
-                );
-            }
-            if (args.len == 1) {
-                if (recv.isFrozen()) return rt.raiseFrozen(recv);
-                rt.heap.writeRef(recv, &recv.cast(Self).ifnone, args[0]);
-            }
-            return Value.qnil;
-        }
-
         /// `Hash#default`: what a miss answers with.
         fn hashDefault(_: *Runtime, recv: Value) Error!Value {
-            return recv.cast(Self).ifnone;
+            const self = recv.cast(Self);
+            return if (self.has_default_proc) Value.qnil else self.ifnone;
         }
 
         /// `Hash#size`.
@@ -667,10 +657,17 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             const scope = rt.newScope();
             defer scope.release();
             const h = scope.hold(Self, recv);
+            const k = scope.holdRef(key);
 
             // `get` dispatches `hash`/`eql?`, so `recv` may have moved by the time the
             // default is needed — read `ifnone` off the handle, not off `recv`.
-            return (try h.ptr().get(rt, key)) orelse h.ptr().ifnone;
+            if (try h.ptr().get(rt, k.get())) |val| return val;
+            if (h.ptr().has_default_proc) {
+                const proc = scope.holdRef(h.ptr().ifnone);
+                const call_id = try rt.intern("call");
+                return rt.dispatch(call_id, proc.get(), &.{ h.get(), k.get() });
+            }
+            return h.ptr().ifnone;
         }
 
         /// `Hash#[]=`, answering with the stored value the way Ruby's assignment does.
@@ -778,7 +775,6 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             // `RHash` only — the generic also backs classless tables like `SymbolIdHash`.
             comptime std.debug.assert(Self == RHash);
             try rt.defineAllocFunc(rt.cHash, hashAlloc);
-            try rt.defineFrozenMethod(rt.cHash, "initialize", hashInitialize);
             try rt.defineFrozenMethod(rt.cHash, "default", hashDefault);
             try rt.defineFrozenMethod(rt.cHash, "size", hashSize);
             try rt.defineFrozenMethod(rt.cHash, "[]", aref);
@@ -1312,11 +1308,19 @@ pub fn primKwsplatMerge(rt: *Runtime, dst_arg: Value, src_arg: Value) Error!Valu
     return out.get();
 }
 
+pub fn primHashSetDefault(rt: *Runtime, recv: Value, val: Value, is_proc: Value) Error!Value {
+    if (recv.isFrozen()) return rt.raiseFrozen(recv);
+    rt.heap.writeRef(recv, &recv.cast(RHash).ifnone, val);
+    recv.cast(RHash).has_default_proc = is_proc.isTruthy();
+    return Value.qnil;
+}
+
 pub fn primHashDup(rt: *Runtime, h: Value) Error!Value {
     const scope = rt.newScope();
     defer scope.release();
     const src = scope.holdRef(h);
     const out = scope.holdRef(try RHash.copy(rt, src.get(), src.get().realClassOf()));
+    out.get().cast(RHash).has_default_proc = src.get().cast(RHash).has_default_proc;
     rt.heap.writeRef(out.get(), &out.get().cast(RHash).ifnone, src.get().cast(RHash).ifnone);
     return out.get();
 }

@@ -708,21 +708,28 @@ pub const RObject = struct {
         return recv;
     }
 
-    /// `respond_to?(name)`, and `Primitive.rb_respond_to(obj, name)`.
+    /// `respond_to?(name)` and `Primitive.rb_respond_to(obj, name)`.
     pub fn objRespondTo(rt: *Runtime, recv: Value, name: Value) Error!Value {
-        const id = try rt.nameArgToId(name);
-        const found = rt.findMethod(recv, id) orelse return Value.qfalse;
-        return Value.fromBool(rt.resolveZSuper(rt.classOf(recv), found) != null);
+        return respondToImpl(rt, recv, name, false);
     }
 
-    /// `respond_to?(name, include_all = false)`: public methods only unless asked.
-    fn objRespondToVisible(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+    /// `Kernel#respond_to?(name, include_all = false)`.
+    fn objRespondToRuby(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
         if (args.len < 1 or args.len > 2) return rt.raiseArityRange(args.len, 1, 2);
         const include_all = args.len == 2 and args[1].isTruthy();
-        const id = try rt.nameArgToId(args[0]);
+        return respondToImpl(rt, recv, args[0], include_all);
+    }
+
+    fn respondToImpl(rt: *Runtime, recv: Value, name: Value, include_all: bool) Error!Value {
+        const id = try rt.nameArgToId(name);
         const found = rt.findMethod(recv, id) orelse return Value.qfalse;
-        if (!include_all and found.cast(RMethod).visibility != .public) return Value.qfalse;
-        return Value.fromBool(rt.resolveZSuper(rt.classOf(recv), found) != null);
+        var zsuper_visi: ?RMethod.Visibility = null;
+        const resolved = rt.resolveZSuperVisi(rt.classOf(recv), found, &zsuper_visi) orelse return Value.qfalse;
+        if (!include_all) {
+            const visi = zsuper_visi orelse resolved.cast(RMethod).visibility;
+            if (visi != .public) return Value.qfalse;
+        }
+        return Value.qtrue;
     }
 
     /// `instance_variable_set(name, value)`, and `Primitive.rb_setiv(obj, name, value)`.
@@ -825,7 +832,7 @@ pub const RObject = struct {
         try rt.defineFinalMethod(rt.mKernel, "kind_of?", objIsA);
         try rt.defineFrozenMethod(rt.mKernel, "frozen?", objFrozenP);
         try rt.defineFrozenMethod(rt.mKernel, "freeze", objFreeze);
-        try rt.defineFrozenMethod(rt.mKernel, "respond_to?", objRespondToVisible);
+        try rt.defineFrozenMethod(rt.mKernel, "respond_to?", objRespondToRuby);
         try rt.defineFrozenMethod(rt.mKernel, "instance_variable_set", objInstanceVariableSet);
         try rt.defineFrozenMethod(rt.mKernel, "instance_variable_get", objInstanceVariableGet);
         try rt.defineFrozenMethod(rt.mKernel, "instance_variable_defined?", objInstanceVariableDefinedP);
