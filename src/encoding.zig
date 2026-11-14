@@ -160,7 +160,7 @@ pub const REncoding = struct {
             return rt.raisef(rt.eArgumentError, "unknown encoding name - {s}", .{n}));
     }
 
-    fn coerceToStr(rt: *Runtime, arg: Value) Error!Value {
+    pub fn coerceToStr(rt: *Runtime, arg: Value) Error!Value {
         if (arg.isString()) return arg;
         const scope = rt.newScope();
         defer scope.release();
@@ -406,7 +406,7 @@ pub const REncoding = struct {
         return Value.fromBool(recv.asciiOnly());
     }
 
-    fn isHashLike(rt: *Runtime, v: Value) Error!?Value {
+    pub fn isHashLike(rt: *Runtime, v: Value) Error!?Value {
         if (v.isHash()) return v;
         const id = try rt.intern("to_hash");
         if (rt.findMethod(v, id) != null) {
@@ -432,7 +432,7 @@ pub const REncoding = struct {
         return (try h.get().cast(RHash).get(rt, k)) orelse Value.qnil;
     }
 
-    const Handle = handle.Ref;
+    pub const Handle = handle.Ref;
 
     fn econvOpts(rt: *Runtime, h: Handle, ecflags0: u32) Error!u32 {
         var ecflags = ecflags0;
@@ -502,13 +502,13 @@ pub const REncoding = struct {
         return ecflags;
     }
 
-    const EcOpts = struct {
+    pub const EcOpts = struct {
         flags: u32 = 0,
         replace: ?Handle = null,
         fallback: ?Handle = null,
     };
 
-    fn prepareOptions(rt: *Runtime, scope: handle.Scope, h: Handle, ecflags: u32) Error!EcOpts {
+    pub fn prepareOptions(rt: *Runtime, scope: handle.Scope, h: Handle, ecflags: u32) Error!EcOpts {
         var out: EcOpts = .{ .flags = try econvOpts(rt, h, ecflags) };
         var v = try opt(rt, h, "replace");
         if (!v.isNil()) {
@@ -538,9 +538,9 @@ pub const REncoding = struct {
     }
 
     /// An encoding argument: its index when it names one, and the name either way.
-    const EncArg = struct { idx: ?Index, name: []const u8, owned: ?[]u8 = null };
+    pub const EncArg = struct { idx: ?Index, name: []const u8, owned: ?[]u8 = null };
 
-    fn encArg(rt: *Runtime, arg: Value) Error!EncArg {
+    pub fn encArg(rt: *Runtime, arg: Value) Error!EncArg {
         if (indexOf(arg)) |idx| return .{ .idx = idx, .name = name(idx) };
         const s = try coerceToStr(rt, arg);
         const n = s.cast(RString).slice();
@@ -557,7 +557,7 @@ pub const REncoding = struct {
         return .{ .idx = null, .name = owned, .owned = owned };
     }
 
-    fn raiseConverterNotFound(rt: *Runtime, sname: []const u8, dname: []const u8, ecflags: u32) Error {
+    pub fn raiseConverterNotFound(rt: *Runtime, sname: []const u8, dname: []const u8, ecflags: u32) Error {
         var msg: std.ArrayList(u8) = .empty;
         defer msg.deinit(rt.mem);
         try msg.appendSlice(rt.mem, "code converter not found (");
@@ -580,10 +580,14 @@ pub const REncoding = struct {
     }
 
     /// The exception for the error `ec` stopped on.
-    fn econvException(rt: *Runtime, ec: *transcode.Econv) Error!Value {
+    pub fn econvException(rt: *Runtime, ec: *transcode.Econv) Error!Value {
         const scope = rt.newScope();
         defer scope.release();
         const le = ec.last_error;
+        switch (le.result) {
+            .invalid_byte_sequence, .incomplete_input, .undefined_conversion => {},
+            else => return Value.qnil,
+        }
         var msg: std.ArrayList(u8) = .empty;
         defer msg.deinit(rt.mem);
         var exc: Handle = undefined;
@@ -760,9 +764,9 @@ pub const REncoding = struct {
 
     /// The result of a conversion: the target index, or null when the string
     /// comes back as it was, and the new bytes when there are any.
-    const Transcoded = struct { idx: ?Index, bytes: ?[]u8 = null };
+    pub const Transcoded = struct { idx: ?Index, bytes: ?[]u8 = null };
 
-    fn strTranscode(rt: *Runtime, scope: handle.Scope, self_str: Handle, args: Handle, ecflags0: u32, opts: EcOpts) Error!Transcoded {
+    pub fn strTranscode(rt: *Runtime, scope: handle.Scope, self_str: Handle, args: Handle, ecflags0: u32, opts: EcOpts) Error!Transcoded {
         const argc = args.get().cast(RArray).slice().len;
         var ecflags = ecflags0;
         var explicitly_invalid_replace = true;
@@ -776,7 +780,7 @@ pub const REncoding = struct {
             ecflags |= transcode.INVALID_REPLACE | transcode.UNDEF_REPLACE;
             break :blk a;
         } else args.get().cast(RArray).slice()[0]);
-        const has_arg2 = argc > 1;
+        const has_arg2 = argc > 1 and !args.get().cast(RArray).slice()[1].isNil();
         const d = try encArg(rt, arg1.get());
         defer if (d.owned) |o| rt.mem.free(o);
         const s: EncArg = if (!has_arg2) .{ .idx = self_str.get().encodingIndex(), .name = name(self_str.get().encodingIndex()) } else try encArg(rt, args.get().cast(RArray).slice()[1]);
@@ -968,6 +972,8 @@ pub const REncoding = struct {
         try rt.defineFrozenMethod(rt.cString, "ascii_only?", strAsciiOnly);
         try rt.defineFrozenMethod(rt.cString, "encode", strEncode);
         try rt.defineFrozenMethod(rt.cString, "encode!", strEncodeBang);
+
+        try @import("econv.zig").initialize_class(rt);
 
         inline for (.{ "error_bytes", "readagain_bytes", "source_encoding_name", "destination_encoding_name", "source_encoding", "destination_encoding" }) |k| {
             try rt.defineFrozenMethod(rt.eInvalidByteSequenceError, k, errorIvar(k));

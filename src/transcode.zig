@@ -800,7 +800,7 @@ pub const Econv = struct {
     last_tc: ?*Transcoding = null,
     last_error: LastError = .{},
 
-    fn alloc(mem: std.mem.Allocator, ctx: *Context) !*Econv {
+    pub fn create(mem: std.mem.Allocator, ctx: *Context) !*Econv {
         const ec = try mem.create(Econv);
         ec.* = .{ .mem = mem, .ctx = ctx };
         return ec;
@@ -837,7 +837,7 @@ pub const Econv = struct {
     }
 
     fn open0(mem: std.mem.Allocator, ctx: *Context, sname: []const u8, dname: []const u8, ecflags: u32) error{OutOfMemory}!?*Econv {
-        const ec = try alloc(mem, ctx);
+        const ec = try create(mem, ctx);
         errdefer ec.close();
         if (sname.len == 0 and dname.len == 0) {
             ec.flags = ecflags;
@@ -871,7 +871,7 @@ pub const Econv = struct {
         return ec;
     }
 
-    fn addConverter(ec: *Econv, sname: []const u8, dname: []const u8, n: usize) !bool {
+    pub fn addConverter(ec: *Econv, sname: []const u8, dname: []const u8, n: usize) !bool {
         if (ec.started) return false;
         const tr = find(sname, dname) orelse return false;
         try ec.addTranscoderAt(tr, n);
@@ -1293,7 +1293,7 @@ pub fn allocateConvertedString(mem: std.mem.Allocator, ctx: *Context, sname: []c
     return try mem.realloc(out, out_pos);
 }
 
-fn decoratorNames(ecflags: u32, out: *[8][]const u8) ?usize {
+pub fn decoratorNames(ecflags: u32, out: *[8][]const u8) ?usize {
     switch (ecflags & NEWLINE_DECORATOR_MASK) {
         UNIVERSAL_NEWLINE_DECORATOR, CRLF_NEWLINE_DECORATOR, CR_NEWLINE_DECORATOR, LF_NEWLINE_DECORATOR, 0 => {},
         else => return null,

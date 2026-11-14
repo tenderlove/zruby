@@ -65,6 +65,7 @@ pub const core_features = [_]Feature{
     .{ .name = "process", .file = "<internal:process>", .source = @embedFile("builtin/process.rb") },
     .{ .name = "time", .file = "<internal:time>", .source = @embedFile("builtin/time.rb") },
     .{ .name = "regexp", .file = "<internal:regexp>", .source = @embedFile("builtin/regexp.rb") },
+    .{ .name = "converter", .file = "<internal:converter>", .source = @embedFile("builtin/converter.rb") },
     .{ .name = "struct", .file = "<internal:struct>", .source = @embedFile("builtin/struct.rb") },
     .{ .name = "gc", .file = "<internal:gc>", .source = @embedFile("builtin/gc.rb") },
     .{ .name = "math", .file = "<internal:math>", .source = @embedFile("builtin/math.rb") },
