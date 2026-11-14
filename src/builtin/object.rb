@@ -45,6 +45,12 @@ class Object
   end
 
   # @frozen
+  #: (untyped) -> bool
+  def !~ other
+    Primitive.send(self, :=~, other) ? false : true
+  end
+
+  # @frozen
   #: () -> String
   def inspect
     "#<" + self.class.name + ":0x" + sprintf("%016x", Primitive.address_of(self)) + ">"

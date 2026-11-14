@@ -135,11 +135,22 @@ class Array
   end
 
   # @frozen
-  #: (?Integer) -> Array
+  #: (?Integer?) -> Array
   def flatten depth = -1
     out = []
-    flatten_into out, self, Primitive.coerce_to(depth, :long)
+    flatten_into out, self, (depth.nil? ? -1 : Primitive.coerce_to(depth, :long))
     out
+  end
+
+  # @frozen
+  #: (?Integer?) -> Array?
+  def flatten! depth = -1
+    raise FrozenError, "can't modify frozen #{self.class}: #{inspect}" if frozen?
+    d = depth.nil? ? -1 : Primitive.coerce_to(depth, :long)
+    return nil if d == 0
+    out = []
+    return nil unless flatten_into(out, self, d)
+    replace out
   end
 
   # @frozen
@@ -667,10 +678,14 @@ class Array
   # Appends `ary`'s elements to `out`, opening nested Arrays `depth` levels down,
   # or every level when it is negative.
   # @frozen
-  #: (Array, Array, Integer) -> void
+  #: (Array, Array, Integer) -> bool
   def flatten_into out, ary, depth
-    return out.concat(ary) if depth == 0
+    if depth == 0
+      out.concat(ary)
+      return false
+    end
     raise ArgumentError, "tried to flatten recursive array" unless Primitive.rb_recursion_push(:flatten, ary, nil)
+    modified = false
     begin
       i = 0
       until i >= ary.length
@@ -681,12 +696,14 @@ class Array
           item.to_ary
         end
         if Primitive.rb_builtin_is_array(nested)
+          modified = true
           flatten_into out, nested, depth - 1
         else
           out << item
         end
         i = i.saturating_succ
       end
+      modified
     ensure
       Primitive.rb_recursion_pop(:flatten, ary, nil)
     end

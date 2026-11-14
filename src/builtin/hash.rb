@@ -196,6 +196,25 @@ class Hash
   end
 
   # @frozen
+  #: () ?{ (untyped, untyped) -> untyped } -> (Hash | Enumerator)
+  def delete_if
+    return to_enum(:delete_if) { size } unless block_given?
+    raise FrozenError, "can't modify frozen #{self.class}" if frozen?
+    each { |k, v| delete(k) if yield(k, v) }
+    self
+  end
+
+  # @frozen
+  #: () ?{ (untyped, untyped) -> untyped } -> (Hash | Enumerator | nil)
+  def reject!
+    return to_enum(:reject!) { size } unless block_given?
+    raise FrozenError, "can't modify frozen #{self.class}" if frozen?
+    n = size
+    delete_if { |k, v| yield(k, v) }
+    size == n ? nil : self
+  end
+
+  # @frozen
   #: () -> String
   def inspect
     return "{}" if size.equal? 0
