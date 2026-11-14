@@ -310,6 +310,19 @@ class Integer
 end
 
 class Float
+  RADIX = 2
+  MANT_DIG = 53
+  DIG = 15
+  MIN_EXP = -1021
+  MAX_EXP = 1024
+  MIN_10_EXP = -307
+  MAX_10_EXP = 308
+  MIN = 2.2250738585072014e-308
+  MAX = 1.7976931348623157e+308
+  EPSILON = 2.220446049250313e-16
+  INFINITY = 1.0 / 0.0
+  NAN = 0.0 / 0.0
+
   # @frozen
   #: () -> Integer
   def ceil

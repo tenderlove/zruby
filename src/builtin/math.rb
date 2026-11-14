@@ -1,6 +1,9 @@
 # frozen_string_literal: true
 
 module Math
+  E = 2.718281828459045
+  PI = 3.141592653589793
+
   class DomainError < StandardError
   end
 
