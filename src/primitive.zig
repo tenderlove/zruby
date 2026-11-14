@@ -168,6 +168,7 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_setiv", RObject.objInstanceVariableSet, .top),
     Builtin.of("rb_ivar_defined_p", RObject.objInstanceVariableDefinedP, .initMany(&.{ .true_, .false_ })),
     Builtin.of("rb_obj_init_copy", @import("object.zig").objInitCopy, .top),
+    Builtin.of("rb_obj_clone_singleton_class", @import("object.zig").objCloneSingletonClass, .top),
     Builtin.of("rb_builtin_is_heap_object", @import("object.zig").builtinIsHeapObject, .initMany(&.{ .true_, .false_ })).leaf(),
     Builtin.of("rb_struct_define", @import("struct.zig").primDefine, .initOne(.nil)),
     Builtin.of("rb_struct_aref", @import("struct.zig").primAref, .top),

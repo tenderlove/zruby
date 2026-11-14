@@ -890,6 +890,30 @@ pub fn objInitCopy(rt: *Runtime, dest_val: Value, orig_val: Value) Error!Value {
     return dest.get();
 }
 
+pub fn objCloneSingletonClass(rt: *Runtime, dest_val: Value, orig_val: Value) Error!Value {
+    if (!orig_val.isHeapObject() or !dest_val.isHeapObject()) return dest_val;
+    const orig_meta = rt.classOf(orig_val);
+    if (!orig_meta.isHeapObject()) return dest_val;
+    const om_ptr = orig_meta.cast(class.RClass);
+    if (om_ptr.attached != orig_val) return dest_val;
+
+    const scope = rt.newScope();
+    defer scope.release();
+    const dest = scope.holdRef(dest_val);
+    const om = scope.hold(class.RClass, orig_meta);
+    const dest_meta = scope.hold(class.RClass, try rt.singletonClassOf(dest.get()));
+
+    if (om.ptr().method_table.isHeapObject()) {
+        const mt = try om.ptr().method_table.cast(IdTable).clone(rt);
+        rt.heap.writeRef(dest_meta.get(), &dest_meta.ptr().method_table, mt);
+    }
+    if (om.ptr().constants.isHeapObject()) {
+        const ct = try om.ptr().constants.cast(class.ConstTable).clone(rt);
+        rt.heap.writeRef(dest_meta.get(), &dest_meta.ptr().constants, ct);
+    }
+    return dest.get();
+}
+
 /// CRuby's `rb_obj_is_kind_of`: the shared body of `Object#is_a?` and
 /// `Module#===`, argument check included, so the two cannot drift apart.
 pub fn kindOf(rt: *Runtime, obj: Value, mod: Value) Error!Value {

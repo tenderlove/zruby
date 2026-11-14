@@ -134,6 +134,8 @@ class String
     self << other
   end
 
+  alias initialize_copy replace
+
   # @frozen
   #: () ?{ (String) -> void } -> (String | Enumerator)
   def each_char
@@ -260,6 +262,24 @@ class String
     end
     out << padstr[0...need] if need > 0
     out
+  end
+
+  # @frozen
+  #: (Integer, ?String) -> String
+  def rjust width, padstr = " "
+    width = Primitive.coerce_to(width, :long)
+    padstr = Primitive.coerce_to(padstr, :str)
+    raise ArgumentError, "zero width padding" if padstr.empty?
+    need = width - length
+    return String.new(self) if need <= 0
+    out = String.new(encoding: encoding)
+    plen = padstr.length
+    while need >= plen
+      out << padstr
+      need -= plen
+    end
+    out << padstr[0...need] if need > 0
+    out << self
   end
 
   #: (*untyped) -> String

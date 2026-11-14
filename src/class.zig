@@ -1145,7 +1145,7 @@ pub const RClass = struct {
     }
 };
 
-const ConstTable = struct {
+pub const ConstTable = struct {
     header: ObjectHeader,
     len: usize,
     cap: usize,
@@ -1259,7 +1259,7 @@ const ConstTable = struct {
         return new_val;
     }
 
-    fn clone(self: *ConstTable, rt: *Runtime) !Value {
+    pub fn clone(self: *ConstTable, rt: *Runtime) !Value {
         const scope = rt.newScope();
         defer scope.release();
         const held = scope.hold(ConstTable, Value.fromHeapPtr(self));
