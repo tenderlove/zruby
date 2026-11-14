@@ -82,6 +82,12 @@ module Process
   end
 
   # @frozen
+  #: () -> Process::Status?
+  def self.last_status
+    $?
+  end
+
+  # @frozen
   #: (?Integer, ?Integer) -> Integer?
   def self.wait pid = -1, flags = 0
     pid = Primitive.coerce_to(pid, :long)

@@ -288,6 +288,7 @@ pub const Runtime = struct {
     id_eql: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
     id_eq: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
     id_object_id: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
+    id_last_status: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
 
     next_object_id: std.atomic.Value(u64) = .init(1),
 
@@ -425,6 +426,7 @@ pub const Runtime = struct {
         self.id_eql = try self.intern("eql?");
         self.id_eq = try self.intern("==");
         self.id_object_id = try self.intern("object_id");
+        self.id_last_status = try self.intern("$?");
 
         // Before `RObject.initialize`, which defines methods on it. `Object` includes
         // it, so everything inherits from `Object` finds them.
@@ -858,11 +860,13 @@ pub const Runtime = struct {
     }
 
     pub fn globalGet(self: *const Runtime, id: SymbolId) Value {
+        if (id == self.id_last_status) return self.scheduler.current.last_status;
         if (!self.global_variables.isHeapObject()) return Value.qnil;
         return self.global_variables.cast(hash.SymbolIdHash).get(&self.symbols, id) orelse Value.qnil;
     }
 
     pub fn globalDefined(self: *const Runtime, id: SymbolId) bool {
+        if (id == self.id_last_status) return true;
         const name = self.symbols.nameOf(id);
         if (std.mem.eql(u8, name, "$!") or std.mem.eql(u8, name, "$~")) return true;
         if (!self.global_variables.isHeapObject()) return false;
@@ -870,6 +874,10 @@ pub const Runtime = struct {
     }
 
     pub fn globalSet(self: *Runtime, id: SymbolId, val: Value) !void {
+        if (id == self.id_last_status) {
+            self.scheduler.current.last_status = val;
+            return;
+        }
         // Allocating the table can fire a GC that moves `val`; hold it across the init.
         const scope = self.newScope();
         defer scope.release();

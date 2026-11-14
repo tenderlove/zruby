@@ -419,6 +419,7 @@ pub const ThreadState = struct {
     /// What a fiber switch hands the fiber it switches to.
     transfer: Value = Value.absent,
     transfer_error: ?Error = null,
+    last_status: Value = Value.qnil,
     /// A terminated fiber's state, freed by the next fiber to run once its stack is free.
     dead_fiber: ?*FiberState = null,
 
@@ -487,7 +488,7 @@ pub const ThreadState = struct {
     pub fn scanRoots(self: *ThreadState, ctx: anytype, comptime visit: fn (@TypeOf(ctx), *Value) void) void {
         self.root_fiber.ec.scanRoots(ctx, visit);
         if (self.fiber != self.root_fiber) self.fiber.ec.scanRoots(ctx, visit);
-        inline for (.{ &self.rthread, &self.body, &self.pending_interrupts, &self.interrupt_masks, &self.fiber_obj, &self.root_fiber_obj, &self.transfer }) |slot| {
+        inline for (.{ &self.rthread, &self.body, &self.pending_interrupts, &self.interrupt_masks, &self.fiber_obj, &self.root_fiber_obj, &self.transfer, &self.last_status }) |slot| {
             if (slot.isHeapObject()) visit(ctx, slot);
         }
     }
@@ -1538,6 +1539,22 @@ test "a thread that never blocks does not keep a waitpid from being woken by the
     const ary = out.cast(RArray);
     try testing.expectEqual(Value.qtrue, try ary.get(0));
     try testing.expectEqual(Value.qtrue, try ary.get(1));
+}
+
+test "Process.last_status returns the thread-local $? status" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\before = Process.last_status
+        \\pid = Process.fork { exit 0 }
+        \\Process.wait(pid)
+        \\main_st = Process.last_status
+        \\child_st = Thread.new { Process.last_status }.value
+        \\[before, main_st.equal?($?), main_st.pid == pid, child_st].inspect
+    );
+    try testing.expectEqualStrings("[nil, true, true, nil]", out.cast(RString).slice());
 }
 
 test "Kernel.fork delegates to Process.fork" {
