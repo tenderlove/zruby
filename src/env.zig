@@ -15,7 +15,9 @@ fn envGet(rt: *Runtime, _: Value, key: Value) Error!Value {
         return rt.raisef(rt.eTypeError, "{s} is not a string", .{rt.nameOfClassOf(key)});
     }
     const value = rt.environ_map.get(key.cast(RString).slice()) orelse return Value.qnil;
-    return rt.newString(value);
+    const str = try rt.newString(value);
+    str.freeze();
+    return str;
 }
 
 fn envSet(rt: *Runtime, _: Value, key: Value, val: Value) Error!Value {
@@ -150,5 +152,25 @@ test "ENV.merge! and update set, resolve with a block, delete on nil, and conver
     );
     try testing.expectEqualStrings(
         \\[true, "123", "4", nil, true, [TypeError, "no implicit conversion of Integer into Hash"], [TypeError, "no implicit conversion of Integer into String"]]
+    , v.cast(RString).slice());
+}
+
+test "ENV.fetch returns the value, the block's or the default, or raises KeyError" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try vm.setEnv("ZRUBY_ENV_FETCH", "1");
+    const v = try vm.evalString(mem,
+        \\missing = begin
+        \\  ENV.fetch("ZRUBY_ENV_FETCH_UNSET")
+        \\rescue KeyError => e
+        \\  [e.message, e.receiver.equal?(ENV), e.key]
+        \\end
+        \\[ENV.fetch("ZRUBY_ENV_FETCH"), ENV.fetch("ZRUBY_ENV_FETCH").frozen?, ENV.fetch("ZRUBY_ENV_FETCH_UNSET", 5),
+        \\ ENV.fetch("ZRUBY_ENV_FETCH_UNSET") { |k| k.size }, missing].inspect
+    );
+    try testing.expectEqualStrings(
+        \\["1", true, 5, 21, ["key not found: \"ZRUBY_ENV_FETCH_UNSET\"", true, "ZRUBY_ENV_FETCH_UNSET"]]
     , v.cast(RString).slice());
 }

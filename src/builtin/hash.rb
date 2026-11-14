@@ -122,7 +122,7 @@ class Hash
     elsif default.length > 0
       default[0]
     else
-      raise KeyError, "key not found: #{key.inspect}"
+      raise KeyError.new("key not found: #{key.inspect}", receiver: self, key: key)
     end
   end
 

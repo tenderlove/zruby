@@ -175,6 +175,27 @@ class SystemCallError
 end
 
 class KeyError < IndexError
+  # @frozen
+  #: (?untyped, ?receiver: untyped, ?key: untyped) -> void
+  def initialize message = nil, receiver: no_receiver = true, key: no_key = true
+    super(message)
+    @receiver = receiver unless no_receiver
+    @key = key unless no_key
+  end
+
+  # @frozen
+  #: () -> untyped
+  def receiver
+    raise ArgumentError, "no receiver is available" unless instance_variable_defined?(:@receiver)
+    @receiver
+  end
+
+  # @frozen
+  #: () -> untyped
+  def key
+    raise ArgumentError, "no key is available" unless instance_variable_defined?(:@key)
+    @key
+  end
 end
 
 class StopIteration < IndexError
