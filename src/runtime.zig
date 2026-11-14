@@ -158,6 +158,9 @@ pub const Runtime = struct {
     environ_map: std.process.Environ.Map = undefined,
     environ_initialized: bool = false,
 
+    /// Encoders the transcoders rebuilt on first use.
+    transcoders: @import("transcode.zig").Context = .{},
+
     cArray: Value = Value.absent,
     cBasicObject: Value = Value.absent,
     cClass: Value = Value.absent,
@@ -2626,6 +2629,7 @@ pub const Runtime = struct {
         self.gc().unregister();
         self.gc().reclaimAll();
         if (self.environ_initialized) self.environ_map.deinit();
+        self.transcoders.deinit(self.mem);
         self.symbols.deinit(self.mem);
         self.shapes.deinit(self.mem);
     }

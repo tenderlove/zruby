@@ -796,6 +796,7 @@ test {
     _ = @import("object.zig");
     _ = @import("data.zig");
     _ = @import("string.zig");
+    _ = @import("transcode.zig");
     _ = @import("bignum.zig");
     _ = @import("class.zig");
     _ = @import("id_table.zig");
