@@ -399,6 +399,29 @@ fn rbsSignatures(b: *std.Build, prism_gen: std.Build.LazyPath, prism_src: []cons
     return out;
 }
 
+/// Transcoder tables from test/cruby/enc/trans, rebuilt when any input changes.
+fn transcodeDataSource(b: *std.Build) std.Build.LazyPath {
+    const run = b.addSystemCommand(&.{"ruby"});
+    run.addFileArg(b.path("tool/gentrans/main.rb"));
+    run.addDirectoryArg(b.path("test/cruby"));
+    const out_dir = run.addOutputDirectoryArg("transcode");
+    run.addFileInput(b.path("test/cruby/tool/transcode-tblgen.rb"));
+    const io = b.graph.io;
+    for ([_][]const u8{ "enc/trans", "enc/trans/JIS", "enc/trans/GB", "enc/trans/CP", "enc/trans/EMOJI", "enc/trans/ucm" }) |sub| {
+        const rel = b.pathJoin(&.{ "test/cruby", sub });
+        const abs = b.root.joinString(b.allocator, rel) catch @panic("OOM");
+        var dir = std.Io.Dir.cwd().openDir(io, abs, .{ .iterate = true }) catch |err|
+            std.debug.panic("cannot read {s} (run `git submodule update --init test/cruby`): {t}", .{ rel, err });
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (it.next(io) catch |err| std.debug.panic("cannot walk {s}: {t}", .{ rel, err })) |e| {
+            if (e.kind != .file) continue;
+            run.addFileInput(b.path(b.pathJoin(&.{ rel, e.name })));
+        }
+    }
+    return out_dir.path(b, "transcode_data.zig");
+}
+
 fn builtinsDataSource(
     b: *std.Build,
     host: std.Build.ResolvedTarget,
@@ -409,6 +432,7 @@ fn builtinsDataSource(
     rbs_c: *std.Build.Module,
     build_options_mod: *std.Build.Module,
     rbs_signatures_mod: *std.Build.Module,
+    transcode_data_mod: *std.Build.Module,
     mmtk: bool,
 ) std.Build.LazyPath {
     const builtins_mod = b.createModule(.{
@@ -422,6 +446,7 @@ fn builtinsDataSource(
             .{ .name = "rbs_c", .module = rbs_c },
             .{ .name = "build_options", .module = build_options_mod },
             .{ .name = "rbs_signatures", .module = rbs_signatures_mod },
+            .{ .name = "transcode_data", .module = transcode_data_mod },
         },
     });
     // The generator never collects, but it links the runtime, which names the
@@ -629,6 +654,8 @@ pub fn build(b: *std.Build) void {
     translate_rbs.defineCMacro("_FORTIFY_SOURCE", "0");
     const rbs_c = translate_rbs.addModule("rbs_c");
 
+    const transcode_data_mod = b.createModule(.{ .root_source_file = transcodeDataSource(b) });
+
     const host = b.graph.host;
     const builtins_data_src = builtinsDataSource(
         b,
@@ -640,6 +667,7 @@ pub fn build(b: *std.Build) void {
         rbs_c,
         build_options_mod,
         rbs_signatures_mod,
+        transcode_data_mod,
         gc_backend == .mmtk,
     );
     const builtins_data_mod = b.createModule(.{ .root_source_file = builtins_data_src });
@@ -652,6 +680,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "build_options", .module = build_options_mod },
             .{ .name = "rbs_signatures", .module = rbs_signatures_mod },
             .{ .name = "builtins_data", .module = builtins_data_mod },
+            .{ .name = "transcode_data", .module = transcode_data_mod },
         },
     });
 
@@ -668,6 +697,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "build_options", .module = build_options_mod },
             .{ .name = "rbs_signatures", .module = rbs_signatures_mod },
             .{ .name = "builtins_data", .module = builtins_data_mod },
+            .{ .name = "transcode_data", .module = transcode_data_mod },
         },
     });
     addPrismGenerated(b, exe_mod, prism_gen);
@@ -773,6 +803,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "build_options", .module = build_options_mod },
             .{ .name = "rbs_signatures", .module = rbs_signatures_mod },
             .{ .name = "builtins_data", .module = builtins_data_mod },
+            .{ .name = "transcode_data", .module = transcode_data_mod },
         },
     });
     addPrismGenerated(b, exe_test_mod, prism_gen);

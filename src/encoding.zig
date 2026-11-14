@@ -1146,3 +1146,17 @@ test "encode converts through the generated tables and reports what stopped it" 
         \\[[97, 130, 160, 136, 159], true, [Encoding::UndefinedConversionError, "U+3042 from UTF-8 to ISO-8859-1", "あ"], ["\"\\x82\" followed by \" \" on Shift_JIS", "\x82", " "], "?"]
     , out.cast(RString).slice());
 }
+
+test "encode handles the stateful encodings: ISO-2022-JP, CESU-8 and UTF8-MAC" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\jis = "aあb".encode("ISO-2022-JP")
+        \\cesu = "\u{1F600}".encode("CESU-8")
+        \\mac = "é".encode("UTF-8", "UTF8-MAC")
+        \\[jis.bytes, jis.encode("UTF-8") == "aあb", cesu.bytesize, cesu.encode("UTF-8", "CESU-8") == "\u{1F600}", mac == "é"].inspect
+    );
+    try testing.expectEqualStrings("[[97, 27, 36, 66, 36, 34, 27, 40, 66, 98], true, 6, true, true]", out.cast(RString).slice());
+}
