@@ -1949,3 +1949,25 @@ test "bytes of a string that was appended to in place" {
     );
     try testing.expectEqualStrings("[97, 98]", out.cast(RString).slice());
 }
+
+test "String#delete_prefix and delete_prefix! strip a matching prefix" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\f = "hello".freeze
+        \\m = +"hello"
+        \\r1 = m.delete_prefix!("he")
+        \\r2 = m.delete_prefix!("no")
+        \\r3 = m.delete_prefix!("")
+        \\bad = begin; "a".delete_prefix(1); rescue TypeError => e; e.class; end
+        \\frz = begin; f.delete_prefix!("he"); rescue FrozenError => e; e.class; end
+        \\[f.delete_prefix("he"), f.delete_prefix("he").frozen?, f.delete_prefix("no"), f.delete_prefix("no").frozen?,
+        \\ f.delete_prefix("no").equal?(f), "éa".delete_prefix("é"), "é".delete_prefix("\xC3"),
+        \\ r1, m, r2, r3, bad, frz].inspect
+    );
+    try testing.expectEqualStrings(
+        \\["llo", false, "hello", false, false, "a", "é", "llo", "llo", nil, nil, TypeError, FrozenError]
+    , out.cast(RString).slice());
+}

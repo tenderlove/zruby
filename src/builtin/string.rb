@@ -401,6 +401,30 @@ class String
   end
 
   # @frozen
+  #: (String) -> String
+  def delete_prefix prefix
+    prefix = Primitive.coerce_to(prefix, :str)
+    if Primitive.rb_str_affix_p(self, prefix, false)
+      byteslice(prefix.bytesize, bytesize - prefix.bytesize)
+    else
+      dup
+    end
+  end
+
+  # @frozen
+  #: (String) -> String?
+  def delete_prefix! prefix
+    raise FrozenError, "can't modify frozen String: #{inspect}" if frozen?
+    prefix = Primitive.coerce_to(prefix, :str)
+    return nil if prefix.empty?
+    if Primitive.rb_str_affix_p(self, prefix, false)
+      replace(byteslice(prefix.bytesize, bytesize - prefix.bytesize))
+    else
+      nil
+    end
+  end
+
+  # @frozen
   #: (?String?) -> String
   def chomp(rs = $/)
     str = dup
