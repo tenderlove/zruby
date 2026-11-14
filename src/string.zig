@@ -548,6 +548,38 @@ pub const RString = struct {
         return .qnil;
     }
 
+    /// `Primitive.rb_str_rindex(str, sub, max_char)`: character offset of the last `sub`
+    /// starting at or before character `max_char`.
+    pub fn builtinStrRindex(rt: *Runtime, str: Value, sub: Value, max_char: Value) Error!Value {
+        _ = try encoding.check(rt, str, sub);
+        const s = str.cast(RString).slice();
+        const n = sub.cast(RString).slice();
+        const w = encoding.chars.Walker.init(str.encodingIndex(), str.coderange());
+        const pos_char: usize = @intCast(max_char.toInt());
+        const max_byte = w.offsetOf(s, pos_char);
+        if (n.len == 0) return Value.fromInt(@intCast(pos_char));
+        if (n.len > s.len) return .qnil;
+
+        var i = max_byte;
+        const limit = s.len - n.len;
+        if (i > limit) {
+            if (w.single) {
+                i = limit;
+            } else {
+                while (i > limit) i = prevCharHead(w.enc, s, i) orelse return .qnil;
+            }
+        }
+        while (true) {
+            if (std.mem.eql(u8, s[i .. i + n.len], n)) {
+                const char_idx = if (w.single) i else w.count(s[0..i]);
+                return Value.fromInt(@intCast(char_idx));
+            }
+            if (i == 0) break;
+            i = if (w.single) i - 1 else (prevCharHead(w.enc, s, i) orelse break);
+        }
+        return .qnil;
+    }
+
     /// `Primitive.rb_str_set_len(str, len)` — cut `str` to its first `len` bytes in
     /// place, like CRuby's `rb_str_set_len`. `len` must be a character boundary no
     /// past the end. An embedded string keeps its `capa`, which is what sizes the cell.

@@ -339,6 +339,22 @@ class String
   end
 
   # @frozen
+  #: (String | Regexp, ?Integer) -> Integer?
+  def rindex substr, offset = length
+    len = length
+    pos = Primitive.coerce_to(offset, :long)
+    pos += len if pos < 0
+    pos = len if pos > len
+    if substr.is_a?(Regexp)
+      Primitive.rb_reg_rindex(substr, self, pos)
+    else
+      sub = Primitive.coerce_to(substr, :str)
+      return nil if pos < 0
+      Primitive.rb_str_rindex(self, sub, pos)
+    end
+  end
+
+  # @frozen
   #: (String) -> bool
   def include? other
     !Primitive.rb_str_index(self, Primitive.coerce_to(other, :str), 0).nil?

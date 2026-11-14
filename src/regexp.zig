@@ -245,6 +245,45 @@ pub const RRegexp = struct {
         return Value.fromBool(!(try matchAgainst(rt, re, str, 0, true)).isNil());
     }
 
+    pub fn builtinRegRindex(rt: *Runtime, re_val: Value, subject: Value, pos_char: Value) Error!Value {
+        const pos_i = pos_char.toInt();
+        if (pos_i < 0) {
+            _ = try rt.setBackref(Value.qnil);
+            return Value.qnil;
+        }
+        const re = try castRegexp(rt, re_val);
+        try re.prepare(rt, subject);
+
+        var region: c.OnigRegion = undefined;
+        c.onig_region_init(&region);
+        defer c.onig_region_free(&region, 0);
+
+        const bytes = subject.cast(RString).slice();
+        const w = encoding.chars.Walker.init(subject.encodingIndex(), subject.coderange());
+        const from = w.offsetOf(bytes, @intCast(pos_i));
+        var off = @min(from, bytes.len);
+        const gpos = bytes.ptr + off;
+        const end = bytes.ptr + bytes.len;
+        while (true) {
+            const pos = c.onig_search_gpos(re.ptr, bytes.ptr, end, gpos, bytes.ptr + off, end, &region, c.ONIG_OPTION_NONE);
+            if (pos == @as(c.OnigPosition, @intCast(off))) {
+                _ = try rt.setBackref(try RMatchData.init(rt, re_val, subject, &region));
+                const char_idx = if (w.single) off else w.count(bytes[0..off]);
+                return Value.fromInt(@intCast(char_idx));
+            }
+            if (off == 0) break;
+            if (w.single) {
+                off -= 1;
+            } else {
+                const prev = c.onigenc_get_prev_char_head(w.enc, bytes.ptr, bytes.ptr + off, end);
+                if (prev == null) break;
+                off = @intFromPtr(prev) - @intFromPtr(bytes.ptr);
+            }
+        }
+        _ = try rt.setBackref(Value.qnil);
+        return Value.qnil;
+    }
+
     pub fn initialize(rt: *Runtime) !void {
         rt.cRegexp = try rt.defineClass("Regexp", rt.cObject);
         // No `Regexp.allocate`: an uncompiled Regexp has no valid state, which

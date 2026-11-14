@@ -149,6 +149,8 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_str_affix_p", RString.builtinStrAffixP, .initMany(&.{ .true_, .false_ })),
     Builtin.of("rb_ary_pack", @import("pack.zig").builtinAryPack, .initOne(.string)),
     Builtin.of("rb_str_index", RString.builtinStrIndex, .initMany(&.{ .fixnum, .nil })).leaf(),
+    Builtin.of("rb_str_rindex", RString.builtinStrRindex, .initMany(&.{ .fixnum, .nil })).leaf(),
+    Builtin.of("rb_reg_rindex", @import("regexp.zig").RRegexp.builtinRegRindex, .initMany(&.{ .fixnum, .nil })),
     Builtin.of("rb_reg_start_with_p", regexp.RRegexp.builtinRegStartWithP, .initMany(&.{ .true_, .false_ })),
     Builtin.of("rb_builtin_sym_to_s", symToS, .top),
     Builtin.of("rb_sym_key_needs_quote", symKeyNeedsQuote, .initMany(&.{ .true_, .false_ })),
