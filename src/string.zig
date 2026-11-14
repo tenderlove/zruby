@@ -468,7 +468,7 @@ pub const RString = struct {
         defer scope.release();
         const src = scope.hold(RString, recv);
 
-        const arr = try RArray.init(rt, src.ptr().len, rt.cArray);
+        const arr = try RArray.init(rt, src.ptr().byteLen(), rt.cArray);
         // Nothing below allocates, so neither `arr` nor the slice can move.
         for (src.ptr().slice()) |b| arr.cast(RArray).pushPresized(rt.heap, Value.fromInt(b));
         return arr;
@@ -1862,4 +1862,17 @@ test "String.new copies its source, takes encoding: and capacity:, and is empty 
         \\ String.new(capacity: 10).encoding, grown.encoding, bad].inspect
     );
     try testing.expectEqualStrings("[\"\", #<Encoding:BINARY (ASCII-8BIT)>, \"src\", \"src!\", S, #<Encoding:BINARY (ASCII-8BIT)>, #<Encoding:BINARY (ASCII-8BIT)>, #<Encoding:UTF-8>, \"no implicit conversion of nil into String\"]", v.cast(RString).slice());
+}
+
+test "bytes of a string that was appended to in place" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\s = +"a"
+        \\s << "b"
+        \\s.bytes.inspect
+    );
+    try testing.expectEqualStrings("[97, 98]", out.cast(RString).slice());
 }
