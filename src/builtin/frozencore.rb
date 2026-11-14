@@ -64,6 +64,20 @@ class RubyVM::FrozenCore
     res
   end
 
+  # @frozen
+  #: (untyped) -> Hash
+  def coerce_to_hash obj
+    unless Primitive.rb_respond_to(obj, :to_hash)
+      desc = obj.nil? || obj == true || obj == false ? obj.inspect : obj.class
+      raise TypeError, "no implicit conversion of #{desc} into Hash"
+    end
+    res = obj.to_hash
+    unless res.is_a?(Hash)
+      raise TypeError, "can't convert #{obj.class} into Hash (#{obj.class}#to_hash gives #{res.class})"
+    end
+    res
+  end
+
   # A named capture's value for `/(?<name>...)/ =~ s`, nil when nothing matched.
   # @frozen
   #: (MatchData?, Symbol) -> String?

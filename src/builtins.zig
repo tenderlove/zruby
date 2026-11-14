@@ -45,6 +45,7 @@ pub const core_features = [_]Feature{
     .{ .name = "array", .file = "<internal:array>", .source = @embedFile("builtin/array.rb") },
     .{ .name = "frozencore", .file = "<internal:frozencore>", .source = @embedFile("builtin/frozencore.rb") },
     .{ .name = "hash", .file = "<internal:hash>", .source = @embedFile("builtin/hash.rb") },
+    .{ .name = "env", .file = "<internal:env>", .source = @embedFile("builtin/env.rb") },
     .{ .name = "set", .file = "<internal:set>", .source = @embedFile("builtin/set.rb") },
     .{ .name = "enumerable", .file = "<internal:enumerable>", .source = @embedFile("builtin/enumerable.rb") },
     .{ .name = "comparable", .file = "<internal:comparable>", .source = @embedFile("builtin/comparable.rb") },

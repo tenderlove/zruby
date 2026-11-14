@@ -129,3 +129,26 @@ test "ENV.key? and its aliases report whether a name is set" {
     );
     try testing.expectEqualStrings("[true, true, true, true, false, \"no implicit conversion of Integer into String\"]", v.cast(RString).slice());
 }
+
+test "ENV.merge! and update set, resolve with a block, delete on nil, and convert to Hash" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\def t
+        \\  yield
+        \\rescue => e
+        \\  [e.class, e.message]
+        \\end
+        \\h = Object.new
+        \\def h.to_hash = {"ZRUBY_ENV_MERGE" => "4"}
+        \\[ENV.merge!("ZRUBY_ENV_MERGE" => "1") { raise }.equal?(ENV),
+        \\ ENV.update({"ZRUBY_ENV_MERGE" => "2"}, {"ZRUBY_ENV_MERGE" => "3"}) { |k, old, new| old + new }["ZRUBY_ENV_MERGE"],
+        \\ ENV.merge!(h)["ZRUBY_ENV_MERGE"], ENV.merge!("ZRUBY_ENV_MERGE" => nil)["ZRUBY_ENV_MERGE"],
+        \\ ENV.update(ENV).equal?(ENV), t { ENV.merge!(1) }, t { ENV.merge!("a" => 1) }].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[true, "123", "4", nil, true, [TypeError, "no implicit conversion of Integer into Hash"], [TypeError, "no implicit conversion of Integer into String"]]
+    , v.cast(RString).slice());
+}

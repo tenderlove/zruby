@@ -45,6 +45,8 @@ const Line = struct {
 const Def = struct {
     scope: ?Scope,
     name: []const u8,
+    /// Inside `class << obj` for an `obj` that isn't a class, which RBS can't name.
+    untyped: bool = false,
 };
 
 const Members = struct {
@@ -75,6 +77,7 @@ const Builtin = struct {
     comment: std.AutoArrayHashMapUnmanaged(i32, []const u8) = .empty,
     scopes: std.ArrayList(Scope) = .empty,
     defs: std.AutoHashMapUnmanaged(i32, Def) = .empty,
+    untyped_depth: u32 = 0,
 
     fn init(gpa: Allocator, path: []const u8, src: [:0]const u8) !Builtin {
         const arena = pm.pm_arena_new() orelse return error.OutOfMemory;
@@ -158,6 +161,14 @@ const Builtin = struct {
                 });
                 return self.children(node, inner);
             },
+            pm.PM_SINGLETON_CLASS_NODE => {
+                const sclass: *const pm.pm_singleton_class_node_t = @ptrCast(@alignCast(node));
+                if (sclass.expression.*.type != pm.PM_SELF_NODE) {
+                    self.untyped_depth += 1;
+                    defer self.untyped_depth -= 1;
+                    return self.children(node, path);
+                }
+            },
             pm.PM_DEF_NODE => {
                 const def: *const pm.pm_def_node_t = @ptrCast(@alignCast(node));
                 const at = self.line(node.location.start);
@@ -166,7 +177,7 @@ const Builtin = struct {
                 // `def self.foo` is recorded as written so the RBS parser reports it as
                 // a singleton and the emit step can say why it dropped it.
                 const name = if (def.receiver == null) bare else try std.mem.concat(self.gpa, u8, &.{ "self.", bare });
-                try self.defs.put(self.gpa, at, .{ .scope = self.scopeAt(at), .name = name });
+                try self.defs.put(self.gpa, at, .{ .scope = self.scopeAt(at), .name = name, .untyped = self.untyped_depth > 0 });
             },
             else => {},
         }
@@ -246,6 +257,7 @@ const Builtin = struct {
 
         const target = self.defs.get(run[run.len - 1] + 1) orelse
             fail("{s}: `#:` does not sit directly above a `def`", .{try self.origin(types.items[0])});
+        if (target.untyped) return null;
 
         var m: Members = .{ .scope = target.scope };
         for (types.items, 0..) |l, i| {

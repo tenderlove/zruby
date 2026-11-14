@@ -3800,6 +3800,7 @@ pub const Compiler = struct {
             .{ "str", CoerceTag{ .atom = .string, .helper = "coerce_to_str" } },
             .{ "long", CoerceTag{ .atom = .fixnum, .helper = "coerce_to_long" } },
             .{ "array", CoerceTag{ .atom = .array, .helper = "coerce_to_array" } },
+            .{ "hash", CoerceTag{ .atom = .hash, .helper = "coerce_to_hash" } },
         });
         return tags.get(tag);
     }
