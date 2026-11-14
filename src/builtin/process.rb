@@ -55,7 +55,7 @@ module Process
     # @frozen
     #: () -> bool?
     def success?
-      exitstatus == 0
+      exited? ? exitstatus == 0 : nil
     end
   end
 

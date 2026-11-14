@@ -238,7 +238,7 @@ fn collectFmtFiles(io: std.Io, gpa: std.mem.Allocator, arg: []const u8, out: *st
     var dir = try std.Io.Dir.cwd().openDir(io, arg, .{ .iterate = true });
     defer dir.close(io);
     var walker = try dir.walkSelectively(gpa);
-    defer walker.deinit();
+    defer walker.deinit(io);
     const start = out.items.len;
     const prefix = std.mem.trimEnd(u8, arg, "/");
     const dot = std.mem.eql(u8, prefix, ".");

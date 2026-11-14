@@ -1551,9 +1551,11 @@ pub fn builtinIoPopen(
     err_to_out_arg: Value,
     unsetenv_arg: Value,
 ) Error!Value {
-    const oflag = try parseModeVal(rt, mode_arg);
-    const readable = oflag.ACCMODE != .WRONLY;
-    const writable = oflag.ACCMODE != .RDONLY;
+    // A nil mode runs the child on our stdio with no pipe and returns its pid.
+    const piped = !mode_arg.isNil();
+    const oflag: std.c.O = if (piped) try parseModeVal(rt, mode_arg) else .{};
+    const readable = piped and oflag.ACCMODE != .WRONLY;
+    const writable = piped and oflag.ACCMODE != .RDONLY;
 
     const scope = rt.newScope();
     defer scope.release();
@@ -1596,9 +1598,9 @@ pub fn builtinIoPopen(
     }
     defer if (has_custom_env) env_map.deinit();
 
-    var fds: [2]i32 = undefined;
+    var fds: [2]i32 = .{ -1, -1 };
     var attempt: u8 = 0;
-    while (true) {
+    while (piped) {
         const rc = if (readable and writable)
             std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds)
         else
@@ -1615,10 +1617,12 @@ pub fn builtinIoPopen(
 
     const parent_fd = if (readable) fds[0] else fds[1];
     const child_fd = if (readable) fds[1] else fds[0];
-    _ = std.c.fcntl(parent_fd, std.c.F.SETFD, @as(c_int, std.posix.FD_CLOEXEC));
-    _ = std.c.fcntl(child_fd, std.c.F.SETFD, @as(c_int, std.posix.FD_CLOEXEC));
-    var child_closed = false;
-    var parent_wrapped = false;
+    if (piped) {
+        _ = std.c.fcntl(parent_fd, std.c.F.SETFD, @as(c_int, std.posix.FD_CLOEXEC));
+        _ = std.c.fcntl(child_fd, std.c.F.SETFD, @as(c_int, std.posix.FD_CLOEXEC));
+    }
+    var child_closed = !piped;
+    var parent_wrapped = !piped;
     errdefer {
         if (!child_closed) _ = std.c.close(child_fd);
         if (!parent_wrapped) _ = std.c.close(parent_fd);
@@ -1671,6 +1675,8 @@ pub fn builtinIoPopen(
         };
     };
 
+    if (!piped) return Value.fromInt(child.id.?);
+
     _ = std.c.close(child_fd);
     child_closed = true;
 
@@ -1720,6 +1726,16 @@ pub fn builtinFileUnlink(rt: *Runtime, path_arg: Value) Error!Value {
     var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
     const path = try cPath(rt, path_arg, &pathbuf);
     const rc = std.c.unlink(@ptrCast(&pathbuf));
+    if (rc != 0) return errno.raise(rt, std.c.errno(rc), "apply2files", path);
+    return Value.qnil;
+}
+
+pub fn builtinFileChmod(rt: *Runtime, path_arg: Value, mode_arg: Value) Error!Value {
+    var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try cPath(rt, path_arg, &pathbuf);
+    const mode = std.math.cast(std.c.mode_t, mode_arg.toInt()) orelse
+        return rt.raiseWith(rt.eRangeError, "integer out of range");
+    const rc = std.c.chmod(@ptrCast(&pathbuf), mode);
     if (rc != 0) return errno.raise(rt, std.c.errno(rc), "apply2files", path);
     return Value.qnil;
 }
@@ -1909,6 +1925,29 @@ test "File.stat answers the fields of the file it names" {
     defer mem.free(src);
 
     try expectInts(&.{ 5, 5, 1, 1, 0, 0, 0, 0, 0, 1, 1, 0o100000 }, try vm.evalString(mem, src));
+}
+
+test "File.chmod sets the permission bits of each path and returns the count" {
+    const mem = testing.allocator;
+    var scratch = try Scratch.init(mem);
+    defer scratch.deinit();
+    try scratch.write("a", "");
+    try scratch.write("b", "");
+
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const a = try scratch.lit("a");
+    defer mem.free(a);
+    const b = try scratch.lit("b");
+    defer mem.free(b);
+    const src = try std.fmt.allocPrint(mem,
+        \\n = File.chmod(0o640, {s}, {s})
+        \\[n, File.stat({s}).mode & 0o777, File.stat({s}).mode & 0o777, File.chmod(0o600)]
+    , .{ a, b, a, b });
+    defer mem.free(src);
+
+    try expectInts(&.{ 2, 0o640, 0o640, 0 }, try vm.evalString(mem, src));
 }
 
 test "File.stat reads a directory as one, and an empty file as zero-sized" {
@@ -2542,4 +2581,22 @@ test "IO.popen runs a command, tracks pid, sets $? on close, and supports r+" {
         \\[pid.is_a?(Integer), body, s1, got, e].inspect
     );
     try testing.expectEqualStrings("[true, \"hi\\n\", 0, \"ping\", \"bar\\n\"]", out.cast(RString).slice());
+}
+
+test "system returns true, false, or nil and sets $?" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\ok = system("true")
+        \\bad = system("exit 3")
+        \\code = $?.exitstatus
+        \\missing = system("nonexistent_zruby_cmd")
+        \\pair = system(["true", "argv0"])
+        \\shell = system({"FOO" => "1"}, "test \"$FOO\" = 1")
+        \\raised = begin; system("false", exception: true); rescue => e; e.message; end
+        \\[ok, bad, code, missing, pair, shell, raised].inspect
+    );
+    try testing.expectEqualStrings("[true, false, 3, nil, true, true, \"Command failed with exit 1: false\"]", out.cast(RString).slice());
 }

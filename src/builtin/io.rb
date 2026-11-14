@@ -495,4 +495,97 @@ module Kernel
   end
 
   private :`
+
+  # @frozen
+  #: (*untyped, ?exception: bool, **untyped) -> bool?
+  def system *args, exception: false, **opts
+    if args.size >= 2 && (args[0].is_a?(Hash) || Primitive.rb_respond_to(args[0], :to_hash))
+      env = args.shift
+      env = env.to_hash unless env.is_a?(Hash)
+    end
+    if args.size >= 2 && (args[-1].is_a?(Hash) || Primitive.rb_respond_to(args[-1], :to_hash))
+      h = args.pop
+      opts = (h.is_a?(Hash) ? h : h.to_hash).merge(opts)
+    end
+    raise ArgumentError, "wrong number of arguments (given 0, expected 1+)" if args.empty?
+
+    exe = nil
+    prog = args.shift
+    if Primitive.rb_builtin_is_array(prog) || Primitive.rb_respond_to(prog, :to_ary)
+      pair = Primitive.coerce_to(prog, :array)
+      raise ArgumentError, "wrong first element" unless pair.size == 2
+      exe = Primitive.coerce_to(pair[0], :str)
+      argv = [Primitive.coerce_to(pair[1], :str)]
+      name = exe
+      unless exe.include?("/")
+        dir = (ENV["PATH"] || "").split(":").find { |d| File.executable?("#{d}/#{exe}") && !File.directory?("#{d}/#{exe}") }
+        exe = "#{dir}/#{exe}" if dir
+      end
+    else
+      cmd = Primitive.coerce_to(prog, :str)
+      name = cmd
+      if !args.empty?
+        argv = [cmd]
+      elsif cmd.match?(/[*?{}\[\]<>()~&|\\$;'`"\n#]/)
+        argv = ["/bin/sh", "-c", cmd]
+      else
+        argv = cmd.split(/[ \t]+/)
+        argv.shift if argv[0] == ""
+        if argv.empty?
+          raise Errno::ENOENT, cmd if exception
+          return nil
+        end
+        if argv[0].include?("=") || %w[
+          ! . : break case continue do done elif else esac eval exec exit export
+          fi for if in readonly return set shift then times trap until unset while
+        ].include?(argv[0])
+          argv = ["/bin/sh", "-c", cmd]
+        end
+      end
+    end
+    args.each { |a| argv << Primitive.coerce_to(a, :str) }
+
+    unsetenv = false
+    chdir = nil
+    err_to_out = false
+    opts.each do |k, v|
+      case k
+      when :unsetenv_others then unsetenv = v == true
+      when :chdir then chdir = File.path(v)
+      when :err
+        raise ArgumentError, "wrong exec redirect action" unless v == :out || v == [:child, :out]
+        err_to_out = true
+      when :close_others, :pgroup, :umask
+      else raise ArgumentError, "wrong exec option symbol: #{k}"
+      end
+    end
+
+    env_pairs = nil
+    if env
+      env_pairs = []
+      env.each do |k, v|
+        env_pairs << Primitive.coerce_to(k, :str)
+        env_pairs << (v.nil? ? nil : Primitive.coerce_to(v, :str))
+      end
+    end
+
+    $stdout.flush
+    $stderr.flush
+    begin
+      pid = Primitive.rb_builtin_io_popen(IO, argv, exe, env_pairs, nil, chdir, err_to_out, unsetenv)
+    rescue SystemCallError
+      raise if exception
+      $? = Process::Status.new(-1, 127 << 8)
+      return nil
+    end
+    Process.waitpid(pid)
+    return true if $?.success?
+    if exception
+      raise RuntimeError, "Command failed with exit #{$?.exitstatus}: #{name}" if $?.exited?
+      raise RuntimeError, "Command failed with SIG#{Signal.signame($?.termsig)} (signal #{$?.termsig}): #{name}"
+    end
+    false
+  end
+
+  private :system
 end

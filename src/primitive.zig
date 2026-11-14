@@ -128,6 +128,7 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_file_oflags", io.builtinFileOflags, .initOne(.array)),
     Builtin.of("rb_file_access", io.builtinFileAccess, .initMany(&.{ .true_, .false_ })),
     Builtin.of("rb_file_unlink", io.builtinFileUnlink, .initOne(.nil)),
+    Builtin.of("rb_file_chmod", io.builtinFileChmod, .initOne(.nil)),
     Builtin.of("rb_file_symlink", io.builtinFileSymlink, .initOne(.fixnum)),
     Builtin.of("rb_file_umask", io.builtinFileUmask, .initOne(.fixnum)),
     Builtin.of("rb_dir_entries", dir.builtinDirEntries, .initMany(&.{ .array, .nil })),

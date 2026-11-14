@@ -192,6 +192,14 @@ class File < IO
   end
 
   # @frozen
+  #: (Integer, *untyped) -> Integer
+  def self.chmod mode, *paths
+    mode = Primitive.coerce_to(mode, :long)
+    paths.each { |path| Primitive.rb_file_chmod(path_of(path), mode) }
+    paths.size
+  end
+
+  # @frozen
   #: (untyped, untyped) -> Integer
   def self.symlink old_name, new_name
     Primitive.rb_file_symlink(path_of(old_name), path_of(new_name))
