@@ -974,7 +974,6 @@ pub const Compiler = struct {
         const scope_node = try prism.pmNewScopeNode(@ptrCast(node));
         const method_scope = try cc.compileScopeNode(scope, &scope_node);
         const method_cfg = try method_scope.cfg(cc.allocator);
-        const cref = try scope.readVariable(.cref, scope.currentBlock());
 
         const positionals: usize = if (node.*.parameters) |params|
             params.*.requireds.size + params.*.optionals.size
@@ -985,6 +984,7 @@ pub const Compiler = struct {
         if (positionals >= std.math.maxInt(i8)) return cc.notImplemented(@ptrCast(node), "more positional parameters than the arity encoding holds");
 
         if (recv_op) |recv| {
+            const cref = try scope.readVariable(.cref, scope.currentBlock());
             _ = try scope.pushDefinesMethod(recv, method_name, cref, method_cfg);
             if (node.*.receiver) |recv_node| {
                 if (c.PM_NODE_TYPE(recv_node) == c.PM_LOCAL_VARIABLE_READ_NODE) {
@@ -996,7 +996,7 @@ pub const Compiler = struct {
                 }
             }
         } else {
-            _ = try scope.pushDefineMethod(method_name, cref, method_cfg);
+            _ = try scope.pushDefineMethod(method_name, method_cfg);
         }
 
         return try scope.pushLoadSymbol(method_name);

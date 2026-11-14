@@ -143,7 +143,7 @@ pub const LirInsn = union(enum) {
     addi: struct { dst: Reg, src: Reg, imm: i16 },
     subi: struct { dst: Reg, src: Reg, imm: i16 },
     fixsign: struct { dst: Reg, src: Reg },
-    defmethod: struct { cref: Reg, name: []const u8, child: u16 },
+    defmethod: struct { name: []const u8, child: u16 },
     defsmethod: struct { recv: Reg, cref: Reg, name: []const u8, child: u16 },
     defmodule: struct { cbase: Reg, cref: Reg, name: []const u8, child: u16 },
     defclass: struct { cbase: Reg, cref: Reg, super: Reg, name: []const u8, child: u16 },
@@ -168,7 +168,7 @@ pub const LirInsn = union(enum) {
     jump: struct { target: Target },
     brif: struct { cond: Reg, truthy: Target, falsy: Target },
     brcmp: struct { kind: CmpKind, lhs: Reg, rhs: Reg, truthy: Target, falsy: Target },
-    brcmpi: struct { kind: CmpKind, lhs: Reg, imm: i16, truthy: Target, falsy: Target },
+    brcmpi: struct { kind: CmpKind, lhs: Reg, imm: i8, truthy: Target, falsy: Target },
     leave: struct { src: Reg },
     throw: struct { src: Reg, kind: ir.ThrowKind },
 
@@ -224,7 +224,7 @@ pub const LirInsn = union(enum) {
         var op: RegOps = .{};
         switch (insn) {
             .mov, .ldrslot, .strslot, .ldrarg, .pushregs, .popregs => return null,
-            .pushframe, .popframe, .jump, .dropargs, .pushcount => {},
+            .pushframe, .popframe, .jump, .dropargs, .pushcount, .defmethod => {},
 
             .alen => |x| {
                 op.read(x.src);
@@ -282,7 +282,6 @@ pub const LirInsn = union(enum) {
                 op.read(x.ep);
                 op.read(x.src);
             },
-            .defmethod => |x| op.read(x.cref),
             .defsmethod => |x| {
                 op.read(x.recv);
                 op.read(x.cref);
@@ -1123,7 +1122,7 @@ const LirAssembler = struct {
                 .dst = site.write(insn),
                 .src = try site.read(x.in),
             } }),
-            inline .add, .sub => |x, tag| if (immediate(x.rhs)) |imm| try self.append(mem, insn, @unionInit(LirInsn, @tagName(tag) ++ "i", .{
+            inline .add, .sub => |x, tag| if (immediate(i16, x.rhs)) |imm| try self.append(mem, insn, @unionInit(LirInsn, @tagName(tag) ++ "i", .{
                 .dst = site.write(insn),
                 .src = try site.read(x.lhs),
                 .imm = imm,
@@ -1143,13 +1142,11 @@ const LirAssembler = struct {
                 .imm = x.imm,
             } }),
             .define_method => |x| {
-                const cref = try site.read(x.cref);
                 const child = try self.childIndexOf(x.func);
 
                 const saved = self.save_sets.get(insn.resolve().id);
                 try self.emitPushRun(mem, saved);
                 try self.append(mem, insn, .{ .defmethod = .{
-                    .cref = cref,
                     .name = x.name,
                     .child = child,
                 } });
@@ -1248,7 +1245,7 @@ const LirAssembler = struct {
                 const truthy = self.stubOrBlock(b.name, x.truthy.name);
                 const falsy = self.stubOrBlock(b.name, x.falsy.name);
                 const l = try site.read(lhs);
-                try self.append(mem, cmp, if (immediate(rhs)) |imm|
+                try self.append(mem, cmp, if (immediate(i8, rhs)) |imm|
                     .{ .brcmpi = .{ .kind = kind, .lhs = l, .imm = imm, .truthy = truthy, .falsy = falsy } }
                 else
                     .{ .brcmp = .{ .kind = kind, .lhs = l, .rhs = try site.read(rhs), .truthy = truthy, .falsy = falsy } });
@@ -1773,18 +1770,18 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, built: Function.Intervals
         const end = ends[b.name];
         if (start == end) continue;
 
-        const handler_pc = std.math.cast(u16, positions.items[pad.name]) orelse
+        const handler_pc = std.math.cast(u20, positions.items[pad.name]) orelse
             return error.TargetOutOfRange;
         if (catches.items.len > 0) {
             const last = &catches.items[catches.items.len - 1];
             if (last.end_pc == start and last.handler_pc == handler_pc) {
-                last.end_pc = std.math.cast(u16, end) orelse return error.TargetOutOfRange;
+                last.end_pc = std.math.cast(u20, end) orelse return error.TargetOutOfRange;
                 continue;
             }
         }
         try catches.append(arena, .{
-            .start_pc = std.math.cast(u16, start) orelse return error.TargetOutOfRange,
-            .end_pc = std.math.cast(u16, end) orelse return error.TargetOutOfRange,
+            .start_pc = std.math.cast(u20, start) orelse return error.TargetOutOfRange,
+            .end_pc = std.math.cast(u20, end) orelse return error.TargetOutOfRange,
             .handler_pc = handler_pc,
             .kind = if (pad.is_ensure_pad) .ensure else .rescue,
         });
@@ -1892,10 +1889,11 @@ fn resultLive(intervals: []Interval, pos: u64) bool {
     return !iv.endsBefore(pos + 1);
 }
 
-fn immediate(op: *Insn) ?i16 {
+/// `T` is the immediate field of the insn that would absorb `op`.
+fn immediate(comptime T: type, op: *Insn) ?T {
     const def = op.resolve();
     if (def.data != .loadi) return null;
-    return std.math.cast(i16, @as(i64, @bitCast(def.data.loadi.val)));
+    return std.math.cast(T, @as(i64, @bitCast(def.data.loadi.val)));
 }
 
 const Fusion = struct {
@@ -1927,13 +1925,13 @@ const Fusion = struct {
                 if (insn.alias != null) continue;
                 defer prev = insn;
                 switch (insn.data) {
-                    .add, .sub => |x| out.immediateUse(x.rhs),
+                    .add, .sub => |x| out.immediateUse(i16, x.rhs),
                     .cond => |x| {
                         const p = prev orelse continue;
                         if (!p.isComparison() or x.condition.resolve() != p or out.uses[p.id] != 1) continue;
                         out.branches.set(p.id);
                         switch (p.data) {
-                            inline .lt, .lte, .gt, .gte => |c| out.immediateUse(c.rhs),
+                            inline .lt, .lte, .gt, .gte => |c| out.immediateUse(i8, c.rhs),
                             else => unreachable,
                         }
                     },
@@ -1944,8 +1942,8 @@ const Fusion = struct {
         return out;
     }
 
-    fn immediateUse(self: *Fusion, op: *Insn) void {
-        if (immediate(op) != null) self.imm_uses[op.resolve().id] +|= 1;
+    fn immediateUse(self: *Fusion, comptime T: type, op: *Insn) void {
+        if (immediate(T, op) != null) self.imm_uses[op.resolve().id] +|= 1;
     }
 
     fn fusesBranch(self: *const Fusion, insn: *const Insn) bool {
@@ -2773,10 +2771,7 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try writeReg(x.src, w);
             try w.print(", {d}", .{x.imm});
         },
-        .defmethod => |x| {
-            try writeReg(x.cref, w);
-            try w.print(", %{s}", .{x.name});
-        },
+        .defmethod => |x| try w.print("%{s}", .{x.name}),
         .defsmethod => |x| {
             try writeReg(x.recv, w);
             try w.print(", ", .{});

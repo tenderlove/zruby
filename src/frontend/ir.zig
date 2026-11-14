@@ -272,9 +272,9 @@ pub const Instruction = union(InstructionName) {
         kind: DefinedKind,
     },
 
+    /// Installs into the running frame's cref, so it takes no operands.
     define_method: struct {
         name: []const u8,
-        cref: *Insn,
         func: *Function,
     },
 
@@ -1103,21 +1103,15 @@ test "inputIter: set_constant yields its owner then its value" {
     try std.testing.expectEqual(null, it.next());
 }
 
-test "inputIter: define_method yields only its cref" {
-    var cref = dummyNode(0);
-
+test "inputIter: define_method yields nothing" {
     const insn: Instruction = .{ .define_method = .{
         .name = "foo",
-        .cref = &cref,
         .func = undefined,
     } };
 
-    // The cref is a real operand the allocator has to keep live to the definition,
-    // not just a field the instruction carries. Nothing else is: a non-singleton
-    // `def` installs into the cref, so the interpreter never reads a receiver, and
-    // yielding one held a register live across the definition for nothing.
+    // The interpreter reads the frame's cref itself, so no register is held live
+    // across the definition.
     var it = insn.inputIter();
-    try std.testing.expectEqual(&cref, it.next().?);
     try std.testing.expectEqual(null, it.next());
 }
 
@@ -1135,7 +1129,7 @@ test "inputIter: define_class yields cbase, cref, then superclass" {
     } };
 
     // All three are real operands the register allocator has to keep live to
-    // the definition, same as define_method's cref.
+    // the definition.
     var it = insn.inputIter();
     try std.testing.expectEqual(&cbase, it.next().?);
     try std.testing.expectEqual(&cref, it.next().?);
@@ -1177,10 +1171,8 @@ test "inputIter: empty phi and empty call params yield only the head" {
 }
 
 test "effectsOf: def_method spares Locals but stays critical and may raise" {
-    var cref = dummyNode(0);
     const insn: Instruction = .{ .define_method = .{
         .name = "m",
-        .cref = &cref,
         .func = undefined,
     } };
     const eff = insn.effectsOf();

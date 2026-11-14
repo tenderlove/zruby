@@ -2973,7 +2973,8 @@ pub const VM = struct {
                 // stale on the way in, and `defineISeqMethod` holds what it is handed.
                 // Through `intoHandler`, not a bare `try`: defining on a frozen class
                 // raises, and a raise that skips the rescue table is uncatchable.
-                self.rt.defineISeqMethod(regs[x.cref], v.iseq.symbolIds()[x.sym], v.iseq.childSlice()[x.child]) catch |err| {
+                const cref = method_mod.codeCref(self.ec.stack[fp + frame_method]);
+                self.rt.defineISeqMethod(cref, v.iseq.symbolIds()[x.sym], v.iseq.childSlice()[x.child]) catch |err| {
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.step(publish, pc);
                 };
@@ -4221,7 +4222,7 @@ pub const SetConstant = bitpack struct(u64) { op: Op, owner: u8, src: u8, sym: u
 pub const CbaseGet = bitpack struct(u64) { op: Op, dst: u8, cref: u8, _pad: u40 = 0 };
 /// `sym`, here and in `Call`, indexes the ISeq's symbol pool: a method name is an id,
 /// resolved once at encode time rather than looked up per call.
-pub const Def = bitpack struct(u64) { op: Op, cref: u8, sym: u16, child: u16, _pad: u16 = 0 };
+pub const Def = bitpack struct(u64) { op: Op, _pad0: u8 = 0, sym: u16, child: u16, _pad: u16 = 0 };
 pub const DefS = bitpack struct(u64) { op: Op, recv: u8, cref: u8, sym: u16, child: u16, _pad: u8 = 0 };
 pub const ParamLayout = bitpack struct(u64) { op: Op, dst: u8, _pad: u48 = 0 };
 pub const ParamGiven = bitpack struct(u64) { op: Op, dst: u8, src: u8, _pad: u40 = 0 };
@@ -4246,10 +4247,10 @@ pub const Call = bitpack struct(u64) {
     saved: u16 = 0,
 };
 pub const FrameOp = bitpack struct(u64) { op: Op, _pad0: u8 = 0, slots: u16, _pad: u32 = 0 };
-pub const Jump = bitpack struct(u64) { op: Op, _pad0: u8 = 0, target: u16, _pad: u32 = 0 };
-pub const Brif = bitpack struct(u64) { op: Op, cond: u8, truthy: u16, falsy: u16, _pad: u16 = 0 };
-pub const BrCmp = bitpack struct(u64) { op: Op, lhs: u8, rhs: u8, _pad: u8 = 0, truthy: u16, falsy: u16 };
-pub const BrCmpImm = bitpack struct(u64) { op: Op, lhs: u8, imm: i16, truthy: u16, falsy: u16 };
+pub const Jump = bitpack struct(u64) { op: Op, _pad0: u8 = 0, target: u32, _pad: u16 = 0 };
+pub const Brif = bitpack struct(u64) { op: Op, cond: u8, truthy: u24, falsy: u24 };
+pub const BrCmp = bitpack struct(u64) { op: Op, lhs: u8, rhs: u8, truthy: u20, falsy: u20 };
+pub const BrCmpImm = bitpack struct(u64) { op: Op, lhs: u8, imm: i8, truthy: u20, falsy: u20 };
 pub const ArithImm = bitpack struct(u64) { op: Op, dst: u8, src: u8, imm: i16, _pad: u24 = 0 };
 pub const GetEp = bitpack struct(u64) { op: Op, dst: u8, depth: u16, _pad: u32 = 0 };
 pub const GetLocal = bitpack struct(u64) { op: Op, dst: u8, ep: u8, offset: u16, _pad: u24 = 0 };
@@ -4645,10 +4646,9 @@ const Pools = struct {
     /// A LIR target is already a word index, because the lowering emits one
     /// instruction per LIR instruction — that is what Part A bought by splitting the
     /// push runs in the LIR rather than here. No position map, no branch fixup pass.
-    fn target(_: *Pools, t: lir.Target) !u16 {
+    fn target(_: *Pools, comptime T: type, t: lir.Target) !T {
         if (t == lir.unresolved) return error.InvalidTarget;
-        if (t > std.math.maxInt(u16)) return error.TargetOutOfRange;
-        return @intCast(t);
+        return std.math.cast(T, t) orelse error.TargetOutOfRange;
     }
 
     fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
@@ -4824,7 +4824,6 @@ const Pools = struct {
             }),
             .defmethod => |x| @bitCast(Def{
                 .op = .defmethod,
-                .cref = try p.reg(x.cref),
                 .sym = try p.symbolIndex(x.name),
                 .child = x.child,
             }),
@@ -4928,12 +4927,12 @@ const Pools = struct {
                 error.PreservedRegistersUnsupported
             else
                 @bitCast(FrameOp{ .op = .popframe, .slots = x.slots }),
-            .jump => |x| @bitCast(Jump{ .op = .jump, .target = try p.target(x.target) }),
+            .jump => |x| @bitCast(Jump{ .op = .jump, .target = try p.target(u32, x.target) }),
             .brif => |x| @bitCast(Brif{
                 .op = .brif,
                 .cond = try p.reg(x.cond),
-                .truthy = try p.target(x.truthy),
-                .falsy = try p.target(x.falsy),
+                .truthy = try p.target(u24, x.truthy),
+                .falsy = try p.target(u24, x.falsy),
             }),
             .brcmp => |x| @bitCast(BrCmp{
                 .op = switch (x.kind) {
@@ -4944,8 +4943,8 @@ const Pools = struct {
                 },
                 .lhs = try p.reg(x.lhs),
                 .rhs = try p.reg(x.rhs),
-                .truthy = try p.target(x.truthy),
-                .falsy = try p.target(x.falsy),
+                .truthy = try p.target(u20, x.truthy),
+                .falsy = try p.target(u20, x.falsy),
             }),
             .brcmpi => |x| @bitCast(BrCmpImm{
                 .op = switch (x.kind) {
@@ -4956,8 +4955,8 @@ const Pools = struct {
                 },
                 .lhs = try p.reg(x.lhs),
                 .imm = x.imm,
-                .truthy = try p.target(x.truthy),
-                .falsy = try p.target(x.falsy),
+                .truthy = try p.target(u20, x.truthy),
+                .falsy = try p.target(u20, x.falsy),
             }),
             inline .addi, .subi => |x, tag| @bitCast(ArithImm{
                 .op = @field(Op, @tagName(tag)),
@@ -5584,7 +5583,6 @@ pub fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir
         .satadd => |x| .{ .satadd = .{ .dst = x.dst, .src = x.src, .imm = x.imm } },
         .ldrcbase => |x| .{ .ldrcbase = .{ .dst = x.dst, .cref = x.cref } },
         .defmethod => |x| .{ .defmethod = .{
-            .cref = x.cref,
             .name = try symbolAt(rt, iseq, x.sym),
             .child = x.child,
         } },
@@ -6205,7 +6203,7 @@ test "every instruction survives a trip through the ISeq" {
         .{ .subi = .{ .dst = 1, .src = 2, .imm = -3 } },
         .{ .brcmp = .{ .kind = .lte, .lhs = 1, .rhs = 2, .truthy = 0, .falsy = 0 } },
         .{ .brcmpi = .{ .kind = .gt, .lhs = 1, .imm = -7, .truthy = 0, .falsy = 0 } },
-        .{ .defmethod = .{ .cref = 1, .name = "meth", .child = 5 } },
+        .{ .defmethod = .{ .name = "meth", .child = 5 } },
         .{ .defsmethod = .{ .recv = 1, .cref = 2, .name = "smeth", .child = 5 } },
         .{ .defmodule = .{ .cbase = 1, .cref = 2, .name = "Mod", .child = 5 } },
         .{ .defclass = .{ .cbase = 1, .cref = 2, .super = 3, .name = "Cls", .child = 5 } },
@@ -6325,8 +6323,8 @@ test "the widest layout occupies the bits it claims to" {
     // Against a literal word, which is the only thing that pins the *layout*. Every
     // other test in this file goes through `Brif` in both directions, so reordering
     // its fields would round-trip and print identically — symmetric wrongness that
-    // only raw bits can see. `brif` because it is the widest: three operands and a
-    // pad, so a field at the wrong offset moves a value somewhere visible here.
+    // only raw bits can see. `brif` because it is the widest: three operands filling
+    // the word, so a field at the wrong offset moves a value somewhere visible here.
     //
     // The field offsets are pinned by the shifts below; the opcode byte is computed,
     // not hardcoded, so inserting an opcode above `brif` no longer shifts this
@@ -6335,11 +6333,28 @@ test "the widest layout occupies the bits it claims to" {
     // a field (including `op`) at the wrong offset still fails here.
     //
     //   falsy 22 ───────────┐        truthy 11 ─┐   cond 3 ─┐  ┌─ op .brif
-    const want: u64 = (@as(u64, 22) << 32) | (11 << 16) | (3 << 8) | @backingInt(Op.brif);
+    const want: u64 = (@as(u64, 22) << 40) | (11 << 16) | (3 << 8) | @backingInt(Op.brif);
     const word = try pools.encodeInsn(.{
         .brif = .{ .cond = 3, .truthy = 11, .falsy = 22 },
     });
     try testing.expectEqual(want, word);
+}
+
+test "a sequence past 65535 instructions branches and rescues across it" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // `i` lives in the env because of the rescue, so each `+=` is several
+    // instructions: the `if`'s falsy target and the catch row both land past a u16.
+    var src: std.Io.Writer.Allocating = .init(mem);
+    defer src.deinit();
+    try src.writer.writeAll("i = Integer(\"0\")\nbegin\n  if i == 0\n");
+    for (0..20_000) |_| try src.writer.writeAll("    i += 1\n");
+    try src.writer.writeAll("  end\n  raise \"x\"\nrescue\n  i.inspect\nend\n");
+
+    const v = try vm.evalString(mem, src.written());
+    try testing.expectEqualStrings("20000", v.cast(RString).slice());
 }
 
 test "defmethod encodes a child index and a pooled name" {
@@ -6351,14 +6366,11 @@ test "defmethod encodes a child index and a pooled name" {
     // A nonzero index (`lir` resolves the child before this point), so a layout that
     // dropped the child bits would decode 0 and fail.
     const word = try pools.encodeInsn(.{
-        .defmethod = .{ .cref = 5, .name = "bar", .child = 1 },
+        .defmethod = .{ .name = "bar", .child = 1 },
     });
     const def = (try decode(word)).defmethod;
     try testing.expectEqual(1, def.child);
     try testing.expectEqualStrings("bar", pools.symbols.items[def.sym]);
-    // The operand sharing the word with `sym` and `child`: a layout that overlapped
-    // them would still read the child index back correctly.
-    try testing.expectEqual(5, def.cref);
 }
 
 test "defclass encodes a child index and a pooled name" {
@@ -6519,12 +6531,13 @@ test "the encoder rejects what it cannot narrow" {
     // exactly why they are worth a test. Each one truncated instead of rejected is a
     // program that runs and is wrong.
     const cases = [_]struct { insn: lir.LirInsn, want: anyerror }{
-        // An unresolved label. Truncating `maxInt(u32)` to `u16` yields 65535, a
-        // plausible-looking position, which `lir.verify` would then have accepted for
-        // any function that long.
+        // An unresolved label. `maxInt(u32)` fits a `jump` target, a plausible-looking
+        // position `lir.verify` would then have accepted for any function that long.
         .{ .insn = .{ .jump = .{ .target = lir.unresolved } }, .want = error.InvalidTarget },
-        .{ .insn = .{ .jump = .{ .target = 70000 } }, .want = error.TargetOutOfRange },
-        .{ .insn = .{ .brif = .{ .cond = 0, .truthy = 1, .falsy = 70000 } }, .want = error.TargetOutOfRange },
+        // Branch targets are narrower than `lir.Target`, and not all the same width.
+        .{ .insn = .{ .brif = .{ .cond = 0, .truthy = 1, .falsy = 1 << 24 } }, .want = error.TargetOutOfRange },
+        .{ .insn = .{ .brcmp = .{ .kind = .lt, .lhs = 0, .rhs = 1, .truthy = 1 << 20, .falsy = 1 } }, .want = error.TargetOutOfRange },
+        .{ .insn = .{ .brcmpi = .{ .kind = .lt, .lhs = 0, .imm = 1, .truthy = 1, .falsy = 1 << 20 } }, .want = error.TargetOutOfRange },
         // One past the top scratch register. `total_regs` is the bound rather than
         // `maxInt(u8)`: a register the file does not have is already a bug, and
         // catching it here is cheaper than at 256.

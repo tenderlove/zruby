@@ -399,8 +399,7 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
         },
         .define_method => |i| {
             try printOpnd(insn, w);
-            try w.print(" = def_method %{s}, ", .{i.name});
-            try printOpnd(i.cref, w);
+            try w.print(" = def_method %{s}", .{i.name});
         },
         .definesmethod => |i| {
             try printOpnd(insn, w);

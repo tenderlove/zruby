@@ -756,7 +756,7 @@ const Lifter = struct {
                 args[0 .. args.len - 1],
             ),
 
-            .defmethod => |x| try scope.pushDefineMethod(x.name, args[0], try self.child(x.child)),
+            .defmethod => |x| try scope.pushDefineMethod(x.name, try self.child(x.child)),
             .defsmethod => |x| try scope.pushDefinesMethod(
                 args[0],
                 x.name,

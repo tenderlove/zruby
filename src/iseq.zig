@@ -23,13 +23,13 @@ const RMethodObj = method_mod.RMethodObj;
 const RMethod = method_mod.RMethod;
 const RMethodDef = method_mod.RMethodDef;
 
-pub const CatchKind = enum(u16) { rescue, ensure };
+pub const CatchKind = enum(u4) { rescue, ensure };
 
 /// One protected range and where a raise inside it goes. `end_pc` is exclusive.
 pub const CatchEntry = bitpack struct(u64) {
-    start_pc: u16,
-    end_pc: u16,
-    handler_pc: u16,
+    start_pc: u20,
+    end_pc: u20,
+    handler_pc: u20,
     kind: CatchKind = .rescue,
 };
 
