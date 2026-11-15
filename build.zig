@@ -821,6 +821,7 @@ pub fn build(b: *std.Build) void {
     spec_cmd.addArgs(&.{ "run", "-Ispec/mspec/lib", "spec/mspec/bin/mspec-run" });
     spec_cmd.addPassthruArgs();
     spec_cmd.setEnvironmentVariable("ZRUBY_ALLOW_REDEF", "1");
+    spec_cmd.setEnvironmentVariable("RUBY_FLAGS", "run");
     spec_cmd.stdio = .inherit;
     spec_cmd.step.dependOn(b.getInstallStep());
     const spec_step = b.step("spec", "Run ruby/spec with mspec against zruby");
