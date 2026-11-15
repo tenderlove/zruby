@@ -148,10 +148,10 @@ pub const REncoding = struct {
             return of(rt, fromName(charmap) orelse .utf_8);
         }
         if (std.ascii.eqlIgnoreCase(n, "external") or std.ascii.eqlIgnoreCase(n, "filesystem")) {
-            return rt.default_external_encoding;
+            return rt.shared.default_external_encoding;
         }
         if (std.ascii.eqlIgnoreCase(n, "internal")) {
-            return rt.default_internal_encoding;
+            return rt.shared.default_internal_encoding;
         }
         return of(rt, fromName(n) orelse
             return rt.raisef(rt.eArgumentError, "unknown encoding name - {s}", .{n}));
@@ -200,7 +200,7 @@ pub const REncoding = struct {
     }
 
     fn defaultExternal(rt: *Runtime, _: Value) Error!Value {
-        return rt.default_external_encoding;
+        return rt.shared.default_external_encoding;
     }
 
     fn setDefaultExternal(rt: *Runtime, _: Value, arg: Value) Error!Value {
@@ -208,21 +208,21 @@ pub const REncoding = struct {
             return rt.raisef(rt.eArgumentError, "default external cannot be nil", .{});
         }
         const enc = try find(rt, Value.qnil, arg);
-        rt.default_external_encoding = enc;
+        rt.shared.default_external_encoding = enc;
         return arg;
     }
 
     fn defaultInternal(rt: *Runtime, _: Value) Error!Value {
-        return rt.default_internal_encoding;
+        return rt.shared.default_internal_encoding;
     }
 
     fn setDefaultInternal(rt: *Runtime, _: Value, arg: Value) Error!Value {
         if (arg.isNil()) {
-            rt.default_internal_encoding = Value.qnil;
+            rt.shared.default_internal_encoding = Value.qnil;
             return Value.qnil;
         }
         const enc = try find(rt, Value.qnil, arg);
-        rt.default_internal_encoding = enc;
+        rt.shared.default_internal_encoding = enc;
         return arg;
     }
 
@@ -245,7 +245,7 @@ pub const REncoding = struct {
         }
         if (v.isSymbol()) {
             const sym_id = v.toSymbolId();
-            const bytes = rt.symbols.nameOf(sym_id);
+            const bytes = rt.shared.symbols.nameOf(sym_id);
             return .{
                 .idx = rt.symbolEncoding(sym_id).index(),
                 .empty = bytes.len == 0,
@@ -325,7 +325,7 @@ pub const REncoding = struct {
             try h.get().cast(RHash).put(rt, k.get(), v);
         }
         const locale_idx = fromName(rt.locale_charmap_str.cast(RString).slice()) orelse .utf_8;
-        const ext_name = name(indexOf(rt.default_external_encoding).?);
+        const ext_name = name(indexOf(rt.shared.default_external_encoding).?);
         const specials = [_]struct { []const u8, []const u8 }{
             .{ "locale", name(locale_idx) },
             .{ "external", ext_name },
@@ -336,7 +336,7 @@ pub const REncoding = struct {
             const v = try rt.newString(sp[1]);
             try h.get().cast(RHash).put(rt, k.get(), v);
         }
-        if (indexOf(rt.default_internal_encoding)) |int_idx| {
+        if (indexOf(rt.shared.default_internal_encoding)) |int_idx| {
             const k = scope.holdRef(try rt.newString("internal"));
             const v = try rt.newString(name(int_idx));
             try h.get().cast(RHash).put(rt, k.get(), v);
@@ -429,7 +429,7 @@ pub const REncoding = struct {
     }
 
     fn isSym(rt: *Runtime, v: Value, n: []const u8) bool {
-        return v.isSymbol() and std.mem.eql(u8, rt.symbols.nameOf(v.toSymbolId()), n);
+        return v.isSymbol() and std.mem.eql(u8, rt.shared.symbols.nameOf(v.toSymbolId()), n);
     }
 
     fn opt(rt: *Runtime, h: Handle, key: []const u8) Error!Value {
@@ -461,7 +461,7 @@ pub const REncoding = struct {
             } else if (isSym(rt, v, "attr")) {
                 ecflags |= transcode.XML_ATTR_CONTENT_DECORATOR | transcode.XML_ATTR_QUOTE_DECORATOR | transcode.UNDEF_HEX_CHARREF;
             } else if (v.isSymbol()) {
-                return rt.raisef(rt.eArgumentError, "unexpected value for xml option: {s}", .{rt.symbols.nameOf(v.toSymbolId())});
+                return rt.raisef(rt.eArgumentError, "unexpected value for xml option: {s}", .{rt.shared.symbols.nameOf(v.toSymbolId())});
             } else {
                 return rt.raiseWith(rt.eArgumentError, "unexpected value for xml option");
             }
@@ -481,7 +481,7 @@ pub const REncoding = struct {
             } else if (isSym(rt, v, "lf")) {
                 ecflags |= transcode.LF_NEWLINE_DECORATOR;
             } else if (v.isSymbol()) {
-                return rt.raisef(rt.eArgumentError, "unexpected value for newline option: {s}", .{rt.symbols.nameOf(v.toSymbolId())});
+                return rt.raisef(rt.eArgumentError, "unexpected value for newline option: {s}", .{rt.shared.symbols.nameOf(v.toSymbolId())});
             } else {
                 return rt.raiseWith(rt.eArgumentError, "unexpected value for newline option");
             }
@@ -552,9 +552,9 @@ pub const REncoding = struct {
         const idx: ?Index = if (std.ascii.eqlIgnoreCase(n, "locale"))
             fromName(rt.locale_charmap_str.cast(RString).slice()) orelse .utf_8
         else if (std.ascii.eqlIgnoreCase(n, "external") or std.ascii.eqlIgnoreCase(n, "filesystem"))
-            indexOf(rt.default_external_encoding)
+            indexOf(rt.shared.default_external_encoding)
         else if (std.ascii.eqlIgnoreCase(n, "internal"))
-            indexOf(rt.default_internal_encoding)
+            indexOf(rt.shared.default_internal_encoding)
         else
             fromName(n);
         if (idx) |i| return .{ .idx = i, .name = name(i) };
@@ -669,7 +669,7 @@ pub const REncoding = struct {
 
     /// Converts `src` (a copy of `source`'s bytes when `source` is non-null) and returns the result, owned.
     fn transcodeLoop(rt: *Runtime, source: ?Handle, src: []const u8, sname: []const u8, dname: []const u8, ecflags: u32, opts: EcOpts) Error![]u8 {
-        const ec = try transcode.Econv.open(rt.mem, &rt.transcoders, sname, dname, ecflags) orelse
+        const ec = try transcode.Econv.open(rt.mem, &rt.shared.transcoders, sname, dname, ecflags) orelse
             return raiseConverterNotFound(rt, sname, dname, ecflags);
         defer ec.close();
         if (opts.replace) |r| {
@@ -705,7 +705,7 @@ pub const REncoding = struct {
             }
             switch (ret) {
                 .invalid_byte_sequence, .incomplete_input, .undefined_conversion => {
-                    rt.errinfo = try econvException(rt, ec);
+                    rt.ec().errinfo = try econvException(rt, ec);
                     return error.RubyException;
                 },
                 .destination_buffer_full => {
@@ -776,7 +776,7 @@ pub const REncoding = struct {
         var explicitly_invalid_replace = true;
         const self_idx = self_str.get().encodingIndex().index();
         const arg1 = scope.holdRef(if (argc == 0) blk: {
-            var a = rt.default_internal_encoding;
+            var a = rt.shared.default_internal_encoding;
             if (a.isNil()) {
                 if (ecflags == 0) return .{ .enc = null };
                 a = of(rt, self_idx);
@@ -819,6 +819,7 @@ pub const REncoding = struct {
             {
                 return .{ .enc = target };
             }
+            if (std.ascii.eqlIgnoreCase(sname, dname)) return .{ .enc = keep };
         } else if (same) {
             sname = "";
             dname = "";
@@ -936,8 +937,8 @@ pub const REncoding = struct {
         const charmap = if (codeset.len == 0) "US-ASCII" else codeset;
         rt.locale_charmap_str = try rt.newString(charmap);
         const locale_idx = fromName(charmap) orelse .utf_8;
-        rt.default_external_encoding = of(rt, locale_idx);
-        rt.default_internal_encoding = Value.qnil;
+        rt.shared.default_external_encoding = of(rt, locale_idx);
+        rt.shared.default_internal_encoding = Value.qnil;
 
         const meta = scope.holdRef(try rt.singletonClassOf(rt.cEncoding));
         try rt.defineFrozenMethod(meta.get(), "find", find);

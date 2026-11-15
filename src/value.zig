@@ -358,14 +358,14 @@ pub const Value = enum(u64) {
     pub fn ivarGet(self: Value, rt: *const Runtime, name: SymbolId) Value {
         if (!self.isHeapObject()) return Value.qnil;
         const h = self.header();
-        const index = rt.shapes.indexOf(h.shape().id, name) orelse return Value.qnil;
+        const index = rt.shared.shapes.indexOf(h.shape().id, name) orelse return Value.qnil;
         return h.fieldsBase()[index];
     }
 
     pub fn ivarDefined(self: Value, rt: *const Runtime, name: SymbolId) bool {
         if (!self.isHeapObject()) return false;
         const h = self.header();
-        return rt.shapes.indexOf(h.shape().id, name) != null;
+        return rt.shared.shapes.indexOf(h.shape().id, name) != null;
     }
 
     pub fn cvarGet(self: Value, rt: *Runtime, name: SymbolId) runtime.Error!Value {
@@ -382,7 +382,7 @@ pub const Value = enum(u64) {
             const actual = cur.resolveIClass();
             if (actual.isHeapObject()) {
                 const h = actual.header();
-                if (rt.shapes.indexOf(h.shape().id, name)) |idx| {
+                if (rt.shared.shapes.indexOf(h.shape().id, name)) |idx| {
                     if (front == null) {
                         front = actual;
                     }
@@ -406,7 +406,7 @@ pub const Value = enum(u64) {
                     return rt.raisef(
                         rt.eRuntimeError,
                         "class variable {s} of {s} is overtaken by {s}",
-                        .{ rt.symbols.nameOf(name), fr.cast(RClass).class2name(&buf1), tgt.cast(RClass).class2name(&buf2) },
+                        .{ rt.shared.symbols.nameOf(name), fr.cast(RClass).class2name(&buf1), tgt.cast(RClass).class2name(&buf2) },
                     );
                 }
             }
@@ -417,7 +417,7 @@ pub const Value = enum(u64) {
         return rt.raisef(
             rt.eNameError,
             "uninitialized class variable {s} in {s}",
-            .{ rt.symbols.nameOf(name), self.resolveIClass().cast(RClass).class2name(&buf) },
+            .{ rt.shared.symbols.nameOf(name), self.resolveIClass().cast(RClass).class2name(&buf) },
         );
     }
 
@@ -434,7 +434,7 @@ pub const Value = enum(u64) {
             const actual = cur.resolveIClass();
             if (actual.isHeapObject()) {
                 const h = actual.header();
-                if (rt.shapes.indexOf(h.shape().id, name) != null) {
+                if (rt.shared.shapes.indexOf(h.shape().id, name) != null) {
                     if (front == null) {
                         front = actual;
                     }
@@ -457,7 +457,7 @@ pub const Value = enum(u64) {
                     return rt.raisef(
                         rt.eRuntimeError,
                         "class variable {s} of {s} is overtaken by {s}",
-                        .{ rt.symbols.nameOf(name), fr.cast(RClass).class2name(&buf1), tgt.cast(RClass).class2name(&buf2) },
+                        .{ rt.shared.symbols.nameOf(name), fr.cast(RClass).class2name(&buf1), tgt.cast(RClass).class2name(&buf2) },
                     );
                 }
             }
@@ -478,7 +478,7 @@ pub const Value = enum(u64) {
             const actual = cur.resolveIClass();
             if (actual.isHeapObject()) {
                 const h = actual.header();
-                if (rt.shapes.indexOf(h.shape().id, name) != null) {
+                if (rt.shared.shapes.indexOf(h.shape().id, name) != null) {
                     return true;
                 }
             }
@@ -561,11 +561,11 @@ pub const Value = enum(u64) {
         // The tree allocates from `rt.mem`, not the object heap, so resolving the
         // name cannot move `obj` — only `ensureFields` below can.
         var advance_to: ?ShapeId = null;
-        const index = rt.shapes.indexOf(obj.ptr().shape().id, name) orelse blk: {
-            const next = try rt.shapes.transition(rt.mem, obj.ptr().shape().id, name) orelse
+        const index = rt.shared.shapes.indexOf(obj.ptr().shape().id, name) orelse blk: {
+            const next = try rt.shared.shapes.transition(rt.mem, obj.ptr().shape().id, name) orelse
                 return error.NotImplemented; // the shape budget is spent: go complex (§6)
             advance_to = next;
-            break :blk rt.shapes.at(next).field_count - 1;
+            break :blk rt.shared.shapes.at(next).field_count - 1;
         };
 
         try object.ensureFields(rt, obj, index);

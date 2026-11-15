@@ -182,7 +182,7 @@ pub const RThread = struct {
 
         const t = th.ptr();
         if (t.escaped) |e| {
-            if (e == error.RubyException) rt.errinfo = t.exception;
+            if (e == error.RubyException) rt.ec().errinfo = t.exception;
             return e;
         }
         return t.result;
@@ -468,7 +468,7 @@ pub const ThreadState = struct {
     }
 
     pub fn setStatus(self: *ThreadState, status: Status) void {
-        if (self.rt.profiler) |p| p.threadStatusChange(self.serial, self.status, status);
+        if (self.rt.shared.profiler) |p| p.threadStatusChange(self.serial, self.status, status);
         if (self.status == .sleeping) self.rt.scheduler.sleeping_count -= 1;
         if (status == .sleeping) self.rt.scheduler.sleeping_count += 1;
         self.status = status;

@@ -132,7 +132,7 @@ pub const RException = struct {
             // Re-read each pass: the String below can move the frames.
             const frames = exc.get().cast(RException).backtrace.cast(ArrayBuffer).slice();
             line.clearRetainingCapacity();
-            writeFrame(&line.writer, &rt.symbols, frames[i * 3], frames[i * 3 + 1]) catch return error.OutOfMemory;
+            writeFrame(&line.writer, &rt.shared.symbols, frames[i * 3], frames[i * 3 + 1]) catch return error.OutOfMemory;
             const str = try rt.newString(line.written());
             out.ptr().pushPresized(rt.heap, str);
         }
@@ -222,8 +222,8 @@ pub const RException = struct {
             // A bare `raise` re-raises whatever is in flight. Only a handler has
             // anything in flight, so elsewhere this is a fresh `RuntimeError` with an
             // empty message.
-            0 => if (rt.errinfo.isHeapObject())
-                rt.errinfo
+            0 => if (rt.ec().errinfo.isHeapObject())
+                rt.ec().errinfo
             else blk: {
                 // The message first: making it can move the class, so the class is
                 // read only once nothing else allocates before `init` holds it.
@@ -247,7 +247,7 @@ pub const RException = struct {
                 .{args.len},
             ),
         };
-        rt.errinfo = exc;
+        rt.ec().errinfo = exc;
         return error.RubyException;
     }
 };

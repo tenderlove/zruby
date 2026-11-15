@@ -381,7 +381,7 @@ pub const RISeq = struct {
     }
 
     fn originPath(rt: *Runtime, recv: Value) !Value {
-        const name = rt.symbols.nameOf(recv.cast(Self).origin_path);
+        const name = rt.shared.symbols.nameOf(recv.cast(Self).origin_path);
         return try rt.newFrozenString(name);
     }
 

@@ -429,7 +429,7 @@ fn symToS(rt: *Runtime, sym: Value) Error!Value {
 }
 
 fn symKeyNeedsQuote(rt: *Runtime, sym: Value) Error!Value {
-    return Value.fromBool(symbolKeyNeedsQuote(rt.symbols.nameOf(sym.toSymbolId())));
+    return Value.fromBool(symbolKeyNeedsQuote(rt.shared.symbols.nameOf(sym.toSymbolId())));
 }
 
 fn symbolKeyNeedsQuote(name: []const u8) bool {
@@ -544,7 +544,7 @@ fn primThrow(rt: *Runtime, tag: Value, val: Value) Error!Value {
     const v = scope.holdRef(val);
     const msg = scope.holdRef(try rt.newString("uncaught throw %p"));
     const exc = try rt.callRuby(rt.eUncaughtThrowError, "new", &.{ t.get(), v.get(), msg.get() });
-    rt.errinfo = exc;
+    rt.ec().errinfo = exc;
     return error.RubyException;
 }
 

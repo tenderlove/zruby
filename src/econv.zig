@@ -167,7 +167,7 @@ fn initialize(rt: *Runtime, self: Value, args: []const Value) Error!Value {
     const ec: *Econv = blk: {
         if (args.len == 1) {
             if (try toAry(rt, args[0])) |path| {
-                const ec = try Econv.create(rt.mem, &rt.transcoders);
+                const ec = try Econv.create(rt.mem, &rt.shared.transcoders);
                 errdefer ec.close();
                 try initByConvpath(rt, ec, scope.holdRef(path), &names, &encs);
                 break :blk ec;
@@ -177,7 +177,7 @@ fn initialize(rt: *Runtime, self: Value, args: []const Value) Error!Value {
         defer a.deinit(rt);
         flags = a.flags;
         encs = .{ a.s.idx, a.d.idx };
-        const ec = try Econv.open(rt.mem, &rt.transcoders, a.s.name, a.d.name, flags) orelse
+        const ec = try Econv.open(rt.mem, &rt.shared.transcoders, a.s.name, a.d.name, flags) orelse
             return REncoding.raiseConverterNotFound(rt, a.s.name, a.d.name, flags);
         errdefer ec.close();
         if (a.opts.replace) |r| {
@@ -443,7 +443,7 @@ pub fn primPutback(rt: *Runtime, self: Value, max: Value) Error!Value {
 /// `Primitive.rb_econv_raise(ec)`: raises the error the last conversion stopped on.
 pub fn primRaise(rt: *Runtime, self: Value) Error!Value {
     const c = try get(rt, self);
-    rt.errinfo = try REncoding.econvException(rt, c.ec);
+    rt.ec().errinfo = try REncoding.econvException(rt, c.ec);
     return error.RubyException;
 }
 

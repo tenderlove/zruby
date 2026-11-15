@@ -14,7 +14,7 @@ fn envGet(rt: *Runtime, _: Value, key: Value) Error!Value {
     if (!key.isString()) {
         return rt.raisef(rt.eTypeError, "{s} is not a string", .{rt.nameOfClassOf(key)});
     }
-    const value = rt.environ_map.get(key.cast(RString).slice()) orelse return Value.qnil;
+    const value = rt.shared.environ_map.get(key.cast(RString).slice()) orelse return Value.qnil;
     const str = try rt.newString(value);
     str.freeze();
     return str;
@@ -23,19 +23,19 @@ fn envGet(rt: *Runtime, _: Value, key: Value) Error!Value {
 fn envSet(rt: *Runtime, _: Value, key: Value, val: Value) Error!Value {
     const k = try envString(rt, key, "name");
     if (val.isNil()) {
-        _ = rt.environ_map.swapRemove(k);
+        _ = rt.shared.environ_map.swapRemove(k);
         return Value.qnil;
     }
     const v = try envString(rt, val, "value");
     if (k.len == 0 or std.mem.indexOfScalar(u8, k, '=') != null)
         return errno.raisef(rt, .INVAL, null, "setenv({s})", .{k});
-    try rt.environ_map.put(k, v);
+    try rt.shared.environ_map.put(k, v);
     return val;
 }
 
 /// `ENV.key?`, `has_key?`, `include?` and `member?`
 fn envHasKey(rt: *Runtime, _: Value, key: Value) Error!Value {
-    return Value.fromBool(rt.environ_map.contains(try envString(rt, key, "name")));
+    return Value.fromBool(rt.shared.environ_map.contains(try envString(rt, key, "name")));
 }
 
 fn envString(rt: *Runtime, v: Value, what: []const u8) Error![]const u8 {

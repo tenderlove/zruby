@@ -63,7 +63,7 @@ fn collectShapeIvars(rt: *Runtime, v: Value, out: *std.ArrayList(IvarEntry)) !vo
     if (!v.isHeapObject()) return;
     const sw = v.header().shape();
     if (sw.id == .root or sw.layout == .none) return;
-    const count = rt.shapes.at(sw.id).field_count;
+    const count = rt.shared.shapes.at(sw.id).field_count;
     if (count == 0) return;
     const id_E = try rt.intern("E");
     const id_encoding = try rt.intern("encoding");
@@ -72,8 +72,8 @@ fn collectShapeIvars(rt: *Runtime, v: Value, out: *std.ArrayList(IvarEntry)) !vo
     var temp: [256]IvarEntry = undefined;
     const base = v.header().fieldsBase();
     var cur = sw.id;
-    while (rt.shapes.at(cur).parent != .none) {
-        const s = rt.shapes.at(cur);
+    while (rt.shared.shapes.at(cur).parent != .none) {
+        const s = rt.shared.shapes.at(cur);
         const idx = s.field_count - 1;
         temp[idx] = .{ .name = s.edge_name, .val = base[idx] };
         cur = s.parent;
@@ -162,7 +162,7 @@ const Dumper = struct {
             try self.writeLong(@intCast(idx));
             return;
         }
-        const name = self.rt.symbols.nameOf(sym);
+        const name = self.rt.shared.symbols.nameOf(sym);
         var non_ascii = false;
         for (name) |b| {
             if (b >= 0x80) {
@@ -740,7 +740,7 @@ const Loader = struct {
 
     fn readUnique(self: *Loader) Error![]const u8 {
         const sym = try self.readSymbol();
-        return self.rt.symbols.nameOf(sym);
+        return self.rt.shared.symbols.nameOf(sym);
     }
 
     fn path2class(self: *Loader, path: []const u8) Error!Value {
@@ -891,7 +891,7 @@ const Loader = struct {
                     }
                     obj.get().cast(RRange).exclude_end = val.get() == Value.qtrue;
                 } else {
-                    return self.rt.raisef(self.rt.eArgumentError, "bad instance variable '{s}' for class Range", .{self.rt.symbols.nameOf(sym)});
+                    return self.rt.raisef(self.rt.eArgumentError, "bad instance variable '{s}' for class Range", .{self.rt.shared.symbols.nameOf(sym)});
                 }
             } else if (obj.get().isLayout(.set) and sym == id_at_hash) {
                 if (!val.get().isHash()) {

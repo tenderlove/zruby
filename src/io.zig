@@ -489,7 +489,7 @@ pub fn builtinIoCopyStream(rt: *Runtime, _: Value, src_val: Value, dst_val: Valu
 /// external encoding that is only a name is converted from; an internal one
 /// that is only a name is converted to, and comes back as binary.
 fn decodeIoString(rt: *Runtime, rio: *const RIO, bytes: []const u8) Error!Value {
-    const ext = rio.ext_enc orelse encoding.REncoding.indexOf(rt.default_external_encoding) orelse .ascii_8bit;
+    const ext = rio.ext_enc orelse encoding.REncoding.indexOf(rt.shared.default_external_encoding) orelse .ascii_8bit;
     const dest_enc = rio.int_enc orelse if (encoding.Enc.of(ext) == null) .utf_8 else ext;
     const tag: encoding.Enc = encoding.Enc.of(dest_enc) orelse .ascii_8bit;
     const ecflags: u32 = if (rio.binmode) (rio.ecflags & ~transcode.NEWLINE_DECORATOR_MASK) else rio.ecflags;
@@ -658,7 +658,7 @@ pub fn raiseIoConstError(rt: *Runtime, name: []const u8, msg: []const u8) Error 
     const cls = scope.holdRef(rt.cIO.cast(RClass).constGet(try rt.intern(name)) orelse rt.eIOError);
     const s = try rt.newString(msg);
     const exc = try rt.funcall(cls.get(), try rt.intern("new"), &.{s});
-    rt.errinfo = exc;
+    rt.ec().errinfo = exc;
     return error.RubyException;
 }
 
@@ -1206,7 +1206,7 @@ pub fn builtinIoGetc(rt: *Runtime, recv: Value) Error!Value {
     var len: usize = 1;
 
     const rio = io_h.ptr();
-    const ext = rio.ext_enc orelse encoding.REncoding.indexOf(rt.default_external_encoding) orelse .ascii_8bit;
+    const ext = rio.ext_enc orelse encoding.REncoding.indexOf(rt.shared.default_external_encoding) orelse .ascii_8bit;
     if (!rio.binmode and (rio.ecflags & transcode.NEWLINE_DECORATOR_MASK) != 0 and first == '\r') {
         if (rio.regular) {
             var next_b: [1]u8 = undefined;
@@ -1837,7 +1837,7 @@ pub fn builtinBackquote(rt: *Runtime, cmd: Value) Error!Value {
             .argv = &argv,
             .stdout = .pipe,
             // What `ENV` answers, rather than the environment Zig captured at startup.
-            .environ_map = &rt.environ_map,
+            .environ_map = &rt.shared.environ_map,
         }) catch |err| switch (err) {
             error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => {
                 if (attempt < 3) {
@@ -2025,7 +2025,7 @@ pub fn builtinIoPopen(
         env_map = if (unsetenv)
             std.process.Environ.Map.init(rt.mem)
         else
-            try rt.environ_map.clone(rt.mem);
+            try rt.shared.environ_map.clone(rt.mem);
         errdefer env_map.deinit();
         if (!env_h.get().isNil()) {
             const pairs = env_h.get().cast(RArray).slice();
@@ -2096,7 +2096,7 @@ pub fn builtinIoPopen(
             .exe = exe_cur,
             .argv = argv,
             .cwd = cwd_opt,
-            .environ_map = if (has_custom_env) &env_map else &rt.environ_map,
+            .environ_map = if (has_custom_env) &env_map else &rt.shared.environ_map,
             .stdin = if (writable) .{ .file = child_file } else .inherit,
             .stdout = if (readable) .{ .file = child_file } else .inherit,
             .stderr = if (err_to_out) .{ .file = if (readable) child_file else std.Io.File.stdout() } else .inherit,
@@ -2263,10 +2263,10 @@ fn resolveEncodingName(rt: *Runtime, n: []const u8) Error!?encoding.Index {
         return encoding.fromName(charmap) orelse .utf_8;
     }
     if (std.ascii.eqlIgnoreCase(n, "external") or std.ascii.eqlIgnoreCase(n, "filesystem")) {
-        return encoding.REncoding.indexOf(rt.default_external_encoding);
+        return encoding.REncoding.indexOf(rt.shared.default_external_encoding);
     }
     if (std.ascii.eqlIgnoreCase(n, "internal")) {
-        return encoding.REncoding.indexOf(rt.default_internal_encoding);
+        return encoding.REncoding.indexOf(rt.shared.default_internal_encoding);
     }
     return encoding.fromName(n) orelse
         rt.raisef(rt.eArgumentError, "unknown encoding name - {s}", .{n});
@@ -2333,7 +2333,7 @@ fn applyIoEncodingSpec(
         } else if (spec.int) |int| {
             final_int = if (int == ext) null else int;
         } else if (use_default_int_when_nil) {
-            const def_int = encoding.REncoding.indexOf(rt.default_internal_encoding);
+            const def_int = encoding.REncoding.indexOf(rt.shared.default_internal_encoding);
             final_int = if (def_int != null and def_int.? != ext) def_int.? else null;
         } else {
             final_int = null;
@@ -2342,8 +2342,8 @@ fn applyIoEncodingSpec(
         final_ext = .ascii_8bit;
         final_int = null;
     } else {
-        const def_ext = encoding.REncoding.indexOf(rt.default_external_encoding) orelse .ascii_8bit;
-        const def_int = encoding.REncoding.indexOf(rt.default_internal_encoding);
+        const def_ext = encoding.REncoding.indexOf(rt.shared.default_external_encoding) orelse .ascii_8bit;
+        const def_int = encoding.REncoding.indexOf(rt.shared.default_internal_encoding);
         if (def_ext != .ascii_8bit and def_int != null) {
             final_ext = def_ext;
             final_int = if (def_int.? == def_ext) null else def_int.?;
@@ -2366,7 +2366,7 @@ fn applyIoEncodingSpec(
     if (rio.binmode and (ecflags & transcode.NEWLINE_DECORATOR_MASK) != 0) {
         return rt.raiseWith(rt.eArgumentError, "newline decorator with binary mode");
     }
-    const check_ext = final_ext orelse encoding.REncoding.indexOf(rt.default_external_encoding) orelse .ascii_8bit;
+    const check_ext = final_ext orelse encoding.REncoding.indexOf(rt.shared.default_external_encoding) orelse .ascii_8bit;
     if (rio.readable and !rio.binmode and final_int == null and !encoding.get(check_ext).asciiCompatible()) {
         return rt.raiseWith(rt.eArgumentError, "ASCII incompatible encoding needs binmode");
     }
@@ -2380,7 +2380,7 @@ fn applyIoEncodingSpec(
 pub fn builtinIoExternalEncoding(rt: *Runtime, recv: Value) Error!Value {
     const rio = try castIO(rt, recv);
     if (rio.ext_enc) |idx| return encoding.REncoding.of(rt, idx);
-    if (rio.readable and !rio.writable) return rt.default_external_encoding;
+    if (rio.readable and !rio.writable) return rt.shared.default_external_encoding;
     return Value.qnil;
 }
 

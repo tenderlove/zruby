@@ -1368,16 +1368,8 @@ test "an exception in flight survives a park inside its ensure block" {
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
-    // `errinfo` lives on `Runtime`, one slot shared by every thread, and the reactor
-    // made the window where that could matter reachable: A parks *inside an ensure*,
-    // mid-unwind, with its exception in flight, and B raises and handles its own while
-    // A is suspended. A must still rescue its own.
-    //
-    // It holds because `Runtime.ensure` saves `errinfo` in a handle on the running
-    // thread's EC and restores it afterwards — per-thread by construction. Unwinding
-    // does no IO of its own, so an `ensure` body is the only place a thread can suspend
-    // mid-unwind, and each one carries its own saved copy. Should a park point ever
-    // appear elsewhere in the unwind path, this test is the one that should fail.
+    // A parks *inside an ensure*, mid-unwind, with its exception in flight, and B
+    // raises and handles its own while A is suspended. A must still rescue its own.
     const log = try vm.evalString(mem,
         \\$p = IO.pipe
         \\$log = []
@@ -1408,6 +1400,52 @@ test "an exception in flight survives a park inside its ensure block" {
     );
     try testing.expectEqualStrings(
         "[\"A parks\", \"B rescued from B\", \"A rescued from A\"]",
+        log.cast(RString).slice(),
+    );
+}
+
+test "each thread and fiber sees its own $!" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const log = try vm.evalString(mem,
+        \\log = []
+        \\q = Queue.new
+        \\r = Queue.new
+        \\t = Thread.new do
+        \\  begin
+        \\    raise "thread"
+        \\  rescue
+        \\    q << 1
+        \\    r.pop
+        \\    log << $!.message
+        \\  end
+        \\end
+        \\q.pop
+        \\log << $!.inspect
+        \\f = Fiber.new do
+        \\  begin
+        \\    raise "fiber"
+        \\  rescue
+        \\    Fiber.yield
+        \\    log << $!.message
+        \\  end
+        \\end
+        \\begin
+        \\  raise "main"
+        \\rescue
+        \\  r << 1
+        \\  t.join
+        \\  f.resume
+        \\  log << $!.message
+        \\  f.resume
+        \\  log << $!.message
+        \\end
+        \\log.inspect
+    );
+    try testing.expectEqualStrings(
+        "[\"nil\", \"thread\", \"main\", \"fiber\", \"main\"]",
         log.cast(RString).slice(),
     );
 }

@@ -373,7 +373,7 @@ fn runCompile(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, 
                 const rt = proc.runtime();
                 var out: std.Io.Writer.Allocating = .init(rt.mem);
                 defer out.deinit();
-                showUncaught(&out.writer, rt.errinfo, &rt.symbols, path) catch {};
+                showUncaught(&out.writer, rt.ec().errinfo, &rt.shared.symbols, path) catch {};
                 var ebuf: [512]u8 = undefined;
                 var efw = std.Io.File.stderr().writerStreaming(io, &ebuf);
                 efw.interface.writeAll(out.written()) catch {};
@@ -436,7 +436,7 @@ fn dumpSymbols(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ)
     var buf: [4096]u8 = undefined;
     var fw = std.Io.File.stdout().writerStreaming(io, &buf);
     const w = &fw.interface;
-    const symbols = &proc.runtime().symbols;
+    const symbols = &proc.runtime().shared.symbols;
     for (0..symbols.count()) |i| {
         try w.writeAll(symbols.nameOf(@fromBackingInt(@intCast(i))));
         try w.writeAll("\n");
@@ -592,7 +592,7 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
         fn print(self: *const @This(), rt: *Runtime, err: Value) void {
             var out: std.Io.Writer.Allocating = .init(rt.mem);
             defer out.deinit();
-            showUncaught(&out.writer, err, &rt.symbols, self.label) catch {};
+            showUncaught(&out.writer, err, &rt.shared.symbols, self.label) catch {};
             const text = out.written();
 
             if (self.writeRuby(rt, text)) return;
@@ -605,8 +605,8 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
         fn writeRuby(_: *const @This(), rt: *Runtime, text: []const u8) bool {
             const scope = rt.newScope();
             defer scope.release();
-            const saved = scope.holdRef(rt.errinfo);
-            defer rt.errinfo = saved.get();
+            const saved = scope.holdRef(rt.ec().errinfo);
+            defer rt.ec().errinfo = saved.get();
             const str = scope.holdRef(rt.newString(text) catch return false);
             const target = rt.globalGet(rt.intern("$stderr") catch return false);
             if (!target.isHeapObject()) return false;
@@ -655,7 +655,7 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
         // A `SyntaxError`: nothing ran, so no `at_exit` handler is registered either.
         error.RubyException => {
             const rt = vm.runtime();
-            e.print(rt, rt.errinfo);
+            e.print(rt, rt.ec().errinfo);
             std.process.exit(1);
         },
         else => |other| return other,
@@ -689,7 +689,7 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
     }
 
     // An `at_exit` handler sees what ended the program in `$!`.
-    if (e.rt != null) vm.runtime().errinfo = failure.get();
+    if (e.rt != null) vm.runtime().ec().errinfo = failure.get();
     const handlers_ok = vm.runEndProcs(E.report, data);
 
     if (profile) {
@@ -755,7 +755,7 @@ fn writeProfile(io: std.Io, profiler: *Profiler, path: []const u8) !void {
 /// Report an exception that reached the top of the program: CRuby's
 /// `path: message (Class)`, minus the line and frame a backtrace would supply.
 ///
-/// Reads `rt.errinfo`, which is where a raise leaves the object and where it stays
+/// Reads `rt.ec().errinfo`, which is where a raise leaves the object and where it stays
 /// until something clears it. Defensive about the shape only because `errinfo` is a
 /// plain field: nothing but a raise writes it, but nothing enforces that either.
 fn showUncaught(w: *std.Io.Writer, exc: Value, syms: *SymbolTable, path: []const u8) !void {

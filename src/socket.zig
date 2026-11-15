@@ -211,7 +211,7 @@ fn raiseSocketError(rt: *Runtime, msg: []const u8) Error {
     const cls = scope.holdRef(rt.cObject.cast(RClass).constGet(try rt.intern("SocketError")) orelse rt.eStandardError);
     const s = try rt.newString(msg);
     const exc = try rt.funcall(cls.get(), try rt.intern("new"), &.{s});
-    rt.errinfo = exc;
+    rt.ec().errinfo = exc;
     return error.RubyException;
 }
 

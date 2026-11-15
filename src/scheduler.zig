@@ -133,7 +133,7 @@ pub const Scheduler = struct {
         ts.serial = self.next_serial;
         self.next_serial += 1;
         self.link(ts);
-        if (rt.profiler) |p| p.threadStarted(ts.serial);
+        if (rt.shared.profiler) |p| p.threadStarted(ts.serial);
         return ts;
     }
 
@@ -546,14 +546,14 @@ pub const Scheduler = struct {
         // `ts.rthread` is a root, so it is current after whatever the body allocated.
         if (runBody(rt, ts)) |r| {
             rt.heap.writeRef(ts.rthread, &ts.rthread.cast(RThread).result, r);
-        } else |e| if (e == error.RubyException and rt.errinfo.classOf() == rt.cThreadKill) {
+        } else |e| if (e == error.RubyException and rt.ec().errinfo.classOf() == rt.cThreadKill) {
             // Killed: ended, like a body that returned nil.
         } else {
             ts.rthread.cast(RThread).escaped = e;
             if (e == error.RubyException) {
-                rt.heap.writeRef(ts.rthread, &ts.rthread.cast(RThread).exception, rt.errinfo);
+                rt.heap.writeRef(ts.rthread, &ts.rthread.cast(RThread).exception, rt.ec().errinfo);
                 // A fatal error stops the whole program, not just this thread.
-                if (rt.unwrapFatal(rt.errinfo) != rt.errinfo) rt.deliverFatal(rt.errinfo);
+                if (rt.unwrapFatal(rt.ec().errinfo) != rt.ec().errinfo) rt.deliverFatal(rt.ec().errinfo);
             }
         }
         // A thread that ends holding Mutexes lets them go, so their waiters can run.

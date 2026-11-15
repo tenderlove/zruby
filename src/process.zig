@@ -246,7 +246,7 @@ pub const Process = struct {
     }
 
     pub fn setEnv(self: *Process, name: []const u8, value: []const u8) !void {
-        try self.vm.rt.environ_map.put(name, value);
+        try self.vm.rt.shared.environ_map.put(name, value);
     }
 
     pub fn globalGet(self: *Process, name: []const u8) !Value {
@@ -339,8 +339,8 @@ pub const Process = struct {
     pub fn rescueISeq(self: *Process, iseq: Value, e_proc: RescueFn, data2: Value) !Value {
         return self.vm.eval(iseq) catch |err| {
             if (err != error.RubyException) return err;
-            const exception = self.vm.rt.errinfo;
-            self.vm.rt.errinfo = Value.qnil;
+            const exception = self.vm.ec.errinfo;
+            self.vm.ec.errinfo = Value.qnil;
             return e_proc(self.vm.rt, exception, data2);
         };
     }
@@ -360,8 +360,8 @@ pub const Process = struct {
         const req_id = try self.intern("require");
         return self.funcall(self.runtime().top_self, req_id, &.{str.get()}) catch |err| {
             if (err != error.RubyException) return err;
-            const exception = self.vm.rt.errinfo;
-            self.vm.rt.errinfo = Value.qnil;
+            const exception = self.vm.ec.errinfo;
+            self.vm.ec.errinfo = Value.qnil;
             return e_proc(self.vm.rt, exception, data2);
         };
     }
@@ -374,8 +374,8 @@ pub const Process = struct {
         defer sc.release();
         const cls = sc.holdRef(class);
         try testing.expectError(error.RubyException, self.vm.eval(code));
-        try testing.expectEqual(cls.get(), self.vm.rt.classOf(self.vm.rt.errinfo));
-        return self.vm.rt.errinfo.cast(RException);
+        try testing.expectEqual(cls.get(), self.vm.rt.classOf(self.vm.ec.errinfo));
+        return self.vm.ec.errinfo.cast(RException);
     }
 
     pub fn expectRaises(self: *Process, mem: std.mem.Allocator, class: Value, code: []const u8) !*RException {
@@ -385,8 +385,8 @@ pub const Process = struct {
         defer sc.release();
         const cls = sc.holdRef(class);
         try testing.expectError(error.RubyException, self.vm.evalString(mem, code));
-        try testing.expectEqual(cls.get(), self.vm.rt.classOf(self.vm.rt.errinfo));
-        return self.vm.rt.errinfo.cast(RException);
+        try testing.expectEqual(cls.get(), self.vm.rt.classOf(self.vm.ec.errinfo));
+        return self.vm.ec.errinfo.cast(RException);
     }
 
     pub fn expectEnsure(self: *Process, b_proc: EnsureFn, data1: Value, class: Value) !*RException {
@@ -405,8 +405,8 @@ pub const Process = struct {
         defer sc.release();
         const cls = sc.holdRef(class);
         try testing.expectError(error.RubyException, self.ensure(b_proc, data1, E.cleanup, Value.fromRaw(@intFromPtr(&e))));
-        try testing.expectEqual(cls.get(), self.vm.rt.classOf(self.vm.rt.errinfo));
-        return self.vm.rt.errinfo.cast(RException);
+        try testing.expectEqual(cls.get(), self.vm.rt.classOf(self.vm.ec.errinfo));
+        return self.vm.ec.errinfo.cast(RException);
     }
 
     pub fn allocationCount(self: *Process) u64 {

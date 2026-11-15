@@ -599,10 +599,10 @@ pub fn primShapeWordOf(rt: *Runtime, obj: Value) RtError!Value {
 /// node `id` names. The root has no edge and no parent, so both read as nil there.
 pub fn primShapeNode(rt: *Runtime, id: Value) RtError!Value {
     const raw = id.toInt();
-    if (raw < 0 or raw >= rt.shapes.count()) {
+    if (raw < 0 or raw >= rt.shared.shapes.count()) {
         return rt.raisef(rt.eIndexError, "no shape with id {d}", .{raw});
     }
-    const node = rt.shapes.at(@fromBackingInt(@intCast(raw)));
+    const node = rt.shared.shapes.at(@fromBackingInt(@intCast(raw)));
     const is_root = node.parent == .none;
     return tuple(rt, &.{
         if (is_root) Value.qnil else Value.fromSymbolId(node.edge_name),
@@ -614,5 +614,5 @@ pub fn primShapeNode(rt: *Runtime, id: Value) RtError!Value {
 /// `Primitive.rb_shape_tree_info` -> `[used, limit]`. `Shape.shapes_available` is the
 /// difference; a test that wants to reach the limit needs to know both.
 pub fn primShapeTreeInfo(rt: *Runtime) RtError!Value {
-    return tuple(rt, &.{ Value.fromInt(rt.shapes.count()), Value.fromInt(rt.shapes.limit) });
+    return tuple(rt, &.{ Value.fromInt(rt.shared.shapes.count()), Value.fromInt(rt.shared.shapes.limit) });
 }

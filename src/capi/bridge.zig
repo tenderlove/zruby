@@ -42,7 +42,12 @@ pub inline fn readSp() usize {
     return @frameAddress();
 }
 
-var active_rt: ?*Runtime = null;
+/// The runtime of the Ruby code that called into C on this thread.
+threadlocal var active_rt: ?*Runtime = null;
+
+/// What `rb_gc_mark` uses when marking runs on a thread that never called
+/// into C, such as an MMTk worker.
+var mark_rt: ?*Runtime = null;
 
 pub fn getActiveRuntime() *Runtime {
     return active_rt orelse @panic("C-API function called outside of active ZRuby runtime");
@@ -70,10 +75,10 @@ extern fn zruby_raise_jump() noreturn;
 fn raiseErr(rt: *Runtime, err: Error) noreturn {
     if (err == error.OutOfMemory) {
         const msg = rt.newString("Out of memory") catch Value.qnil;
-        rt.errinfo = RException.init(rt, rt.eRuntimeError, msg) catch Value.qnil;
+        rt.ec().errinfo = RException.init(rt, rt.eRuntimeError, msg) catch Value.qnil;
     } else if (err == error.NotImplemented) {
         const msg = rt.newString("not implemented") catch Value.qnil;
-        rt.errinfo = RException.init(rt, rt.eNotImplementedError, msg) catch Value.qnil;
+        rt.ec().errinfo = RException.init(rt, rt.eNotImplementedError, msg) catch Value.qnil;
     }
     zruby_raise_jump();
 }
@@ -87,16 +92,16 @@ inline fn unwrapVoid(rt: *Runtime, res: Error!void) void {
 }
 
 inline fn toVal(rt: *Runtime, c_val: usize) Value {
-    return rt.c_handles.toValue(c_val);
+    return rt.shared.c_handles.toValue(c_val);
 }
 
 inline fn toC(rt: *Runtime, val: Value) usize {
-    return rt.c_handles.toCValue(rt, val) catch raiseErr(rt, error.OutOfMemory);
+    return rt.shared.c_handles.toCValue(rt, val) catch raiseErr(rt, error.OutOfMemory);
 }
 
 inline fn toGlobalC(rt: *Runtime, val: Value) usize {
     const c_val = toC(rt, val);
-    if (rt.c_handles.getSlot(c_val)) |slot| {
+    if (rt.shared.c_handles.getSlot(c_val)) |slot| {
         slot.slot_flags |= hp.FLAG_GLOBAL;
     }
     return c_val;
@@ -160,12 +165,13 @@ pub export var rb_output_fs: usize = Value.qnil.raw();
 
 pub fn initGlobals(rt: *Runtime) !void {
     setActiveRuntime(rt);
+    mark_rt = rt;
 
     const makeGlobal = struct {
         fn call(r: *Runtime, v: Value) !usize {
             if (!v.isHeapObject()) return v.raw();
-            const idx = try r.c_handles.acquireIndex(r, v);
-            const slot = r.c_handles.slotAt(idx);
+            const idx = try r.shared.c_handles.acquireIndex(r, v);
+            const slot = r.shared.c_handles.slotAt(idx);
             slot.slot_flags |= hp.FLAG_GLOBAL | hp.FLAG_MARKED;
             return HandlePool.encodeHandle(idx);
         }
@@ -244,26 +250,26 @@ pub fn initGlobals(rt: *Runtime) !void {
 }
 
 pub fn onGlobalSet(rt: *Runtime, id: SymbolId, val: Value) void {
-    const name = rt.symbols.nameOf(id);
+    const name = rt.shared.symbols.nameOf(id);
     if (std.mem.eql(u8, name, "$/")) {
         if (!val.isHeapObject()) {
             rb_rs = val.raw();
-        } else if (rt.c_handles.acquireIndex(rt, val)) |idx| {
-            rt.c_handles.slotAt(idx).slot_flags |= hp.FLAG_GLOBAL | hp.FLAG_MARKED;
+        } else if (rt.shared.c_handles.acquireIndex(rt, val)) |idx| {
+            rt.shared.c_handles.slotAt(idx).slot_flags |= hp.FLAG_GLOBAL | hp.FLAG_MARKED;
             rb_rs = HandlePool.encodeHandle(idx);
         } else |_| {}
     } else if (std.mem.eql(u8, name, "$\\")) {
         if (!val.isHeapObject()) {
             rb_output_rs = val.raw();
-        } else if (rt.c_handles.acquireIndex(rt, val)) |idx| {
-            rt.c_handles.slotAt(idx).slot_flags |= hp.FLAG_GLOBAL | hp.FLAG_MARKED;
+        } else if (rt.shared.c_handles.acquireIndex(rt, val)) |idx| {
+            rt.shared.c_handles.slotAt(idx).slot_flags |= hp.FLAG_GLOBAL | hp.FLAG_MARKED;
             rb_output_rs = HandlePool.encodeHandle(idx);
         } else |_| {}
     } else if (std.mem.eql(u8, name, "$,")) {
         if (!val.isHeapObject()) {
             rb_output_fs = val.raw();
-        } else if (rt.c_handles.acquireIndex(rt, val)) |idx| {
-            rt.c_handles.slotAt(idx).slot_flags |= hp.FLAG_GLOBAL | hp.FLAG_MARKED;
+        } else if (rt.shared.c_handles.acquireIndex(rt, val)) |idx| {
+            rt.shared.c_handles.slotAt(idx).slot_flags |= hp.FLAG_GLOBAL | hp.FLAG_MARKED;
             rb_output_fs = HandlePool.encodeHandle(idx);
         } else |_| {}
     }
@@ -275,7 +281,7 @@ pub fn callCExt(vm: *VM, def: *RMethodDef, recv: Value, args: []const Value) Err
     setActiveRuntime(rt);
     defer setActiveRuntime(prev_rt);
 
-    const c_recv = try rt.c_handles.toCValue(rt, recv);
+    const c_recv = try rt.shared.c_handles.toCValue(rt, recv);
 
     var c_frame = CCallFrame{
         .prev = vm.ec.c_call_frame,
@@ -283,7 +289,7 @@ pub fn callCExt(vm: *VM, def: *RMethodDef, recv: Value, args: []const Value) Err
     };
     vm.ec.c_call_frame = &c_frame;
     defer vm.ec.c_call_frame = c_frame.prev;
-    defer if (rt.c_handles.rstring_ptr_count > 0) rt.c_handles.syncStringPtrs();
+    defer if (rt.shared.c_handles.rstring_ptr_count > 0) rt.shared.c_handles.syncStringPtrs();
 
     var c_args_buf: [16]usize = undefined;
     var c_args_heap: ?[]usize = null;
@@ -298,7 +304,7 @@ pub fn callCExt(vm: *VM, def: *RMethodDef, recv: Value, args: []const Value) Err
     };
 
     for (args, 0..) |arg, i| {
-        c_args[i] = try rt.c_handles.toCValue(rt, arg);
+        c_args[i] = try rt.shared.c_handles.toCValue(rt, arg);
     }
 
     var actual_argc: c_int = @intCast(args.len);
@@ -310,7 +316,7 @@ pub fn callCExt(vm: *VM, def: *RMethodDef, recv: Value, args: []const Value) Err
         for (args) |arg| {
             try ary.cast(RArray).push(rt, arg);
         }
-        single_arg_buf[0] = try rt.c_handles.toCValue(rt, ary);
+        single_arg_buf[0] = try rt.shared.c_handles.toCValue(rt, ary);
         actual_argc = 1;
         actual_argv = &single_arg_buf;
     }
@@ -329,7 +335,7 @@ pub fn callCExt(vm: *VM, def: *RMethodDef, recv: Value, args: []const Value) Err
         return error.RubyException;
     }
 
-    return rt.c_handles.toValue(out_c_val);
+    return rt.shared.c_handles.toValue(out_c_val);
 }
 
 // ============================================================================
@@ -561,7 +567,7 @@ pub export fn rb_error_frozen(what: [*:0]const u8) callconv(.c) void {
 pub export fn rb_obj_write(c_a: usize, slot: *usize, c_b: usize) callconv(.c) usize {
     const rt = getActiveRuntime();
     slot.* = c_b;
-    if (rt.c_handles.getSlot(c_b)) |s| {
+    if (rt.shared.c_handles.getSlot(c_b)) |s| {
         s.slot_flags |= hp.FLAG_MARKED;
     }
     return c_a;
@@ -569,7 +575,7 @@ pub export fn rb_obj_write(c_a: usize, slot: *usize, c_b: usize) callconv(.c) us
 
 pub export fn rb_obj_written(c_a: usize, _: usize, c_b: usize) callconv(.c) usize {
     const rt = getActiveRuntime();
-    if (rt.c_handles.getSlot(c_b)) |s| {
+    if (rt.shared.c_handles.getSlot(c_b)) |s| {
         s.slot_flags |= hp.FLAG_MARKED;
     }
     return c_a;
@@ -596,14 +602,14 @@ pub fn runCExtMark(
 }
 
 pub export fn rb_gc_mark(c_val: usize) callconv(.c) void {
-    const rt = active_rt orelse return;
+    const rt = active_rt orelse mark_rt orelse return;
     const idx = HandlePool.decodeHandle(c_val) orelse return;
-    const slot = rt.c_handles.getSlot(c_val) orelse return;
+    const slot = rt.shared.c_handles.getSlot(c_val) orelse return;
     slot.slot_flags |= hp.FLAG_MARKED;
     if (current_mark_visit) |visit| {
         if (slot.value.isHeapObject()) {
             visit(current_mark_ctx.?, &slot.value);
-            rt.c_handles.by_value.put(rt.c_handles.allocator, slot.value.raw(), idx) catch @panic("GC OOM");
+            rt.shared.c_handles.by_value.put(rt.shared.c_handles.allocator, slot.value.raw(), idx) catch @panic("GC OOM");
         }
     }
 }
@@ -618,7 +624,7 @@ pub export fn rb_gc_location(c_val: usize) callconv(.c) usize {
 
 pub export fn rb_gc_register_address(addr: *usize) callconv(.c) void {
     const rt = getActiveRuntime();
-    rt.c_handles.registerAddress(addr) catch raiseErr(rt, error.OutOfMemory);
+    rt.shared.c_handles.registerAddress(addr) catch raiseErr(rt, error.OutOfMemory);
 }
 
 pub export fn rb_global_variable(addr: *usize) callconv(.c) void {
@@ -627,12 +633,12 @@ pub export fn rb_global_variable(addr: *usize) callconv(.c) void {
 
 pub export fn rb_gc_unregister_address(addr: *usize) callconv(.c) void {
     const rt = getActiveRuntime();
-    rt.c_handles.unregisterAddress(addr);
+    rt.shared.c_handles.unregisterAddress(addr);
 }
 
 pub export fn rb_gc_register_mark_object(c_val: usize) callconv(.c) void {
     const rt = getActiveRuntime();
-    if (rt.c_handles.getSlot(c_val)) |slot| {
+    if (rt.shared.c_handles.getSlot(c_val)) |slot| {
         slot.slot_flags |= hp.FLAG_GLOBAL | hp.FLAG_MARKED;
     }
 }
@@ -655,11 +661,11 @@ fn cextAllocAdapter(rt: *Runtime, klass: Value) Error!Value {
     setActiveRuntime(rt);
     defer setActiveRuntime(prev_rt);
 
-    const c_klass = try rt.c_handles.toCValue(rt, klass);
+    const c_klass = try rt.shared.c_handles.toCValue(rt, klass);
     var out_c_val: usize = 0;
     const raised = zruby_call_c_func(@ptrCast(func), 0, 0, c_klass, null, &out_c_val);
     if (raised != 0) return error.RubyException;
-    return rt.c_handles.toValue(out_c_val);
+    return rt.shared.c_handles.toValue(out_c_val);
 }
 
 pub fn callCInit(init_fn: *const fn () callconv(.c) void) Error!void {
@@ -708,7 +714,7 @@ pub export fn rb_define_module_id_under(c_outer: usize, id: usize) callconv(.c) 
     const rt = getActiveRuntime();
     const outer = toVal(rt, c_outer);
     const sym_id = cIdToSymId(rt, id);
-    const name = rt.symbols.nameOf(sym_id);
+    const name = rt.shared.symbols.nameOf(sym_id);
     const mod = unwrap(rt, rt.defineModuleUnder(outer, name));
     return toGlobalC(rt, mod);
 }
@@ -733,7 +739,7 @@ pub export fn rb_define_class_id_under(c_outer: usize, id: usize, c_super: usize
     const outer = toVal(rt, c_outer);
     const super = if (c_super == 0) rt.cObject else toVal(rt, c_super);
     const sym_id = cIdToSymId(rt, id);
-    const name = rt.symbols.nameOf(sym_id);
+    const name = rt.shared.symbols.nameOf(sym_id);
     const cls = unwrap(rt, rt.defineClassUnder(outer, name, super));
     return toGlobalC(rt, cls);
 }
@@ -1295,12 +1301,12 @@ pub export fn rb_ensure(
     } else {
         const scope = rt.newScope();
         defer scope.release();
-        const saved = scope.holdRef(rt.errinfo);
+        const saved = scope.holdRef(rt.ec().errinfo);
         var ensure_out: usize = Value.qnil.raw();
         if (zruby_call_c_func(e_proc, 0, 0, data2, null, &ensure_out) != 0) {
             zruby_raise_jump();
         }
-        rt.errinfo = saved.get();
+        rt.ec().errinfo = saved.get();
         zruby_raise_jump();
     }
 }
@@ -1316,11 +1322,11 @@ pub export fn rb_rescue(
     if (zruby_call_c_func(b_proc, 0, 0, data1, null, &body_out) == 0) {
         return body_out;
     }
-    if (!rt.isKindOf(rt.errinfo, rt.eStandardError)) {
+    if (!rt.isKindOf(rt.ec().errinfo, rt.eStandardError)) {
         zruby_raise_jump();
     }
-    const exc_c = toC(rt, rt.errinfo);
-    rt.errinfo = Value.qnil;
+    const exc_c = toC(rt, rt.ec().errinfo);
+    rt.ec().errinfo = Value.qnil;
     if (r_proc) |rp| {
         const args = [1]usize{exc_c};
         var rescue_out: usize = Value.qnil.raw();
@@ -1592,14 +1598,14 @@ pub export fn rb_str_set_len(c_str: usize, len: c_long) callconv(.c) void {
     if (len < 0) raiseErr(rt, rt.raiseWith(rt.eArgumentError, "negative string size (or size too big)"));
     const ulen: usize = @intCast(len);
     const val = toVal(rt, c_str);
-    if (rt.c_handles.getSlot(c_str)) |slot| {
+    if (rt.shared.c_handles.getSlot(c_str)) |slot| {
         if (slot.slot_flags & hp.FLAG_RSTRING_PTR != 0 and slot.cstr_buf != 0 and val.isString() and !val.isFrozen()) {
             const copy_len = @min(ulen, @as(usize, slot.cstr_len));
             if (copy_len > 0) {
                 @memcpy(val.cast(RString).mutablePtr()[0..copy_len], @as([*]const u8, @ptrFromInt(slot.cstr_buf))[0..copy_len]);
             }
             slot.slot_flags &= ~hp.FLAG_RSTRING_PTR;
-            rt.c_handles.rstring_ptr_count -= 1;
+            rt.shared.c_handles.rstring_ptr_count -= 1;
         }
     }
     unwrapVoid(rt, RString.setLen(rt, val, ulen));
@@ -1644,14 +1650,14 @@ pub export fn rb_rstring_ptr(c_val: usize) callconv(.c) ?[*]u8 {
     const rt = getActiveRuntime();
     const val = toVal(rt, c_val);
     if (!val.isString()) return null;
-    const slot = rt.c_handles.getSlot(c_val) orelse return val.cast(RString).mutablePtr();
+    const slot = rt.shared.c_handles.getSlot(c_val) orelse return val.cast(RString).mutablePtr();
     if (slot.slot_flags & hp.FLAG_RSTRING_PTR != 0 and slot.cstr_buf != 0) {
         return @ptrFromInt(slot.cstr_buf);
     }
     const slice = val.cast(RString).slice();
-    const cstr = rt.c_handles.setOwnedCStr(slot, slice) catch raiseErr(rt, error.OutOfMemory);
+    const cstr = rt.shared.c_handles.setOwnedCStr(slot, slice) catch raiseErr(rt, error.OutOfMemory);
     slot.slot_flags |= hp.FLAG_RSTRING_PTR;
-    rt.c_handles.rstring_ptr_count += 1;
+    rt.shared.c_handles.rstring_ptr_count += 1;
     return @constCast(cstr);
 }
 
@@ -1684,8 +1690,8 @@ pub export fn rb_string_value_cstr(ptr: *usize) callconv(.c) ?[*:0]u8 {
     if (std.mem.indexOfScalar(u8, slice, 0) != null) {
         raiseErr(rt, rt.raiseWith(rt.eArgumentError, "string contains null byte"));
     }
-    const slot = rt.c_handles.getSlot(c_val) orelse return null;
-    const cstr = rt.c_handles.setOwnedCStr(slot, slice) catch raiseErr(rt, error.OutOfMemory);
+    const slot = rt.shared.c_handles.getSlot(c_val) orelse return null;
+    const cstr = rt.shared.c_handles.setOwnedCStr(slot, slice) catch raiseErr(rt, error.OutOfMemory);
     return @constCast(cstr);
 }
 
@@ -1830,8 +1836,8 @@ pub export fn rb_class2name(c_klass: usize) callconv(.c) [*:0]const u8 {
     const klass = toVal(rt, c_klass);
     var buf: [128]u8 = undefined;
     const name = klass.cast(RClass).class2name(&buf);
-    const slot = rt.c_handles.getSlot(c_klass) orelse return "Object";
-    return rt.c_handles.setOwnedCStr(slot, name) catch "Object";
+    const slot = rt.shared.c_handles.getSlot(c_klass) orelse return "Object";
+    return rt.shared.c_handles.setOwnedCStr(slot, name) catch "Object";
 }
 
 inline fn cBool(b: bool) usize {
@@ -1952,7 +1958,7 @@ pub export fn rb_backref_set(c_val: usize) callconv(.c) void {
 const c_id_ascii_bias: usize = 0x4000_0000;
 
 fn symIdToCId(rt: *Runtime, sym_id: SymbolId) usize {
-    const slice = rt.symbols.nameOf(sym_id);
+    const slice = rt.shared.symbols.nameOf(sym_id);
     if (slice.len == 1 and slice[0] > 0x20 and slice[0] < 0x7f) {
         return slice[0];
     }
@@ -1992,7 +1998,7 @@ pub export fn rb_intern_str(c_str: usize) callconv(.c) usize {
 pub export fn rb_id2name(id: usize) callconv(.c) ?[*:0]const u8 {
     const rt = getActiveRuntime();
     const sym_id = cIdToSymId(rt, id);
-    const slice = rt.symbols.nameOf(sym_id);
+    const slice = rt.shared.symbols.nameOf(sym_id);
     return @ptrCast(slice.ptr);
 }
 
@@ -2286,11 +2292,11 @@ pub export fn rb_rarray_const_ptr(c_ary: usize) callconv(.c) ?[*]const usize {
     const rt = getActiveRuntime();
     const ary = toVal(rt, c_ary);
     if (!ary.isArray()) return null;
-    const slot = rt.c_handles.getSlot(c_ary) orelse return null;
+    const slot = rt.shared.c_handles.getSlot(c_ary) orelse return null;
     const items = ary.cast(RArray).slice();
     const byte_len = items.len * @sizeOf(usize);
-    rt.c_handles.freeOwnedBuf(slot);
-    const buf = rt.c_handles.allocator.alloc(u8, byte_len + 1) catch return null;
+    rt.shared.c_handles.freeOwnedBuf(slot);
+    const buf = rt.shared.c_handles.allocator.alloc(u8, byte_len + 1) catch return null;
     const out: [*]usize = @ptrCast(@alignCast(buf.ptr));
     for (items, 0..) |v, i| {
         out[i] = toC(rt, v);
@@ -2451,14 +2457,14 @@ pub export fn zruby_set_exception(c_exc: usize, msg: ?[*:0]const u8) callconv(.c
     if (msg) |m| {
         const msg_val = rt.newString(std.mem.span(m)) catch return;
         const exc_obj = RException.init(rt, held_exc.get(), msg_val) catch return;
-        rt.errinfo = exc_obj;
+        rt.ec().errinfo = exc_obj;
     } else {
         if (held_exc.get().isClass()) {
             const msg_val = rt.newString("") catch return;
             const exc_obj = RException.init(rt, held_exc.get(), msg_val) catch return;
-            rt.errinfo = exc_obj;
+            rt.ec().errinfo = exc_obj;
         } else {
-            rt.errinfo = held_exc.get();
+            rt.ec().errinfo = held_exc.get();
         }
     }
 }
@@ -2523,12 +2529,12 @@ pub export fn rb_notimplement() callconv(.c) noreturn {
 
 pub export fn rb_errinfo() callconv(.c) usize {
     const rt = getActiveRuntime();
-    return toC(rt, rt.errinfo);
+    return toC(rt, rt.ec().errinfo);
 }
 
 pub export fn rb_set_errinfo(c_err: usize) callconv(.c) void {
     const rt = getActiveRuntime();
-    rt.errinfo = toVal(rt, c_err);
+    rt.ec().errinfo = toVal(rt, c_err);
 }
 
 pub export fn zruby_warn_cstr(msg: [*:0]const u8) callconv(.c) void {
@@ -2741,13 +2747,13 @@ pub export fn rb_filesystem_encindex() callconv(.c) c_int {
 
 pub export fn rb_default_external_encoding() callconv(.c) *const anyopaque {
     const rt = getActiveRuntime();
-    if (REncoding.indexOf(rt.default_external_encoding)) |idx| return encPtrOf(idx);
+    if (REncoding.indexOf(rt.shared.default_external_encoding)) |idx| return encPtrOf(idx);
     return encPtrOf(.utf_8);
 }
 
 pub export fn rb_default_internal_encoding() callconv(.c) ?*const anyopaque {
     const rt = getActiveRuntime();
-    if (REncoding.indexOf(rt.default_internal_encoding)) |idx| return encPtrOf(idx);
+    if (REncoding.indexOf(rt.shared.default_internal_encoding)) |idx| return encPtrOf(idx);
     return null;
 }
 
@@ -2912,7 +2918,7 @@ pub export fn rb_str_conv_enc(c_str: usize, from: ?*const anyopaque, to: ?*const
     if (str.encodingIndex().index() == to_idx) return c_str;
     const enc_obj = REncoding.of(rt, to_idx);
     const converted = rt.callRuby(str, "encode", &.{enc_obj}) catch {
-        rt.errinfo = Value.qnil;
+        rt.ec().errinfo = Value.qnil;
         return c_str;
     };
     return toC(rt, converted);

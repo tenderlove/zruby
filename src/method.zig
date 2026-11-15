@@ -390,7 +390,7 @@ pub const RMethod = struct {
             const scope = rt.newScope();
             defer scope.release();
 
-            const path_str = rt.symbols.nameOf(iseq.origin_path);
+            const path_str = rt.shared.symbols.nameOf(iseq.origin_path);
             const path_val = scope.holdRef(try rt.newString(path_str));
 
             const out = scope.hold(RArray, try RArray.init(rt, 2, rt.cArray));
@@ -416,7 +416,7 @@ pub const RMethod = struct {
         if (entry == null) return rt.raisef(
             rt.eNameError,
             "undefined method '{s}' for class '{s}'",
-            .{ rt.symbols.nameOf(id), rt.nameOfClassOf(obj.get()) },
+            .{ rt.shared.symbols.nameOf(id), rt.nameOfClassOf(obj.get()) },
         );
 
         return RMethodObj.init(
@@ -440,7 +440,7 @@ pub const RMethod = struct {
         if (entry == null or entry.?.cast(RMethod).visibility != .public) return rt.raisef(
             rt.eNameError,
             "undefined method '{s}' for class '{s}'",
-            .{ rt.symbols.nameOf(id), rt.nameOfClassOf(obj.get()) },
+            .{ rt.shared.symbols.nameOf(id), rt.nameOfClassOf(obj.get()) },
         );
 
         return RMethodObj.init(
@@ -494,7 +494,7 @@ pub const RMethod = struct {
             var buf: [128]u8 = undefined;
             const mod_name = recv.cast(RClass).class2name(&buf);
             const kind_str = if (recv.isModule()) "module" else "class";
-            return rt.raisef(rt.eNameError, "undefined method '{s}' for {s} '{s}'", .{ rt.symbols.nameOf(id), kind_str, mod_name });
+            return rt.raisef(rt.eNameError, "undefined method '{s}' for {s} '{s}'", .{ rt.shared.symbols.nameOf(id), kind_str, mod_name });
         }
         return RMethodObj.init(
             rt,
@@ -517,7 +517,7 @@ pub const RMethod = struct {
             var buf: [128]u8 = undefined;
             const mod_name = recv.cast(RClass).class2name(&buf);
             const kind_str = if (recv.isModule()) "module" else "class";
-            return rt.raisef(rt.eNameError, "undefined method '{s}' for {s} '{s}'", .{ rt.symbols.nameOf(id), kind_str, mod_name });
+            return rt.raisef(rt.eNameError, "undefined method '{s}' for {s} '{s}'", .{ rt.shared.symbols.nameOf(id), kind_str, mod_name });
         }
         return RMethodObj.init(
             rt,

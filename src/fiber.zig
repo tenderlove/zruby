@@ -336,10 +336,10 @@ pub const RFiber = struct {
         defer scope.release();
         const target = scope.holdRef(recv);
         // The kill carrier, made without leaving it in flight here.
-        const saved = scope.holdRef(rt.errinfo);
+        const saved = scope.holdRef(rt.ec().errinfo);
         _ = rt.raiseKill() catch {};
-        const kill = scope.holdRef(rt.errinfo);
-        rt.errinfo = saved.get();
+        const kill = scope.holdRef(rt.ec().errinfo);
+        rt.ec().errinfo = saved.get();
         _ = try deliver(rt, target.get(), kill.get(), .kill);
         return Value.qnil;
     }
@@ -382,7 +382,7 @@ pub const RFiber = struct {
         const f = t.cast(Self);
         if (how == .kill) f.killed = true;
         if (t == me) {
-            rt.errinfo = e.get();
+            rt.ec().errinfo = e.get();
             return error.RubyException;
         }
         const mode: Mode = if (f.status == .suspended and !f.yielding) .by_transfer else .by_resume;
@@ -483,7 +483,6 @@ pub const RFiber = struct {
         const t = target.cast(Self);
         const to = if (t.root) ts.root_fiber else t.state.?;
 
-        from.ec.saved_errinfo = rt.errinfo;
         from.on_cpu = false;
         if (from_obj != Value.absent) {
             const f = from_obj.cast(Self);
@@ -503,13 +502,11 @@ pub const RFiber = struct {
         to.on_cpu = true;
         ts.vm.ec = &to.ec;
         coroutine.transfer(&from.context, &to.context);
-        return switchedIn(rt, ts, from);
+        return switchedIn(rt, ts);
     }
 
     /// Back on `me` after a switch: take what was handed over.
-    fn switchedIn(rt: *Runtime, ts: *ThreadState, me: *FiberState) Error!Value {
-        rt.errinfo = me.ec.saved_errinfo;
-        me.ec.saved_errinfo = .qnil;
+    fn switchedIn(rt: *Runtime, ts: *ThreadState) Error!Value {
         if (ts.dead_fiber) |d| {
             ts.dead_fiber = null;
             rt.scheduler.pool.release(d);
@@ -518,7 +515,7 @@ pub const RFiber = struct {
         ts.transfer = Value.absent;
         if (ts.transfer_error) |e| {
             ts.transfer_error = null;
-            if (e == error.RubyException) rt.errinfo = v;
+            if (e == error.RubyException) rt.ec().errinfo = v;
             return e;
         }
         return v;
@@ -530,18 +527,18 @@ pub const RFiber = struct {
         const s: *FiberState = @fieldParentPtr("context", self_ctx);
         const rt = s.rt;
         const ts = currentThreadState(rt);
-        rt.errinfo = .qnil;
+        rt.ec().errinfo = .qnil;
         if (runBody(rt, ts)) |r| {
             ts.transfer = r;
-        } else |e| if (e == error.RubyException and rt.errinfo.classOf() == rt.cThreadKill and ts.fiber_obj.cast(Self).killed) {
+        } else |e| if (e == error.RubyException and rt.ec().errinfo.classOf() == rt.cThreadKill and ts.fiber_obj.cast(Self).killed) {
             ts.transfer = .qnil;
         } else {
             // A break or return only targets frames on its own fiber: a block reaches
             // another fiber as a Proc, and making one moves every env it can reach to
             // the heap, which no frame here matches.
-            std.debug.assert(e != error.RubyException or rt.errinfo.classOf() != rt.cThrowData);
+            std.debug.assert(e != error.RubyException or rt.ec().errinfo.classOf() != rt.cThrowData);
             ts.transfer_error = e;
-            ts.transfer = if (e == error.RubyException) rt.errinfo else .qnil;
+            ts.transfer = if (e == error.RubyException) rt.ec().errinfo else .qnil;
         }
 
         const me = ts.fiber_obj.cast(Self);

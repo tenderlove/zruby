@@ -131,8 +131,6 @@ const handle = @import("../../handle.zig");
 const bridge = @import("../../capi/bridge.zig");
 const HandleSlot = @import("../../capi/handle_pool.zig").HandleSlot;
 
-/// `errinfo` (currently on `Runtime`) and the handle-scope chain head (currently on
-/// `Heap`) belong here
 pub const ExecutionContext = struct {
     regs: [lir.total_regs]Value = undefined,
     stack: []Value,
@@ -159,8 +157,8 @@ pub const ExecutionContext = struct {
     /// is gone.
     svars: std.ArrayList(Svar) = .empty,
     catch_tags: std.ArrayList(CatchTag) = .empty,
-    /// `$!` while this EC's fiber is switched out.
-    saved_errinfo: Value = .qnil,
+    /// The exception in flight, or nil.
+    errinfo: Value = .qnil,
 
     pub const CatchTag = struct { tag: Value, fp: usize };
 
@@ -218,7 +216,7 @@ pub const ExecutionContext = struct {
         // Live for the duration of a native call that inspects its passed block.
         if (self.passed_block.isHeapObject()) visit(ctx, &self.passed_block);
         if (self.private_const_ref.isHeapObject()) visit(ctx, &self.private_const_ref);
-        if (self.saved_errinfo.isHeapObject()) visit(ctx, &self.saved_errinfo);
+        if (self.errinfo.isHeapObject()) visit(ctx, &self.errinfo);
         const hs = &self.handle_stack;
         for (hs.handles[0..hs.len]) |*slot| {
             if (slot.isHeapObject()) visit(ctx, slot);
@@ -417,7 +415,7 @@ pub const VM = struct {
                 var ptr = cur_bottom;
                 while (ptr < frame.entry_sp) : (ptr += @sizeOf(usize)) {
                     const word = @as(*const usize, @ptrFromInt(ptr)).*;
-                    rt.c_handles.markHandleValue(word);
+                    rt.shared.c_handles.markHandleValue(word);
                 }
             }
             cur_bottom = frame.entry_sp;
@@ -440,7 +438,7 @@ pub const VM = struct {
         };
 
         if (!is_compact_forward) {
-            self.rt.c_handles.clearMarks();
+            self.rt.shared.c_handles.clearMarks();
             var c_it = self.rt.scheduler.iterator();
             while (c_it.next()) |t| scanThreadCStack(self.rt, t);
         }
@@ -451,7 +449,7 @@ pub const VM = struct {
     }
 
     pub fn afterCollect(self: *VM) void {
-        self.rt.c_handles.sweep();
+        self.rt.shared.c_handles.sweep();
     }
 
     pub fn deinit(self: *VM, mem: std.mem.Allocator) void {
@@ -688,21 +686,21 @@ pub const VM = struct {
         const exc = RException.init(self.rt, self.rt.cThrowData, result) catch |err| return err;
         const t = exc.cast(RException);
         t.path = Value.fromInt(@intCast(target));
-        t.backtrace = self.rt.errinfo;
-        self.rt.errinfo = exc;
+        t.backtrace = self.ec.errinfo;
+        self.ec.errinfo = exc;
         return error.RubyException;
     }
 
     fn throwTarget(self: *VM) ?usize {
-        const exc = self.rt.errinfo;
+        const exc = self.ec.errinfo;
         if (!exc.isHeapObject() or exc.classOf() != self.rt.cThrowData) return null;
         return @intCast(exc.cast(RException).path.toInt());
     }
 
     /// The landed throw's value.
     fn finishThrow(self: *VM) Value {
-        const t = self.rt.errinfo.cast(RException);
-        self.rt.errinfo = t.backtrace;
+        const t = self.ec.errinfo.cast(RException);
+        self.ec.errinfo = t.backtrace;
         return t.message;
     }
 
@@ -793,8 +791,8 @@ pub const VM = struct {
     }
 
     fn captureBacktrace(self: *VM, fp0: usize, pc0: usize) !void {
-        if (!self.rt.isExceptionInstance(self.rt.errinfo)) return;
-        if (!self.rt.errinfo.cast(RException).backtrace.isNil()) return;
+        if (!self.rt.isExceptionInstance(self.ec.errinfo)) return;
+        if (!self.ec.errinfo.cast(RException).backtrace.isNil()) return;
 
         // Count frames
         var count: usize = 0;
@@ -838,7 +836,7 @@ pub const VM = struct {
 
         // The alloc above may have moved the exception; re-read it, and store through
         // the barrier since it is not a fresh cell.
-        const exc = self.rt.errinfo;
+        const exc = self.ec.errinfo;
         self.rt.heap.writeRef(exc, &exc.cast(RException).backtrace, buf);
     }
 
@@ -1826,7 +1824,7 @@ pub const VM = struct {
     pub fn eval(self: *VM, iseq_val: Value) Error!Value {
         if (iseq_val.cast(RISeq).insn_len == 0) return error.EmptyISeq;
 
-        self.rt.errinfo = .qnil;
+        self.ec.errinfo = .qnil;
 
         const entry_sp = self.ec.sp;
         const entry_fp = self.ec.fp;
@@ -2114,7 +2112,7 @@ pub const VM = struct {
     fn run(self: *VM, entry_sp: usize) Error!Value {
         var pc: usize = 0;
         while (true) {
-            const result = if (self.rt.profiler != null) self.runLoop(true, entry_sp, pc) else self.runLoop(false, entry_sp, pc);
+            const result = if (self.rt.shared.profiler != null) self.runLoop(true, entry_sp, pc) else self.runLoop(false, entry_sp, pc);
             return result catch |err| switch (err) {
                 error.Respecialize => {
                     pc = self.ec.pc;
@@ -3408,7 +3406,7 @@ pub const VM = struct {
                         v.reload();
                     }
                     // A profiler came or went: carry on in the loop that matches.
-                    if ((self.rt.profiler != null) != publish) {
+                    if ((self.rt.shared.profiler != null) != publish) {
                         self.ec.sp = sp;
                         self.ec.fp = fp;
                         self.ec.pc = x.target;
@@ -3429,7 +3427,7 @@ pub const VM = struct {
                         };
                         v.reload();
                     }
-                    if ((self.rt.profiler != null) != publish) {
+                    if ((self.rt.shared.profiler != null) != publish) {
                         self.ec.sp = sp;
                         self.ec.fp = fp;
                         self.ec.pc = to;
@@ -3470,7 +3468,7 @@ pub const VM = struct {
                         };
                         v.reload();
                     }
-                    if ((self.rt.profiler != null) != publish) {
+                    if ((self.rt.shared.profiler != null) != publish) {
                         self.ec.sp = sp;
                         self.ec.fp = fp;
                         self.ec.pc = to;
@@ -3657,13 +3655,13 @@ pub const VM = struct {
                 // A peek: `errinfo` stays set for as long as the handler runs, which
                 // is what makes a bare `raise` in there re-raise. `strexc` on the
                 // handler's way out puts back whatever was in flight before.
-                regs[x.dst] = self.rt.errinfo;
+                regs[x.dst] = self.ec.errinfo;
                 pc += 1;
                 continue :vm v.step(publish, pc);
             },
             .strexc => {
                 const x: SetException = @bitCast(v.words[pc]);
-                self.rt.errinfo = regs[x.src];
+                self.ec.errinfo = regs[x.src];
                 pc += 1;
                 continue :vm v.step(publish, pc);
             },
@@ -4225,7 +4223,7 @@ fn definedValue(rt: *Runtime, kind: ir.DefinedKind, on: Value, caller: Value, id
             rt.crefConstDefined(on, id)
         else
             (on.isClass() or on.isModule()) and rt.scopedConstDefined(on, id),
-        .ivar => on.isHeapObject() and rt.shapes.indexOf(on.header().shape().id, id) != null,
+        .ivar => on.isHeapObject() and rt.shared.shapes.indexOf(on.header().shape().id, id) != null,
         .gvar => rt.globalDefined(id),
         .cvar => on.cvarDefined(rt, id),
         .func => if (rt.findMethod(on, id)) |m| rt.resolveZSuper(rt.classOf(on), m) != null else false,
@@ -8064,8 +8062,8 @@ test "** refuses an argument it cannot coerce" {
 fn declFailure(vm: *Process, mem: std.mem.Allocator, src: []const u8) ![]const u8 {
     const rt = vm.runtime();
     try testing.expectError(error.RubyException, vm.evalString(mem, src));
-    try testing.expect(rt.errinfo.classOf() == rt.cFatal);
-    const exc = rt.unwrapFatal(rt.errinfo);
+    try testing.expect(rt.ec().errinfo.classOf() == rt.cFatal);
+    const exc = rt.unwrapFatal(rt.ec().errinfo);
     try testing.expect(exc.classOf() == rt.eTypeError);
     return exc.cast(RException).message.cast(RString).slice();
 }

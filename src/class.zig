@@ -300,7 +300,7 @@ pub const RClass = struct {
         if ((val.get().isClass() or val.get().isModule()) and val.get().cast(RClass).classpath.isNil() and
             val.get().cast(RClass).attached == Value.absent)
         {
-            const path = try rt.classPathUnder(cls.get(), rt.symbols.nameOf(name));
+            const path = try rt.classPathUnder(cls.get(), rt.shared.symbols.nameOf(name));
             rt.heap.writeRef(val.get(), &val.get().cast(RClass).classpath, path);
         }
     }
@@ -380,7 +380,7 @@ pub const RClass = struct {
             try rt.intern(name.cast(RString).slice())
         else
             return rt.raisef(rt.eTypeError, "{s} is not a symbol nor a string", .{rt.nameOfClassOf(name)});
-        const str = rt.symbols.nameOf(id);
+        const str = rt.shared.symbols.nameOf(id);
         if (!isConstName(str)) return rt.raisef(rt.eNameError, "autoload must be constant name: {s}", .{str});
         return id;
     }
@@ -1017,7 +1017,7 @@ pub const RClass = struct {
 
         for (args) |a| {
             const name = if (a.isSymbol())
-                rt.symbols.nameOf(a.toSymbolId())
+                rt.shared.symbols.nameOf(a.toSymbolId())
             else if (a.isString())
                 a.cast(RString).slice()
             else
@@ -1161,7 +1161,7 @@ pub const RClass = struct {
         var mod = scope.holdRef(recv);
 
         if (args[0].isSymbol()) {
-            const name = rt.symbols.nameOf(args[0].toSymbolId());
+            const name = rt.shared.symbols.nameOf(args[0].toSymbolId());
             if (!isConstName(name)) return wrongConstName(rt, name);
             const reach: ConstReach = if (inherit) .ancestry_or_object else .here;
             return Value.fromBool(constNodeFor(rt, mod.get(), args[0].toSymbolId(), reach) != null);
@@ -1255,7 +1255,7 @@ pub const RClass = struct {
 
         if (args[0].isSymbol()) {
             const id = args[0].toSymbolId();
-            if (!isConstName(rt.symbols.nameOf(id))) return wrongConstName(rt, rt.symbols.nameOf(id));
+            if (!isConstName(rt.shared.symbols.nameOf(id))) return wrongConstName(rt, rt.shared.symbols.nameOf(id));
             return constGetIn(rt, mod.get(), id, if (inherit) .ancestry_or_object else .here);
         }
         if (!args[0].isString()) {
@@ -1308,7 +1308,7 @@ pub const RClass = struct {
         const mod = scope.holdRef(recv);
         const val = scope.holdRef(value);
         const id = try rt.nameArgToId(name);
-        const str = rt.symbols.nameOf(id);
+        const str = rt.shared.symbols.nameOf(id);
         if (!isConstName(str)) return wrongConstName(rt, str);
         try rt.constAssign(mod.get(), id, val.get());
         return val.get();
@@ -1316,7 +1316,7 @@ pub const RClass = struct {
 
     fn cvarId(rt: *Runtime, arg: Value) Error!SymbolId {
         const id = try rt.nameArgToId(arg);
-        const name = rt.symbols.nameOf(id);
+        const name = rt.shared.symbols.nameOf(id);
         if (!std.mem.startsWith(u8, name, "@@")) {
             return rt.raisef(rt.eNameError, "'{s}' is not allowed as a class variable name", .{name});
         }
@@ -1533,10 +1533,10 @@ test "const_defined? does not intern the name it was asked about" {
     // Warm first: the very first call interns whatever the compiler needs.
     _ = try vm.evalString(mem, "Object.const_defined?(\"Warm\")");
 
-    const before = vm.runtime().symbols.count();
+    const before = vm.runtime().shared.symbols.count();
     try testing.expectEqual(Value.qfalse, try vm.evalString(mem, "Object.const_defined?(\"NeverSeen\")"));
     try testing.expectEqual(Value.qfalse, try vm.evalString(mem, "Object.const_defined?(\"AlsoNeverSeen::Deeper\")"));
-    try testing.expectEqual(before, vm.runtime().symbols.count());
+    try testing.expectEqual(before, vm.runtime().shared.symbols.count());
 }
 
 test "const_defined? refuses a name that could not be a constant" {

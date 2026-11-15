@@ -86,7 +86,7 @@ pub fn builtinExpandRelative(rt: *Runtime, feature_arg: Value) Error!Value {
     // letting `require`'s resolver canonicalize the `..` away. realpath succeeds
     // because the caller file is, by definition, one we are executing.
     var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
-    const caller = rt.symbols.nameOf(iseq.origin_path);
+    const caller = rt.shared.symbols.nameOf(iseq.origin_path);
     if (caller.len >= pathbuf.len) return rt.raiseWith(rt.eLoadError, "path too long");
     @memcpy(pathbuf[0..caller.len], caller);
     pathbuf[caller.len] = 0;

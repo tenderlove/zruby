@@ -49,6 +49,7 @@ const RMatchData = regexp.RMatchData;
 const version = @import("version.zig");
 const interp = @import("backends/vm/interpreter.zig");
 const VM = interp.VM;
+const ExecutionContext = interp.ExecutionContext;
 const RObject = object.RObject;
 const handle = @import("handle.zig");
 const RException = @import("exception.zig").RException;
@@ -56,6 +57,7 @@ const ObjectHeader = object.ObjectHeader;
 const Scheduler = @import("scheduler.zig").Scheduler;
 const Preemption = @import("scheduler.zig").Preemption;
 const HandlePool = @import("capi/handle_pool.zig").HandlePool;
+const Shared = @import("shared.zig").Shared;
 const bridge = @import("capi/bridge.zig");
 const signal = @import("signal.zig");
 
@@ -148,11 +150,7 @@ pub const Runtime = struct {
     any_ivar_types: bool = false,
     /// `--enable-frozen-string-literal` or `--disable-frozen-string-literal`
     frozen_string_literal: ?bool = null,
-    symbols: SymbolTable = .{ .preset = &symbol.builtin_preset },
-    /// Ivar layouts. Per-`Runtime` because its edges are keyed by `SymbolId`,
-    /// which `symbols` above interns per-`Runtime`. Set in `init`, not defaulted:
-    /// it reserves address space and can fail.
-    shapes: ShapeTree,
+    shared: *Shared,
 
     current_thread: Value = Value.absent,
     main_thread: Value = Value.absent,
@@ -164,17 +162,8 @@ pub const Runtime = struct {
     random_seed: Value = Value.qnil,
     boot_seed: u64,
 
-    profiler: ?*Profiler = null,
-
     /// The host's `std.Io`
     io: std.Io,
-
-    /// A copy of the environment captured at boot and exposed through `ENV`.
-    environ_map: std.process.Environ.Map = undefined,
-    environ_initialized: bool = false,
-
-    /// Encoders the transcoders rebuilt on first use.
-    transcoders: @import("transcode.zig").Context = .{},
 
     cArray: Value = Value.absent,
     cBasicObject: Value = Value.absent,
@@ -220,8 +209,6 @@ pub const Runtime = struct {
     /// The 103 immortal `Encoding` objects, indexed by `encoding.Index`. A
     /// `Value` field, so `forEachRoot` keeps them alive by reflection.
     encodings: Value = Value.absent,
-    default_external_encoding: Value = Value.absent,
-    default_internal_encoding: Value = Value.qnil,
     locale_charmap_str: Value = Value.absent,
 
     cException: Value = Value.absent,
@@ -268,13 +255,6 @@ pub const Runtime = struct {
     eInvalidByteSequenceError: Value = Value.absent,
     eUndefinedConversionError: Value = Value.absent,
 
-    /// The in flight exception or `nil`
-    errinfo: Value = Value.qnil,
-
-    end_procs: Value = Value.qnil,
-
-    trap_handlers: Value = Value.qnil,
-    signals: signal.State = .{},
     interrupt: std.atomic.Value(u32) = .init(0),
     in_trap: bool = false,
 
@@ -298,8 +278,6 @@ pub const Runtime = struct {
     /// A `Value` field, so the walk in `forEachRoot` roots it.
     top_self: Value = Value.absent,
 
-    global_variables: Value = Value.absent,
-
     id_initialize: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
     id_binding: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
     id_method_missing: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
@@ -309,12 +287,11 @@ pub const Runtime = struct {
     id_object_id: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
     id_last_status: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
 
-    next_object_id: std.atomic.Value(u64) = .init(1),
-
     vm: *VM,
-    c_handles: HandlePool,
 
     pub fn init(mem: std.mem.Allocator, heap: *Heap, io: std.Io, preemption: Preemption) !*Runtime {
+        const shared = try Shared.init(mem);
+        errdefer shared.deinit(mem);
         const rt = try mem.create(Runtime);
         errdefer mem.destroy(rt);
         var seed: [8]u8 = undefined;
@@ -326,8 +303,7 @@ pub const Runtime = struct {
             .prng = .init(@bitCast(seed)),
             .boot_seed = @bitCast(seed),
             .scheduler = .{ .preemption = preemption },
-            .shapes = try ShapeTree.init(),
-            .c_handles = HandlePool.init(mem),
+            .shared = shared,
             .vm = undefined,
         };
         object.seedHashSalt();
@@ -339,12 +315,12 @@ pub const Runtime = struct {
         std.debug.assert(self.main_thread != Value.absent);
         std.debug.assert(self.current_thread != Value.absent);
 
-        self.environ_map = try environ.createMap(self.mem);
-        self.environ_initialized = true;
-        if (self.environ_map.get("ZRUBY_ALLOW_REDEF")) |v| self.allow_redef = v.len > 0 and !std.mem.eql(u8, v, "0");
+        self.shared.environ_map = try environ.createMap(self.mem);
+        self.shared.environ_initialized = true;
+        if (self.shared.environ_map.get("ZRUBY_ALLOW_REDEF")) |v| self.allow_redef = v.len > 0 and !std.mem.eql(u8, v, "0");
         errdefer {
-            self.environ_map.deinit();
-            self.environ_initialized = false;
+            self.shared.environ_map.deinit();
+            self.shared.environ_initialized = false;
         }
 
         // Onigmo's encoding registry is process-wide, so this is a no-op after
@@ -654,7 +630,7 @@ pub const Runtime = struct {
     /// `enc` matters only for a name with non-ASCII bytes; an ASCII name's symbol is
     /// UTF-8. Allocates; `string` may point into the heap.
     pub fn internWithEncoding(self: *Runtime, string: []const u8, enc: encoding.Enc) !SymbolId {
-        const syms = &self.symbols;
+        const syms = &self.shared.symbols;
         if (syms.lookup(string)) |id| return id;
         // Copied first: making the String can move a heap `string`.
         const owned = try self.mem.dupe(u8, string);
@@ -669,7 +645,7 @@ pub const Runtime = struct {
     /// The symbol's frozen String, what `Symbol#name` returns: the same object every
     /// time.
     pub fn symbolString(self: *Runtime, id: SymbolId) !Value {
-        const syms = &self.symbols;
+        const syms = &self.shared.symbols;
         if (syms.stringOf(id)) |s| return s;
         // Only ASCII names get here; the rest have one from the start.
         const str = try self.newFrozenStringIn(syms.nameOf(id), .utf_8);
@@ -677,12 +653,12 @@ pub const Runtime = struct {
     }
 
     pub fn symbolEncoding(self: *Runtime, id: SymbolId) encoding.Enc {
-        const s = self.symbols.stringOf(id) orelse return .utf_8;
+        const s = self.shared.symbols.stringOf(id) orelse return .utf_8;
         return s.encodingIndex();
     }
 
     pub fn isInterned(self: *Runtime, string: []const u8) ?SymbolId {
-        return self.symbols.lookup(string);
+        return self.shared.symbols.lookup(string);
     }
 
     // Boots a class under another class. The caller stores the result in a `Value`
@@ -692,7 +668,7 @@ pub const Runtime = struct {
 
         const cls = try self.classBoot(Value.qnil, super);
 
-        _ = try self.symbols.intern(self.mem, name);
+        _ = try self.shared.symbols.intern(self.mem, name);
         return cls;
     }
 
@@ -769,7 +745,7 @@ pub const Runtime = struct {
     }
 
     pub fn defineClassUnder(self: *Runtime, outer: Value, name: []const u8, super: Value) !Value {
-        const n = try self.symbols.intern(self.mem, name);
+        const n = try self.shared.symbols.intern(self.mem, name);
 
         if (outer.cast(RClass).constGet(n)) |constant| {
             if (constant.isClass()) {
@@ -809,7 +785,7 @@ pub const Runtime = struct {
     }
 
     pub fn defineModuleUnder(self: *Runtime, outer: Value, name: []const u8) !Value {
-        const n = try self.symbols.intern(self.mem, name);
+        const n = try self.shared.symbols.intern(self.mem, name);
 
         if (outer.cast(RClass).constGet(n)) |constant| {
             if (!constant.isModule()) {
@@ -990,7 +966,7 @@ pub const Runtime = struct {
         const scope = self.newScope();
         defer scope.release();
         const held = scope.holdRef(value);
-        const id = try self.symbols.intern(self.mem, name);
+        const id = try self.shared.symbols.intern(self.mem, name);
         try self.constSet(self.cObject, id, held.get());
         return held.get();
     }
@@ -1015,16 +991,16 @@ pub const Runtime = struct {
 
     pub fn globalGet(self: *const Runtime, id: SymbolId) Value {
         if (id == self.id_last_status) return self.scheduler.current.last_status;
-        if (!self.global_variables.isHeapObject()) return Value.qnil;
-        return self.global_variables.cast(hash.SymbolIdHash).get(&self.symbols, id) orelse Value.qnil;
+        if (!self.shared.global_variables.isHeapObject()) return Value.qnil;
+        return self.shared.global_variables.cast(hash.SymbolIdHash).get(&self.shared.symbols, id) orelse Value.qnil;
     }
 
     pub fn globalDefined(self: *const Runtime, id: SymbolId) bool {
         if (id == self.id_last_status) return true;
-        const name = self.symbols.nameOf(id);
+        const name = self.shared.symbols.nameOf(id);
         if (std.mem.eql(u8, name, "$!") or std.mem.eql(u8, name, "$~")) return true;
-        if (!self.global_variables.isHeapObject()) return false;
-        return self.global_variables.cast(hash.SymbolIdHash).get(&self.symbols, id) != null;
+        if (!self.shared.global_variables.isHeapObject()) return false;
+        return self.shared.global_variables.cast(hash.SymbolIdHash).get(&self.shared.symbols, id) != null;
     }
 
     pub fn globalSet(self: *Runtime, id: SymbolId, val: Value) !void {
@@ -1036,10 +1012,10 @@ pub const Runtime = struct {
         const scope = self.newScope();
         defer scope.release();
         const held = scope.holdRef(val);
-        if (!self.global_variables.isHeapObject()) {
-            self.global_variables = try hash.SymbolIdHash.init(self, 4, Value.absent);
+        if (!self.shared.global_variables.isHeapObject()) {
+            self.shared.global_variables = try hash.SymbolIdHash.init(self, 4, Value.absent);
         }
-        try self.global_variables.cast(hash.SymbolIdHash).put(&self.symbols, self, id, held.get());
+        try self.shared.global_variables.cast(hash.SymbolIdHash).put(&self.shared.symbols, self, id, held.get());
         bridge.onGlobalSet(self, id, held.get());
     }
 
@@ -1200,7 +1176,7 @@ pub const Runtime = struct {
                 // the cref. Naming the receiver's class rather than inspecting it, which
                 // would mean a dispatch from inside the interpreter's arm.
                 return self.raisef(self.eTypeError, "resolving ::{s}: expected a class/module, got {s}", .{
-                    self.symbols.nameOf(id),
+                    self.shared.symbols.nameOf(id),
                     self.nameOfClassOf(owner.get()),
                 });
 
@@ -1263,7 +1239,7 @@ pub const Runtime = struct {
             owner
         else
             return self.raisef(self.eTypeError, "assigning ::{s}: expected a class/module, got {s}", .{
-                self.symbols.nameOf(id),
+                self.shared.symbols.nameOf(id),
                 self.nameOfClassOf(owner),
             });
         if (target.isFrozen()) return self.raiseFrozen(target);
@@ -1275,7 +1251,7 @@ pub const Runtime = struct {
         if (self.booting or self.allow_redef or target != self.cObject) return;
         const existing = self.cObject.cast(RClass).constGet(id) orelse return;
         if (!(existing.isClass() or existing.isModule()) or !existing.cast(RClass).builtin) return;
-        return self.raisef(self.eRuntimeError, "can't reassign builtin constant {s} (set ZRUBY_ALLOW_REDEF=1 to allow)", .{self.symbols.nameOf(id)});
+        return self.raisef(self.eRuntimeError, "can't reassign builtin constant {s} (set ZRUBY_ALLOW_REDEF=1 to allow)", .{self.shared.symbols.nameOf(id)});
     }
 
     pub fn defineMethod(self: *Runtime, class: Value, name: []const u8, comptime f: anytype) !void {
@@ -1686,7 +1662,7 @@ pub const Runtime = struct {
                     var buf: [128]u8 = undefined;
                     return self.raisef(self.eNameError, "private constant {s}::{s} referenced", .{
                         base.get().cast(RClass).class2name(&buf),
-                        self.symbols.nameOf(id),
+                        self.shared.symbols.nameOf(id),
                     });
                 }
             }
@@ -1694,11 +1670,11 @@ pub const Runtime = struct {
         if (base.get().cast(RClass).isAutoload(id)) _ = try self.autoloadConst(base.get(), id);
         const cls = if (base.get().cast(RClass).constGet(id)) |existing| reopen: {
             if (!existing.isModule()) {
-                return self.raisef(self.eTypeError, "{s} is not a module", .{self.symbols.nameOf(id)});
+                return self.raisef(self.eTypeError, "{s} is not a module", .{self.shared.symbols.nameOf(id)});
             }
             break :reopen scope.holdRef(existing);
         } else create: {
-            const classpath = try self.classPathUnder(base.get(), self.symbols.nameOf(id));
+            const classpath = try self.classPathUnder(base.get(), self.shared.symbols.nameOf(id));
             const created = scope.holdRef(try self.moduleBoot(classpath));
             // Set the class constant before executing the class body.
             try self.constSet(base.get(), id, created.get());
@@ -1739,7 +1715,7 @@ pub const Runtime = struct {
                     var buf: [128]u8 = undefined;
                     return self.raisef(self.eNameError, "private constant {s}::{s} referenced", .{
                         base.get().cast(RClass).class2name(&buf),
-                        self.symbols.nameOf(id),
+                        self.shared.symbols.nameOf(id),
                     });
                 }
             }
@@ -1747,18 +1723,18 @@ pub const Runtime = struct {
         if (base.get().cast(RClass).isAutoload(id)) _ = try self.autoloadConst(base.get(), id);
         const cls = if (base.get().cast(RClass).constGet(id)) |existing| reopen: {
             if (!existing.isClass()) {
-                return self.raisef(self.eTypeError, "{s} is not a class", .{self.symbols.nameOf(id)});
+                return self.raisef(self.eTypeError, "{s} is not a class", .{self.shared.symbols.nameOf(id)});
             }
             if (sup.get() != Value.qnil and existing.superclassOf() != sup.get()) {
                 return self.raisef(
                     self.eTypeError,
                     "superclass mismatch for class {s}",
-                    .{self.symbols.nameOf(id)},
+                    .{self.shared.symbols.nameOf(id)},
                 );
             }
             break :reopen scope.holdRef(existing);
         } else create: {
-            const classpath = try self.classPathUnder(base.get(), self.symbols.nameOf(id));
+            const classpath = try self.classPathUnder(base.get(), self.shared.symbols.nameOf(id));
             const created = scope.holdRef(try self.classBoot(
                 classpath,
                 if (sup.get() == Value.qnil) self.cObject else sup.get(),
@@ -1799,7 +1775,7 @@ pub const Runtime = struct {
         std.debug.assert(m == .qundef or m.cast(RMethod).owner == class);
         std.debug.assert(m == .qundef or m.cast(RMethod).name == id);
 
-        std.debug.assert(self.symbols.isInterned(id));
+        std.debug.assert(self.shared.symbols.isInterned(id));
         if (!cls.ptr().method_table.isHeapObject()) {
             const mt = try IdTable.initDefault(self);
             self.heap.writeRef(cls.get(), &cls.ptr().method_table, mt);
@@ -2140,6 +2116,11 @@ pub const Runtime = struct {
         return self.dispatchEntryWithBlock(entry, id, recv, args, .qnil);
     }
 
+    /// The running thread's (or fiber's) execution context.
+    pub inline fn ec(self: *Runtime) *ExecutionContext {
+        return self.vm.ec;
+    }
+
     pub fn newScope(self: *Runtime) handle.Scope {
         return self.current_thread.cast(RThread).newScope();
     }
@@ -2203,12 +2184,12 @@ pub const Runtime = struct {
         return self.raisef(
             self.eNameError,
             "undefined method '{s}' for {s} '{s}'",
-            .{ self.symbols.nameOf(id), kind, class.cast(RClass).class2name(&buf) },
+            .{ self.shared.symbols.nameOf(id), kind, class.cast(RClass).class2name(&buf) },
         );
     }
 
     pub fn id2name(self: *Runtime, id: SymbolId) []const u8 {
-        return self.symbols.nameOf(id);
+        return self.shared.symbols.nameOf(id);
     }
 
     pub fn exportMethod(self: *Runtime, class: Value, id: SymbolId, visi: RMethod.Visibility) !void {
@@ -2258,10 +2239,10 @@ pub const Runtime = struct {
 
     /// Put `errinfo` back in flight as a fatal error, CRuby's `rb_exc_fatal`.
     pub fn raiseFatal(self: *Runtime) Error {
-        const carrier = RException.init(self, self.cFatal, self.errinfo) catch |err| return err;
+        const carrier = RException.init(self, self.cFatal, self.ec().errinfo) catch |err| return err;
         // Non-nil, so nothing captures a backtrace for the carrier itself.
         carrier.cast(RException).backtrace = carrier.cast(RException).message;
-        self.errinfo = carrier;
+        self.ec().errinfo = carrier;
         return error.RubyException;
     }
 
@@ -2269,7 +2250,7 @@ pub const Runtime = struct {
     pub fn raiseKill(self: *Runtime) Error {
         const carrier = RException.init(self, self.cThreadKill, Value.qnil) catch |err| return err;
         carrier.cast(RException).backtrace = Value.qfalse;
-        self.errinfo = carrier;
+        self.ec().errinfo = carrier;
         return error.RubyException;
     }
 
@@ -2336,7 +2317,7 @@ pub const Runtime = struct {
         }
         if (self.interrupt.load(.acquire) & Interrupt.fatal != 0) {
             _ = self.interrupt.fetchAnd(~Interrupt.fatal, .acq_rel);
-            self.errinfo = self.pending_fatal;
+            self.ec().errinfo = self.pending_fatal;
             self.pending_fatal = Value.qnil;
             return error.RubyException;
         }
@@ -2377,7 +2358,7 @@ pub const Runtime = struct {
                 queue.clear();
                 return self.raiseKill();
             }
-            self.errinfo = queue.deleteAt(i);
+            self.ec().errinfo = queue.deleteAt(i);
             return error.RubyException;
         }
     }
@@ -2434,7 +2415,7 @@ pub const Runtime = struct {
                     .raise => return self.raiseSignal(s),
                     .exit => {
                         const msg = try self.newString("exit");
-                        self.errinfo = try self.callRuby(self.eSystemExit, "new", &.{msg});
+                        self.ec().errinfo = try self.callRuby(self.eSystemExit, "new", &.{msg});
                         return error.RubyException;
                     },
                 };
@@ -2448,9 +2429,9 @@ pub const Runtime = struct {
     fn raiseSignal(self: *Runtime, signo: usize) Error {
         if (signo == @backingInt(std.c.SIG.INT)) {
             const empty = try self.newString("");
-            self.errinfo = try self.callRuby(self.eInterrupt, "new", &.{empty});
+            self.ec().errinfo = try self.callRuby(self.eInterrupt, "new", &.{empty});
         } else {
-            self.errinfo = try self.callRuby(self.eSignalException, "new", &.{Value.fromInt(@intCast(signo))});
+            self.ec().errinfo = try self.callRuby(self.eSignalException, "new", &.{Value.fromInt(@intCast(signo))});
         }
         return error.RubyException;
     }
@@ -2470,8 +2451,8 @@ pub const Runtime = struct {
     }
 
     pub fn trapHandler(self: *const Runtime, signo: usize) Value {
-        if (!self.trap_handlers.isArray()) return Value.qnil;
-        return self.trap_handlers.cast(RArray).get(@intCast(signo)) catch Value.qnil;
+        if (!self.shared.trap_handlers.isArray()) return Value.qnil;
+        return self.shared.trap_handlers.cast(RArray).get(@intCast(signo)) catch Value.qnil;
     }
 
     /// `nil` clears the slot.
@@ -2479,12 +2460,12 @@ pub const Runtime = struct {
         const scope = self.newScope();
         defer scope.release();
         const h = scope.holdRef(handler);
-        if (!self.trap_handlers.isArray()) {
+        if (!self.shared.trap_handlers.isArray()) {
             const fresh = try RArray.init(self, signal.nsig, self.cArray);
             for (0..signal.nsig) |_| fresh.cast(RArray).pushPresized(self.heap, Value.qnil);
-            self.trap_handlers = fresh;
+            self.shared.trap_handlers = fresh;
         }
-        _ = try self.trap_handlers.cast(RArray).put(self, Value.fromInt(@intCast(signo)), h.get());
+        _ = try self.shared.trap_handlers.cast(RArray).put(self, Value.fromInt(@intCast(signo)), h.get());
     }
 
     pub fn enableSignalWakeup(self: *Runtime) !void {
@@ -2510,9 +2491,9 @@ pub const Runtime = struct {
             // may also clobber `errinfo` itself (e.g. by rescuing), so we restore it.
             const scope = self.newScope();
             defer scope.release();
-            const saved = scope.holdRef(self.errinfo);
+            const saved = scope.holdRef(self.ec().errinfo);
             _ = try e_proc(self, data2);
-            self.errinfo = saved.get();
+            self.ec().errinfo = saved.get();
             return err;
         }
     }
@@ -2524,8 +2505,8 @@ pub const Runtime = struct {
 
         // Built on first use: a program that never registers a handler should not pay
         // for the array. `newArray` allocates, so the block is held across it.
-        if (!self.end_procs.isArray()) self.end_procs = try RArray.init(self, 0, self.cArray);
-        try self.end_procs.cast(RArray).push(self, b.get());
+        if (!self.shared.end_procs.isArray()) self.shared.end_procs = try RArray.init(self, 0, self.cArray);
+        try self.shared.end_procs.cast(RArray).push(self, b.get());
         return b.get();
     }
 
@@ -2537,31 +2518,31 @@ pub const Runtime = struct {
             const scope = self.newScope();
             defer scope.release();
             const h = scope.holdRef(trap_exit);
-            const saved = scope.holdRef(self.errinfo);
+            const saved = scope.holdRef(self.ec().errinfo);
             self.setTrapHandler(0, Value.qnil) catch {};
             self.runTrapHandler(h.get(), 0) catch |err| {
                 ok = false;
                 if (err == error.RubyException) {
-                    const exc = self.errinfo;
-                    self.errinfo = Value.qnil;
+                    const exc = self.ec().errinfo;
+                    self.ec().errinfo = Value.qnil;
                     _ = report(self, exc, data) catch {};
                 }
             };
-            self.errinfo = saved.get();
+            self.ec().errinfo = saved.get();
         }
-        while (self.end_procs.isArray()) {
+        while (self.shared.end_procs.isArray()) {
             const scope = self.newScope();
             defer scope.release();
 
-            if (self.end_procs.cast(RArray).len() == 0) break;
+            if (self.shared.end_procs.cast(RArray).len() == 0) break;
             // Popped and rooted before the call: the handler runs arbitrary Ruby, and
             // the array slot it came from is no longer holding it.
-            const blk = scope.holdRef(self.end_procs.cast(RArray).pop());
+            const blk = scope.holdRef(self.shared.end_procs.cast(RArray).pop());
 
             // `errinfo` is restored after each handler, as `exec_end_procs_chain` does:
             // a handler that rescues internally must not leave its own exception
             // standing in for the one that ended the program.
-            const saved = scope.holdRef(self.errinfo);
+            const saved = scope.holdRef(self.ec().errinfo);
             _ = self.vm.callBlock(blk.get(), &.{}) catch |err| {
                 if (err != error.RubyException) {
                     // Out of memory or a VM limit: there is nothing left to run
@@ -2569,18 +2550,18 @@ pub const Runtime = struct {
                     ok = false;
                     break;
                 }
-                const exc = self.errinfo;
-                self.errinfo = Value.qnil;
+                const exc = self.ec().errinfo;
+                self.ec().errinfo = Value.qnil;
                 _ = report(self, exc, data) catch {};
                 ok = false;
             };
-            self.errinfo = saved.get();
+            self.ec().errinfo = saved.get();
         }
         return ok;
     }
 
     pub fn symbolCount(self: *Runtime) usize {
-        return self.symbols.count();
+        return self.shared.symbols.count();
     }
 
     pub fn newString(self: *Runtime, bytes: []const u8) !Value {
@@ -2629,7 +2610,7 @@ pub const Runtime = struct {
         // report than the allocation failure itself, so let it propagate: an
         // out-of-memory during a raise is not a Ruby-level condition.
         const msg = self.newString(message) catch |err| return err;
-        self.errinfo = RException.init(self, cls.get(), msg) catch |err| return err;
+        self.ec().errinfo = RException.init(self, cls.get(), msg) catch |err| return err;
         return error.RubyException;
     }
 
@@ -2661,7 +2642,7 @@ pub const Runtime = struct {
         const warn_mod = self.mWarning;
         if (warn_mod != Value.absent) {
             _ = self.callRuby(warn_mod, "warn", &.{str.get()}) catch |err| switch (err) {
-                error.RubyException => self.errinfo = Value.qnil,
+                error.RubyException => self.ec().errinfo = Value.qnil,
                 error.OutOfMemory => return error.OutOfMemory,
                 error.NotImplemented => {},
             };
@@ -2669,7 +2650,7 @@ pub const Runtime = struct {
             const stderr_val = self.globalGet(try self.intern("$stderr"));
             if (stderr_val.isHeapObject()) {
                 _ = self.callRuby(stderr_val, "write", &.{str.get()}) catch |err| switch (err) {
-                    error.RubyException => self.errinfo = Value.qnil,
+                    error.RubyException => self.ec().errinfo = Value.qnil,
                     error.OutOfMemory => return error.OutOfMemory,
                     error.NotImplemented => {},
                 };
@@ -2681,7 +2662,7 @@ pub const Runtime = struct {
     /// receiver half is CRuby's `%3$s%4$s` (`rb_make_no_method_exception`): named by what
     /// it is where that reads better than naming its class.
     fn raiseNoMethodAs(self: *Runtime, comptime prefix: []const u8, recv: Value, id: SymbolId) Error {
-        const name = self.symbols.nameOf(id);
+        const name = self.shared.symbols.nameOf(id);
         const e = self.eNoMethodError;
         var buf: [128]u8 = undefined;
         if (recv == Value.qnil) return self.raisef(e, prefix ++ " '{s}' for nil", .{name});
@@ -2723,7 +2704,7 @@ pub const Runtime = struct {
     /// worded as CRuby words it.
     pub fn raiseHiddenMethod(self: *Runtime, recv: Value, id: SymbolId, visibility: RMethod.Visibility) Error {
         const vis = @tagName(visibility);
-        const name = self.symbols.nameOf(id);
+        const name = self.shared.symbols.nameOf(id);
         const e = self.eNoMethodError;
         var buf: [128]u8 = undefined;
         if (recv.isClass()) {
@@ -2795,7 +2776,7 @@ pub const Runtime = struct {
         pub fn format(self: KeywordList, w: *std.Io.Writer) std.Io.Writer.Error!void {
             for (self.ids, 0..) |id, i| {
                 if (i > 0) try w.print(", ", .{});
-                try w.print(":{s}", .{self.rt.symbols.nameOf(id)});
+                try w.print(":{s}", .{self.rt.shared.symbols.nameOf(id)});
             }
         }
     };
@@ -2866,8 +2847,9 @@ pub const Runtime = struct {
                 if (slot.isHeapObject()) visit(ctx, slot);
             }
         }
-        self.symbols.forEachRoot(ctx, visit);
-        self.c_handles.forEachRoot(self, ctx, visit);
+        self.shared.forEachValueField(ctx, visit);
+        self.shared.symbols.forEachRoot(ctx, visit);
+        self.shared.c_handles.forEachRoot(self, ctx, visit);
         // The per-thread handle stacks are scanned via each thread's `scanRoots`; the
         // main thread exists from `makeMainThread` on, so there is no separate default.
     }
@@ -2919,24 +2901,22 @@ pub const Runtime = struct {
     fn deinitRoots(self: *Runtime) void {
         self.gc().unregister();
         self.gc().reclaimAll();
-        if (self.environ_initialized) self.environ_map.deinit();
-        self.transcoders.deinit(self.mem);
-        self.symbols.deinit(self.mem);
-        self.shapes.deinit(self.mem);
     }
 
     pub fn deinit(self: *Runtime) void {
-        if (self.profiler) |p| {
+        if (self.shared.profiler) |p| {
             p.stop();
             p.deinit();
         }
         signal.release(self);
-        self.c_handles.deinit();
+        self.shared.c_handles.deinit();
         self.deinitRoots();
         // Frees the registry array only; the ECs it points at are owned by the VM
         // (main_ec) and by their fibers.
         self.scheduler.deinit(self.mem);
         self.heap.deinit(self.mem);
+        // Only one Ractor so far, and it owns `shared`.
+        self.shared.deinit(self.mem);
         self.mem.destroy(self);
     }
 };
@@ -2956,14 +2936,14 @@ const Process = @import("process.zig").Process;
 pub fn expectRaised(rt: *Runtime, class: *const Value, message: []const u8, result: anytype) !void {
     try testing.expect(class.isHeapObject());
     try testing.expectError(error.RubyException, result);
-    try testing.expectEqual(class.*, rt.classOf(rt.errinfo));
-    try testing.expectEqualStrings(message, rt.errinfo.cast(RException).message.cast(RString).slice());
+    try testing.expectEqual(class.*, rt.classOf(rt.ec().errinfo));
+    try testing.expectEqualStrings(message, rt.ec().errinfo.cast(RException).message.cast(RString).slice());
 }
 
 pub fn expectRaised2(rt: *Runtime, class: Value, result: anytype) !void {
     try testing.expect(class.isHeapObject());
     try testing.expectError(error.RubyException, result);
-    try testing.expectEqual(class, rt.classOf(rt.errinfo));
+    try testing.expectEqual(class, rt.classOf(rt.ec().errinfo));
 }
 
 test "an unset ivar reads as nil; a set one round-trips" {
@@ -4079,7 +4059,7 @@ test "a handler that raises is reported once and does not cancel the others" {
 
     // Reported, not left standing: the exception that ended the program is what
     // `errinfo` has to still hold once teardown is over.
-    try testing.expectEqual(Value.qnil, vm.runtime().errinfo);
+    try testing.expectEqual(Value.qnil, vm.runtime().ec().errinfo);
 }
 
 test "trap(\"EXIT\") runs once at teardown, before the at_exit handlers" {

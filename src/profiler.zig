@@ -129,7 +129,7 @@ pub const Profiler = struct {
 
     /// Start sampling and make this `rt`'s running profiler.
     pub fn start(self: *Profiler) !void {
-        std.debug.assert(self.thread == null and self.rt.profiler == null);
+        std.debug.assert(self.thread == null and self.rt.shared.profiler == null);
         self.start_wall_ns = wallNs();
         self.start_ns = monotonicNs();
         sampler.logGc(&self.gc_log);
@@ -147,7 +147,7 @@ pub const Profiler = struct {
                 .finished => {},
             }
         }
-        self.rt.profiler = self;
+        self.rt.shared.profiler = self;
     }
 
     /// A new thread, runnable but not yet run.
@@ -192,7 +192,7 @@ pub const Profiler = struct {
         self.thread = null;
         self.stop_ns = monotonicNs();
         sampler.logGc(null);
-        if (self.rt.profiler == self) self.rt.profiler = null;
+        if (self.rt.shared.profiler == self) self.rt.shared.profiler = null;
     }
 
     fn run(self: *Profiler) void {
@@ -1004,7 +1004,7 @@ fn wallNs() i128 {
 
 /// `ZRuby::Profiler.start`'s Primitive (`args = { interval_us }`).
 pub fn primitiveStart(rt: *Runtime, interval: Value) RtError!Value {
-    if (rt.profiler != null) return rt.raiseWith(rt.eRuntimeError, "the profiler is already running");
+    if (rt.shared.profiler != null) return rt.raiseWith(rt.eRuntimeError, "the profiler is already running");
     if (!interval.isFixnum() or interval.toInt() <= 0) {
         return rt.raiseWith(rt.eArgumentError, "interval must be a positive Integer of microseconds");
     }
@@ -1022,7 +1022,7 @@ pub fn primitiveStart(rt: *Runtime, interval: Value) RtError!Value {
 /// `ZRuby::Profiler.stop`'s Primitive: stop the profiler `start` began and return
 /// its profile as a JSON String.
 pub fn primitiveStop(rt: *Runtime) RtError!Value {
-    const profiler = rt.profiler orelse return rt.raiseWith(rt.eRuntimeError, "the profiler is not running");
+    const profiler = rt.shared.profiler orelse return rt.raiseWith(rt.eRuntimeError, "the profiler is not running");
     if (profiler.owner != .ruby) {
         return rt.raiseWith(rt.eRuntimeError, "the profiler was started by `zruby profile`, not ZRuby::Profiler");
     }

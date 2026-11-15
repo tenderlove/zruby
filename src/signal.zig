@@ -79,7 +79,7 @@ pub fn installDefaults(rt: *Runtime) void {
         const cur = currentAction(signo) orelse continue;
         if (cur.handler.handler != SIG.DFL) continue;
         const old = install(signo, .default) catch continue;
-        rt.signals.record(signo, .default, old);
+        rt.shared.signals.record(signo, .default, old);
     }
 }
 
@@ -87,7 +87,7 @@ pub fn installDefaults(rt: *Runtime) void {
 pub const Action = enum { none, raise, exit };
 
 pub fn actionFor(rt: *const Runtime, signo: usize) Action {
-    return switch (rt.signals.get(signo)) {
+    return switch (rt.shared.signals.get(signo)) {
         .exit => .exit,
         .default => if (raisesByDefault(signo)) .raise else .none,
         else => .none,
@@ -112,7 +112,7 @@ pub fn killSelf(signo: u8) noreturn {
 /// Put back every disposition this Runtime changed and give up the process's signals.
 pub fn release(rt: *Runtime) void {
     if (target.load(.acquire) != rt) return;
-    rt.signals.restore();
+    rt.shared.signals.restore();
     target.store(null, .release);
     for (&pending) |*p| p.store(0, .monotonic);
 }
@@ -282,7 +282,7 @@ pub fn primTrap(rt: *Runtime, signo_v: Value, kind_v: Value, handler: Value) Err
         try rt.setTrapHandler(signo, Value.qnil);
         return errno.raisef(rt, .INVAL, null, "SIG{s}", .{name});
     };
-    rt.signals.record(signo, kind, old);
+    rt.shared.signals.record(signo, kind, old);
     return prev.get();
 }
 
@@ -291,13 +291,13 @@ fn trapExit(rt: *Runtime, kind: Disposition, handler: Value) Error!Value {
     const scope = rt.newScope();
     defer scope.release();
     const h = scope.holdRef(handler);
-    const prev = scope.holdRef(switch (rt.signals.get(0)) {
+    const prev = scope.holdRef(switch (rt.shared.signals.get(0)) {
         .ruby => rt.trapHandler(0),
         .exit => try rt.newString("EXIT"),
         else => Value.qnil,
     });
     try rt.setTrapHandler(0, if (kind == .ruby) h.get() else Value.qnil);
-    rt.signals.disposition[0] = switch (kind) {
+    rt.shared.signals.disposition[0] = switch (kind) {
         .ruby, .exit => kind,
         else => .untouched,
     };
@@ -305,7 +305,7 @@ fn trapExit(rt: *Runtime, kind: Disposition, handler: Value) Error!Value {
 }
 
 fn previous(rt: *Runtime, signo: usize) Error!Value {
-    return switch (rt.signals.get(signo)) {
+    return switch (rt.shared.signals.get(signo)) {
         .exit => rt.newString("EXIT"),
         .ruby => rt.trapHandler(signo),
         .ignore => rt.newString("IGNORE"),

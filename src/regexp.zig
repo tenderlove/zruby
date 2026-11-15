@@ -53,8 +53,8 @@ pub const Options = bitpack struct(u8) {
     }
 };
 
-/// `onig_new`, with the error code turned into a message. The caller owns the
-/// result and must `onig_free` it.
+/// `onig_new`, with the error code turned into a message. On success the
+/// pattern is stored in `out`; the caller owns it and must `onig_free` it.
 ///
 /// `pattern` is read but not retained, so it may point into a heap string as
 /// long as nothing allocates before the call returns.
@@ -62,6 +62,7 @@ pub fn compile(
     pattern: []const u8,
     enc: *const c.OnigEncodingType,
     options: Options,
+    out: *c.OnigRegex,
     err: *[c.ONIG_MAX_ERROR_MESSAGE_LEN]u8,
 ) ![]const u8 {
     init();
@@ -77,15 +78,12 @@ pub fn compile(
         &einfo,
     );
     if (r == c.ONIG_NORMAL) {
-        compiled = reg;
+        out.* = reg;
         return &.{};
     }
     const n = c.onig_error_code_to_str(err, r, &einfo);
     return err[0..@intCast(n)];
 }
-
-/// Where `compile` leaves its result. Single-threaded, and read immediately.
-var compiled: c.OnigRegex = null;
 
 pub const RRegexp = struct {
     header: ObjectHeader,
@@ -108,9 +106,9 @@ pub const RRegexp = struct {
         // Compiled before the cell is allocated: `compile` holds a pointer into
         // `src`'s inline bytes, and `allocCell` can move it.
         var buf: [c.ONIG_MAX_ERROR_MESSAGE_LEN]u8 = undefined;
-        const msg = compile(src.cast(RString).slice(), enc, effective_opts, &buf) catch |err| return err;
+        var reg: c.OnigRegex = null;
+        const msg = compile(src.cast(RString).slice(), enc, effective_opts, &reg, &buf) catch |err| return err;
         if (msg.len != 0) return raiseBadPattern(rt, msg, src, effective_opts);
-        const reg = compiled;
 
         const scope = rt.newScope();
         defer scope.release();
@@ -158,11 +156,12 @@ pub const RRegexp = struct {
 
         const enc = encodingFor(want);
         var buf: [c.ONIG_MAX_ERROR_MESSAGE_LEN]u8 = undefined;
-        const msg = try compile(self.src.cast(RString).slice(), enc, self.options(), &buf);
+        var reg: c.OnigRegex = null;
+        const msg = try compile(self.src.cast(RString).slice(), enc, self.options(), &reg, &buf);
         if (msg.len != 0) return raiseBadPattern(rt, msg, self.src, self.options());
 
         if (self.ptr) |old| c.onig_free(old);
-        self.ptr = compiled;
+        self.ptr = reg;
         self.header.bits.payload.regexp.enc = want;
     }
 
@@ -1137,7 +1136,7 @@ fn castMatchData(rt: *Runtime, v: Value) Error!*RMatchData {
 /// never matches — a `Symbol` converts to its name, and anything else raises.
 fn matchSubject(rt: *Runtime, arg: Value) Error!?Value {
     if (arg.isNil()) return null;
-    if (arg.isSymbol()) return try rt.newString(rt.symbols.nameOf(arg.toSymbolId()));
+    if (arg.isSymbol()) return try rt.newString(rt.shared.symbols.nameOf(arg.toSymbolId()));
     if (!arg.isString()) {
         return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(arg)});
     }
@@ -1188,7 +1187,7 @@ fn mdAref(rt: *Runtime, recv: Value, arg: Value) Error!Value {
 /// A `String` or `Symbol` group name, as `MatchData#[]` accepts both.
 fn nameArg(rt: *Runtime, arg: Value) Error![]const u8 {
     if (arg.isString()) return arg.cast(RString).slice();
-    if (arg.isSymbol()) return rt.symbols.nameOf(arg.toSymbolId());
+    if (arg.isSymbol()) return rt.shared.symbols.nameOf(arg.toSymbolId());
     return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(arg)});
 }
 
@@ -1303,9 +1302,10 @@ fn reMatchP(rt: *Runtime, recv: Value, arg: Value) Error!Value {
 /// Test helper: compile `pattern` as UTF-8 outside any `Runtime`.
 fn compileUtf8(pattern: []const u8) !c.OnigRegex {
     var buf: [c.ONIG_MAX_ERROR_MESSAGE_LEN]u8 = undefined;
-    const msg = try compile(pattern, utf8_enc, .{}, &buf);
+    var reg: c.OnigRegex = null;
+    const msg = try compile(pattern, utf8_enc, .{}, &reg, &buf);
     if (msg.len != 0) return error.CompileFailed;
-    return compiled;
+    return reg;
 }
 
 fn search(reg: c.OnigRegex, s: []const u8, region: *c.OnigRegion) i64 {

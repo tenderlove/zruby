@@ -285,7 +285,7 @@ fn appendStr(rt: *Runtime, out: *Out, v: Value, flags: Flags, width: ?usize, pre
 /// which is not wired through here yet.
 fn stringBytes(rt: *Runtime, v: Value, scratch: []u8) Error![]const u8 {
     if (v.isString()) return v.cast(RString).slice();
-    if (v.isSymbol()) return rt.symbols.nameOf(v.toSymbolId());
+    if (v.isSymbol()) return rt.shared.symbols.nameOf(v.toSymbolId());
     if (v.isFixnum()) return std.fmt.bufPrint(scratch, "{d}", .{v.toInt()}) catch unreachable;
     if (v.isFloat()) return std.fmt.bufPrint(scratch, "{d}", .{v.floatValue()}) catch unreachable;
     return switch (v) {

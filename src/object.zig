@@ -600,7 +600,7 @@ fn reserveObjectIdField(rt: *Runtime, obj: handle.Local(ObjectHeader)) Error!voi
         if (!obj.ptr().canPrepareFields()) return;
         try obj.ptr().prepareFields(rt);
     }
-    const index = rt.shapes.at(obj.ptr().shape().id).field_count;
+    const index = rt.shared.shapes.at(obj.ptr().shape().id).field_count;
     if (index < obj.ptr().fieldsBase().len) return;
     if (index == 255) return;
     try growFields(rt, obj, index + 1);
@@ -708,7 +708,7 @@ pub const RObject = struct {
 
     fn nextObjectId(rt: *Runtime) Error!Value {
         const OBJ_ID_INCREMENT: i128 = 16;
-        const n = rt.next_object_id.fetchAdd(1, .monotonic);
+        const n = rt.shared.next_object_id.fetchAdd(1, .monotonic);
         const raw_id: i128 = @as(i128, n) * OBJ_ID_INCREMENT;
         return bignum.RBignum.fromI128(rt, raw_id);
     }
@@ -737,7 +737,7 @@ pub const RObject = struct {
 
         if (recv.header().shape().has_object_id) {
             const shape_id = recv.header().shape().id;
-            const idx = rt.shapes.indexOf(shape_id, rt.id_object_id) orelse {
+            const idx = rt.shared.shapes.indexOf(shape_id, rt.id_object_id) orelse {
                 @panic("object has has_object_id flag but no id_object_id in shape tree");
             };
             return recv.header().fieldsBase()[idx];
@@ -752,9 +752,9 @@ pub const RObject = struct {
         const id_val = scope.holdRef(try nextObjectId(rt));
 
         const cur_shape = obj.ptr().shape().id;
-        const next_shape = (try rt.shapes.transition(rt.mem, cur_shape, rt.id_object_id)) orelse
+        const next_shape = (try rt.shared.shapes.transition(rt.mem, cur_shape, rt.id_object_id)) orelse
             return error.NotImplemented;
-        const index = rt.shapes.at(next_shape).field_count - 1;
+        const index = rt.shared.shapes.at(next_shape).field_count - 1;
 
         // `freeze` reserved this slot.
         std.debug.assert(!obj.ptr().shape().frozen or index < obj.ptr().fieldsBase().len);
@@ -871,7 +871,7 @@ pub const RObject = struct {
         }
 
         const slice = if (str_val.get().isSymbol())
-            rt.symbols.nameOf(str_val.get().toSymbolId())
+            rt.shared.symbols.nameOf(str_val.get().toSymbolId())
         else
             str_val.get().cast(RString).slice();
 
@@ -883,7 +883,7 @@ pub const RObject = struct {
             return Value.fromBool(obj.get().ivarDefined(rt, str_val.get().toSymbolId()));
         }
 
-        const id = rt.symbols.lookup(slice) orelse return Value.qfalse;
+        const id = rt.shared.symbols.lookup(slice) orelse return Value.qfalse;
         return Value.fromBool(obj.get().ivarDefined(rt, id));
     }
 
@@ -961,7 +961,7 @@ pub fn objInitCopy(rt: *Runtime, dest_val: Value, orig_val: Value) Error!Value {
     }
     const orig_shape = orig_val.header().shape();
     if (orig_shape.layout == .none) return dest_val;
-    const count = rt.shapes.at(orig_shape.id).field_count;
+    const count = rt.shared.shapes.at(orig_shape.id).field_count;
     if (count == 0) return dest_val;
 
     const scope = rt.newScope();
