@@ -134,6 +134,7 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_file_oflags", io.builtinFileOflags, .initOne(.array)),
     Builtin.of("rb_file_access", io.builtinFileAccess, .initMany(&.{ .true_, .false_ })),
     Builtin.of("rb_file_unlink", io.builtinFileUnlink, .initOne(.nil)),
+    Builtin.of("rb_prepend_module", @import("class.zig").RClass.primPrependModule, .top),
     Builtin.of("rb_econv_primitive_convert", @import("econv.zig").primConvert, .initOne(.symbol)),
     Builtin.of("rb_econv_putback", @import("econv.zig").primPutback, .initOne(.string)),
     Builtin.of("rb_econv_raise", @import("econv.zig").primRaise, .top),

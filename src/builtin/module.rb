@@ -114,7 +114,41 @@ class Module
     d
   end
 
+  # @frozen
+  #: (*Module) -> self
+  def prepend *mods
+    raise ArgumentError, "wrong number of arguments (given 0, expected 1+)" if mods.empty?
+    i = 0
+    while i < mods.length
+      m = mods[i]
+      if !m.is_a?(Module) || m.is_a?(Class)
+        raise TypeError, "wrong argument type #{m.class} (expected Module)"
+      end
+      i += 1
+    end
+    i = mods.length
+    while i > 0
+      i -= 1
+      Primitive.send mods[i], :prepend_features, self
+      Primitive.send mods[i], :prepended, self
+    end
+    self
+  end
+
   private
+
+  # @frozen
+  #: (Module) -> self
+  def prepend_features mod
+    Primitive.rb_prepend_module mod, self
+    self
+  end
+
+  # @frozen
+  #: (Module) -> nil
+  def prepended mod
+    nil
+  end
 
   # @frozen
   #: (untyped) -> untyped
@@ -134,4 +168,9 @@ class Module
   def ruby2_keywords name, *names
     nil
   end
+end
+
+class Class
+  undef_method :prepend_features if private_method_defined?(:prepend_features)
+  undef_method :extend_object if private_method_defined?(:extend_object)
 end

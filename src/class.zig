@@ -24,11 +24,7 @@ const SymbolTable = symbol.SymbolTable;
 
 pub const RClass = struct {
     header: ObjectHeader,
-    /// This class's own ivars, always present and always an `RFields`. It sits at
-    /// exactly the offset where a spilled `RObject` keeps its fields pointer, so a
-    /// class is just an object that skipped the embedded stage and every accessor
-    /// in `object.zig` works on it unchanged. No default, deliberately: a
-    /// construction site that forgot it would read ivars out of `absent`.
+    /// Own ivars (`RFields`), placed at the spilled `RObject` fields offset so `object.zig` accessors work unchanged.
     fields: Value,
     super: Value,
     classpath: Value,
@@ -38,6 +34,8 @@ pub const RClass = struct {
     cext_alloc_func: ?*const fn (usize) callconv(.c) usize = null,
     attached: Value = Value.absent,
     includers: Value = Value.absent,
+    /// Origin iclass holding this class/module's own methods once modules are prepended.
+    origin: Value = Value.absent,
     /// A `WeakList` of the classes made with this one as their superclass, so an
     /// include here can be checked against what they already define.
     subclasses: Value = Value.absent,
@@ -134,6 +132,15 @@ pub const RClass = struct {
 
     pub fn setClasspath(self: *RClass, heap: *Heap, classpath: Value) void {
         heap.writeRef(Value.fromHeapPtr(self), &self.classpath, classpath);
+    }
+
+    pub fn chainMethodTable(node: Value) Value {
+        if (!node.isIClass() and node.cast(RClass).origin != Value.absent) return Value.absent;
+        return node.resolveIClass().cast(RClass).method_table;
+    }
+
+    pub fn isPrependedHead(node: Value) bool {
+        return !node.isIClass() and node.cast(RClass).origin != Value.absent;
     }
 
     pub fn setSuper(self: *RClass, heap: *Heap, super: Value) void {
@@ -335,7 +342,8 @@ pub const RClass = struct {
         const d = scope.hold(RClass, dest);
         const o = scope.hold(RClass, orig);
 
-        d.ptr().setSuper(rt.heap, o.ptr().super);
+        const origin = o.ptr().origin;
+        d.ptr().setSuper(rt.heap, (if (origin.isHeapObject()) origin else o.get()).cast(RClass).super);
 
         if (o.get().isClass()) {
             d.ptr().alloc_func = o.ptr().alloc_func;
@@ -365,7 +373,45 @@ pub const RClass = struct {
             }
         }
 
+        if (o.ptr().origin.isHeapObject()) {
+            var n: usize = 0;
+            var p = o.ptr().super;
+            while (p != o.ptr().origin) : (p = p.cast(RClass).super) n += 1;
+            const mods = scope.holdRef(try RArray.init(rt, n, rt.cArray));
+            p = o.ptr().super;
+            while (p != o.ptr().origin) : (p = p.cast(RClass).super) mods.get().cast(RArray).pushPresized(rt.heap, p.resolveIClass());
+            // Reverse order so earlier modules stay on top.
+            var i = n;
+            while (i > 0) {
+                i -= 1;
+                try rt.prependModule(d.get(), mods.get().cast(RArray).slice()[i]);
+            }
+        }
+
         return d.get();
+    }
+
+    fn modNesting(rt: *Runtime, _: Value) Error!Value {
+        var n: usize = 0;
+        var scope: ?*RCRef = rt.vm.callerCref().cast(RCRef);
+        while (scope) |sc| : (scope = sc.outer()) {
+            if (sc.outer() != null and !sc.pushed_by_eval) n += 1;
+        }
+        const out = try RArray.init(rt, n, rt.cArray);
+        // Walk again: RArray.init may have moved the scopes.
+        scope = rt.vm.callerCref().cast(RCRef);
+        while (scope) |sc| : (scope = sc.outer()) {
+            if (sc.outer() != null and !sc.pushed_by_eval) out.cast(RArray).pushPresized(rt.heap, sc.class_or_self);
+        }
+        return out;
+    }
+
+    pub fn primPrependModule(rt: *Runtime, klass: Value, mod: Value) Error!Value {
+        if (!klass.isClass() and !klass.isModule()) {
+            return rt.raisef(rt.eTypeError, "wrong argument type {s} (expected Class)", .{rt.nameOfClassOf(klass)});
+        }
+        try rt.prependModule(klass, mod);
+        return klass;
     }
 
     /// `Module#include`
@@ -457,6 +503,8 @@ pub const RClass = struct {
         const out = scope.hold(RArray, try RArray.init(rt, n, rt.cArray));
         c = cls.get();
         while (c.isHeapObject()) : (c = c.cast(RClass).super) {
+            // Skip the head class; its origin iclass appears after the prepended modules.
+            if (isPrependedHead(c)) continue;
             out.ptr().pushPresized(rt.heap, c.resolveIClass());
         }
         return out.get();
@@ -557,7 +605,7 @@ pub const RClass = struct {
         defer collect.names.deinit(rt.mem);
         var c = recv;
         while (c.isHeapObject()) : (c = c.cast(RClass).super) {
-            const mt = c.resolveIClass().cast(RClass).method_table;
+            const mt = if (inherit) chainMethodTable(c) else c.resolveIClass().cast(RClass).method_table;
             if (mt.isHeapObject()) {
                 collect.table = mt.cast(IdTable);
                 mt.cast(IdTable).forEachKey(&collect, Collect.visit);
@@ -595,7 +643,7 @@ pub const RClass = struct {
 
         var c = recv;
         while (c.isHeapObject()) : (c = c.cast(RClass).super) {
-            const mt = c.resolveIClass().cast(RClass).method_table;
+            const mt = if (inherit) chainMethodTable(c) else c.resolveIClass().cast(RClass).method_table;
             if (mt.isHeapObject()) {
                 if (mt.cast(IdTable).get(id)) |mv| {
                     if (mv == .qundef) return Value.qfalse;
@@ -670,7 +718,7 @@ pub const RClass = struct {
 
         var c = cur;
         while (c.isHeapObject() and (c.cast(RClass).attached != Value.absent or c.isLayout(.iclass))) : (c = c.cast(RClass).super) {
-            const mt = c.resolveIClass().cast(RClass).method_table;
+            const mt = if (recur) chainMethodTable(c) else c.resolveIClass().cast(RClass).method_table;
             if (mt.isHeapObject()) {
                 collect.table = mt.cast(IdTable);
                 mt.cast(IdTable).forEachKey(&collect, Collect.visit);
@@ -1220,6 +1268,7 @@ pub const RClass = struct {
         try rt.defineFrozenMethod(rt.cModule, "include", modInclude);
         try rt.definePrivateFrozenMethod(rt.cModule, "append_features", modAppendFeatures);
         try rt.definePrivateFrozenMethod(rt.cModule, "included", modIncluded);
+        try rt.defineSingletonMethod(rt.cModule, "nesting", modNesting);
         // Final so the compiler can fold `::String === x` into a type test.
         try rt.defineFinalMethod(rt.cModule, "===", modEqq);
         try rt.defineFrozenMethod(rt.cModule, "name", modName);
@@ -2518,4 +2567,48 @@ test "const_get follows a path, searches ancestors, and falls back to const_miss
         \\[Object.const_get("A::B::Z"), A.const_get(:X), (A.const_get(:X, false) rescue "no"), D.const_get("Q")].inspect
     );
     try testing.expectEqualStrings("[3, 1, \"no\", :Q]", out.cast(RString).slice());
+}
+
+test "prepend puts a module ahead of the class's own methods, with super reaching them" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\module Loud; def hi = "LOUD #{super}"; end
+        \\class Base; def hi = "base"; end
+        \\class C < Base; def hi = "c+#{super}"; prepend Loud; end
+        \\class C; def bye = 1; end
+        \\[C.new.hi, C.ancestors.take(3), C.instance_methods(false).size, C.instance_method(:hi).owner].inspect
+    );
+    try testing.expectEqualStrings("[\"LOUD c+base\", [Loud, C, Base], 2, Loud]", out.cast(RString).slice());
+}
+
+test "prepend reaches classes that already include the module, and calls prepended" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\log = []
+        \\m = Module.new
+        \\m.define_singleton_method(:prepended) { |base| log << base }
+        \\a = Module.new
+        \\b = Class.new { include a }
+        \\a.prepend(m)
+        \\[b.ancestors.take(3) == [b, m, a], log == [a], (a.prepend(a) rescue $!.message)].inspect
+    );
+    try testing.expectEqualStrings("[true, true, \"cyclic prepend detected\"]", out.cast(RString).slice());
+}
+
+test "Module.nesting lists the enclosing scopes, innermost first" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\module A; module B; $n = Module.nesting; end; end
+        \\[$n, Module.nesting].inspect
+    );
+    try testing.expectEqualStrings("[[A::B, A], []]", out.cast(RString).slice());
 }
