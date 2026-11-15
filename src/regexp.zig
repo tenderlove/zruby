@@ -1,11 +1,14 @@
 //! The Onigmo binding.
 //!
-//! `onigmo/` is CRuby's copy of Onigmo, vendored and compiled with `RUBY`
-//! undefined; `onigmo/PATCHES.md` lists what was changed. Onigmo allocates with
-//! libc, never the Zig heap, so no `onig_*` call can move a Ruby object — a
-//! subject-string pointer handed to `search` stays valid for the whole call.
+//! `onigmo/` is CRuby's copy of Onigmo, vendored and compiled with `-DRUBY`
+//! against `onigmo-shim/` headers and `src/onigmo_shim.zig`. Onigmo allocates
+//! with libc, never the Zig heap, so no `onig_*` call can move a Ruby object —
+//! a subject-string pointer handed to `search` stays valid for the whole call.
 
 const std = @import("std");
+comptime {
+    _ = @import("onigmo_shim.zig");
+}
 const encoding = @import("encoding.zig");
 const object = @import("object.zig");
 const ObjectHeader = object.ObjectHeader;

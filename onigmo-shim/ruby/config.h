@@ -1,0 +1,9 @@
+#ifndef RUBY_CONFIG_H
+#define RUBY_CONFIG_H
+
+#define SIZEOF_INT __SIZEOF_INT__
+#define SIZEOF_LONG __SIZEOF_LONG__
+#define SIZEOF_VOIDP __SIZEOF_POINTER__
+#define SIZEOF_LONG_LONG __SIZEOF_LONG_LONG__
+
+#endif

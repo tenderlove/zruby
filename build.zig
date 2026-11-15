@@ -352,6 +352,7 @@ pub fn addPrismSource(b: *std.Build, mod: *std.Build.Module, prism_path: []const
 /// reads the compiled bytecode's operands through unaligned pointer casts, which
 /// is how CRuby builds it on every platform with `UNALIGNED_WORD_ACCESS`.
 pub fn addOnigmoSource(b: *std.Build, mod: *std.Build.Module) void {
+    mod.addIncludePath(b.path("onigmo-shim"));
     mod.addIncludePath(b.path("onigmo"));
     mod.addIncludePath(b.path("onigmo/enc/unicode/" ++ unicode_version));
     addOnigmoDir(b, mod, "onigmo");
@@ -584,13 +585,10 @@ fn collectRubySources(b: *std.Build, out: *std.ArrayList([]const u8), rel: []con
 const onigmo_defines = [_][]const u8{
     "ONIG_ESCAPE_UCHAR_COLLISION",
     "ONIG_ESCAPE_REGEX_T_COLLISION",
-    // `regint.h` turns this on for the C, and it adds a field to `OnigRegion`.
-    // translate-c only reads `onigmo.h`, so without it here the Zig-side struct
-    // is a pointer short and `onig_region_init` writes past the end of it.
-    "USE_CAPTURE_HISTORY",
 };
 
 const onigmo_cflags = [_][]const u8{
+    "-DRUBY",
     "-DONIG_ESCAPE_UCHAR_COLLISION",
     "-DONIG_ESCAPE_REGEX_T_COLLISION",
     "-fno-sanitize=undefined",
