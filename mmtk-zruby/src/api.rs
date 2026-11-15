@@ -72,7 +72,7 @@ pub extern "C" fn mmtk_zruby_init(heap_size: usize) {
     builder
         .options
         .gc_trigger
-        .set(GCTriggerSelector::FixedHeapSize(heap_size));
+        .set(GCTriggerSelector::DynamicHeapSize(heap_size, heap_size * 16));
 
     let mmtk = memory_manager::mmtk_init::<ZRubyVM>(&builder);
     SINGLETON
