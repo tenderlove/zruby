@@ -723,7 +723,7 @@ pub const RObject = struct {
 
     fn respondToImpl(rt: *Runtime, recv: Value, name: Value, include_all: bool) Error!Value {
         const id = try rt.nameArgToId(name);
-        const found = rt.findMethod(recv, id) orelse return Value.qfalse;
+        const found = rt.findMethodWithCref(recv, id, rt.currentCref()) orelse return Value.qfalse;
         var zsuper_visi: ?RMethod.Visibility = null;
         const resolved = rt.resolveZSuperVisi(rt.classOf(recv), found, &zsuper_visi) orelse return Value.qfalse;
         if (!include_all) {
@@ -1169,6 +1169,10 @@ pub fn forEachReference(
             if (cls.origin.isHeapObject()) visit(ctx, &cls.origin);
             if (cls.subclasses.isHeapObject()) visit(ctx, &cls.subclasses);
             if (cls.fields.isHeapObject()) visit(ctx, &cls.fields);
+            if (cls.refinements.isHeapObject()) visit(ctx, &cls.refinements);
+            if (cls.activated_refinements.isHeapObject()) visit(ctx, &cls.activated_refinements);
+            if (cls.refined_class.isHeapObject()) visit(ctx, &cls.refined_class);
+            if (cls.defined_at.isHeapObject()) visit(ctx, &cls.defined_at);
         },
         .thread => {
             const th = v.cast(RThread);
@@ -1274,6 +1278,7 @@ pub fn forEachReference(
             const cref = v.cast(RCRef);
             if (cref.class_or_self.isHeapObject()) visit(ctx, &cref.class_or_self);
             if (cref.next.isHeapObject()) visit(ctx, &cref.next);
+            if (cref.refinements.isHeapObject()) visit(ctx, &cref.refinements);
         },
         .block => {
             const blk = v.cast(RBlock);

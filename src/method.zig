@@ -10,6 +10,7 @@ const RArray = @import("array.zig").RArray;
 const Arity = @import("frontend/function.zig").Arity;
 const Lock = @import("frontend/function.zig").Lock;
 const line_program = @import("line_program.zig");
+const IdentityHash = @import("hash.zig").IdentityHash;
 
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
@@ -277,6 +278,7 @@ pub const RMethod = struct {
         try rt.defineFrozenMethod(rt.cMethod, "==", methodEqual);
         try rt.defineFrozenMethod(rt.cMethod, "eql?", methodEqual);
         try rt.defineFrozenMethod(rt.mKernel, "method", objMethod);
+        try rt.defineFrozenMethod(rt.mKernel, "public_method", objPublicMethod);
 
         rt.cUnboundMethod = try rt.defineClass("UnboundMethod", rt.cObject);
         try rt.undefAllocFunc(rt.cUnboundMethod);
@@ -347,9 +349,33 @@ pub const RMethod = struct {
         // Delegation is followed at bind time, not at call time: CRuby binds the def as it
         // stands, so redefining what a `.zsuper` entry points at afterwards does not show
         // through. `owner` still comes from the slot the lookup landed in.
-        const found = rt.findMethod(obj.get(), id);
+        const found = rt.findMethodWithCref(obj.get(), id, rt.currentCref());
         const entry = if (found) |f| rt.resolveZSuper(rt.classOf(obj.get()), f) else null;
         if (entry == null) return rt.raisef(
+            rt.eNameError,
+            "undefined method '{s}' for class '{s}'",
+            .{ rt.symbols.nameOf(id), rt.nameOfClassOf(obj.get()) },
+        );
+
+        return RMethodObj.init(
+            rt,
+            rt.cMethod,
+            obj.get(),
+            rt.realClassOf(obj.get()),
+            found.?.cast(RMethod).owner,
+            entry.?,
+        );
+    }
+
+    fn objPublicMethod(rt: *Runtime, recv: Value, name: Value) runtime.Error!Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const obj = scope.holdRef(recv);
+        const id = try rt.nameArgToId(name);
+
+        const found = rt.findMethodWithCref(obj.get(), id, rt.currentCref());
+        const entry = if (found) |f| rt.resolveZSuper(rt.classOf(obj.get()), f) else null;
+        if (entry == null or entry.?.cast(RMethod).visibility != .public) return rt.raisef(
             rt.eNameError,
             "undefined method '{s}' for class '{s}'",
             .{ rt.symbols.nameOf(id), rt.nameOfClassOf(obj.get()) },
@@ -400,7 +426,7 @@ pub const RMethod = struct {
             return rt.raisef(rt.eTypeError, "{s} is not a module", .{rt.nameOfClassOf(recv)});
         }
         const id = try rt.nameArgToId(name);
-        const found = rt.findInstanceMethod(recv, id);
+        const found = rt.findInstanceMethodWithCref(recv, id, rt.currentCref(), null);
         const entry = if (found) |f| rt.resolveZSuper(recv, f) else null;
         if (entry == null) {
             var buf: [128]u8 = undefined;
@@ -423,7 +449,7 @@ pub const RMethod = struct {
             return rt.raisef(rt.eTypeError, "{s} is not a module", .{rt.nameOfClassOf(recv)});
         }
         const id = try rt.nameArgToId(name);
-        const found = rt.findInstanceMethod(recv, id);
+        const found = rt.findInstanceMethodWithCref(recv, id, rt.currentCref(), null);
         const entry = if (found) |f| rt.resolveZSuper(recv, f) else null;
         if (entry == null or entry.?.cast(RMethod).visibility != .public) {
             var buf: [128]u8 = undefined;
@@ -598,10 +624,13 @@ pub const RCRef = struct {
     /// without checking.
     class_or_self: Value,
     next: Value,
+    refinements: Value = Value.qnil,
     visibility: RMethod.Visibility,
     is_module_func: bool = false,
     no_singleton: bool = false,
     pushed_by_eval: bool = false,
+    has_refinements: bool = false,
+    is_refined_proc: bool = false,
 
     pub fn init(rt: *Runtime, class_or_self: Value, next: Value, visibility: RMethod.Visibility) !Value {
         // Both arguments are the caller's by-value copies, invisible to the collector,
@@ -613,14 +642,43 @@ pub const RCRef = struct {
 
         const words = try rt.heap.allocCell(@sizeOf(RCRef));
         const cref: *RCRef = @ptrCast(words.ptr);
+        const nxt_val = nxt.get();
         cref.* = .{
             .header = .{ .bits = .{ .layout = .cref }, .class = rt.cCRef },
             .class_or_self = cos.get(),
-            .next = nxt.get(),
+            .next = nxt_val,
             .visibility = visibility,
             .is_module_func = false,
+            .has_refinements = nxt_val.isCref() and nxt_val.cast(RCRef).has_refinements,
         };
         return Value.fromHeapPtr(cref);
+    }
+
+    pub fn duplicate(rt: *Runtime, src_v: Value) !Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const src = scope.hold(RCRef, src_v);
+        const refs = scope.holdRef(if (src.ptr().refinements.isHeapObject())
+            try IdentityHash.copy(rt, src.ptr().refinements, Value.absent)
+        else
+            Value.qnil);
+
+        const words = try rt.heap.allocCell(@sizeOf(RCRef));
+        const copy: *RCRef = @ptrCast(words.ptr);
+        const s = src.ptr();
+        copy.* = .{
+            .header = .{ .bits = .{ .layout = .cref }, .class = rt.cCRef },
+            .class_or_self = s.class_or_self,
+            .next = s.next,
+            .refinements = refs.get(),
+            .visibility = s.visibility,
+            .is_module_func = s.is_module_func,
+            .no_singleton = s.no_singleton,
+            .pushed_by_eval = s.pushed_by_eval,
+            .has_refinements = s.has_refinements,
+            .is_refined_proc = s.is_refined_proc,
+        };
+        return Value.fromHeapPtr(copy);
     }
 
     pub fn outer(self: *const RCRef) ?*RCRef {
@@ -885,6 +943,9 @@ pub fn primitiveDefineMethod(rt: *Runtime, targetv: Value, name: Value, bodyv: V
 
     if (body.get().isLayout(.block)) {
         const blk = body.get().cast(RBlock);
+        if (blk.cref.isCref() and blk.cref.cast(RCRef).is_refined_proc) {
+            return rt.raiseWith(rt.eArgumentError, "can't define method with a refined Proc");
+        }
         try rt.defineEntry(target.get(), id, .{ .block = .{
             .iseq = blk.iseq,
             .cref = blk.cref,

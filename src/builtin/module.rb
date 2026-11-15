@@ -124,6 +124,7 @@ class Module
       if !m.is_a?(Module) || m.is_a?(Class)
         raise TypeError, "wrong argument type #{m.class} (expected Module)"
       end
+      raise TypeError, "Cannot prepend refinement" if m.is_a?(Refinement)
       i += 1
     end
     i = mods.length
@@ -171,6 +172,12 @@ class Module
 end
 
 class Class
+  undef_method :prepend_features if private_method_defined?(:prepend_features)
+  undef_method :extend_object if private_method_defined?(:extend_object)
+end
+
+class Refinement
+  undef_method :append_features if private_method_defined?(:append_features)
   undef_method :prepend_features if private_method_defined?(:prepend_features)
   undef_method :extend_object if private_method_defined?(:extend_object)
 end

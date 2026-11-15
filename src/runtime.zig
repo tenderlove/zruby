@@ -113,6 +113,14 @@ fn mainInclude(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
     return recv;
 }
 
+fn mainPublic(rt: *Runtime, _: Value, args: []const Value) Error!Value {
+    return RClass.modPublic(rt, rt.cObject, args);
+}
+
+fn mainPrivate(rt: *Runtime, _: Value, args: []const Value) Error!Value {
+    return RClass.modPrivate(rt, rt.cObject, args);
+}
+
 pub fn methodMissingDefault(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
     if (args.len == 0 or !args[0].isSymbol()) return rt.raiseWith(rt.eArgumentError, "no method name given");
     return rt.raiseNoMethod(recv, args[0].toSymbolId());
@@ -517,6 +525,7 @@ pub const Runtime = struct {
         // and a `Kernel` to inherit, so everything above has to be standing first.
         try self.initTopSelf();
         try @import("eval.zig").initialize(self);
+        try @import("refinement.zig").initialize(self);
     }
 
     pub fn makeMainThread(self: *Runtime, mem: std.mem.Allocator, vm: *VM) !*ThreadState {
@@ -556,6 +565,8 @@ pub const Runtime = struct {
         // names on one function is the same thing observably.
         try self.defineFrozenMethod(meta.get(), "inspect", mainToS);
         try self.definePrivateFrozenMethod(meta.get(), "include", mainInclude);
+        try self.definePrivateFrozenMethod(meta.get(), "public", mainPublic);
+        try self.definePrivateFrozenMethod(meta.get(), "private", mainPrivate);
     }
 
     fn initFileConstants(self: *Runtime) !void {
@@ -1831,8 +1842,18 @@ pub const Runtime = struct {
             def.func() == @intFromPtr(comptime nativeWrap(f).func);
     }
 
+    pub fn currentCref(self: *Runtime) Value {
+        const fp = self.vm.ec.fp orelse return self.top_cref;
+        const caller_fp = self.vm.rubyFrameAt(fp) orelse return self.top_cref;
+        return @import("method.zig").codeCref(self.vm.ec.stack[caller_fp + 2]); // frame_method
+    }
+
     pub fn findMethod(self: *Runtime, recv: Value, id: SymbolId) ?Value {
         return self.findInstanceMethod(self.classOf(recv), id);
+    }
+
+    pub fn findMethodWithCref(self: *Runtime, recv: Value, id: SymbolId, cref: Value) ?Value {
+        return self.findInstanceMethodWithCref(self.classOf(recv), id, cref, null);
     }
 
     /// Look up an *instance* method by name, starting from `class` itself (not its
@@ -1843,9 +1864,55 @@ pub const Runtime = struct {
         return if (mv == .qundef) null else mv;
     }
 
+    pub fn findInstanceMethodWithCref(_: *Runtime, class: Value, id: SymbolId, cref: Value, skip_def: ?Value) ?Value {
+        const mv = lookupInstanceMethodWithCref(class, id, cref, skip_def) orelse return null;
+        return if (mv == .qundef) null else mv;
+    }
+
     fn lookupInstanceMethod(class: Value, id: SymbolId) ?Value {
         var klass = class;
         while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
+            const mt = RClass.chainMethodTable(klass);
+            if (mt.isHeapObject()) {
+                if (mt.cast(IdTable).get(id)) |mv| return mv;
+            }
+        }
+        return null;
+    }
+
+    fn lookupRefinementMethod(klass: Value, id: SymbolId, cref: Value, skip_def: ?Value) ?Value {
+        const target = klass.resolveIClass();
+        var c: ?*RCRef = cref.cast(RCRef);
+        while (c) |cr| : (c = cr.outer()) {
+            if (!cr.has_refinements) break;
+            if (cr.refinements.isHeapObject()) {
+                if (cr.refinements.cast(hash.IdentityHash).get(target)) |ref_ic| {
+                    var ri = ref_ic;
+                    while (ri.isHeapObject() and ri.isIClass() and ri.cast(RClass).is_refinement) : (ri = ri.cast(RClass).super) {
+                        const rmt = ri.resolveIClass().cast(RClass).method_table;
+                        if (rmt.isHeapObject()) {
+                            if (rmt.cast(IdTable).get(id)) |mv| {
+                                if (skip_def != null and mv != .qundef and mv.cast(RMethod).def == skip_def.?) continue;
+                                return mv;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    fn lookupInstanceMethodWithCref(class: Value, id: SymbolId, cref: Value, skip_def: ?Value) ?Value {
+        if (!cref.isCref() or !cref.cast(RCRef).has_refinements) {
+            return lookupInstanceMethod(class, id);
+        }
+        var klass = class;
+        while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
+            // Skip origin iclasses for refinements: the head class already checked refinements for this class/module.
+            if (!klass.isIClass() or klass.cast(RClass).attached != klass.resolveIClass()) {
+                if (lookupRefinementMethod(klass, id, cref, skip_def)) |mv| return mv;
+            }
             const mt = RClass.chainMethodTable(klass);
             if (mt.isHeapObject()) {
                 if (mt.cast(IdTable).get(id)) |mv| return mv;

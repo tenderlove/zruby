@@ -134,6 +134,7 @@ module Kernel
       if !m.is_a?(Module) || m.is_a?(Class)
         raise TypeError, "wrong argument type #{m.class} (expected Module)"
       end
+      raise TypeError, "Cannot extend refinement" if m.is_a?(Refinement)
       i += 1
     end
     i = mods.length

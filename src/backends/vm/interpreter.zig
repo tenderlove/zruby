@@ -1909,7 +1909,7 @@ pub const VM = struct {
 
     /// The nearest frame at or above `from` that runs Ruby code (an iseq method or a
     /// block), skipping native frames. Null once the walk runs off the stack.
-    fn rubyFrameAt(self: *VM, from: usize) ?usize {
+    pub fn rubyFrameAt(self: *VM, from: usize) ?usize {
         var fp = from;
         while (self.nativeFrame(fp)) {
             const prev = self.ec.stack[fp + frame_prev_fp];
@@ -2218,7 +2218,8 @@ pub const VM = struct {
                 const x: Index = @bitCast(v.words[pc]);
                 const recv = regs[x.recv];
                 const key = regs[x.key];
-                const mv = self.rt.findMethod(recv, CallInfo.fromValue(v.iseq.callInfoSlice()[x.ci]).name);
+                const frame_cref = method_mod.codeCref(self.ec.stack[fp + frame_method]);
+                const mv = self.rt.findMethodWithCref(recv, CallInfo.fromValue(v.iseq.callInfoSlice()[x.ci]).name, frame_cref);
                 self.ec.sp = sp;
                 self.ec.fp = fp;
                 const got = if (Runtime.isNativeEntry(mv, RArray.arrayAref))
@@ -2244,7 +2245,8 @@ pub const VM = struct {
                 const recv = regs[x.recv];
                 const key = regs[x.key];
                 const value = regs[x.value];
-                const mv = self.rt.findMethod(recv, CallInfo.fromValue(v.iseq.callInfoSlice()[x.ci]).name);
+                const frame_cref = method_mod.codeCref(self.ec.stack[fp + frame_method]);
+                const mv = self.rt.findMethodWithCref(recv, CallInfo.fromValue(v.iseq.callInfoSlice()[x.ci]).name, frame_cref);
                 self.ec.sp = sp;
                 self.ec.fp = fp;
                 const got = if (Runtime.isNativeEntry(mv, RArray.arraySet))
@@ -2717,7 +2719,9 @@ pub const VM = struct {
                 const site_val = v.iseq.callInfoSlice()[x.ci];
                 const info = CallInfo.fromValue(site_val);
                 // Unlinked slots still hold a Symbol while builtins load.
-                const static_target: ?Value = if ((x.op == .callstatic or x.op == .callfinal) and !v.iseq.constSlice()[x.k + 1].isSymbol()) v.iseq.constSlice()[x.k + 1] else null;
+                const frame_cref = method_mod.codeCref(self.ec.stack[fp + frame_method]);
+                const has_refs = frame_cref.isCref() and frame_cref.cast(RCRef).has_refinements;
+                const static_target: ?Value = if (!has_refs and (x.op == .callstatic or x.op == .callfinal) and !v.iseq.constSlice()[x.k + 1].isSymbol()) v.iseq.constSlice()[x.k + 1] else null;
                 self.ec.sp = sp;
                 // `cget` and `cset` arrive here with an `Index` word.
                 if (x.recv_self and x.op != .cget and x.op != .cset) regs[0] = self.ec.stack[fp + frame_self];
@@ -2755,12 +2759,12 @@ pub const VM = struct {
                     };
                     // Look up the original definition name in case the method was aliased.
                     const id = running.cast(RMethod).body().original_id;
-                    break :sup self.rt.findInstanceMethod(start, id) orelse {
+                    break :sup self.rt.findInstanceMethodWithCref(start, id, frame_cref, running.cast(RMethod).def) orelse {
                         const err = self.rt.raiseNoSuperMethod(regs[0], id);
                         try self.intoHandler(err, cursor, entry_sp);
                         continue :vm v.step(publish, pc);
                     };
-                } else self.rt.findMethod(regs[0], info.name) orelse mm: {
+                } else self.rt.findMethodWithCref(regs[0], info.name, frame_cref) orelse mm: {
                     missing = info.name;
                     break :mm self.rt.findMethodMissing(regs[0]) orelse {
                         const err = self.rt.raiseNoMethod(regs[0], info.name);
@@ -2793,7 +2797,7 @@ pub const VM = struct {
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.step(publish, pc);
                 };
-                if (x.op == .callfinal and static_target == null and missing == null) bindFinal(self.rt, &v, x, info.argc - 1, target);
+                if (x.op == .callfinal and static_target == null and missing == null and !has_refs) bindFinal(self.rt, &v, x, info.argc - 1, target);
                 var def = target.cast(RMethod).body();
 
                 var cc = CallConv.init(self, sp, info.argc - 1);
@@ -2847,7 +2851,7 @@ pub const VM = struct {
                         continue :vm v.step(publish, pc);
                     };
                     cc.shiftForSend();
-                    const entry = self.rt.findMethod(regs[0], target_id) orelse mm: {
+                    const entry = self.rt.findMethodWithCref(regs[0], target_id, frame_cref) orelse mm: {
                         missing = target_id;
                         break :mm self.rt.findMethodMissing(regs[0]) orelse {
                             self.ec.sp = cc.sp;

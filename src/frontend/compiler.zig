@@ -985,7 +985,7 @@ pub const Compiler = struct {
         if (positionals >= std.math.maxInt(i8)) return cc.notImplemented(@ptrCast(node), "more positional parameters than the arity encoding holds");
 
         if (recv_op) |recv| {
-            const cref = try scope.readVariable(.cref, scope.currentBlock());
+            const cref = try scope.pushLoadCref();
             _ = try scope.pushDefinesMethod(recv, method_name, cref, method_cfg);
             if (node.*.receiver) |recv_node| {
                 if (c.PM_NODE_TYPE(recv_node) == c.PM_LOCAL_VARIABLE_READ_NODE) {
@@ -1021,7 +1021,7 @@ pub const Compiler = struct {
                 const block_cfg = try block_scope.cfg(cc.allocator);
 
                 const self_op = try scope.readSelf();
-                const cref = try scope.readVariable(.cref, scope.currentBlock());
+                const cref = try scope.pushLoadCref();
                 const ep = try scope.readVariable(.ep, scope.currentBlock());
                 break :blk try scope.pushMakeBlock(self_op, cref, ep, block_cfg);
             },
@@ -1045,7 +1045,7 @@ pub const Compiler = struct {
         const for_cfg = try for_scope.cfg(cc.allocator);
 
         const self_op = try scope.readSelf();
-        const cref = try scope.readVariable(.cref, scope.currentBlock());
+        const cref = try scope.pushLoadCref();
         const ep = try scope.readVariable(.ep, scope.currentBlock());
         const blk = try scope.pushMakeBlock(self_op, cref, ep, for_cfg);
 
@@ -1063,7 +1063,7 @@ pub const Compiler = struct {
         try cc.spillLocals(scope);
 
         const self_op = try scope.readSelf();
-        const cref = try scope.readVariable(.cref, scope.currentBlock());
+        const cref = try scope.pushLoadCref();
         const cur = try scope.readVariable(.ep, scope.currentBlock());
         const ep = try scope.pushEscapeEnv(cur);
         try scope.writeVariable(.ep, scope.currentBlock(), ep);
@@ -1084,7 +1084,7 @@ pub const Compiler = struct {
         try cc.spillLocals(scope);
 
         const self_op = try scope.readSelf();
-        const cref = try scope.readVariable(.cref, scope.currentBlock());
+        const cref = try scope.pushLoadCref();
         const cur = try scope.readVariable(.ep, scope.currentBlock());
         const ep = try scope.pushEscapeEnv(cur);
         try scope.writeVariable(.ep, scope.currentBlock(), ep);
@@ -1454,7 +1454,7 @@ pub const Compiler = struct {
         };
 
         const self_op = try scope.readSelf();
-        const cref = try scope.readVariable(.cref, scope.currentBlock());
+        const cref = try scope.pushLoadCref();
         const ep = try scope.readVariable(.ep, scope.currentBlock());
         const blk = try scope.pushMakeBlock(self_op, cref, ep, eval_cfg);
         try cc.spillLocals(scope);
@@ -2092,7 +2092,7 @@ pub const Compiler = struct {
     }
 
     fn compileClassNode(cc: *Compiler, scope: *Scope, node: *const c.pm_class_node_t) !*Insn {
-        const cref = try scope.readVariable(.cref, scope.currentBlock());
+        const cref = try scope.pushLoadCref();
 
         const path = node.*.constant_path;
         const cbase = switch (c.PM_NODE_TYPE(path)) {
@@ -3904,7 +3904,7 @@ pub const Compiler = struct {
     }
 
     fn compileAliasMethodNode(self: *Compiler, scope: *Scope, node: *const c.pm_alias_method_node_t) !*Insn {
-        const cref = try scope.readVariable(.cref, scope.currentBlock());
+        const cref = try scope.pushLoadCref();
         const new_name = try self.compileNode(scope, node.*.new_name);
         const old_name = try self.compileNode(scope, node.*.old_name);
         try scope.pushAliasMethod(cref, new_name, old_name);
@@ -5172,7 +5172,7 @@ pub const Compiler = struct {
     }
 
     fn compileModuleNode(cc: *Compiler, scope: *Scope, node: *const c.pm_module_node_t) !*Insn {
-        const cref = try scope.readVariable(.cref, scope.currentBlock());
+        const cref = try scope.pushLoadCref();
 
         const path = node.*.constant_path;
         const cbase = switch (c.PM_NODE_TYPE(path)) {
@@ -5713,7 +5713,7 @@ pub const Compiler = struct {
 
     fn compileSingletonClassNode(self: *Compiler, scope: *Scope, node: *const c.pm_singleton_class_node_t) !*Insn {
         const singleton_of = try self.compileNode(scope, @ptrCast(node.*.expression));
-        const cref = try scope.readVariable(.cref, scope.currentBlock());
+        const cref = try scope.pushLoadCref();
 
         // A `def` in here is a singleton method, whose self is not an instance of
         // the class around it.

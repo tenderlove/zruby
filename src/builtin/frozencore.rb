@@ -122,6 +122,20 @@ class RubyVM::FrozenCore
   # @frozen
   #: (untyped) -> Proc
   def coerce_to_block obj
+    cref = Primitive.rb_caller_cref
+    if Primitive.rb_cref_has_refinements(cref)
+      unless Primitive.rb_respond_to_with_cref(obj, :to_proc, cref)
+        raise TypeError, "no implicit conversion of #{obj.class} into Proc"
+      end
+      res = Primitive.rb_call_with_cref(obj, :to_proc, cref)
+      unless Primitive.rb_builtin_is_proc(res)
+        raise TypeError, "can't convert #{obj.class} into Proc (#{obj.class}#to_proc gives #{res.class})"
+      end
+      if Primitive.rb_is_symbol_proc(res)
+        res = Primitive.rb_block_inherit_refinements(res, cref)
+      end
+      return res
+    end
     unless Primitive.rb_respond_to(obj, :to_proc)
       raise TypeError, "no implicit conversion of #{obj.class} into Proc"
     end

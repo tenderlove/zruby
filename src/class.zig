@@ -42,6 +42,11 @@ pub const RClass = struct {
     size_estimate: usize = 0,
     /// Made while the builtins load. See `Runtime.checkRedefinable`.
     builtin: bool = false,
+    refinements: Value = Value.absent,
+    activated_refinements: Value = Value.absent,
+    refined_class: Value = Value.absent,
+    defined_at: Value = Value.absent,
+    is_refinement: bool = false,
 
     comptime {
         std.debug.assert(@offsetOf(RClass, "fields") == @sizeOf(ObjectHeader));
@@ -74,7 +79,7 @@ pub const RClass = struct {
         return initWithLayout(rt, .class, Value.qnil, super, class, attached);
     }
 
-    fn initWithLayout(rt: *Runtime, layout: Layout, classpath: Value, super: Value, class: Value, attached: Value) !Value {
+    pub fn initWithLayout(rt: *Runtime, layout: Layout, classpath: Value, super: Value, class: Value, attached: Value) !Value {
         const scope = rt.newScope();
         defer scope.release();
         const path = scope.holdRef(classpath);
@@ -439,6 +444,9 @@ pub const RClass = struct {
                     "wrong argument type {s} (expected Module)",
                     .{rt.nameOfClassOf(mod.get())},
                 );
+            }
+            if (mod.get().cast(RClass).is_refinement) {
+                return rt.raiseWith(rt.eTypeError, "Cannot include refinement");
             }
             _ = try rt.funcall(mod.get(), append_features_id, &.{cls.get()});
             _ = try rt.funcall(mod.get(), included_id, &.{cls.get()});
@@ -897,11 +905,11 @@ pub const RClass = struct {
         return true;
     }
 
-    fn modPrivate(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+    pub fn modPrivate(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
         return setVisibility(rt, recv, args, .private);
     }
 
-    fn modPublic(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+    pub fn modPublic(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
         return setVisibility(rt, recv, args, .public);
     }
 
