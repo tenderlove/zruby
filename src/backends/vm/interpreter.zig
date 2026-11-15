@@ -1227,9 +1227,6 @@ pub const VM = struct {
         /// argument for a callee that declares no keywords.
         fn keywordsToHash(self: *CallConv, site: Value, splat: bool) RtError!void {
             const vm = self.vm;
-            if (self.given > window) {
-                return vm.rt.raiseWith(vm.rt.eNotImplementedError, "keywords to a method declaring none, past the argument-register window, are not supported yet");
-            }
 
             if (splat) {
                 const last = self.given - 1;
@@ -1239,26 +1236,41 @@ pub const VM = struct {
                 }
                 if (src.cast(RHash).size() == 0) {
                     self.given -= 1;
+                    if (self.sp > self.base_sp) {
+                        const over = overflowFor(self.given);
+                        self.vm.ec.stack[self.base_sp + over] = Value.fromInt(@intCast(over));
+                        self.sp = self.base_sp + over + 1;
+                        self.vm.ec.sp = self.sp;
+                    }
                     return;
                 }
                 self.set(last, try RHash.copy(vm.rt, src, vm.rt.cHash));
                 return;
             }
 
-            var names: [lir.max_args]SymbolId = undefined;
             const site_names = CallInfo.kwNamesOf(site);
             const n = site_names.len;
-            @memcpy(names[0..n], site_names);
+            var stack_names: [64]SymbolId = undefined;
+            const heap_names = if (n > stack_names.len) try vm.rt.mem.alloc(SymbolId, n) else null;
+            defer if (heap_names) |hn| vm.rt.mem.free(hn);
+            const names = if (heap_names) |hn| hn else stack_names[0..n];
+            @memcpy(names, site_names);
 
             const first: usize = self.given - n;
             const scope = vm.rt.newScope();
             defer scope.release();
             const h = scope.hold(RHash, try RHash.init(vm.rt, n, vm.rt.cHash));
-            for (names[0..n], first..) |name, idx| {
+            for (names, first..) |name, idx| {
                 try h.ptr().put(vm.rt, Value.fromSymbolId(name), self.get(idx));
             }
             self.set(first, h.get());
             self.given = @intCast(first + 1);
+            if (self.sp > self.base_sp) {
+                const over = overflowFor(self.given);
+                self.vm.ec.stack[self.base_sp + over] = Value.fromInt(@intCast(over));
+                self.sp = self.base_sp + over + 1;
+                self.vm.ec.sp = self.sp;
+            }
         }
 
         /// Reconcile a call's named keywords with the callee's declared ones.
