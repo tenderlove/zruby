@@ -1535,8 +1535,12 @@ pub const VM = struct {
                 null;
             var kw_splat = if (kw_site) |s| CallInfo.fromValue(s).flags.has_kwsplat else false;
             const kw_tail = (def.kind == .iseq or def.kind == .bmethod) and hasKeywordTail(ar);
+            const block_kw_splat = def.kind == .block_call and kw_splat and blk_kw: {
+                const bar = method_mod.codeIseq(vm.ec.regs[lir.arg(0)]).cast(RISeq).arity;
+                break :blk_kw hasKeywordTail(bar) or bar.keywords() > 0;
+            };
 
-            if (kw_site != null and callee_kw.len == 0 and !kw_tail and
+            if (kw_site != null and callee_kw.len == 0 and !kw_tail and !block_kw_splat and
                 (kw_splat or CallInfo.kwNamesOf(kw_site.?).len > 0))
             {
                 vm.ec.sp = self.sp;
@@ -1555,7 +1559,7 @@ pub const VM = struct {
             const kw_named = kw_site != null and !kw_splat and (info.flags.has_kw or callee_kw.len > 0 or kw_tail);
             const kw_count: usize = if (kw_splat) 1 else if (kw_named) CallInfo.kwNamesOf(kw_site.?).len else 0;
 
-            if (kw_splat and !kw_tail) {
+            if (kw_splat and !kw_tail and !block_kw_splat) {
                 vm.ec.sp = self.sp;
                 try self.bindKeywordHash(ar, callee_kw);
             }
