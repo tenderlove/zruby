@@ -6,7 +6,9 @@ class File < IO
   # @frozen
   #: (String, ?(String | Integer), ?Integer) ?{ (IO) -> untyped } -> (IO | untyped)
   def self.open path, mode = "r", perm = 0o666
+    path = path_of path
     f = Primitive.rb_builtin_file_open(path, mode, perm, false)
+    f.instance_variable_set(:@path, path)
     return f unless block_given?
     begin
       yield f
@@ -14,6 +16,14 @@ class File < IO
       f.close
     end
   end
+
+  # @frozen
+  #: () -> String?
+  def path
+    @path
+  end
+
+  alias to_path path
 
   # @frozen
   #: (String) -> String
@@ -135,6 +145,13 @@ class File < IO
   def self.size file
     file = path_of(file) unless file.is_a?(IO)
     Stat.new(file).size
+  end
+
+  # @frozen
+  #: (untyped) -> bool
+  def self.zero? file
+    return false unless exist?(file)
+    size(file) == 0
   end
 
   # @frozen
