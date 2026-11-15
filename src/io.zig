@@ -155,9 +155,9 @@ pub fn builtinIoEofP(rt: *Runtime, recv: Value) Error!Value {
         if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
         if (!rio.readable) return rt.raiseWith(rt.eIOError, "not opened for reading");
         if (rio.regular) {
-            var cst: std.c.Stat = undefined;
-            if (std.c.fstat(rio.fd, &cst) < 0) return Value.qtrue;
-            return Value.fromBool(rio.offset >= cst.size);
+            var st: Stat = undefined;
+            if (statOf(.{ .fd = rio.fd }, &st) != .SUCCESS) return Value.qtrue;
+            return Value.fromBool(rio.offset >= st.size);
         }
         var b: [1]u8 = undefined;
         const n = std.c.recvfrom(rio.fd, &b, 1, @as(c_uint, @intCast(std.c.MSG.PEEK)), null, null);
@@ -168,9 +168,9 @@ pub fn builtinIoEofP(rt: *Runtime, recv: Value) Error!Value {
             .INTR => try rt.checkInterruptsBlocking(),
             .AGAIN => rt.scheduler.parkOnFd(rio.fd, .read, rio.fifo) catch return rt.raiseWith(rt.eIOError, "IO wait failed"),
             .NOTSOCK => {
-                var cst: std.c.Stat = undefined;
-                if (std.c.fstat(rio.fd, &cst) < 0) return Value.qfalse;
-                return Value.fromBool(cst.size >= 0 and rio.offset >= cst.size);
+                var st: Stat = undefined;
+                if (statOf(.{ .fd = rio.fd }, &st) != .SUCCESS) return Value.qfalse;
+                return Value.fromBool(st.size >= 0 and rio.offset >= st.size);
             },
             else => return errno.raise(rt, e, "eof?", null),
         }
