@@ -53,10 +53,11 @@ pub fn removeRootSource(slot: usize) void {
 
 // ---- C ABI exported to the Rust binding (resolved at final link) ----
 
-/// Enumerate the mutator's root slots. Called by MMTk's
-/// `scan_roots_in_mutator_thread` on the GC worker thread while the mutator is
-/// parked. If no root source is registered (e.g. a GC forced with nothing
-/// executing), there are simply no roots and everything is reclaimable.
+/// Enumerate every root slot: each registered source walks all of its Ractors.
+/// Called by MMTk's `scan_vm_specific_roots` on the GC worker thread, once per
+/// collection, with every Ractor parked. If no root source is registered (e.g. a
+/// GC forced with nothing executing), there are no roots and everything is
+/// reclaimable.
 export fn zruby_scan_roots(visit_ctx: *anyopaque, visit: CVisit) callconv(.c) void {
     // The handle stack is not a separate root source any more: it lives on each
     // thread's `ExecutionContext`, which `VM.forEachRoot` (the registered walker)
@@ -127,4 +128,21 @@ export fn zruby_install_identity_hash(dst_addr: usize, from_addr: usize) callcon
 /// to may be dead too, so a finalizer reads only its own fields.
 export fn zruby_finalize_object(object_addr: usize) callconv(.c) void {
     object.finalize(Value.fromRaw(object_addr));
+}
+
+/// MMTk's `block_for_gc`, on the thread of the mutator whose TLS is `tls`: its
+/// `Heap`. The first Ractor here stops the others, lets the worker collect, and
+/// restarts them; any other parks until it has.
+export fn zruby_block_for_gc(tls: usize) callconv(.c) void {
+    const heap: *Heap = @ptrFromInt(tls);
+    const rt = heap.rt;
+    const barrier = &rt.shared.barrier;
+    if (barrier.stopForGc(rt)) {
+        barrier.park(rt, .{ .fiber = @frameAddress() });
+        @import("mmtk_ffi.zig").collectStopped();
+        barrier.restart(rt);
+        barrier.unpark(rt);
+    } else {
+        barrier.safepoint(rt);
+    }
 }

@@ -40,21 +40,19 @@ impl Scanning<ZRubyVM> for VMScanning {
     fn scan_roots_in_mutator_thread(
         _tls: VMWorkerThread,
         _mutator: &'static mut Mutator<ZRubyVM>,
-        mut factory: impl RootsWorkFactory<ZRubySlot>,
+        _factory: impl RootsWorkFactory<ZRubySlot>,
     ) {
-        // ZRuby ignores the mutator's TLS: the VM registers itself globally, and
-        // `zruby_scan_roots` enumerates its register file and the live prefix of
-        // its value stack. Collect them, then hand MMTk one root work packet.
+        // Every Ractor's roots come from the one walk in `scan_vm_specific_roots`.
+    }
+
+    fn scan_vm_specific_roots(_tls: VMWorkerThread, mut factory: impl RootsWorkFactory<ZRubySlot>) {
+        // `zruby_scan_roots` walks every Ractor's threads and fields and the shared
+        // roots, once per collection.
         let mut slots: Vec<ZRubySlot> = Vec::new();
         unsafe {
             zruby_scan_roots(&mut slots as *mut Vec<ZRubySlot> as *mut c_void, push_into_slot_vec);
         }
         factory.create_process_roots_work(slots);
-    }
-
-    fn scan_vm_specific_roots(_tls: VMWorkerThread, _factory: impl RootsWorkFactory<ZRubySlot>) {
-        // No VM-global roots yet (the symbol/constant tables don't hold `Value`s
-        // that MMTk manages). Added when `Globals` joins the root set.
     }
 
     fn scan_object<SV: SlotVisitor<ZRubySlot>>(

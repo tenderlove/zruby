@@ -126,10 +126,13 @@ pub const Shared = struct {
         self.gc.unregister();
         // Finalizers hand fiber stacks back to their Ractor's pool, so the Ractors
         // outlive this.
-        self.gc.reclaimAll();
+        self.gc.reclaimAll(if (self.ractors.items.len > 0) self.ractors.items[0].heap else null);
         for (self.ractors.items) |rt| rt.deinit();
-        self.ractors.deinit(mem);
+        // The Zig collector runs its remaining finalizers here, and a fiber's reaches
+        // its Ractor's pool, so the `Runtime`s are freed after.
         self.gc.deinit(mem);
+        for (self.ractors.items) |rt| rt.destroy();
+        self.ractors.deinit(mem);
         if (self.environ_initialized) self.environ_map.deinit();
         self.transcoders.deinit(mem);
         self.symbols.deinit(mem);

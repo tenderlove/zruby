@@ -11,6 +11,8 @@ const RNumeric = @import("numeric.zig").RNumeric;
 pub const Heap = struct {
     gc: *Gc,
     rt: *Runtime,
+    /// This Ractor's MMTk mutator, once bound. Unused by the Zig collector.
+    mutator: ?*anyopaque = null,
 
     allocation_count: u64 = 0,
 
@@ -26,7 +28,13 @@ pub const Heap = struct {
         // `VM.forEachRoot` walks these handles itself. Identity-checked on the way
         // out, so a heap going away cannot unroot one that registered after it.
         self.gc.unregisterHeap(self);
+        if (self.mutator != null) self.gc.destroyMutator(self);
         mem.destroy(self);
+    }
+
+    /// Only once the Ractor has joined, so the binding never happens during a pause.
+    pub fn bindMutator(self: *Heap) void {
+        self.gc.bindMutator(self);
     }
 
     /// Stop every other Ractor for a collection, until `restartWorld`.
@@ -54,7 +62,7 @@ pub const Heap = struct {
     /// Store `value` into `slot` (a field of heap object `obj`), running the
     /// collector's write barrier
     pub fn writeRef(self: *Heap, obj: Value, slot: *Value, value: Value) void {
-        self.gc.writeRef(obj, slot, value);
+        self.gc.writeRef(self, obj, slot, value);
     }
 
     /// Ask the collector to run `object.finalize` on `obj` once it dies.
@@ -84,7 +92,7 @@ pub const Heap = struct {
     /// the request for its next allocation. `Runtime.collectNow` is the one that
     /// collects on either backend, which is what `GC.start` wants.
     pub fn requestGc(self: *Heap) void {
-        self.gc.requestGc();
+        self.gc.requestGc(self);
     }
 
     pub fn totalGcTimeNs(self: *const Heap) u64 {

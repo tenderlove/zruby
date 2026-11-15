@@ -1,13 +1,10 @@
 //! MMTk binding for the ZRuby interpreter — Milestone 4 (GenCopy).
 //!
 //! This crate implements MMTk's `VMBinding` for ZRuby's object model and exposes
-//! a small C ABI (`mmtk_zruby_*`, see `api.rs`) that the Zig side calls. The plan
-//! is `GenCopy`: MMTk bump-allocates into a nursery, and collects at
-//! stop-the-world pauses it decides on itself, in the allocation slow path,
-//! **copying every survivor** — nursery survivors into a SemiSpace mature region,
-//! and that region into its other half when a full-heap collection is needed. ZRuby
-//! has no safepoint of its own; the mutator learns about a collection only by being
-//! parked in `block_for_gc`.
+//! a small C ABI (`mmtk_zruby_*`, see `api.rs`) that the Zig side calls. MMTk
+//! collects at stop-the-world pauses it decides on itself, in the allocation slow
+//! path. Each Ractor has its own mutator; the first to block for a collection stops
+//! the others through ZRuby's `Barrier` (`zruby_block_for_gc`).
 //!
 //! Moving is one point of the choice. Every hook on both sides of the ABI deals
 //! in slot *addresses* rather than values, so that a copying plan can write
@@ -35,7 +32,7 @@
 
 use std::cell::Cell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 
 use mmtk::vm::VMBinding;
@@ -75,21 +72,24 @@ impl VMBinding for ZRubyVM {
 /// Zig side guards `mmtk_zruby_init` so this is set once.
 pub(crate) static SINGLETON: OnceLock<Box<MMTK<ZRubyVM>>> = OnceLock::new();
 
-/// The single bound mutator. ZRuby is single-threaded today, so one global
-/// mutator suffices; `alloc` borrows it mutably (safe under that assumption).
-pub(crate) static MUTATOR: AtomicPtr<Mutator<ZRubyVM>> = AtomicPtr::new(std::ptr::null_mut());
+/// Every bound mutator, one per Ractor, as `*mut Mutator` addresses. Changed only
+/// outside a pause: a Ractor binds after joining the Ractor list and destroys at
+/// teardown.
+pub(crate) static MUTATORS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 pub(crate) fn mmtk_instance() -> &'static MMTK<ZRubyVM> {
     SINGLETON.get().expect("MMTk not initialized")
 }
 
-/// Borrow the single global mutator mutably. Sound under ZRuby's single-mutator
-/// model: the mutator thread is parked in `block_for_gc` whenever a GC worker
-/// touches it, so there is never concurrent access.
-pub(crate) fn global_mutator() -> &'static mut Mutator<ZRubyVM> {
-    let ptr = MUTATOR.load(std::sync::atomic::Ordering::SeqCst);
-    assert!(!ptr.is_null(), "mutator not bound");
-    unsafe { &mut *ptr }
+/// Every bound mutator. Sound to hand out mutably: the worker only calls this with
+/// the world stopped, and a running Ractor only touches its own.
+pub(crate) fn all_mutators() -> Vec<&'static mut Mutator<ZRubyVM>> {
+    MUTATORS
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|&m| unsafe { &mut *(m as *mut Mutator<ZRubyVM>) })
+        .collect()
 }
 
 // ---- which thread am I? ----
@@ -98,9 +98,8 @@ thread_local! {
     /// Set once, for the lifetime of a GC worker thread, by `spawn_gc_thread`.
     ///
     /// `VMActivePlan::is_mutator` needs this and cannot get it from the `VMThread` it
-    /// is handed: ZRuby never uses MMTk's TLS to find roots (the Zig side publishes
-    /// them globally), so both the mutator and every worker carry
-    /// `OpaquePointer::UNINITIALIZED` and are indistinguishable by value.
+    /// is handed: workers carry `OpaquePointer::UNINITIALIZED`, and so do the
+    /// `VMThread`s MMTk builds for itself.
     static IS_GC_WORKER: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -117,14 +116,14 @@ pub(crate) fn is_gc_worker() -> bool {
 
 // ---- stop-the-world handshake ----
 //
-// ZRuby's mutator triggers GC synchronously, either in MMTk's alloc slow path or
-// via an explicit `handle_user_collection_request`. MMTk hands the request to a
-// worker and then calls `block_for_gc` on the mutator, so the worker can reach
-// `stop_all_mutators` before the mutator has parked, and can even finish the
-// whole collection first. The two rendezvous on `MUTATOR_PARKED`: the mutator
-// sets it and waits for it to clear; the worker waits for it to be set before
-// scanning, and clears it in `resume_mutators`.
-pub(crate) static MUTATOR_PARKED: Mutex<bool> = Mutex::new(false);
+// A mutator triggers GC in MMTk's alloc slow path or with an explicit
+// `handle_user_collection_request`. MMTk hands the request to a worker and calls
+// `block_for_gc` on that mutator, so the worker can reach `stop_all_mutators`
+// before the world has stopped. The Ractor that leads the stop (see
+// `zruby_block_for_gc`) sets `WORLD_STOPPED` once every Ractor is parked and waits
+// for it to clear; the worker waits for it to be set before scanning, and clears
+// it in `resume_mutators`.
+pub(crate) static WORLD_STOPPED: Mutex<bool> = Mutex::new(false);
 pub(crate) static GC_CVAR: Condvar = Condvar::new();
 
 /// Weak slots found by `scan_object` this collection, on any worker, for
@@ -135,21 +134,22 @@ pub(crate) static WEAK_SLOTS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// `mmtk_zruby_register_finalizer`.
 pub(crate) static FINALIZABLE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
-/// Park the mutator until the in-progress collection finishes.
-pub(crate) fn block_until_gc_done() {
-    let mut parked = MUTATOR_PARKED.lock().unwrap();
-    *parked = true;
+/// On the leading Ractor, with every Ractor parked: let the worker collect, and
+/// return once it has.
+pub(crate) fn world_stopped_until_gc_done() {
+    let mut stopped = WORLD_STOPPED.lock().unwrap();
+    *stopped = true;
     GC_CVAR.notify_all();
-    while *parked {
-        parked = GC_CVAR.wait(parked).unwrap();
+    while *stopped {
+        stopped = GC_CVAR.wait(stopped).unwrap();
     }
 }
 
-/// Wait on a GC worker until the mutator has parked in `block_for_gc`.
-pub(crate) fn wait_for_mutator_parked() {
-    let mut parked = MUTATOR_PARKED.lock().unwrap();
-    while !*parked {
-        parked = GC_CVAR.wait(parked).unwrap();
+/// Wait on a GC worker until every Ractor has parked.
+pub(crate) fn wait_for_world_stopped() {
+    let mut stopped = WORLD_STOPPED.lock().unwrap();
+    while !*stopped {
+        stopped = GC_CVAR.wait(stopped).unwrap();
     }
 }
 
@@ -169,10 +169,10 @@ pub(crate) fn total_gc_time_ns() -> u64 {
     TOTAL_GC_TIME_NS.load(Ordering::Relaxed)
 }
 
-/// Signal the parked mutator that the collection has finished.
+/// Signal the leading Ractor that the collection has finished.
 pub(crate) fn signal_gc_done() {
-    let mut parked = MUTATOR_PARKED.lock().unwrap();
-    *parked = false;
+    let mut stopped = WORLD_STOPPED.lock().unwrap();
+    *stopped = false;
     GC_CVAR.notify_all();
 }
 
@@ -187,10 +187,14 @@ pub(crate) fn signal_gc_done() {
 pub(crate) type ZRubyVisitSlot = extern "C" fn(visit_ctx: *mut c_void, slot_addr: usize);
 
 extern "C" {
-    /// Enumerate the mutator's precise roots (the VM's register file and the live
-    /// prefix of its value stack), calling `visit` with the address of each
-    /// reference-holding slot. Immediates are filtered out in Zig.
+    /// Enumerate every root of every Ractor and the shared ones, calling `visit`
+    /// with the address of each reference-holding slot. Immediates are filtered out
+    /// in Zig.
     pub(crate) fn zruby_scan_roots(visit_ctx: *mut c_void, visit: ZRubyVisitSlot);
+    /// MMTk's `block_for_gc`, for the mutator whose TLS is `tls` (its `Heap`): stop
+    /// every Ractor, or join a stop already under way, and return once the
+    /// collection is over.
+    pub(crate) fn zruby_block_for_gc(tls: usize);
     /// Enumerate the reference slots held by the object at `object`, calling
     /// `visit` with each slot's address (immediates are filtered out in Zig).
     pub(crate) fn zruby_scan_object(object: usize, visit_ctx: *mut c_void, visit: ZRubyVisitSlot);

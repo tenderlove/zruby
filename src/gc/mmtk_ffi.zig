@@ -22,16 +22,19 @@
 //! `forceGc` (the `GC.start` hook, and how tests drive a deterministic
 //! collection).
 
-// The two C entry points exported by mmtk-zruby/src/api.rs. Signatures are
-// authored Zig-friendly (plain `usize`/pointer) rather than MMTk's
-// `VMThread`-typed template versions — the crate hides the TLS/mutator plumbing
-// behind process-global statics, since ZRuby is single-threaded today.
+// The C entry points exported by mmtk-zruby/src/api.rs. Signatures are authored
+// Zig-friendly (plain `usize`/pointer) rather than MMTk's `VMThread`-typed
+// template versions. A mutator is opaque here: one per Ractor, held by its `Heap`.
+pub const Mutator = opaque {};
 extern fn mmtk_zruby_init(heap_size: usize) void;
-extern fn mmtk_zruby_alloc(size: usize, alignment: usize) [*]u8;
-extern fn mmtk_zruby_gc() void;
+extern fn mmtk_zruby_bind_mutator(tls: usize) *Mutator;
+extern fn mmtk_zruby_destroy_mutator(m: *Mutator) void;
+extern fn mmtk_zruby_collect_stopped() void;
+extern fn mmtk_zruby_alloc(m: *Mutator, size: usize, alignment: usize) [*]u8;
+extern fn mmtk_zruby_gc(m: *Mutator) void;
 extern fn mmtk_zruby_used_bytes() usize;
 extern fn mmtk_zruby_total_gc_time_ns() u64;
-extern fn mmtk_zruby_write_barrier(src: usize, slot: usize, target: usize) void;
+extern fn mmtk_zruby_write_barrier(m: *Mutator, src: usize, slot: usize, target: usize) void;
 extern fn mmtk_zruby_register_finalizer(object: usize) void;
 extern fn mmtk_zruby_pin_object(object: usize) bool;
 extern fn mmtk_zruby_unpin_object(object: usize) bool;
@@ -61,9 +64,9 @@ pub const alignment: usize = 8;
 
 // MMTk is one-instance-per-process and its `SINGLETON` is set-once. The Zig
 // test runner runs every test in a single process, so initialization must
-// happen exactly once no matter how many tests (or `main`) reach it. ZRuby is
-// single-threaded today, so a plain guard suffices; when a thread model
-// arrives this becomes a `std.Thread.Once`-style double-checked lock.
+// happen exactly once no matter how many tests (or `main`) reach it. A plain
+// guard suffices: the main Ractor binds its mutator, which initializes, before
+// any other Ractor's thread exists.
 var initialized = false;
 
 /// Initialize MMTk exactly once per process. Idempotent and cheap after the
@@ -78,9 +81,25 @@ pub fn ensureInit() void {
 /// object start (header offset 0). A bump-pointer bump in the fast path — that
 /// is what a copying plan buys — falling into MMTk's slow path, and from
 /// there possibly a whole collection, when the nursery fills.
-pub fn alloc(size: usize) [*]u8 {
+pub fn alloc(m: *Mutator, size: usize) [*]u8 {
+    return mmtk_zruby_alloc(m, size, alignment);
+}
+
+/// A mutator for one Ractor; `tls` is what `zruby_block_for_gc` is handed back.
+/// Not during a pause.
+pub fn bindMutator(tls: usize) *Mutator {
     ensureInit();
-    return mmtk_zruby_alloc(size, alignment);
+    return mmtk_zruby_bind_mutator(tls);
+}
+
+pub fn destroyMutator(m: *Mutator) void {
+    mmtk_zruby_destroy_mutator(m);
+}
+
+/// On the Ractor leading a stop, once every Ractor is parked: the worker collects,
+/// and this returns when it has.
+pub fn collectStopped() void {
+    mmtk_zruby_collect_stopped();
 }
 
 /// Force a full stop-the-world collection now, blocking until it
@@ -88,9 +107,8 @@ pub fn alloc(size: usize) [*]u8 {
 /// collection. Production collections happen on their own inside `alloc` when
 /// the heap fills; either way tracing starts from the roots `gc_roots.zig`
 /// exposes (frame env + handle stack), so nothing reachable is reclaimed.
-pub fn forceGc() void {
-    ensureInit();
-    mmtk_zruby_gc();
+pub fn forceGc(m: *Mutator) void {
+    mmtk_zruby_gc(m);
 }
 
 /// Record a reference store in MMTk's remembered set — the post-write barrier.
@@ -101,8 +119,8 @@ pub fn forceGc() void {
 ///
 /// Not guarded by `ensureInit`: reaching a reference store before the first allocation
 /// is impossible — there is no object to store into.
-pub fn writeBarrier(src: usize, slot: usize, target: usize) void {
-    mmtk_zruby_write_barrier(src, slot, target);
+pub fn writeBarrier(m: *Mutator, src: usize, slot: usize, target: usize) void {
+    mmtk_zruby_write_barrier(m, src, slot, target);
 }
 
 /// Register `object` so `zruby_finalize_object` runs for it in the collection

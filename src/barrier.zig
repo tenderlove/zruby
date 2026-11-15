@@ -48,7 +48,23 @@ pub const Barrier = struct {
     pub fn stop(self: *Barrier, rt: *Runtime) void {
         self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
-        std.debug.assert(rt.parked == .running and !self.stopped);
+        std.debug.assert(!self.stopped);
+        self.stopLocked(rt);
+    }
+
+    /// For MMTk's `block_for_gc`, which every Ractor that wanted the collection
+    /// reaches: the first stops the world and returns true; the rest find it
+    /// stopping and return false without waiting.
+    pub fn stopForGc(self: *Barrier, rt: *Runtime) bool {
+        self.mutex.lockUncancelable(rt.io);
+        defer self.mutex.unlock(rt.io);
+        if (self.stopped) return false;
+        self.stopLocked(rt);
+        return true;
+    }
+
+    fn stopLocked(self: *Barrier, rt: *Runtime) void {
+        std.debug.assert(rt.parked == .running);
         self.stopped = true;
         for (rt.shared.ractors.items) |r| {
             if (r != rt) r.requestSafepoint();
@@ -85,8 +101,6 @@ const Worker = struct {
 };
 
 test "two Ractors on two OS threads allocate and collect at the same time" {
-    // The MMTk binding has one mutator so far.
-    if (@import("build_options").gc_backend != .zig) return error.SkipZigTest;
     const mem = testing.allocator;
     const proc = try @import("process.zig").Process.init(mem);
     defer proc.deinit(mem);

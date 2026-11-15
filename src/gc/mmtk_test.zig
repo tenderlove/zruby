@@ -74,8 +74,8 @@ test "an old object's reference to a young object survives a nursery collection"
     // genuinely old->young rather than a nursery-internal edge a nursery collection
     // would have traced anyway. Twice: the first collection copies them into the mature
     // space, the second runs with them already there.
-    mmtk.forceGc();
-    mmtk.forceGc();
+    proc.runtime().collectNow();
+    proc.runtime().collectNow();
 
     // The store this whole phase exists for. `young` is allocated *after* the promoting
     // collections, so it is in the nursery; `push` stores it into the promoted buffer
@@ -185,7 +185,7 @@ test "an identity hash observed before a GenCopy promotion survives it" {
 
     // A second collection, now with the word already inside the cell: carried by the
     // memcpy, so no further growth and the same value.
-    mmtk.forceGc();
+    proc.runtime().collectNow();
     try std.testing.expectEqual(observed, object.identityHash(v.get()));
     try std.testing.expectEqual(before_size + 8, object.sizeOf(v.get()));
 }
@@ -214,8 +214,8 @@ test "MMTk honours a pin: the object keeps its address while its neighbours move
     while (i < count) : (i += 1) {
         _ = try RString.init(rt, filler, Value.absent);
     }
-    mmtk.forceGc();
-    mmtk.forceGc();
+    proc.runtime().collectNow();
+    proc.runtime().collectNow();
 
     // The address survived, and so did the object. Unlike the Zig collector's
     // relocate-everything mode, Immix may legitimately leave the *unpinned* string
@@ -264,9 +264,9 @@ test "MMTk runs a data object's free once it dies, and never for a live one" {
 
     // The first collection finds it dead and runs `free`; the others would expose a
     // double run.
-    mmtk.forceGc();
-    mmtk.forceGc();
-    mmtk.forceGc();
+    proc.runtime().collectNow();
+    proc.runtime().collectNow();
+    proc.runtime().collectNow();
 
     try std.testing.expectEqual(before + 1, data_frees);
 
@@ -289,8 +289,8 @@ test "a promoted weak list drops a young entry that dies in a nursery collection
     const scope = proc.newScope();
     defer scope.release();
     const list = scope.holdRef(try WeakList.initDefault(rt));
-    mmtk.forceGc();
-    mmtk.forceGc();
+    proc.runtime().collectNow();
+    proc.runtime().collectNow();
 
     // Young, and stored into the promoted list through the barrier, which is the only
     // reason a nursery collection scans the list and sees these slots.

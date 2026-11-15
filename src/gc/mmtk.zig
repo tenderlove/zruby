@@ -61,13 +61,27 @@ pub const Gc = struct {
     /// the handle stack across the C ABI (`gc_roots.zruby_scan_roots`), so it
     /// never needs one handed in. The parameter is the Zig collector's, which
     /// collects synchronously on this path and does. See `Heap.allocCell`.
-    pub fn alloc(_: *Gc, _: *Heap, size: usize) ![]u64 {
+    pub fn alloc(_: *Gc, heap: *Heap, size: usize) ![]u64 {
         const nwords = (size + 7) / 8;
-        const base: [*]u64 = @ptrCast(@alignCast(mmtk.alloc(size)));
+        const base: [*]u64 = @ptrCast(@alignCast(mmtk.alloc(mutatorOf(heap), size)));
         return base[0..nwords];
     }
 
-    pub fn writeRef(_: *Gc, obj: Value, slot: *Value, value: Value) void {
+    /// `heap`'s Ractor gets its own MMTk mutator. Not during a pause.
+    pub fn bindMutator(_: *Gc, heap: *Heap) void {
+        heap.mutator = mmtk.bindMutator(@intFromPtr(heap));
+    }
+
+    pub fn destroyMutator(_: *Gc, heap: *Heap) void {
+        mmtk.destroyMutator(mutatorOf(heap));
+        heap.mutator = null;
+    }
+
+    fn mutatorOf(heap: *Heap) *mmtk.Mutator {
+        return @ptrCast(heap.mutator.?);
+    }
+
+    pub fn writeRef(_: *Gc, heap: *Heap, obj: Value, slot: *Value, value: Value) void {
         slot.* = value;
         // `src` has to be a real cell: MMTk reads the log bit out of `obj`'s side
         // metadata, and an immediate would index that table with a tagged word. Every
@@ -75,6 +89,7 @@ pub const Gc = struct {
         // where that stays true.
         std.debug.assert(obj.isHeapObject());
         mmtk.writeBarrier(
+            mutatorOf(heap),
             obj.raw(),
             @intFromPtr(slot),
             // 0 means "not a reference". A `Value` can hold an integer, `nil` or
@@ -97,8 +112,8 @@ pub const Gc = struct {
 
     /// The `GC.start` hook. Nothing defers a collection under MMTk, so this runs one
     /// synchronously rather than arming `gc_requested` for someone else to service.
-    pub fn requestGc(_: *Gc) void {
-        mmtk.forceGc();
+    pub fn requestGc(_: *Gc, heap: *Heap) void {
+        mmtk.forceGc(mutatorOf(heap));
     }
 
     /// A no-op, not a collection: MMTk decides when to trace, and the Zig collector's
@@ -131,8 +146,8 @@ pub const Gc = struct {
     /// MMTk is one heap per OS process and can't be torn down, so a finished
     /// `Process` has to empty it instead: with its roots withdrawn, everything it
     /// allocated is garbage, and any other live VM's roots are still registered.
-    pub fn reclaimAll(_: *Gc) void {
-        mmtk.forceGc();
+    pub fn reclaimAll(_: *Gc, heap: ?*Heap) void {
+        mmtk.forceGc(mutatorOf(heap orelse return));
     }
 
     /// No-op: the handle stack lives on each thread's `ExecutionContext` now, which

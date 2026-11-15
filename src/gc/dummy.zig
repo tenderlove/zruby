@@ -302,7 +302,11 @@ pub const Gc = struct {
     }
 
     /// A no-op: this collector belongs to its `Process`, and `deinit` frees every cell.
-    pub fn reclaimAll(_: *Gc) void {}
+    pub fn reclaimAll(_: *Gc, _: ?*Heap) void {}
+
+    pub fn bindMutator(_: *Gc, _: *Heap) void {}
+
+    pub fn destroyMutator(_: *Gc, _: *Heap) void {}
 
     pub fn unregister(self: *Gc) void {
         self.root_ctx = null;
@@ -443,7 +447,7 @@ pub const Gc = struct {
         return fresh.bump(n).?;
     }
 
-    pub fn writeRef(self: *Gc, obj: Value, slot: *Value, value: Value) void {
+    pub fn writeRef(self: *Gc, _: *Heap, obj: Value, slot: *Value, value: Value) void {
         slot.* = value;
         _ = obj;
         if (!self.gc_verify_barriers) return;
@@ -476,7 +480,7 @@ pub const Gc = struct {
 
     /// Ask for a collection regardless of heap size — the hook behind an explicit
     /// `GC.start`. Records the request only; `afterCollect` retires it.
-    pub fn requestGc(self: *Gc) void {
+    pub fn requestGc(self: *Gc, _: *Heap) void {
         self.gc_requested = true;
     }
 
@@ -950,7 +954,7 @@ test "a requested collection is armed, then retired by afterCollect" {
 
     // The hook behind `GC.start`. All it does is record the wish; whoever runs the
     // collector is the one who acts on it.
-    gc.requestGc();
+    gc.requestGc(heap);
     try testing.expect(gc.gc_requested);
 
     try testing.expectEqual(1, gc.collect(heap, proc.getVm()).freed);
@@ -980,7 +984,7 @@ test "an armed collection runs at the next allocation, before the new cell exist
     const before = keep.get();
     const copies = gc.relocations;
 
-    gc.requestGc();
+    gc.requestGc(rt.heap);
     const fresh = try RString.init(rt, "allocated after", Value.absent);
 
     try testing.expect(!gc.gc_requested);

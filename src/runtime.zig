@@ -360,6 +360,7 @@ pub const Runtime = struct {
         errdefer self.heap.deinit(self.mem);
         try self.shared.addRactor(self);
         errdefer self.shared.removeRactor(self);
+        self.heap.bindMutator();
         self.vm = try VM.initWithEnviron(self.mem, self);
     }
 
@@ -2936,7 +2937,7 @@ pub const Runtime = struct {
         if (build_options.gc_backend == .zig) {
             self.gc().collectNow(self.heap);
         } else {
-            self.gc().requestGc();
+            self.heap.requestGc();
         }
     }
 
@@ -2966,11 +2967,15 @@ pub const Runtime = struct {
         self.scheduler.afterForkChild();
     }
 
-    /// This Ractor's half of the teardown; `Shared.deinit` does the rest.
+    /// This Ractor's half of the teardown, before the `Gc` goes; `destroy` frees the
+    /// rest after it. `Shared.deinit` does both.
     pub fn deinit(self: *Runtime) void {
         // Frees the registry array only; the ECs it points at are owned by the VM
         // (main_ec) and by their fibers.
         self.scheduler.deinit(self.mem);
+    }
+
+    pub fn destroy(self: *Runtime) void {
         self.mem.destroy(self.vm);
         self.heap.deinit(self.mem);
         self.mem.destroy(self);

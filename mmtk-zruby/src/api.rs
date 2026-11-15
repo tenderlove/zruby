@@ -2,7 +2,6 @@
 //! integers and pointers) rather than MMTk's `VMThread`-typed helpers.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::sync::atomic::Ordering;
 
 use mmtk::memory_manager;
 use mmtk::util::options::GCTriggerSelector;
@@ -11,17 +10,16 @@ use mmtk::util::{Address, ObjectReference};
 use mmtk::AllocationSemantics;
 use mmtk::MMTKBuilder;
 
-use crate::{global_mutator, mmtk_instance, ZRubySlot, ZRubyVM, MUTATOR, SINGLETON};
+use mmtk::Mutator;
 
-/// The dummy TLS for ZRuby's single mutator. ZRuby does not use MMTk's TLS to
-/// find roots (the Zig side registers the live frame globally), so an
-/// uninitialized opaque pointer is sufficient.
-fn mutator_tls() -> VMMutatorThread {
-    VMMutatorThread(VMThread(OpaquePointer::UNINITIALIZED))
+use crate::{mmtk_instance, ZRubySlot, ZRubyVM, MUTATORS, SINGLETON};
+
+fn mutator<'a>(m: *mut Mutator<ZRubyVM>) -> &'a mut Mutator<ZRubyVM> {
+    unsafe { &mut *m }
 }
 
-/// Initialize MMTk with the StickyImmix plan and a fixed heap, bind the single
-/// mutator, and spawn the GC worker thread. Idempotency is the caller's
+/// Initialize MMTk with the StickyImmix plan and a fixed heap, and spawn the GC
+/// worker thread. Mutators are bound per Ractor with `mmtk_zruby_bind_mutator`. Idempotency is the caller's
 /// responsibility (the Zig side guards this with a once-flag); calling twice
 /// panics via `SINGLETON`.
 #[no_mangle]
@@ -57,8 +55,7 @@ pub extern "C" fn mmtk_zruby_init(heap_size: usize) {
     // The nursery is left at MMTk's default (`ProportionalBounded { min: 0.25,
     // max: 1.0 }` of the heap) — measured, not assumed: pinning it to a small absolute
     // `Bounded:1MiB,4MiB` moves the suite's runtime by under 3%.
-    // One GC worker thread keeps the stop-the-world handshake single-threaded
-    // and easy to reason about; ZRuby has one mutator, so more buys nothing yet.
+    // One GC worker thread for now.
     assert!(
         builder.set_option("threads", "1"),
         "failed to set threads=1"
@@ -79,12 +76,32 @@ pub extern "C" fn mmtk_zruby_init(heap_size: usize) {
         .set(mmtk)
         .unwrap_or_else(|_| panic!("MMTk already initialized"));
 
-    // Bind the mutator, then enable collection (spawns GC worker threads via
-    // `Collection::spawn_gc_thread`). Order matters: the mutator must exist
-    // before a collection can scan it.
-    let mutator = memory_manager::bind_mutator(mmtk_instance(), mutator_tls());
-    MUTATOR.store(Box::into_raw(mutator), Ordering::SeqCst);
+    // Spawns the GC worker threads via `Collection::spawn_gc_thread`.
     memory_manager::initialize_collection(mmtk_instance(), VMThread::UNINITIALIZED);
+}
+
+/// Bind a mutator for one Ractor. `tls` is its `Heap`, which `zruby_block_for_gc`
+/// gets back. Must not be called during a pause.
+#[no_mangle]
+pub extern "C" fn mmtk_zruby_bind_mutator(tls: usize) -> *mut Mutator<ZRubyVM> {
+    let tls = VMMutatorThread(VMThread(OpaquePointer::from_address(unsafe { Address::from_usize(tls) })));
+    let m = Box::into_raw(memory_manager::bind_mutator(mmtk_instance(), tls));
+    MUTATORS.lock().unwrap().push(m as usize);
+    m
+}
+
+#[no_mangle]
+pub extern "C" fn mmtk_zruby_destroy_mutator(m: *mut Mutator<ZRubyVM>) {
+    MUTATORS.lock().unwrap().retain(|&x| x != m as usize);
+    memory_manager::destroy_mutator(mutator(m));
+    drop(unsafe { Box::from_raw(m) });
+}
+
+/// Called by the Ractor leading a stop once every Ractor is parked: the worker
+/// collects, and this returns when it is done.
+#[no_mangle]
+pub extern "C" fn mmtk_zruby_collect_stopped() {
+    crate::world_stopped_until_gc_done();
 }
 
 /// Allocate `size` bytes aligned to `align` and return the object start. The
@@ -92,8 +109,8 @@ pub extern "C" fn mmtk_zruby_init(heap_size: usize) {
 /// writes the header and payload into the returned cell. MMTk's alloc slow path
 /// may trigger a GC here (blocking until it completes) before returning.
 #[no_mangle]
-pub extern "C" fn mmtk_zruby_alloc(size: usize, align: usize) -> *mut u8 {
-    let mutator = global_mutator();
+pub extern "C" fn mmtk_zruby_alloc(m: *mut Mutator<ZRubyVM>, size: usize, align: usize) -> *mut u8 {
+    let mutator = mutator(m);
     // An object larger than the plan's max non-LOS size cannot fit in an Immix block, so
     // it must go to the large-object space. Without this the Immix allocator loops trying
     // to acquire a block big enough and overflows the C stack — the failure mode for a
@@ -127,8 +144,8 @@ pub extern "C" fn mmtk_zruby_alloc(size: usize, align: usize) -> *mut u8 {
 /// side passes 0 for anything `isHeapObject()` rejects — an integer, `nil`, `true`.
 /// MMTk wants `None` for those.
 #[no_mangle]
-pub extern "C" fn mmtk_zruby_write_barrier(src: usize, slot: usize, target: usize) {
-    let mutator = global_mutator();
+pub extern "C" fn mmtk_zruby_write_barrier(m: *mut Mutator<ZRubyVM>, src: usize, slot: usize, target: usize) {
+    let mutator = mutator(m);
     let src = unsafe { ObjectReference::from_raw_address_unchecked(Address::from_usize(src)) };
     let slot = ZRubySlot::from_address(unsafe { Address::from_usize(slot) });
     let target = (target != 0).then(|| unsafe {
@@ -137,12 +154,12 @@ pub extern "C" fn mmtk_zruby_write_barrier(src: usize, slot: usize, target: usiz
     memory_manager::object_reference_write_post::<ZRubyVM>(mutator, src, slot, target);
 }
 
-/// Force a full collection now, blocking until it finishes. Nothing in ZRuby
-/// calls this yet — MMTk collects on its own in the alloc slow path. This is the
-/// hook a `GC.start` / `GC.stress` would land on.
+/// Force a full collection now from mutator `m`, blocking until it finishes:
+/// `GC.start`.
 #[no_mangle]
-pub extern "C" fn mmtk_zruby_gc() {
-    memory_manager::handle_user_collection_request::<ZRubyVM>(mmtk_instance(), mutator_tls());
+pub extern "C" fn mmtk_zruby_gc(m: *mut Mutator<ZRubyVM>) {
+    let tls = mutator(m).mutator_tls;
+    memory_manager::handle_user_collection_request::<ZRubyVM>(mmtk_instance(), tls);
 }
 
 /// Called from `zruby_scan_object` for each weak slot of the object being scanned.
