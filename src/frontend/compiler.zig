@@ -390,6 +390,7 @@ pub const Compiler = struct {
             c.PM_CONSTANT_PATH_WRITE_NODE => try cc.compileConstantPathWriteNode(scope, @ptrCast(@alignCast(node))),
             c.PM_CONSTANT_READ_NODE => try cc.compileConstantReadNode(scope, @ptrCast(node)),
             c.PM_CONSTANT_WRITE_NODE => try cc.compileConstantWriteNode(scope, @ptrCast(@alignCast(node))),
+            c.PM_SHAREABLE_CONSTANT_NODE => try cc.compileNode(scope, @as(*const c.pm_shareable_constant_node_t, @ptrCast(@alignCast(node))).write),
             c.PM_DEF_NODE => try cc.compileDefNode(scope, @ptrCast(@alignCast(node))),
             c.PM_DEFINED_NODE => try cc.compileDefinedNode(scope, @ptrCast(@alignCast(node))),
             c.PM_ELSE_NODE => try cc.compileElseNode(scope, @ptrCast(@alignCast(node))),

@@ -758,9 +758,13 @@ pub const RString = struct {
         try rt.defineFrozenMethod(rt.cString, "bytes", strBytes);
         try rt.defineFrozenMethod(rt.cString, "chars", strChars);
         try rt.defineFrozenMethod(rt.cString, "upcase", strUpcase);
+        try rt.defineFrozenMethod(rt.cString, "upcase!", strUpcaseBang);
         try rt.defineFrozenMethod(rt.cString, "downcase", strDowncase);
+        try rt.defineFrozenMethod(rt.cString, "downcase!", strDowncaseBang);
         try rt.defineFrozenMethod(rt.cString, "capitalize", strCapitalize);
+        try rt.defineFrozenMethod(rt.cString, "capitalize!", strCapitalizeBang);
         try rt.defineFrozenMethod(rt.cString, "swapcase", strSwapcase);
+        try rt.defineFrozenMethod(rt.cString, "swapcase!", strSwapcaseBang);
         try rt.defineFrozenMethod(rt.cString, "=~", strMatchOp);
         try rt.defineFrozenMethod(rt.cString, "match", strMatch);
         try rt.defineFrozenMethod(rt.cString, "match?", strMatchP);
@@ -1108,22 +1112,39 @@ pub const RString = struct {
 
     /// `String#upcase`, `#downcase`, `#capitalize`, `#swapcase`
     fn strUpcase(rt: *Runtime, recv: Value) Error!Value {
-        return caseMap(rt, recv, .upcase);
+        return caseMap(rt, recv, .upcase, false);
+    }
+
+    fn strUpcaseBang(rt: *Runtime, recv: Value) Error!Value {
+        return caseMap(rt, recv, .upcase, true);
     }
 
     fn strDowncase(rt: *Runtime, recv: Value) Error!Value {
-        return caseMap(rt, recv, .downcase);
+        return caseMap(rt, recv, .downcase, false);
+    }
+
+    fn strDowncaseBang(rt: *Runtime, recv: Value) Error!Value {
+        return caseMap(rt, recv, .downcase, true);
     }
 
     fn strCapitalize(rt: *Runtime, recv: Value) Error!Value {
-        return caseMap(rt, recv, .capitalize);
+        return caseMap(rt, recv, .capitalize, false);
+    }
+
+    fn strCapitalizeBang(rt: *Runtime, recv: Value) Error!Value {
+        return caseMap(rt, recv, .capitalize, true);
     }
 
     fn strSwapcase(rt: *Runtime, recv: Value) Error!Value {
-        return caseMap(rt, recv, .swapcase);
+        return caseMap(rt, recv, .swapcase, false);
     }
 
-    fn caseMap(rt: *Runtime, recv: Value, op: encoding.onig.Op) Error!Value {
+    fn strSwapcaseBang(rt: *Runtime, recv: Value) Error!Value {
+        return caseMap(rt, recv, .swapcase, true);
+    }
+
+    fn caseMap(rt: *Runtime, recv: Value, op: encoding.onig.Op, bang: bool) Error!Value {
+        if (bang and recv.isFrozen()) return rt.raiseFrozen(recv);
         const idx = recv.encodingIndex();
         // A string with no cased characters is the common case, so the mapper
         // reports whether it wrote anything different and we copy on no.
@@ -1134,7 +1155,16 @@ pub const RString = struct {
             error.UnknownEncoding => return rt.raisef(rt.eArgumentError, "unknown encoding", .{}),
             else => |e| return e,
         };
-        if (!changed) return initFrom(rt, recv, rt.cString);
+        if (!changed) return if (bang) Value.qnil else initFrom(rt, recv, rt.cString);
+        if (bang) {
+            const scope = rt.newScope();
+            defer scope.release();
+            const held = scope.hold(RString, recv);
+            if (held.ptr().isEvacuated()) held.ptr().ext().len = 0 else held.ptr().len = 0;
+            try RString.appendRaw(rt, held.get(), out.items);
+            if (held.get().cachedCoderange() != .unknown) held.get().setCoderange(.unknown);
+            return held.get();
+        }
         return rt.newStringIn(out.items, idx);
     }
 

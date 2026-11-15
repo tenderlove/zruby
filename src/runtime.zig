@@ -510,6 +510,7 @@ pub const Runtime = struct {
         try self.defineStringConst("RUBY_VERSION", version.ruby_version);
         _ = try self.defineConst("RUBY_PATCHLEVEL", Value.fromInt(version.ruby_patchlevel));
         try self.defineStringConst("RUBY_PLATFORM", version.platform);
+        try self.defineStringConst("RUBY_RELEASE_DATE", version.release_date);
         try self.defineStringConst("RUBY_DESCRIPTION", version.description);
 
         // Last, like CRuby's `Init_top_self`: it needs `Object` to have an allocator

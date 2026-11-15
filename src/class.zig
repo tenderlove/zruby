@@ -380,20 +380,47 @@ pub const RClass = struct {
         const scope = rt.newScope();
         defer scope.release();
         const cls = scope.holdRef(recv);
+        const append_features_id = try rt.intern("append_features");
+        const included_id = try rt.intern("included");
 
         var i = args.len;
         while (i > 0) {
             i -= 1;
-            if (!args[i].isModule()) {
+            const mod = scope.holdRef(args[i]);
+            if (!mod.get().isModule()) {
                 return rt.raisef(
                     rt.eTypeError,
                     "wrong argument type {s} (expected Module)",
-                    .{rt.nameOfClassOf(args[i])},
+                    .{rt.nameOfClassOf(mod.get())},
                 );
             }
-            try rt.includeModule(cls.get(), args[i]);
+            _ = try rt.funcall(mod.get(), append_features_id, &.{cls.get()});
+            _ = try rt.funcall(mod.get(), included_id, &.{cls.get()});
         }
         return cls.get();
+    }
+
+    fn modAppendFeatures(rt: *Runtime, recv: Value, mod: Value) Error!Value {
+        if (!mod.isClass() and !mod.isModule()) {
+            return rt.raisef(rt.eTypeError, "wrong argument type {s} (expected Module)", .{rt.nameOfClassOf(mod)});
+        }
+        const scope = rt.newScope();
+        defer scope.release();
+        const self_h = scope.holdRef(recv);
+        try rt.includeModule(mod, self_h.get());
+        return self_h.get();
+    }
+
+    fn modIncluded(_: *Runtime, _: Value, _: Value) Error!Value {
+        return Value.qnil;
+    }
+
+    pub fn primitiveModIncludeModule(rt: *Runtime, cls: Value, mod: Value) Error!Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const cls_h = scope.holdRef(cls);
+        try rt.includeModule(cls_h.get(), mod);
+        return cls_h.get();
     }
 
     /// `Module#===`
@@ -1191,6 +1218,8 @@ pub const RClass = struct {
         try rt.defineFrozenMethod(rt.cModule, "const_set", modConstSet);
         try rt.defineFrozenMethod(rt.cModule, "const_get", modConstGet);
         try rt.defineFrozenMethod(rt.cModule, "include", modInclude);
+        try rt.definePrivateFrozenMethod(rt.cModule, "append_features", modAppendFeatures);
+        try rt.definePrivateFrozenMethod(rt.cModule, "included", modIncluded);
         // Final so the compiler can fold `::String === x` into a type test.
         try rt.defineFinalMethod(rt.cModule, "===", modEqq);
         try rt.defineFrozenMethod(rt.cModule, "name", modName);

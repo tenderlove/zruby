@@ -1259,6 +1259,14 @@ pub fn builtinSocketRecvNonblock(
     }
 }
 
+pub fn builtinSocketGetHostname(rt: *Runtime, _: Value) Error!Value {
+    var buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
+    const name = std.posix.gethostname(&buf) catch |err| {
+        return rt.raisef(rt.eSystemCallError, "gethostname: {s}", .{@errorName(err)});
+    };
+    return try rt.newString(name);
+}
+
 const testing = std.testing;
 const Process = @import("process.zig").Process;
 

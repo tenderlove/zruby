@@ -20,6 +20,9 @@ pub const revision = build_options.git_rev;
 /// `RUBY_PLATFORM`, spelled as CRuby's configure would. See `rubyPlatform` in build.zig.
 pub const platform = build_options.ruby_platform;
 
+/// `RUBY_RELEASE_DATE`, from the git commit date.
+pub const release_date = build_options.git_date;
+
 /// The Zig toolchain this binary was built with.
 pub const zig_version = builtin.zig_version_string;
 

@@ -441,6 +441,40 @@ class Socket < BasicSocket
   def connect_nonblock sockaddr, exception: true
     Primitive.rb_socket_connect_nonblock self, sockaddr, exception
   end
+
+  # @frozen
+  #: () -> String
+  def self.gethostname
+    Primitive.rb_socket_gethostname self
+  end
+
+  # @frozen
+  #: (String | nil, String | Integer) -> Array[Socket]
+  def self.tcp_server_sockets host, port
+    ais = Addrinfo.getaddrinfo(host, port, nil, SOCK_STREAM, 0, nil)
+    sockets = []
+    begin
+      ais.each do |ai|
+        s = new(ai.afamily, ai.socktype, ai.protocol)
+        sockets << s
+        s.setsockopt(SOL_SOCKET, SO_REUSEADDR, 1)
+        s.bind(ai.to_sockaddr)
+        s.listen(SOMAXCONN)
+      end
+    rescue Exception
+      sockets.each(&:close)
+      raise
+    end
+    if block_given?
+      begin
+        yield sockets
+      ensure
+        sockets.each(&:close)
+      end
+    else
+      sockets
+    end
+  end
 end
 
 class Addrinfo

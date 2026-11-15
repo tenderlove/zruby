@@ -286,6 +286,51 @@ class IO
   end
 
   # @frozen
+  #: () -> bool
+  def nonblock?
+    Primitive.rb_builtin_io_nonblock_p(self)
+  end
+
+  # @frozen
+  #: (boolish) -> boolish
+  def nonblock= val
+    Primitive.rb_builtin_io_set_nonblock(self, val)
+  end
+
+  # @frozen
+  #: (?boolish) { (IO) -> untyped } -> untyped
+  def nonblock mode = true
+    prev = nonblock?
+    self.nonblock = mode
+    return prev unless block_given?
+
+    begin
+      yield self
+    ensure
+      self.nonblock = prev
+    end
+  end
+
+  # @frozen
+  #: () -> bool
+  def autoclose?
+    Primitive.rb_builtin_io_autoclose_p(self)
+  end
+
+  # @frozen
+  #: (boolish) -> boolish
+  def autoclose= val
+    Primitive.rb_builtin_io_set_autoclose(self, val)
+  end
+
+  # @frozen
+  #: () -> bool
+  def eof?
+    Primitive.rb_builtin_io_eof_p(self)
+  end
+  alias_method :eof, :eof?
+
+  # @frozen
   #: () -> Integer
   def pos
     Primitive.rb_builtin_io_pos(self)

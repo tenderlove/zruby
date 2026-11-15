@@ -575,6 +575,12 @@ class Array
   end
 
   # @frozen
+  #: () ?{ (untyped, untyped) -> Integer } -> self
+  def sort! &block
+    replace(sort(&block))
+  end
+
+  # @frozen
   #: (*untyped) -> Array
   def push *items
     i = 0

@@ -109,6 +109,74 @@ pub fn setNonblock(fd: i32) !void {
     if (std.c.fcntl(fd, std.c.F.SETFL, flags | nonblock) < 0) return error.FcntlFailed;
 }
 
+pub fn builtinIoNonblockP(rt: *Runtime, recv: Value) Error!Value {
+    const rio = try castIO(rt, recv);
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    const flags = std.c.fcntl(rio.fd, std.c.F.GETFL, @as(c_int, 0));
+    if (flags < 0) return errno.raise(rt, errno.last(), "fcntl(2)", null);
+    const nonblock: c_int = @intCast(@as(u32, @bitCast(std.c.O{ .NONBLOCK = true })));
+    return Value.fromBool((flags & nonblock) != 0);
+}
+
+pub fn builtinIoSetNonblock(rt: *Runtime, recv: Value, enable: Value) Error!Value {
+    const rio = try castIO(rt, recv);
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    const flags = std.c.fcntl(rio.fd, std.c.F.GETFL, @as(c_int, 0));
+    if (flags < 0) return errno.raise(rt, errno.last(), "fcntl(2)", null);
+    const nonblock: c_int = @intCast(@as(u32, @bitCast(std.c.O{ .NONBLOCK = true })));
+    const new_flags = if (enable.isTruthy()) flags | nonblock else flags & ~nonblock;
+    if (std.c.fcntl(rio.fd, std.c.F.SETFL, new_flags) < 0) return errno.raise(rt, errno.last(), "fcntl(2)", null);
+    return enable;
+}
+
+pub fn builtinIoAutocloseP(rt: *Runtime, recv: Value) Error!Value {
+    const rio = try castIO(rt, recv);
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    return Value.fromBool(rio.autoclose);
+}
+
+pub fn builtinIoSetAutoclose(rt: *Runtime, recv: Value, val: Value) Error!Value {
+    const rio = try castIO(rt, recv);
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    const want = val.isTruthy();
+    if (want and !rio.autoclose) {
+        rt.heap.registerFinalizer(recv);
+    }
+    rio.autoclose = want;
+    return val;
+}
+
+pub fn builtinIoEofP(rt: *Runtime, recv: Value) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const io_h = scope.hold(RIO, recv);
+    while (true) {
+        const rio = io_h.ptr();
+        if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+        if (!rio.readable) return rt.raiseWith(rt.eIOError, "not opened for reading");
+        if (rio.regular) {
+            var cst: std.c.Stat = undefined;
+            if (std.c.fstat(rio.fd, &cst) < 0) return Value.qtrue;
+            return Value.fromBool(rio.offset >= cst.size);
+        }
+        var b: [1]u8 = undefined;
+        const n = std.c.recvfrom(rio.fd, &b, 1, @as(c_uint, @intCast(std.c.MSG.PEEK)), null, null);
+        if (n > 0) return Value.qfalse;
+        if (n == 0) return Value.qtrue;
+        const e = errno.last();
+        switch (e) {
+            .INTR => try rt.checkInterruptsBlocking(),
+            .AGAIN => rt.scheduler.parkOnFd(rio.fd, .read, rio.fifo) catch return rt.raiseWith(rt.eIOError, "IO wait failed"),
+            .NOTSOCK => {
+                var cst: std.c.Stat = undefined;
+                if (std.c.fstat(rio.fd, &cst) < 0) return Value.qfalse;
+                return Value.fromBool(cst.size >= 0 and rio.offset >= cst.size);
+            },
+            else => return errno.raise(rt, e, "eof?", null),
+        }
+    }
+}
+
 pub fn open(path_z: [*:0]const u8, oflag: std.c.O, mode: c_uint) i32 {
     return std.c.open(path_z, oflag, mode);
 }
@@ -822,7 +890,11 @@ pub fn builtinIoClose(rt: *Runtime, recv: Value) Error!Value {
     defer scope.release();
     const io_h = scope.hold(RIO, recv);
     _ = try castIO(rt, recv);
-    io_h.ptr().closeFd();
+    if (io_h.ptr().autoclose) {
+        io_h.ptr().closeFd();
+    } else {
+        io_h.ptr().fd = -1;
+    }
     const pid = io_h.ptr().pid;
     if (pid <= 0) return Value.qnil;
     io_h.ptr().pid = -1;

@@ -119,7 +119,7 @@ class Module
   # @frozen
   #: (untyped) -> untyped
   def extend_object obj
-    obj.singleton_class.include self
+    Primitive.rb_mod_include_module obj.singleton_class, self
     obj
   end
 
