@@ -31,6 +31,24 @@ class Symbol
   end
 
   # @frozen
+  #: (Regexp | String) -> Integer?
+  def =~ pattern
+    to_s =~ pattern
+  end
+
+  # @frozen
+  #: (Regexp | String) ?{ (MatchData) -> untyped } -> MatchData?
+  def match pattern, &blk
+    to_s.match(pattern, &blk)
+  end
+
+  # @frozen
+  #: (Regexp | String) -> bool
+  def match? pattern
+    to_s.match?(pattern)
+  end
+
+  # @frozen
   #: () -> Proc
   def to_proc
     cached = Primitive.rb_sym_proc_lookup(self)

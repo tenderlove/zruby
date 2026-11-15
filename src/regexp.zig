@@ -1098,9 +1098,10 @@ fn castMatchData(rt: *Runtime, v: Value) Error!*RMatchData {
 }
 
 /// The subject a `Regexp` method was handed. `nil` is not an error — it just
-/// never matches — but anything that is not a String is.
+/// never matches — a `Symbol` converts to its name, and anything else raises.
 fn matchSubject(rt: *Runtime, arg: Value) Error!?Value {
     if (arg.isNil()) return null;
+    if (arg.isSymbol()) return try rt.newString(rt.symbols.nameOf(arg.toSymbolId()));
     if (!arg.isString()) {
         return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(arg)});
     }
@@ -1108,8 +1109,11 @@ fn matchSubject(rt: *Runtime, arg: Value) Error!?Value {
 }
 
 fn reMatch(rt: *Runtime, recv: Value, arg: Value) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const recv_h = scope.holdRef(recv);
     const subject = try matchSubject(rt, arg) orelse return rt.setBackref(Value.qnil);
-    return RRegexp.matchAgainst(rt, recv, subject, 0, false);
+    return RRegexp.matchAgainst(rt, recv_h.get(), subject, 0, false);
 }
 
 /// `=~` answers the byte offset rather than the `MatchData`, but sets `$~` the
@@ -1243,14 +1247,14 @@ fn reCaseEq(rt: *Runtime, recv: Value, arg: Value) Error!Value {
 }
 
 fn reMatchP(rt: *Runtime, recv: Value, arg: Value) Error!Value {
-    const re = try castRegexp(rt, recv);
-    if (arg.isNil()) return Value.qfalse;
-    if (!arg.isString()) {
-        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(arg)});
-    }
-    try re.prepare(rt, arg);
+    const scope = rt.newScope();
+    defer scope.release();
+    const recv_h = scope.holdRef(recv);
+    const subject = try matchSubject(rt, arg) orelse return Value.qfalse;
+    const re = try castRegexp(rt, recv_h.get());
+    try re.prepare(rt, subject);
     // Derived last: `prepare` can raise, but nothing it does moves a cell.
-    return if (re.search(arg.cast(RString).slice(), null) != null) Value.qtrue else Value.qfalse;
+    return if (re.search(subject.cast(RString).slice(), null) != null) Value.qtrue else Value.qfalse;
 }
 
 /// Test helper: compile `pattern` as UTF-8 outside any `Runtime`.

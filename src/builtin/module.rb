@@ -128,4 +128,10 @@ class Module
   def extended obj
     nil
   end
+
+  # @frozen
+  #: (Symbol | String, *(Symbol | String)) -> nil
+  def ruby2_keywords name, *names
+    nil
+  end
 end

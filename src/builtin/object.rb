@@ -37,7 +37,9 @@ class Object
       true
     end
   end
+end
 
+module Kernel
   # @frozen
   #: (untyped) -> bool
   def === other
@@ -51,13 +53,17 @@ class Object
   end
 
   # @frozen
+  #: (untyped) -> Integer?
+  def <=> other
+    equal?(other) || self == other ? 0 : nil
+  end
+
+  # @frozen
   #: () -> String
   def inspect
     "#<" + self.class.name + ":0x" + sprintf("%016x", Primitive.address_of(self)) + ">"
   end
-end
 
-module Kernel
   # @frozen
   #: (Module) -> bool
   def instance_of? mod
