@@ -345,6 +345,10 @@ pub const Scheduler = struct {
         const now = monotonicNs();
         while (self.timers.peek()) |t| {
             if (t.wake_at > now) return t.wake_at;
+            if (t.status == .runnable) {
+                self.clearDeadline(t);
+                continue;
+            }
             if (t.status == .io_wait and t.interruptible) {
                 self.reactor.cancel(t.rt.mem, t);
                 t.timed_out = true;

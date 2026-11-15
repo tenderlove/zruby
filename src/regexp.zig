@@ -1090,7 +1090,7 @@ pub fn builtinRegQuote(rt: *Runtime, str: Value) Error!Value {
             },
         }
     }
-    return try rt.newString(out[0..i]);
+    return try rt.newStringIn(out[0..i], str.encodingIndex());
 }
 
 fn castMatchData(rt: *Runtime, v: Value) Error!*RMatchData {

@@ -172,6 +172,12 @@ class Array
   end
 
   # @frozen
+  #: () -> Array
+  def to_ary
+    self
+  end
+
+  # @frozen
   #: () -> bool
   def empty?
     length.equal? 0
