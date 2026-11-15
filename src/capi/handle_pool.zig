@@ -1,6 +1,7 @@
 const std = @import("std");
 const Value = @import("../value.zig").Value;
 const Runtime = @import("../runtime.zig").Runtime;
+const RString = @import("../string.zig").RString;
 
 /// A stable 24-byte handle slot referenced by an index-based `VALUE` in C.
 ///
@@ -31,6 +32,7 @@ pub const FLAG_IN_USE: u32 = 1 << 0;
 pub const FLAG_MARKED: u32 = 1 << 1;
 pub const FLAG_GLOBAL: u32 = 1 << 2;
 pub const FLAG_OWN_BUF: u32 = 1 << 3;
+pub const FLAG_RSTRING_PTR: u32 = 1 << 4;
 
 const FREE_END: u32 = std.math.maxInt(u32);
 
@@ -63,8 +65,10 @@ pub const HandlePool = struct {
     allocator: std.mem.Allocator,
     slabs: std.ArrayList([]HandleSlot) = .empty,
     by_value: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    registered_addrs: std.AutoHashMapUnmanaged(*usize, void) = .empty,
     freelist_head: u32 = FREE_END,
     active_count: usize = 0,
+    rstring_ptr_count: u32 = 0,
 
     pub const SLAB_SHIFT: u5 = 11;
     pub const SLAB_CAPACITY: usize = @as(usize, 1) << SLAB_SHIFT; // 2048 slots (48KB per slab)
@@ -87,6 +91,7 @@ pub const HandlePool = struct {
         }
         self.slabs.deinit(self.allocator);
         self.by_value.deinit(self.allocator);
+        self.registered_addrs.deinit(self.allocator);
     }
 
     pub const HANDLE_TAG: usize = 0x8000_0000_0000_0000;
@@ -121,12 +126,35 @@ pub const HandlePool = struct {
     }
 
     pub fn freeOwnedBuf(self: *HandlePool, slot: *HandleSlot) void {
+        if (slot.slot_flags & FLAG_RSTRING_PTR != 0) {
+            slot.slot_flags &= ~FLAG_RSTRING_PTR;
+            self.rstring_ptr_count -= 1;
+        }
         if (slot.slot_flags & FLAG_OWN_BUF != 0 and slot.cstr_buf != 0) {
             const len: usize = slot.cstr_len;
             self.allocator.free(@as([*]u8, @ptrFromInt(slot.cstr_buf))[0 .. len + 1]);
             slot.cstr_buf = 0;
             slot.cstr_len = 0;
             slot.slot_flags &= ~FLAG_OWN_BUF;
+        }
+    }
+
+    pub fn syncStringPtrs(self: *HandlePool) void {
+        if (self.rstring_ptr_count == 0) return;
+        for (self.slabs.items) |slab| {
+            for (slab) |*slot| {
+                if (slot.slot_flags & (FLAG_IN_USE | FLAG_RSTRING_PTR) != (FLAG_IN_USE | FLAG_RSTRING_PTR)) continue;
+                if (slot.cstr_buf != 0 and slot.value.isString() and !slot.value.isFrozen()) {
+                    const rstr = slot.value.cast(RString);
+                    const copy_len = @min(rstr.byteLen(), @as(usize, slot.cstr_len));
+                    if (copy_len > 0) {
+                        @memcpy(rstr.mutablePtr()[0..copy_len], @as([*]const u8, @ptrFromInt(slot.cstr_buf))[0..copy_len]);
+                    }
+                }
+                slot.slot_flags &= ~FLAG_RSTRING_PTR;
+                self.rstring_ptr_count -= 1;
+                if (self.rstring_ptr_count == 0) return;
+            }
         }
     }
 
@@ -220,6 +248,15 @@ pub const HandlePool = struct {
         return encodeHandle(idx);
     }
 
+    pub fn registerAddress(self: *HandlePool, addr: *usize) !void {
+        try self.registered_addrs.put(self.allocator, addr, {});
+        self.markHandleValue(addr.*);
+    }
+
+    pub fn unregisterAddress(self: *HandlePool, addr: *usize) void {
+        _ = self.registered_addrs.remove(addr);
+    }
+
     pub fn clearMarks(self: *HandlePool) void {
         if (self.active_count == 0) return;
         for (self.slabs.items) |slab| {
@@ -230,6 +267,10 @@ pub const HandlePool = struct {
                     }
                 }
             }
+        }
+        var it = self.registered_addrs.keyIterator();
+        while (it.next()) |addr| {
+            self.markHandleValue(addr.*.*);
         }
     }
 
@@ -317,4 +358,29 @@ test "handle pool allocates index-based handles, deduplicates, and converts back
         try testing.expectEqual(special.raw(), c_spec);
         try testing.expectEqual(special, pool.toValue(c_spec));
     }
+}
+
+test "handle pool keeps registered addresses alive even when assigned after registration" {
+    const mem = testing.allocator;
+    const proc = try Process.init(mem);
+    defer proc.deinit(mem);
+    const rt = proc.runtime();
+
+    var pool = HandlePool.init(mem);
+    defer pool.deinit();
+
+    var global_var: usize = 0;
+    try pool.registerAddress(&global_var);
+
+    const str = try rt.newString("registered");
+    global_var = try pool.toCValue(rt, str);
+
+    pool.clearMarks();
+    pool.sweep();
+    try testing.expect(pool.isHandleSlot(global_var));
+
+    pool.unregisterAddress(&global_var);
+    pool.clearMarks();
+    pool.sweep();
+    try testing.expect(!pool.isHandleSlot(global_var));
 }

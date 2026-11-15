@@ -90,6 +90,14 @@ inline fn toC(rt: *Runtime, val: Value) usize {
     return rt.c_handles.toCValue(rt, val) catch raiseErr(rt, error.OutOfMemory);
 }
 
+inline fn toGlobalC(rt: *Runtime, val: Value) usize {
+    const c_val = toC(rt, val);
+    if (rt.c_handles.getSlot(c_val)) |slot| {
+        slot.slot_flags |= hp.FLAG_GLOBAL;
+    }
+    return c_val;
+}
+
 // Exported global variables for C extensions
 pub export var rb_cBasicObject: usize = 0;
 pub export var rb_cObject: usize = 0;
@@ -262,6 +270,7 @@ pub fn callCExt(vm: *VM, def: *RMethodDef, recv: Value, args: []const Value) Err
     };
     vm.ec.c_call_frame = &c_frame;
     defer vm.ec.c_call_frame = c_frame.prev;
+    defer if (rt.c_handles.rstring_ptr_count > 0) rt.c_handles.syncStringPtrs();
 
     var c_args_buf: [16]usize = undefined;
     var c_args_heap: ?[]usize = null;
@@ -549,9 +558,7 @@ pub export fn rb_gc_location(c_val: usize) callconv(.c) usize {
 
 pub export fn rb_gc_register_address(addr: *usize) callconv(.c) void {
     const rt = getActiveRuntime();
-    if (rt.c_handles.getSlot(addr.*)) |slot| {
-        slot.slot_flags |= hp.FLAG_GLOBAL | hp.FLAG_MARKED;
-    }
+    rt.c_handles.registerAddress(addr) catch raiseErr(rt, error.OutOfMemory);
 }
 
 pub export fn rb_global_variable(addr: *usize) callconv(.c) void {
@@ -560,9 +567,7 @@ pub export fn rb_global_variable(addr: *usize) callconv(.c) void {
 
 pub export fn rb_gc_unregister_address(addr: *usize) callconv(.c) void {
     const rt = getActiveRuntime();
-    if (rt.c_handles.getSlot(addr.*)) |slot| {
-        slot.slot_flags &= ~hp.FLAG_GLOBAL;
-    }
+    rt.c_handles.unregisterAddress(addr);
 }
 
 pub export fn rb_gc_register_mark_object(c_val: usize) callconv(.c) void {
@@ -616,14 +621,14 @@ pub export fn rb_undef_alloc_func(c_klass: usize) callconv(.c) void {
 pub export fn rb_define_module(name: [*:0]const u8) callconv(.c) usize {
     const rt = getActiveRuntime();
     const mod = unwrap(rt, rt.defineModule(std.mem.span(name)));
-    return toC(rt, mod);
+    return toGlobalC(rt, mod);
 }
 
 pub export fn rb_define_module_under(c_outer: usize, name: [*:0]const u8) callconv(.c) usize {
     const rt = getActiveRuntime();
     const outer = toVal(rt, c_outer);
     const mod = unwrap(rt, rt.defineModuleUnder(outer, std.mem.span(name)));
-    return toC(rt, mod);
+    return toGlobalC(rt, mod);
 }
 
 pub export fn rb_define_module_id_under(c_outer: usize, id: usize) callconv(.c) usize {
@@ -632,14 +637,14 @@ pub export fn rb_define_module_id_under(c_outer: usize, id: usize) callconv(.c) 
     const sym_id = cIdToSymId(rt, id);
     const name = rt.symbols.nameOf(sym_id);
     const mod = unwrap(rt, rt.defineModuleUnder(outer, name));
-    return toC(rt, mod);
+    return toGlobalC(rt, mod);
 }
 
 pub export fn rb_define_class(name: [*:0]const u8, c_super: usize) callconv(.c) usize {
     const rt = getActiveRuntime();
     const super = if (c_super == 0) rt.cObject else toVal(rt, c_super);
     const cls = unwrap(rt, rt.defineClass(std.mem.span(name), super));
-    return toC(rt, cls);
+    return toGlobalC(rt, cls);
 }
 
 pub export fn rb_define_class_under(c_outer: usize, name: [*:0]const u8, c_super: usize) callconv(.c) usize {
@@ -647,7 +652,7 @@ pub export fn rb_define_class_under(c_outer: usize, name: [*:0]const u8, c_super
     const outer = toVal(rt, c_outer);
     const super = if (c_super == 0) rt.cObject else toVal(rt, c_super);
     const cls = unwrap(rt, rt.defineClassUnder(outer, std.mem.span(name), super));
-    return toC(rt, cls);
+    return toGlobalC(rt, cls);
 }
 
 pub export fn rb_define_class_id_under(c_outer: usize, id: usize, c_super: usize) callconv(.c) usize {
@@ -657,7 +662,7 @@ pub export fn rb_define_class_id_under(c_outer: usize, id: usize, c_super: usize
     const sym_id = cIdToSymId(rt, id);
     const name = rt.symbols.nameOf(sym_id);
     const cls = unwrap(rt, rt.defineClassUnder(outer, name, super));
-    return toC(rt, cls);
+    return toGlobalC(rt, cls);
 }
 
 pub export fn rb_include_module(c_klass: usize, c_mod: usize) callconv(.c) void {
@@ -1512,7 +1517,19 @@ pub export fn rb_str_resize(c_str: usize, len: c_long) callconv(.c) usize {
 pub export fn rb_str_set_len(c_str: usize, len: c_long) callconv(.c) void {
     const rt = getActiveRuntime();
     if (len < 0) raiseErr(rt, rt.raiseWith(rt.eArgumentError, "negative string size (or size too big)"));
-    unwrapVoid(rt, RString.setLen(rt, toVal(rt, c_str), @intCast(len)));
+    const ulen: usize = @intCast(len);
+    const val = toVal(rt, c_str);
+    if (rt.c_handles.getSlot(c_str)) |slot| {
+        if (slot.slot_flags & hp.FLAG_RSTRING_PTR != 0 and slot.cstr_buf != 0 and val.isString() and !val.isFrozen()) {
+            const copy_len = @min(ulen, @as(usize, slot.cstr_len));
+            if (copy_len > 0) {
+                @memcpy(val.cast(RString).mutablePtr()[0..copy_len], @as([*]const u8, @ptrFromInt(slot.cstr_buf))[0..copy_len]);
+            }
+            slot.slot_flags &= ~hp.FLAG_RSTRING_PTR;
+            rt.c_handles.rstring_ptr_count -= 1;
+        }
+    }
+    unwrapVoid(rt, RString.setLen(rt, val, ulen));
 }
 
 pub export fn rb_str_capacity(c_str: usize) callconv(.c) usize {
@@ -1554,7 +1571,15 @@ pub export fn rb_rstring_ptr(c_val: usize) callconv(.c) ?[*]u8 {
     const rt = getActiveRuntime();
     const val = toVal(rt, c_val);
     if (!val.isString()) return null;
-    return val.cast(RString).mutablePtr();
+    const slot = rt.c_handles.getSlot(c_val) orelse return val.cast(RString).mutablePtr();
+    if (slot.slot_flags & hp.FLAG_RSTRING_PTR != 0 and slot.cstr_buf != 0) {
+        return @ptrFromInt(slot.cstr_buf);
+    }
+    const slice = val.cast(RString).slice();
+    const cstr = rt.c_handles.setOwnedCStr(slot, slice) catch raiseErr(rt, error.OutOfMemory);
+    slot.slot_flags |= hp.FLAG_RSTRING_PTR;
+    rt.c_handles.rstring_ptr_count += 1;
+    return @constCast(cstr);
 }
 
 pub export fn rb_rstring_len(c_val: usize) callconv(.c) c_long {
