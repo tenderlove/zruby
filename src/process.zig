@@ -63,12 +63,8 @@ pub const Process = struct {
         const self = try mem.create(Process);
         errdefer mem.destroy(self);
 
-        const heap = Heap.init(mem, gc) catch |err| {
+        const shared = Shared.init(mem, gc) catch |err| {
             gc.deinit(mem);
-            return err;
-        };
-        const shared = Shared.init(mem, heap) catch |err| {
-            heap.deinit(mem);
             return err;
         };
         errdefer shared.deinit(mem);

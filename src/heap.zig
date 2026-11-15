@@ -7,27 +7,35 @@ const Runtime = runtime.Runtime;
 const Error = runtime.Error;
 const RNumeric = @import("numeric.zig").RNumeric;
 
+/// One Ractor's way into the shared `Gc`.
 pub const Heap = struct {
     gc: *Gc,
+    rt: *Runtime,
 
     allocation_count: u64 = 0,
 
-    pub fn init(mem: std.mem.Allocator, gc: *Gc) !*Heap {
+    pub fn init(mem: std.mem.Allocator, gc: *Gc, rt: *Runtime) !*Heap {
         const heap = try mem.create(Heap);
-        heap.* = .{ .gc = gc };
+        heap.* = .{ .gc = gc, .rt = rt };
         return heap;
     }
 
-    /// Teardown. The `Gc` owns every object cell and frees them in its own `deinit`,
-    /// and the handle stack is inline, so there is no memory to release here — only a
-    /// registration to withdraw.
+    /// The `Gc` owns every object cell and frees them in its own `deinit`.
     pub fn deinit(self: *Heap, mem: std.mem.Allocator) void {
         // Paired with a `Gc.registerHeap`, if the caller made one. A VM doesn't:
         // `VM.forEachRoot` walks these handles itself. Identity-checked on the way
         // out, so a heap going away cannot unroot one that registered after it.
         self.gc.unregisterHeap(self);
-        self.gc.deinit(mem);
         mem.destroy(self);
+    }
+
+    /// Stop every other Ractor for a collection, until `restartWorld`.
+    pub fn stopWorld(self: *Heap) void {
+        self.rt.shared.barrier.stop(self.rt);
+    }
+
+    pub fn restartWorld(self: *Heap) void {
+        self.rt.shared.barrier.restart(self.rt);
     }
 
     /// Allocate one raw object cell of `size` bytes from the collector — the

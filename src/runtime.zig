@@ -58,6 +58,7 @@ const Scheduler = @import("scheduler.zig").Scheduler;
 const Preemption = @import("scheduler.zig").Preemption;
 const HandlePool = @import("capi/handle_pool.zig").HandlePool;
 const Shared = @import("shared.zig").Shared;
+const barrier_mod = @import("barrier.zig");
 const bridge = @import("capi/bridge.zig");
 const signal = @import("signal.zig");
 
@@ -256,6 +257,8 @@ pub const Runtime = struct {
     eUndefinedConversionError: Value = Value.absent,
 
     interrupt: std.atomic.Value(u32) = .init(0),
+    /// Guarded by `shared.barrier.mutex`.
+    parked: barrier_mod.Parked = .scheduler,
     in_trap: bool = false,
 
     sym_proc_cache: Value = Value.qnil,
@@ -298,7 +301,7 @@ pub const Runtime = struct {
         try io.randomSecure(&seed);
         rt.* = .{
             .mem = mem,
-            .heap = shared.heap,
+            .heap = undefined,
             .io = io,
             .prng = .init(@bitCast(seed)),
             .boot_seed = @bitCast(seed),
@@ -311,8 +314,15 @@ pub const Runtime = struct {
         return rt;
     }
 
-    /// Another Ractor's runtime, sharing `parent`'s classes and `Shared`.
+    /// Another Ractor's runtime, sharing `parent`'s classes and `Shared`. Returns it
+    /// parked. Allocates, like any call that can collect.
     pub fn initRactor(parent: *Runtime) !*Runtime {
+        // The setup runs as the new Ractor on this OS thread, so `parent` parks for it
+        // rather than hold up a collection the setup starts.
+        const barrier = &parent.shared.barrier;
+        barrier.park(parent, .{ .fiber = @frameAddress() });
+        defer barrier.unpark(parent);
+
         const mem = parent.mem;
         const rt = try mem.create(Runtime);
         errdefer mem.destroy(rt);
@@ -333,18 +343,22 @@ pub const Runtime = struct {
         rt.sym_proc_cache = .qnil;
         rt.top_self = .absent;
         rt.vm = undefined;
+        rt.heap = undefined;
         try rt.attach();
         errdefer rt.detach();
         rt.main_thread.cast(ObjectHeader).setClass(rt.heap, rt.cThread);
         try rt.initTopSelf();
+        barrier.park(rt, .scheduler);
         return rt;
     }
 
-    /// Joins `shared`'s Ractor list, which roots it, then makes the VM and main
-    /// thread. Joining comes first: the copied class fields have to be updated by
-    /// any collection from here on.
+    /// Joins `shared`'s Ractor list, running, then makes the heap, VM and main thread.
+    /// Joining comes first: it roots the copied class fields, which every collection
+    /// from here on has to update.
     fn attach(self: *Runtime) !void {
-        try self.shared.addRactor(self.mem, self);
+        self.heap = try Heap.init(self.mem, self.shared.gc, self);
+        errdefer self.heap.deinit(self.mem);
+        try self.shared.addRactor(self);
         errdefer self.shared.removeRactor(self);
         self.vm = try VM.initWithEnviron(self.mem, self);
     }
@@ -353,6 +367,16 @@ pub const Runtime = struct {
         self.shared.removeRactor(self);
         self.scheduler.deinit(self.mem);
         self.mem.destroy(self.vm);
+        self.heap.deinit(self.mem);
+    }
+
+    /// From a collecting Ractor: park at the next safepoint.
+    pub fn requestSafepoint(self: *Runtime) void {
+        _ = self.interrupt.fetchOr(Interrupt.safepoint, .release);
+    }
+
+    pub fn clearSafepoint(self: *Runtime) void {
+        _ = self.interrupt.fetchAnd(~Interrupt.safepoint, .release);
     }
 
     /// Define enough of the class graph to start using the main API.
@@ -577,6 +601,12 @@ pub const Runtime = struct {
         self.scheduler.setMain(ts);
 
         return ts;
+    }
+
+    /// For a Ractor about to run on the calling OS thread: its main thread uses
+    /// this thread's stack.
+    pub fn adoptThread(self: *Runtime) void {
+        self.scheduler.main.ec().cstack_limit = mainStackLimit();
     }
 
     fn mainStackLimit() usize {
@@ -2280,6 +2310,7 @@ pub const Runtime = struct {
         const fatal: u32 = 2;
         const deadlock: u32 = 4;
         const timeslice: u32 = 8;
+        const safepoint: u32 = 16;
     };
 
     /// Put `errinfo` back in flight as a fatal error, CRuby's `rb_exc_fatal`.
@@ -2350,6 +2381,7 @@ pub const Runtime = struct {
     }
 
     fn checkInterruptsAt(self: *Runtime, blocking: bool) Error!void {
+        if (self.interrupt.load(.acquire) & Interrupt.safepoint != 0) self.shared.barrier.safepoint(self);
         if (self.interrupt.load(.acquire) & Interrupt.timeslice != 0) {
             _ = self.interrupt.fetchAnd(~Interrupt.timeslice, .acq_rel);
             self.scheduler.preempt();
@@ -2902,10 +2934,7 @@ pub const Runtime = struct {
 
     pub fn collectNow(self: *Runtime) void {
         if (build_options.gc_backend == .zig) {
-            if (self.gc().root_walk != null) {
-                const stats = self.gc().collectRegistered(self.heap);
-                self.gc().afterCollect(stats.live);
-            }
+            self.gc().collectNow(self.heap);
         } else {
             self.gc().requestGc();
         }
@@ -2943,6 +2972,7 @@ pub const Runtime = struct {
         // (main_ec) and by their fibers.
         self.scheduler.deinit(self.mem);
         self.mem.destroy(self.vm);
+        self.heap.deinit(self.mem);
         self.mem.destroy(self);
     }
 };

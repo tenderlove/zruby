@@ -643,8 +643,11 @@ pub const Scheduler = struct {
                 if (self.blocking.kickInterrupted() or self.dns_blocking.kickInterrupted()) {
                     timeout = @min(timeout orelse Blocking.kick_interval_ns, Blocking.kick_interval_ns);
                 }
-                _ = self.reactor.poll(self.main.rt.mem, timeout) catch
+                const rt = self.main.rt;
+                rt.shared.barrier.park(rt, .scheduler);
+                _ = self.reactor.poll(rt.mem, timeout) catch
                     @panic("green threads: reactor poll failed");
+                rt.shared.barrier.unpark(rt);
                 self.blocking.wakeFinished();
                 self.dns_blocking.wakeFinished();
                 self.serviceInterrupt();

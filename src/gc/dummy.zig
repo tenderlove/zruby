@@ -12,6 +12,7 @@ const object = @import("../object.zig");
 const IdentityHash = @import("../hash.zig").IdentityHash;
 const Heap = @import("../heap.zig").Heap;
 const Process = @import("../process.zig").Process;
+const Runtime = @import("../runtime.zig").Runtime;
 
 /// Words in the first to-space: 256 KiB.
 const initial_space_words: usize = 32 * 1024;
@@ -165,6 +166,7 @@ pub const Gc = struct {
     /// Where spaces and the collector's own tables come from. Never single cells, so
     /// the testing allocator's checks stay cheap under test.
     backing: std.mem.Allocator,
+    heap_lock: std.Io.Mutex = .init,
 
     /// Where cells are allocated.
     to: *Space,
@@ -388,6 +390,8 @@ pub const Gc = struct {
     /// where anything the caller means to keep is already held. Collecting after the
     /// cell is handed out would lose it, since nothing roots it yet.
     pub fn alloc(self: *Gc, heap: *Heap, size: usize) ![]u64 {
+        self.lockHeap(heap.rt);
+        defer self.unlockHeap(heap.rt);
         const n = @max(1, (size + 7) / 8);
         if (self.gc_requested) self.collectAtSafepoint(heap);
         const words = self.to.bump(n) orelse blk: {
@@ -400,10 +404,32 @@ pub const Gc = struct {
         return words;
     }
 
+    /// Parked while it waits, so a Ractor collecting with the lock held isn't left
+    /// waiting on this one.
+    fn lockHeap(self: *Gc, rt: *Runtime) void {
+        if (self.heap_lock.tryLock()) return;
+        rt.shared.barrier.park(rt, .{ .fiber = @frameAddress() });
+        self.heap_lock.lockUncancelable(rt.io);
+        rt.shared.barrier.unpark(rt);
+    }
+
+    fn unlockHeap(self: *Gc, rt: *Runtime) void {
+        self.heap_lock.unlock(rt.io);
+    }
+
     fn collectAtSafepoint(self: *Gc, heap: *Heap) void {
         if (self.root_walk == null) return;
+        heap.stopWorld();
+        defer heap.restartWorld();
         const stats = self.collectRegistered(heap);
         self.afterCollect(stats.live);
+    }
+
+    /// `GC.start`: collect now, from outside an allocation.
+    pub fn collectNow(self: *Gc, heap: *Heap) void {
+        self.lockHeap(heap.rt);
+        defer self.unlockHeap(heap.rt);
+        self.collectAtSafepoint(heap);
     }
 
     /// Start a fresh to-space with room for `n` words, condemning the full one with

@@ -398,16 +398,12 @@ pub const VM = struct {
         return try self.eval(iseq);
     }
 
-    fn scanFiberCStack(rt: *Runtime, fiber: *const @import("../../fiber.zig").FiberState, is_current: bool) void {
+    fn scanFiberCStack(rt: *Runtime, fiber: *const @import("../../fiber.zig").FiberState, live_sp: ?usize) void {
         var maybe_frame = fiber.ec.c_call_frame;
         if (maybe_frame == null) return;
 
-        const current_sp: usize = if (is_current or fiber.on_cpu)
-            bridge.readSp()
-        else if (fiber.context.stack_pointer) |sp|
-            @intFromPtr(sp)
-        else
-            return;
+        const current_sp: usize = live_sp orelse
+            if (fiber.context.stack_pointer) |sp| @intFromPtr(sp) else return;
 
         var cur_bottom = current_sp & ~@as(usize, 7);
         while (maybe_frame) |frame| {
@@ -423,11 +419,18 @@ pub const VM = struct {
         }
     }
 
+    /// A running Ractor is the one collecting, so its stack is this thread's; a
+    /// parked one recorded where it stopped.
     pub fn scanThreadCStack(rt: *Runtime, t: *const @import("../../thread.zig").ThreadState) void {
-        const is_current = (t == rt.scheduler.current);
-        scanFiberCStack(rt, t.root_fiber, is_current and t.fiber == t.root_fiber);
+        const sp: ?usize = switch (rt.parked) {
+            .running => bridge.readSp(),
+            .fiber => |sp| sp,
+            .scheduler => null,
+        };
+        const live_sp = if (t == rt.scheduler.current) sp else null;
+        scanFiberCStack(rt, t.root_fiber, if (t.fiber == t.root_fiber) live_sp else null);
         if (t.fiber != t.root_fiber) {
-            scanFiberCStack(rt, t.fiber, is_current);
+            scanFiberCStack(rt, t.fiber, live_sp);
         }
     }
 
