@@ -517,6 +517,7 @@ module Enumerable
   alias detect find
   alias entries to_a
   alias filter select
+  alias find_all select
   alias member? include?
   alias reduce inject
   private
