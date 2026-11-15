@@ -114,7 +114,7 @@ pub const LirInsn = union(enum) {
 
     ldrimm: struct { dst: Reg, val: Immediate },
     dup: struct { dst: Reg, src: Reg, layout: object.Layout },
-    toregexp: struct { dst: Reg, src: Reg, options: regexp.Options },
+    toregexp: struct { dst: Reg, src: Reg, options: regexp.Options, enc: ?encoding.Index = null },
     getbackref: struct { dst: Reg, which: regexp.Backref },
     anytostring: struct { dst: Reg, recv: Reg, str: Reg },
     concatstring: struct { dst: Reg, lhs: Reg, rhs: Reg },
@@ -977,6 +977,7 @@ const LirAssembler = struct {
                 .dst = site.write(insn),
                 .src = try site.read(x.val),
                 .options = x.options,
+                .enc = x.enc,
             } }),
             .getbackref => |x| try self.append(mem, insn, .{ .getbackref = .{
                 .dst = site.write(insn),

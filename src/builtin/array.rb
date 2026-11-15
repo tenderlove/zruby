@@ -691,6 +691,62 @@ class Array
     h
   end
 
+  # @frozen
+  #: (*Array[untyped]) -> Array[Array[untyped]]
+  #: (*Array[untyped]) { (Array[untyped]) -> void } -> self
+  def product *others
+    arys = [self]
+    i = 0
+    until i >= others.length
+      other = others[i]
+      coerced = if Primitive.rb_builtin_is_array(other)
+        other
+      elsif Primitive.rb_respond_to(other, :to_ary)
+        other.to_ary
+      end
+      unless Primitive.rb_builtin_is_array(coerced)
+        raise TypeError, "no implicit conversion of #{other.class} into Array"
+      end
+      arys << coerced
+      i = i.saturating_succ
+    end
+
+    has_block = block_given?
+    out = has_block ? nil : []
+    j = 0
+    until j >= arys.length
+      if arys[j].length.equal?(0)
+        return has_block ? self : []
+      end
+      j = j.saturating_succ
+    end
+
+    indices = Array.new(arys.length, 0)
+    while true
+      tuple = []
+      k = 0
+      until k >= arys.length
+        tuple << arys[k][indices[k]]
+        k = k.saturating_succ
+      end
+      if has_block
+        yield tuple
+      else
+        out << tuple
+      end
+
+      pos = arys.length - 1
+      while pos >= 0
+        indices[pos] = indices[pos] + 1
+        break if indices[pos] < arys[pos].length
+        indices[pos] = 0
+        pos -= 1
+      end
+      break if pos < 0
+    end
+    has_block ? self : out
+  end
+
   private
 
   # @frozen

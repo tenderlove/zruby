@@ -970,8 +970,8 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .getbackref = .{ .which = which } });
     }
 
-    pub fn pushToRegexp(self: *Scope, val: *Insn, options: regexp.Options) !*Insn {
-        return try self.pushInsn(.{ .toregexp = .{ .val = val, .options = options } });
+    pub fn pushToRegexp(self: *Scope, val: *Insn, options: regexp.Options, enc: ?encoding.Index) !*Insn {
+        return try self.pushInsn(.{ .toregexp = .{ .val = val, .options = options, .enc = enc } });
     }
 
     pub fn pushLoadSymbol(self: *Scope, name: []const u8) !*Insn {

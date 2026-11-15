@@ -2583,7 +2583,8 @@ pub const VM = struct {
                 self.ec.sp = sp;
                 // Through `intoHandler`: a pattern Onigmo rejects is a `RegexpError`
                 // a `rescue` around the literal can catch.
-                regs[x.dst] = buildRegexp(self.rt, regs[x.src], x.options) catch |err| {
+                const enc: ?encoding.Index = if (x.enc == 0) null else @enumFromInt(x.enc - 1);
+                regs[x.dst] = buildRegexp(self.rt, regs[x.src], x.options, enc) catch |err| {
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.step(publish, pc);
                 };
@@ -4229,11 +4230,32 @@ fn definedValue(rt: *Runtime, kind: ir.DefinedKind, on: Value, caller: Value, id
 
 /// `/#{...}/` at run time. The source is copied and frozen because the `Regexp`
 /// keeps it, and the register holds whatever `concatstring` just built.
-fn buildRegexp(rt: *Runtime, joined: Value, options: regexp.Options) RtError!Value {
+fn buildRegexp(rt: *Runtime, joined: Value, options: regexp.Options, enc: ?encoding.Index) RtError!Value {
     const scope = rt.newScope();
     defer scope.release();
     const held = scope.holdRef(joined);
-    return RRegexp.init(rt, try rt.dupFrozenString(held.get()), options);
+    var opts = options;
+    var src = held.get();
+    const is_seven_bit = encoding.get(src.encodingIndex()).asciiCompatible() and
+        encoding.coderange.searchNonAscii(src.cast(RString).slice()) == null;
+    if (enc) |target_idx| {
+        if (src.encodingIndex() != target_idx) {
+            if (!is_seven_bit) {
+                return rt.raiseWith(rt.eRegexpError, "encoding mismatch in interpolated regexp");
+            }
+            src = try rt.newStringIn(src.cast(RString).slice(), target_idx);
+        }
+    } else if (opts.encoding_none) {
+        if (is_seven_bit) {
+            if (src.encodingIndex() != .us_ascii) {
+                src = try rt.newStringIn(src.cast(RString).slice(), .us_ascii);
+            }
+        } else if (src.encodingIndex() != .ascii_8bit) {
+            return rt.raiseWith(rt.eRegexpError, "ASCII-8BIT regexp with non-ASCII pattern");
+        }
+        opts.fixed_encoding = false;
+    }
+    return RRegexp.init(rt, try rt.dupFrozenString(src), opts);
 }
 
 /// Opcodes are dense from 0, so this is also the first *invalid* op byte, which is
@@ -4351,7 +4373,7 @@ pub const ConcatString = bitpack struct(u64) { op: Op, dst: u8, lhs: u8, rhs: u8
 pub const Eql = bitpack struct(u64) { op: Op, dst: u8, lhs: u8, rhs: u8, _pad: u32 = 0 };
 pub const GetBackref = bitpack struct(u64) { op: Op, dst: u8, which: regexp.Backref, _pad: u32 = 0 };
 
-pub const ToRegexp = bitpack struct(u64) { op: Op, dst: u8, src: u8, options: regexp.Options, _pad: u32 = 0 };
+pub const ToRegexp = bitpack struct(u64) { op: Op, dst: u8, src: u8, options: regexp.Options, enc: u8 = 0, _pad: u24 = 0 };
 /// Same widths as `Str` and deliberately a different type: `sym` indexes the *symbol*
 /// pool, and a site that fed one of these to the literal pool would be a bug.
 pub const Sym = bitpack struct(u64) { op: Op, dst: u8, sym: u16, _pad: u32 = 0 };
@@ -4890,7 +4912,7 @@ const Pools = struct {
                 .rhs = try p.reg(x.rhs),
             }),
             .dup => |x| @bitCast(Dup{ .op = .dup, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .layout = x.layout }),
-            .toregexp => |x| @bitCast(ToRegexp{ .op = .toregexp, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .options = x.options }),
+            .toregexp => |x| @bitCast(ToRegexp{ .op = .toregexp, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .options = x.options, .enc = if (x.enc) |e| @as(u8, @intFromEnum(e)) + 1 else 0 }),
             .getbackref => |x| @bitCast(GetBackref{ .op = .getbackref, .dst = try p.reg(x.dst), .which = x.which }),
             .ldrsym => |x| @bitCast(Sym{
                 .op = .ldrsym,
@@ -5683,7 +5705,7 @@ pub fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir
         .ldrimm => |x| .{ .ldrimm = .{ .dst = x.dst, .val = try immediateAt(iseq, x.k) } },
         .ldri => |x| .{ .ldrimm = .{ .dst = x.dst, .val = .{ .imm = x.value() } } },
         .dup => |x| .{ .dup = .{ .dst = x.dst, .src = x.src, .layout = x.layout } },
-        .toregexp => |x| .{ .toregexp = .{ .dst = x.dst, .src = x.src, .options = x.options } },
+        .toregexp => |x| .{ .toregexp = .{ .dst = x.dst, .src = x.src, .options = x.options, .enc = if (x.enc == 0) null else @enumFromInt(x.enc - 1) } },
         .getbackref => |x| .{ .getbackref = .{ .dst = x.dst, .which = x.which } },
         .anytostring => |x| .{ .anytostring = .{ .dst = x.dst, .recv = x.recv, .str = x.str } },
         .concatstring => |x| .{ .concatstring = .{ .dst = x.dst, .lhs = x.lhs, .rhs = x.rhs } },

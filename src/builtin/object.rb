@@ -293,6 +293,27 @@ module Kernel
   end
 
   # @frozen
+  #: (untyped) -> Float
+  def Float arg
+    return arg if arg.is_a?(Float)
+    return arg.to_f if arg.is_a?(Integer)
+    raise TypeError, "can't convert nil into Float" if arg.nil?
+
+    if Primitive.rb_builtin_is_string(arg)
+      f = Primitive.rb_str_to_f_strict(arg)
+      raise ArgumentError, "invalid value for Float(): #{arg.inspect}" if f.nil?
+      return f
+    end
+
+    if Primitive.rb_respond_to(arg, :to_f)
+      f = arg.to_f
+      return f if f.is_a?(Float)
+      raise TypeError, "can't convert #{arg.class} into Float (#{arg.class}#to_f gives #{f.class})"
+    end
+    raise TypeError, "can't convert #{arg.class} into Float"
+  end
+
+  # @frozen
   #: (untyped) -> Array
   def Array arg
     return arg if Primitive.rb_builtin_is_array(arg)

@@ -404,6 +404,27 @@ pub const RString = struct {
         return (try parseInteger(rt, str, base, true)) orelse Value.qnil;
     }
 
+    pub fn builtinStrToFStrict(rt: *Runtime, str: Value) Error!Value {
+        const raw = std.mem.trim(u8, str.cast(RString).slice(), " \t\r\n\x0b\x0c");
+        if (raw.len == 0) return Value.qnil;
+        var clean: std.ArrayList(u8) = .empty;
+        defer clean.deinit(rt.mem);
+        for (raw, 0..) |ch, i| {
+            if (ch == '_') {
+                if (i == 0 or i + 1 == raw.len or !std.ascii.isDigit(raw[i - 1]) or !std.ascii.isDigit(raw[i + 1])) {
+                    return Value.qnil;
+                }
+                continue;
+            }
+            try clean.append(rt.mem, ch);
+        }
+        const s = clean.items;
+        const body = if (s.len > 0 and (s[0] == '+' or s[0] == '-')) s[1..] else s;
+        if (body.len == 0 or (!std.ascii.isDigit(body[0]) and body[0] != '.')) return Value.qnil;
+        const d = std.fmt.parseFloat(f64, s) catch return Value.qnil;
+        return Value.flonumFromDouble(d) orelse @import("numeric.zig").RFloat.init(rt, d);
+    }
+
     fn parseInteger(rt: *Runtime, str: Value, base: i64, strict: bool) Error!?Value {
         var mag: std.ArrayList(bignum.Digit) = .empty;
         defer mag.deinit(rt.mem);

@@ -4425,13 +4425,15 @@ pub const Compiler = struct {
             return scope.pushLoadRegexp(literal.items, enc, options);
         }
 
-        // `/#{x}/u` has to associate the encoding with the joined string before
-        // compiling it, which `toregexp` has no way to say. `/o` (`ONCE`) is ignored.
-        const forces_encoding = c.PM_REGULAR_EXPRESSION_FLAGS_UTF_8 |
-            c.PM_REGULAR_EXPRESSION_FLAGS_EUC_JP |
-            c.PM_REGULAR_EXPRESSION_FLAGS_WINDOWS_31J |
-            c.PM_REGULAR_EXPRESSION_FLAGS_ASCII_8BIT;
-        if (flags & forces_encoding != 0) return cc.notImplemented(@ptrCast(node), "an encoding flag on an interpolated regexp");
+        // `/o` (`ONCE`) is ignored.
+        const forced_enc: ?encoding.Index = if (flags & c.PM_REGULAR_EXPRESSION_FLAGS_UTF_8 != 0)
+            .utf_8
+        else if (flags & c.PM_REGULAR_EXPRESSION_FLAGS_EUC_JP != 0)
+            .euc_jp
+        else if (flags & c.PM_REGULAR_EXPRESSION_FLAGS_WINDOWS_31J != 0)
+            .windows_31j
+        else
+            null;
         // The joined string's own encoding decides, so the compile-time guess is
         // only good for the pinning bit.
         options.fixed_encoding = fixed and (flags & c.PM_REGULAR_EXPRESSION_FLAGS_FORCED_US_ASCII_ENCODING == 0);
@@ -4445,7 +4447,7 @@ pub const Compiler = struct {
             acc = if (acc) |a| try scope.pushConcatString(a, str) else str;
         }
         const joined = acc orelse try scope.pushLoadString("", prism.encodingIndexOf(cc.parser));
-        return scope.pushToRegexp(joined, options);
+        return scope.pushToRegexp(joined, options, forced_enc);
     }
 
     fn compileSymbolNode(_: *Compiler, scope: *Scope, node: *const c.pm_symbol_node_t) !*Insn {

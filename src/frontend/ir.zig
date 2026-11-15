@@ -531,6 +531,7 @@ pub const Instruction = union(InstructionName) {
     toregexp: struct {
         val: *Insn,
         options: regexp.Options,
+        enc: ?encoding.Index = null,
     },
 
     /// `$1`, `$&`, `` $` ``, `$'`, `$+` — a piece of the last match. Reads `$~`,

@@ -653,7 +653,7 @@ const Lifter = struct {
                 break :blk null;
             },
             .getbackref => |x| try scope.pushGetBackref(x.which),
-            .toregexp => |x| try scope.pushToRegexp(args[0], x.options),
+            .toregexp => |x| try scope.pushToRegexp(args[0], x.options, x.enc),
             .anytostring => try scope.pushAnyToString(args[0], args[1]),
             .concatstring => try scope.pushConcatString(args[0], args[1]),
             .newhash => try scope.pushNewHash(args[0]),

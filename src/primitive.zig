@@ -155,6 +155,7 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_rational_raw", RNumeric.builtinRationalRaw, .initOne(.object)),
     Builtin.of("rb_complex_raw", RNumeric.builtinComplexRaw, .initOne(.object)),
     Builtin.of("rb_str_to_inum_strict", RString.builtinStrToInumStrict, .initMany(&.{ .fixnum, .bignum, .nil })),
+    Builtin.of("rb_str_to_f_strict", RString.builtinStrToFStrict, .initMany(&.{ .flonum, .heap_float, .nil })),
     Builtin.of("rb_str_set_len", RString.builtinStrSetLen, .initOne(.string)),
     Builtin.of("rb_str_affix_p", RString.builtinStrAffixP, .initMany(&.{ .true_, .false_ })),
     Builtin.of("rb_ary_pack", @import("pack.zig").builtinAryPack, .initOne(.string)),

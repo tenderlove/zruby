@@ -23,6 +23,12 @@ class IO
   end
 
   # @frozen
+  #: () -> self
+  def to_io
+    self
+  end
+
+  # @frozen
   #: (?Array[untyped]?, ?Array[untyped]?, ?Array[untyped]?, ?(Integer | Float | nil)) -> [Array[IO], Array[IO], Array[IO]]?
   def self.select reads, writes = nil, excepts = nil, timeout = nil
     Primitive.rb_builtin_io_select(reads, writes, excepts, timeout)
