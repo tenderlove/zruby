@@ -285,7 +285,7 @@ pub const HandlePool = struct {
         }
     }
 
-    pub fn forEachRoot(self: *HandlePool, _: *Runtime, ctx: anytype, comptime visit: fn (@TypeOf(ctx), *Value) void) void {
+    pub fn forEachRoot(self: *HandlePool, ctx: anytype, comptime visit: fn (@TypeOf(ctx), *Value) void) void {
         if (self.active_count == 0) return;
         self.by_value.clearRetainingCapacity();
         for (self.slabs.items, 0..) |slab, slab_i| {

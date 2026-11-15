@@ -18,12 +18,15 @@ const builtins = @import("builtins.zig");
 const builtins_data = @import("builtins_data");
 const Gc = @import("gc.zig").Gc;
 const Heap = @import("heap.zig").Heap;
+const Shared = @import("shared.zig").Shared;
 const handle = @import("handle.zig");
 const sampler = @import("sampler.zig");
 const Preemption = @import("scheduler.zig").Preemption;
 const build_options = @import("build_options");
 
 pub const Process = struct {
+    shared: *Shared,
+    /// The main Ractor's VM.
     vm: *VM,
     interpreter: sampler.Target,
 
@@ -64,18 +67,19 @@ pub const Process = struct {
             gc.deinit(mem);
             return err;
         };
-        errdefer heap.deinit(mem);
+        const shared = Shared.init(mem, heap) catch |err| {
+            heap.deinit(mem);
+            return err;
+        };
+        errdefer shared.deinit(mem);
 
-        const rt = try Runtime.init(mem, heap, io, options.preemption);
-        errdefer rt.deinit();
-
-        const vm = try VM.initWithEnviron(mem, rt);
-        self.* = .{ .vm = vm, .interpreter = sampler.Target.current() };
-        rt.vm = vm;
+        const rt = try Runtime.init(mem, shared, io, options.preemption);
+        const vm = rt.vm;
+        self.* = .{ .shared = shared, .vm = vm, .interpreter = sampler.Target.current() };
 
         try rt.bootstrap(environ);
 
-        gc.register(vm);
+        gc.register(shared);
 
         const primitive = @import("primitive.zig");
         const data = if (primitive.test_builtins) builtins_data.test_data else builtins_data.release_data;
@@ -90,7 +94,7 @@ pub const Process = struct {
     }
 
     pub fn deinit(self: *Process, mem: std.mem.Allocator) void {
-        self.vm.deinit(mem);
+        self.shared.deinit(mem);
         mem.destroy(self);
     }
 

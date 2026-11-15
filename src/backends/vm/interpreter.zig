@@ -423,7 +423,7 @@ pub const VM = struct {
         }
     }
 
-    fn scanThreadCStack(rt: *Runtime, t: *const @import("../../thread.zig").ThreadState) void {
+    pub fn scanThreadCStack(rt: *Runtime, t: *const @import("../../thread.zig").ThreadState) void {
         const is_current = (t == rt.scheduler.current);
         scanFiberCStack(rt, t.root_fiber, is_current and t.fiber == t.root_fiber);
         if (t.fiber != t.root_fiber) {
@@ -432,31 +432,7 @@ pub const VM = struct {
     }
 
     pub fn forEachRoot(self: *VM, ctx: anytype, comptime visit: fn (@TypeOf(ctx), *Value) void) void {
-        const is_compact_forward = comptime blk: {
-            const T = @TypeOf(ctx);
-            break :blk @typeInfo(T) == .pointer and @hasField(std.meta.Child(T), "forwards");
-        };
-
-        if (!is_compact_forward) {
-            self.rt.shared.c_handles.clearMarks();
-            var c_it = self.rt.scheduler.iterator();
-            while (c_it.next()) |t| scanThreadCStack(self.rt, t);
-        }
-
-        var it = self.rt.scheduler.iterator();
-        while (it.next()) |t| t.scanRoots(ctx, visit);
-        self.rt.forEachRoot(ctx, visit);
-    }
-
-    pub fn afterCollect(self: *VM) void {
-        self.rt.shared.c_handles.sweep();
-    }
-
-    pub fn deinit(self: *VM, mem: std.mem.Allocator) void {
-        // Withdraws the root registration and takes the heap, collector and tables down
-        // with it — before the stack, since a heap result is a pointer into it.
-        self.rt.deinit();
-        mem.destroy(self);
+        self.rt.shared.forEachRoot(ctx, visit);
     }
 
     /// Return the landing area for an exception.

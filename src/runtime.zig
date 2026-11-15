@@ -289,16 +289,16 @@ pub const Runtime = struct {
 
     vm: *VM,
 
-    pub fn init(mem: std.mem.Allocator, heap: *Heap, io: std.Io, preemption: Preemption) !*Runtime {
-        const shared = try Shared.init(mem);
-        errdefer shared.deinit(mem);
+    /// The main Ractor's runtime, with its VM and main thread. Nothing is defined yet;
+    /// `bootstrap` does that.
+    pub fn init(mem: std.mem.Allocator, shared: *Shared, io: std.Io, preemption: Preemption) !*Runtime {
         const rt = try mem.create(Runtime);
         errdefer mem.destroy(rt);
         var seed: [8]u8 = undefined;
         try io.randomSecure(&seed);
         rt.* = .{
             .mem = mem,
-            .heap = heap,
+            .heap = shared.heap,
             .io = io,
             .prng = .init(@bitCast(seed)),
             .boot_seed = @bitCast(seed),
@@ -307,7 +307,52 @@ pub const Runtime = struct {
             .vm = undefined,
         };
         object.seedHashSalt();
+        try rt.attach();
         return rt;
+    }
+
+    /// Another Ractor's runtime, sharing `parent`'s classes and `Shared`.
+    pub fn initRactor(parent: *Runtime) !*Runtime {
+        const mem = parent.mem;
+        const rt = try mem.create(Runtime);
+        errdefer mem.destroy(rt);
+        var seed: [8]u8 = undefined;
+        try parent.io.randomSecure(&seed);
+        // The class fields and config never change after boot, so they are copied;
+        // everything below is this Ractor's own.
+        rt.* = parent.*;
+        rt.scheduler = .{ .preemption = parent.scheduler.preemption };
+        rt.prng = .init(@bitCast(seed));
+        rt.boot_seed = @bitCast(seed);
+        rt.random_seed = .qnil;
+        rt.current_thread = .absent;
+        rt.main_thread = .absent;
+        rt.pending_fatal = .qnil;
+        rt.interrupt = .init(0);
+        rt.in_trap = false;
+        rt.sym_proc_cache = .qnil;
+        rt.top_self = .absent;
+        rt.vm = undefined;
+        try rt.attach();
+        errdefer rt.detach();
+        rt.main_thread.cast(ObjectHeader).setClass(rt.heap, rt.cThread);
+        try rt.initTopSelf();
+        return rt;
+    }
+
+    /// Joins `shared`'s Ractor list, which roots it, then makes the VM and main
+    /// thread. Joining comes first: the copied class fields have to be updated by
+    /// any collection from here on.
+    fn attach(self: *Runtime) !void {
+        try self.shared.addRactor(self.mem, self);
+        errdefer self.shared.removeRactor(self);
+        self.vm = try VM.initWithEnviron(self.mem, self);
+    }
+
+    fn detach(self: *Runtime) void {
+        self.shared.removeRactor(self);
+        self.scheduler.deinit(self.mem);
+        self.mem.destroy(self.vm);
     }
 
     /// Define enough of the class graph to start using the main API.
@@ -2847,9 +2892,6 @@ pub const Runtime = struct {
                 if (slot.isHeapObject()) visit(ctx, slot);
             }
         }
-        self.shared.forEachValueField(ctx, visit);
-        self.shared.symbols.forEachRoot(ctx, visit);
-        self.shared.c_handles.forEachRoot(self, ctx, visit);
         // The per-thread handle stacks are scanned via each thread's `scanRoots`; the
         // main thread exists from `makeMainThread` on, so there is no separate default.
     }
@@ -2895,28 +2937,12 @@ pub const Runtime = struct {
         self.scheduler.afterForkChild();
     }
 
-    /// Withdraw the root registration and release the tables. Separate from `deinit` so
-    /// `VM.init`'s `errdefer` can unwind a failed bootstrap without also tearing down
-    /// the heap and collector.
-    fn deinitRoots(self: *Runtime) void {
-        self.gc().unregister();
-        self.gc().reclaimAll();
-    }
-
+    /// This Ractor's half of the teardown; `Shared.deinit` does the rest.
     pub fn deinit(self: *Runtime) void {
-        if (self.shared.profiler) |p| {
-            p.stop();
-            p.deinit();
-        }
-        signal.release(self);
-        self.shared.c_handles.deinit();
-        self.deinitRoots();
         // Frees the registry array only; the ECs it points at are owned by the VM
         // (main_ec) and by their fibers.
         self.scheduler.deinit(self.mem);
-        self.heap.deinit(self.mem);
-        // Only one Ractor so far, and it owns `shared`.
-        self.shared.deinit(self.mem);
+        self.mem.destroy(self.vm);
         self.mem.destroy(self);
     }
 };
