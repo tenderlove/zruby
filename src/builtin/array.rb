@@ -664,6 +664,33 @@ class Array
 
   alias to_s inspect
 
+  # @frozen
+  #: () -> Hash[untyped, untyped]
+  #: () { (untyped) -> [untyped, untyped] } -> Hash[untyped, untyped]
+  def to_h
+    h = {}
+    i = 0
+    has_block = block_given?
+    until i >= length
+      elem = self[i]
+      elem = yield elem if has_block
+      pair = if Primitive.rb_builtin_is_array(elem)
+        elem
+      elsif Primitive.rb_respond_to(elem, :to_ary)
+        elem.to_ary
+      end
+      unless Primitive.rb_builtin_is_array(pair)
+        raise TypeError, "wrong element type #{elem.class} at #{i} (expected array)"
+      end
+      unless pair.length.equal?(2)
+        raise ArgumentError, "wrong array length at #{i} (expected 2, was #{pair.length})"
+      end
+      h[pair[0]] = pair[1]
+      i = i.saturating_succ
+    end
+    h
+  end
+
   private
 
   # @frozen
