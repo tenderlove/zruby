@@ -496,7 +496,7 @@ pub fn raiseIoConstError(rt: *Runtime, name: []const u8, msg: []const u8) Error 
     return error.RubyException;
 }
 
-pub fn builtinIoReadNonblock(rt: *Runtime, recv: Value, len_arg: Value, outbuf_arg: Value, exception_arg: Value) Error!Value {
+pub fn builtinIoReadNonblock(rt: *Runtime, recv: Value, len_arg: Value, outbuf_arg: Value, exception_arg: Value, blocking_arg: Value) Error!Value {
     const rio = try castIO(rt, recv);
     if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
     if (!rio.readable) return rt.raiseWith(rt.eIOError, "not opened for reading");
@@ -507,19 +507,22 @@ pub fn builtinIoReadNonblock(rt: *Runtime, recv: Value, len_arg: Value, outbuf_a
     if (n_i < 0) return rt.raisef(rt.eArgumentError, "negative length {d} given", .{n_i});
     const maxlen: usize = @intCast(n_i);
     const raise_exc = exception_arg.isTruthy();
+    const blocking = blocking_arg.isTruthy();
 
     if (!outbuf_arg.isNil() and !outbuf_arg.isString()) {
         return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(outbuf_arg)});
     }
 
+    const scope = rt.newScope();
+    defer scope.release();
+    const io_h = scope.hold(RIO, recv);
+    const out_h = if (!outbuf_arg.isNil()) scope.holdRef(outbuf_arg) else null;
+
     if (maxlen == 0) {
-        if (!outbuf_arg.isNil()) {
-            const scope = rt.newScope();
-            defer scope.release();
-            const out_h = scope.holdRef(outbuf_arg);
+        if (out_h) |oh| {
             const empty = try rt.newStringIn("", .ascii_8bit);
-            _ = try rt.funcall(out_h.get(), try rt.intern("replace"), &.{empty});
-            return out_h.get();
+            _ = try rt.funcall(oh.get(), try rt.intern("replace"), &.{empty});
+            return oh.get();
         }
         return rt.newStringIn("", .ascii_8bit);
     }
@@ -528,7 +531,10 @@ pub fn builtinIoReadNonblock(rt: *Runtime, recv: Value, len_arg: Value, outbuf_a
     defer rt.mem.free(buf);
 
     while (true) {
-        const n = std.c.read(rio.fd, buf.ptr, maxlen);
+        const cur_io = io_h.ptr();
+        if (cur_io.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+        if (!cur_io.readable) return rt.raiseWith(rt.eIOError, "not opened for reading");
+        const n = std.c.read(cur_io.fd, buf.ptr, maxlen);
         if (n >= 0) {
             if (n == 0) {
                 if (!raise_exc) return Value.qnil;
@@ -537,21 +543,25 @@ pub fn builtinIoReadNonblock(rt: *Runtime, recv: Value, len_arg: Value, outbuf_a
                 return rt.raiseWith(eof_cls, "end of file reached");
             }
             const slice = buf[0..@intCast(n)];
-            if (!outbuf_arg.isNil()) {
-                const scope = rt.newScope();
-                defer scope.release();
-                const out_h = scope.holdRef(outbuf_arg);
+            if (out_h) |oh| {
                 const s = try rt.newStringIn(slice, .ascii_8bit);
-                _ = try rt.funcall(out_h.get(), try rt.intern("replace"), &.{s});
-                return out_h.get();
+                _ = try rt.funcall(oh.get(), try rt.intern("replace"), &.{s});
+                return oh.get();
             }
             return rt.newStringIn(slice, .ascii_8bit);
         }
         const e = errno.last();
         switch (e) {
             .AGAIN => {
-                if (!raise_exc) return Value.fromSymbolId(try rt.intern("wait_readable"));
-                return raiseIoConstError(rt, "EAGAINWaitReadable", "read would block");
+                if (blocking) {
+                    try rt.checkThreadInterrupt(true);
+                    rt.scheduler.parkOnFd(cur_io.fd, .read, cur_io.fifo) catch
+                        return rt.raiseWith(rt.eIOError, "IO read failed");
+                    try rt.checkInterruptsBlocking();
+                } else {
+                    if (!raise_exc) return Value.fromSymbolId(try rt.intern("wait_readable"));
+                    return raiseIoConstError(rt, "EAGAINWaitReadable", "read would block");
+                }
             },
             .INTR => try rt.checkInterruptsBlocking(),
             else => return errno.raise(rt, e, "read(2)", null),
@@ -559,7 +569,7 @@ pub fn builtinIoReadNonblock(rt: *Runtime, recv: Value, len_arg: Value, outbuf_a
     }
 }
 
-pub fn builtinIoWriteNonblock(rt: *Runtime, recv: Value, str: Value, exception_arg: Value) Error!Value {
+pub fn builtinIoWriteNonblock(rt: *Runtime, recv: Value, str: Value, exception_arg: Value, blocking_arg: Value) Error!Value {
     const rio = try castIO(rt, recv);
     if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
     if (!rio.writable) return rt.raiseWith(rt.eIOError, "not opened for writing");
@@ -567,16 +577,32 @@ pub fn builtinIoWriteNonblock(rt: *Runtime, recv: Value, str: Value, exception_a
         return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(str)});
     }
     const raise_exc = exception_arg.isTruthy();
-    const bytes = str.cast(RString).slice();
+    const blocking = blocking_arg.isTruthy();
+
+    const scope = rt.newScope();
+    defer scope.release();
+    const io_h = scope.hold(RIO, recv);
+    const str_h = scope.hold(RString, str);
 
     while (true) {
-        const n = std.c.write(rio.fd, bytes.ptr, bytes.len);
+        const cur_io = io_h.ptr();
+        if (cur_io.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+        if (!cur_io.writable) return rt.raiseWith(rt.eIOError, "not opened for writing");
+        const bytes = str_h.ptr().slice();
+        const n = std.c.write(cur_io.fd, bytes.ptr, bytes.len);
         if (n >= 0) return Value.fromInt(@intCast(n));
         const e = errno.last();
         switch (e) {
             .AGAIN => {
-                if (!raise_exc) return Value.fromSymbolId(try rt.intern("wait_writable"));
-                return raiseIoConstError(rt, "EAGAINWaitWritable", "write would block");
+                if (blocking) {
+                    try rt.checkThreadInterrupt(true);
+                    rt.scheduler.parkOnFd(cur_io.fd, .write, cur_io.fifo) catch
+                        return rt.raiseWith(rt.eIOError, "IO write failed");
+                    try rt.checkInterruptsBlocking();
+                } else {
+                    if (!raise_exc) return Value.fromSymbolId(try rt.intern("wait_writable"));
+                    return raiseIoConstError(rt, "EAGAINWaitWritable", "write would block");
+                }
             },
             .INTR => try rt.checkInterruptsBlocking(),
             else => return errno.raise(rt, e, "write(2)", null),

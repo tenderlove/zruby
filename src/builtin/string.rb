@@ -353,6 +353,24 @@ class String
 
   # @frozen
   #: (String | Regexp, ?Integer) -> Integer?
+  def index substr, offset = 0
+    len = length
+    pos = Primitive.coerce_to(offset, :long)
+    pos += len if pos < 0
+    return nil if pos < 0 || pos > len
+    if substr.is_a?(Regexp)
+      m = substr.match(pos == 0 ? self : self[pos, len - pos])
+      m ? pos + m.begin(0) : nil
+    else
+      sub = Primitive.coerce_to(substr, :str)
+      byte_pos = pos == 0 ? 0 : self[0, pos].bytesize
+      hit = Primitive.rb_str_index(self, sub, byte_pos)
+      hit.nil? ? nil : byteslice(0, hit).length
+    end
+  end
+
+  # @frozen
+  #: (String | Regexp, ?Integer) -> Integer?
   def rindex substr, offset = length
     len = length
     pos = Primitive.coerce_to(offset, :long)

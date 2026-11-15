@@ -261,13 +261,28 @@ class IO
   # @frozen
   #: (Integer, ?String?, ?exception: bool) -> (String | Symbol | nil)
   def read_nonblock maxlen, outbuf = nil, exception: true
-    Primitive.rb_builtin_io_read_nonblock(self, maxlen, outbuf, exception)
+    Primitive.rb_builtin_io_read_nonblock(self, maxlen, outbuf, exception, false)
   end
+
+  # @frozen
+  #: (Integer, ?String?) -> String
+  def sysread maxlen, outbuf = nil
+    Primitive.rb_builtin_io_read_nonblock(self, maxlen, outbuf, true, true)
+  end
+
+  alias readpartial sysread
 
   # @frozen
   #: (String, ?exception: bool) -> (Integer | Symbol)
   def write_nonblock str, exception: true
-    Primitive.rb_builtin_io_write_nonblock(self, str, exception)
+    Primitive.rb_builtin_io_write_nonblock(self, str, exception, false)
+  end
+
+  # @frozen
+  #: (untyped) -> Integer
+  def syswrite str
+    str = str.to_s unless Primitive.rb_builtin_is_string(str)
+    Primitive.rb_builtin_io_write_nonblock(self, str, true, true)
   end
 
   # @frozen
