@@ -452,12 +452,18 @@ extern void rb_rarray_const_ptr(void);
 extern void rb_Array(void);
 extern void rb_check_array_type(void);
 extern void rb_hash_new(void);
+extern void rb_hash_new_capa(void);
+extern void rb_hash_dup(void);
 extern void rb_hash_aref(void);
 extern void rb_hash_aset(void);
+extern void rb_hash_bulk_insert(void);
+extern void rb_hash_update_by(void);
 extern void rb_hash_delete(void);
 extern void rb_hash_lookup(void);
 extern void rb_hash_lookup2(void);
 extern void rb_hash_size_num(void);
+extern void rb_interned_str(void);
+extern void rb_interned_str_cstr(void);
 extern void rb_get_kwargs(void);
 extern void rb_keyword_given_p(void);
 extern void rb_error_arity(void);
@@ -745,12 +751,18 @@ __attribute__((used)) void * const zruby_keep_symbols[] = {
     (void *)rb_Array,
     (void *)rb_check_array_type,
     (void *)rb_hash_new,
+    (void *)rb_hash_new_capa,
+    (void *)rb_hash_dup,
     (void *)rb_hash_aref,
     (void *)rb_hash_aset,
+    (void *)rb_hash_bulk_insert,
+    (void *)rb_hash_update_by,
     (void *)rb_hash_delete,
     (void *)rb_hash_lookup,
     (void *)rb_hash_lookup2,
     (void *)rb_hash_size_num,
+    (void *)rb_interned_str,
+    (void *)rb_interned_str_cstr,
     (void *)rb_get_kwargs,
     (void *)rb_keyword_given_p,
     (void *)rb_error_arity,

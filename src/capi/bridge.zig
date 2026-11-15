@@ -7,7 +7,8 @@ const object = @import("../object.zig");
 const ObjectHeader = object.ObjectHeader;
 const RString = @import("../string.zig").RString;
 const RArray = @import("../array.zig").RArray;
-const RHash = @import("../hash.zig").RHash;
+const hash_mod = @import("../hash.zig");
+const RHash = hash_mod.RHash;
 const RClass = @import("../class.zig").RClass;
 const RNumeric = @import("../numeric.zig").RNumeric;
 const RFloat = @import("../numeric.zig").RFloat;
@@ -2243,6 +2244,75 @@ pub export fn rb_hash_new() callconv(.c) usize {
     return toC(rt, unwrap(rt, RHash.init(rt, 0, rt.cHash)));
 }
 
+pub export fn rb_hash_new_capa(capa: c_long) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    const cap: usize = if (capa > 0) @intCast(capa) else 0;
+    return toC(rt, unwrap(rt, RHash.init(rt, cap, rt.cHash)));
+}
+
+pub export fn rb_hash_dup(c_hash: usize) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    const h = toVal(rt, c_hash);
+    if (!h.isHash()) raiseErr(rt, rt.raisef(rt.eTypeError, "wrong argument type {s} (expected Hash)", .{rt.nameOfClassOf(h)}));
+    return toC(rt, unwrap(rt, hash_mod.primHashDup(rt, h)));
+}
+
+pub export fn rb_hash_bulk_insert(argc: c_long, argv: ?[*]const usize, c_hash: usize) callconv(.c) void {
+    const rt = getActiveRuntime();
+    if (argc <= 0) return;
+    if (@rem(argc, 2) != 0) raiseErr(rt, rt.raisef(rt.eArgumentError, "odd number of arguments for Hash", .{}));
+    const ptr = argv orelse return;
+    const scope = rt.newScope();
+    defer scope.release();
+    const h = scope.holdRef(toVal(rt, c_hash));
+    const n: usize = @intCast(argc);
+    var i: usize = 0;
+    while (i < n) : (i += 2) {
+        const k = toVal(rt, ptr[i]);
+        const v = toVal(rt, ptr[i + 1]);
+        _ = unwrap(rt, RHash.hashAset(rt, h.get(), k, v));
+    }
+}
+
+pub const RbHashUpdateFunc = *const fn (usize, usize, usize) callconv(.c) usize;
+
+pub export fn rb_hash_update_by(c_hash1: usize, c_hash2: usize, func: ?RbHashUpdateFunc) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    const scope = rt.newScope();
+    defer scope.release();
+    const h1 = scope.holdRef(toVal(rt, c_hash1));
+    const h2 = scope.holdRef(toVal(rt, c_hash2));
+    if (!h1.get().isHash()) raiseErr(rt, rt.raisef(rt.eTypeError, "wrong argument type {s} (expected Hash)", .{rt.nameOfClassOf(h1.get())}));
+    if (!h2.get().isHash()) raiseErr(rt, rt.raisef(rt.eTypeError, "wrong argument type {s} (expected Hash)", .{rt.nameOfClassOf(h2.get())}));
+
+    const bound = h2.get().cast(RHash).entryBound();
+    const rebuilds = h2.get().cast(RHash).rebuilds();
+    var idx: usize = 0;
+    while (true) {
+        const at = h2.get().cast(RHash).nextLiveEntry(idx, bound, rebuilds) catch
+            raiseErr(rt, RHash.raiseModified(rt));
+        const pos = at orelse break;
+        const pair = h2.get().cast(RHash).entryAt(pos) orelse break;
+        const k = scope.holdRef(pair.key);
+        var val = pair.value;
+        if (func) |cb| {
+            const v_new = scope.holdRef(val);
+            const old_opt = h1.get().cast(RHash).get(rt, k.get()) catch |err| raiseErr(rt, err);
+            if (old_opt) |old_v| {
+                const c_k = toC(rt, k.get());
+                const c_old = toC(rt, old_v);
+                const c_new = toC(rt, v_new.get());
+                val = toVal(rt, cb(c_k, c_old, c_new));
+            } else {
+                val = v_new.get();
+            }
+        }
+        _ = unwrap(rt, RHash.hashAset(rt, h1.get(), k.get(), val));
+        idx = pos + 1;
+    }
+    return toC(rt, h1.get());
+}
+
 pub export fn rb_hash_aref(c_hash: usize, c_key: usize) callconv(.c) usize {
     const rt = getActiveRuntime();
     const h = toVal(rt, c_hash);
@@ -2726,6 +2796,14 @@ pub export fn rb_enc_interned_str(ptr: ?[*]const u8, len: c_long, enc: ?*const a
 pub export fn rb_enc_interned_str_cstr(ptr: [*:0]const u8, enc: ?*const anyopaque) callconv(.c) usize {
     const slice = std.mem.span(ptr);
     return rb_enc_interned_str(slice.ptr, @intCast(slice.len), enc);
+}
+
+pub export fn rb_interned_str(ptr: ?[*]const u8, len: c_long) callconv(.c) usize {
+    return rb_enc_interned_str(ptr, len, rb_usascii_encoding());
+}
+
+pub export fn rb_interned_str_cstr(ptr: [*:0]const u8) callconv(.c) usize {
+    return rb_enc_interned_str_cstr(ptr, rb_usascii_encoding());
 }
 
 pub export fn rb_external_str_new_with_enc(ptr: ?[*]const u8, len: c_long, eenc: ?*const anyopaque) callconv(.c) usize {

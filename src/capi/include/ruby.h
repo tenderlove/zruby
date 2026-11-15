@@ -453,6 +453,8 @@ VALUE rb_ary_entry(VALUE ary, long offset);
 VALUE rb_str_new(const char *ptr, long len);
 VALUE rb_str_new_cstr(const char *ptr);
 #define rb_str_new2 rb_str_new_cstr
+VALUE rb_interned_str(const char *ptr, long len);
+VALUE rb_interned_str_cstr(const char *ptr);
 #define rb_str_new_literal(str) rb_str_new((str), (long)sizeof(str) - 1)
 VALUE rb_usascii_str_new(const char *ptr, long len);
 VALUE rb_usascii_str_new_cstr(const char *ptr);
@@ -515,12 +517,18 @@ VALUE rb_check_array_type(VALUE val);
 
 /* Hash creation and manipulation */
 VALUE rb_hash_new(void);
+VALUE rb_hash_new_capa(long capa);
+VALUE rb_hash_dup(VALUE hash);
 VALUE rb_hash_aref(VALUE hash, VALUE key);
 VALUE rb_hash_aset(VALUE hash, VALUE key, VALUE val);
+void rb_hash_bulk_insert(long argc, const VALUE *argv, VALUE hash);
+typedef VALUE rb_hash_update_func(VALUE newkey, VALUE oldval, VALUE newval);
+VALUE rb_hash_update_by(VALUE hash1, VALUE hash2, rb_hash_update_func *func);
 VALUE rb_hash_delete(VALUE hash, VALUE key);
 VALUE rb_hash_lookup(VALUE hash, VALUE key);
 VALUE rb_hash_lookup2(VALUE hash, VALUE key, VALUE def);
 size_t rb_hash_size_num(VALUE hash);
+#define RHASH_SIZE(h) rb_hash_size_num(h)
 
 /* Class, Module, Method, and Constant definitions */
 typedef VALUE (*rb_alloc_func_t)(VALUE klass);
