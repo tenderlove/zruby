@@ -754,6 +754,8 @@ pub const RString = struct {
         try rt.defineFrozenMethod(rt.cString, "dump", strDump);
         try rt.defineFrozenMethod(rt.cString, "getbyte", strGetByte);
         try rt.defineFrozenMethod(rt.cString, "tr", strTr);
+        try rt.defineFrozenMethod(rt.cString, "delete", strDelete);
+        try rt.defineFrozenMethod(rt.cString, "delete!", strDeleteBang);
     }
 
     fn strTr(rt: *Runtime, recv: Value, from_val: Value, to_val: Value) Error!Value {
@@ -846,6 +848,132 @@ pub const RString = struct {
                 i += 1;
             }
         }
+    }
+
+    const CharRange = struct { lo: u21, hi: u21 };
+
+    const CharSelector = struct {
+        negated: bool,
+        ranges: []const CharRange,
+
+        fn matches(self: CharSelector, cp: u21) bool {
+            for (self.ranges) |r| {
+                if (cp >= r.lo and cp <= r.hi) return !self.negated;
+            }
+            return self.negated;
+        }
+    };
+
+    fn parseSelector(rt: *Runtime, pat: []const u8, range_buf: *std.ArrayList(CharRange)) Error!CharSelector {
+        var cps: std.ArrayList(u21) = .empty;
+        defer cps.deinit(rt.mem);
+
+        if (std.unicode.Utf8View.init(pat)) |view| {
+            var it = view.iterator();
+            while (it.nextCodepoint()) |cp| try cps.append(rt.mem, cp);
+        } else |_| {
+            for (pat) |b| try cps.append(rt.mem, b);
+        }
+
+        const start_ranges = range_buf.items.len;
+        const n = cps.items.len;
+        const negated = n > 1 and cps.items[0] == '^';
+        var i: usize = if (negated) 1 else 0;
+        while (i < n) {
+            if (i + 2 < n and cps.items[i + 1] == '-') {
+                const lo = cps.items[i];
+                const hi = cps.items[i + 2];
+                if (lo > hi) {
+                    return rt.raisef(rt.eArgumentError, "invalid range in string transliteration", .{});
+                }
+                try range_buf.append(rt.mem, .{ .lo = lo, .hi = hi });
+                i += 3;
+            } else {
+                try range_buf.append(rt.mem, .{ .lo = cps.items[i], .hi = cps.items[i] });
+                i += 1;
+            }
+        }
+        return .{ .negated = negated, .ranges = range_buf.items[start_ranges..] };
+    }
+
+    fn matchesAllSelectors(selectors: []const CharSelector, cp: u21) bool {
+        for (selectors) |sel| {
+            if (!sel.matches(cp)) return false;
+        }
+        return true;
+    }
+
+    fn strDelete(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        return strDeleteCommon(rt, recv, args, false);
+    }
+
+    fn strDeleteBang(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        return strDeleteCommon(rt, recv, args, true);
+    }
+
+    fn strDeleteCommon(rt: *Runtime, recv: Value, args: []const Value, bang: bool) Error!Value {
+        if (args.len == 0) {
+            return rt.raisef(rt.eArgumentError, "wrong number of arguments (given 0, expected 1+)", .{});
+        }
+        if (bang and recv.isFrozen()) return rt.raiseFrozen(recv);
+
+        var range_buf: std.ArrayList(CharRange) = .empty;
+        defer range_buf.deinit(rt.mem);
+        var selectors: std.ArrayList(CharSelector) = .empty;
+        defer selectors.deinit(rt.mem);
+
+        var ranges_per_arg: std.ArrayList(struct { negated: bool, start: usize, end: usize }) = .empty;
+        defer ranges_per_arg.deinit(rt.mem);
+
+        for (args) |arg| {
+            if (!arg.isString()) {
+                return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(arg)});
+            }
+            const start = range_buf.items.len;
+            const sel = try parseSelector(rt, arg.cast(RString).slice(), &range_buf);
+            try ranges_per_arg.append(rt.mem, .{ .negated = sel.negated, .start = start, .end = range_buf.items.len });
+        }
+        for (ranges_per_arg.items) |r| {
+            try selectors.append(rt.mem, .{ .negated = r.negated, .ranges = range_buf.items[r.start..r.end] });
+        }
+
+        const src = recv.cast(RString).slice();
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(rt.mem);
+        var deleted = false;
+
+        if (std.unicode.Utf8View.init(src)) |view| {
+            var it = view.iterator();
+            while (it.nextCodepoint()) |cp| {
+                if (matchesAllSelectors(selectors.items, cp)) {
+                    deleted = true;
+                } else {
+                    var buf: [4]u8 = undefined;
+                    const len = std.unicode.utf8Encode(cp, &buf) catch 0;
+                    try out.appendSlice(rt.mem, buf[0..len]);
+                }
+            }
+        } else |_| {
+            for (src) |b| {
+                if (matchesAllSelectors(selectors.items, b)) {
+                    deleted = true;
+                } else {
+                    try out.append(rt.mem, b);
+                }
+            }
+        }
+
+        if (bang) {
+            if (!deleted) return Value.qnil;
+            const scope = rt.newScope();
+            defer scope.release();
+            const held = scope.hold(RString, recv);
+            if (held.ptr().isEvacuated()) held.ptr().ext().len = 0 else held.ptr().len = 0;
+            try RString.appendRaw(rt, held.get(), out.items);
+            if (held.get().cachedCoderange() != .unknown) held.get().setCoderange(.unknown);
+            return held.get();
+        }
+        return rt.newStringIn(out.items, recv.encodingIndex());
     }
 
     /// `String#sub` and `#gsub`. Only the two-argument form: the block and Hash
@@ -1969,5 +2097,25 @@ test "String#delete_prefix and delete_prefix! strip a matching prefix" {
     );
     try testing.expectEqualStrings(
         \\["llo", false, "hello", false, false, "a", "é", "llo", "llo", nil, nil, TypeError, FrozenError]
+    , out.cast(RString).slice());
+}
+
+test "String#delete and delete! remove matching characters" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\m = +"hello"
+        \\r1 = m.delete!("l")
+        \\r2 = m.delete!("z")
+        \\noarg = begin; "a".delete; rescue ArgumentError => e; e.class; end
+        \\badrange = begin; "a".delete("z-a"); rescue ArgumentError => e; e.class; end
+        \\frz = begin; "a".freeze.delete!("a"); rescue FrozenError => e; e.class; end
+        \\["hello".delete("l", "lo"), "hello".delete("aeiou", "^e"), "hello".delete("ej-m"),
+        \\ "hello".delete("^el"), "a^b".delete("^"), r1, m, r2, noarg, badrange, frz].inspect
+    );
+    try testing.expectEqualStrings(
+        \\["heo", "hell", "ho", "ell", "ab", "heo", "heo", nil, ArgumentError, ArgumentError, FrozenError]
     , out.cast(RString).slice());
 }
