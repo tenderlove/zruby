@@ -239,12 +239,10 @@ pub const REncoding = struct {
         if (v.isSymbol()) {
             const sym_id = v.toSymbolId();
             const bytes = rt.symbols.nameOf(sym_id);
-            const seven_bit = coderange.searchNonAscii(bytes) == null;
-            const idx: Index = if (seven_bit) .us_ascii else @fromBackingInt(rt.symbols.encodingOf(sym_id));
             return .{
-                .idx = idx,
+                .idx = rt.symbolEncoding(sym_id),
                 .empty = bytes.len == 0,
-                .seven_bit = seven_bit,
+                .seven_bit = coderange.searchNonAscii(bytes) == null,
             };
         }
         if (v.isHeapObject() and v.header().bits.layout == .regexp) {

@@ -46,63 +46,117 @@ pub const builtin_preset: Preset = .fromList(@embedFile("builtin_symbols.txt"));
 
 const no_preset: Preset = .{};
 
+/// Interned names. Lookups never lock: ids only ever get added, and an entry never
+/// moves once written. Adding a name takes `lock`.
 pub const SymbolTable = struct {
     preset: *const Preset = &no_preset,
-    /// name -> id, for the names past `preset`. Keys are the copies `names` owns,
-    /// so they are freed once, there.
-    ids: std.StringHashMapUnmanaged(SymbolId) = .empty,
-    /// Names past `preset`, in id order: id `preset.names.len + i` is `names[i]`.
-    /// Ids are dense, which is what makes `nameOf` a load.
-    names: std.ArrayList([]const u8) = .empty,
-    /// Encoding index for each symbol past `preset`, parallel to `names`.
-    encodings: std.ArrayList(u8) = .empty,
+    /// Entries by id, preset ids included, in chunks that never move: chunk `k`
+    /// holds `chunk_base << k` entries.
+    chunks: [chunk_count]std.atomic.Value(?[*]Entry) = @splat(.init(null)),
+    /// Ids handed out past `preset`. Published after the entry is written.
+    added: std.atomic.Value(u32) = .init(0),
+    /// name -> id for the names past `preset`.
+    index: std.atomic.Value(?*Index) = .init(null),
+    /// Indexes a grow replaced. A reader may still be probing one, so they live
+    /// until `deinit`; each is half the size of the next.
+    retired: std.ArrayList(*Index) = .empty,
+    lock: std.atomic.Mutex = .unlocked,
+
+    pub const Entry = struct {
+        /// The name, owned by the table. Empty for a preset id, whose name is
+        /// `preset.names[id]`.
+        bytes: []const u8 = &.{},
+        /// The symbol's frozen String, carrying its encoding: what `Symbol#name`
+        /// returns. Set before the id is published for a name with non-ASCII bytes,
+        /// on first ask for an ASCII one, whose encoding is US-ASCII.
+        str: std.atomic.Value(Value) = .init(Value.absent),
+    };
+
+    const chunk_base: usize = 512;
+    const chunk_count = 32 - std.math.log2_int(usize, chunk_base);
+
+    /// Open addressing over ids + 1; 0 is an empty slot.
+    const Index = struct {
+        slots: []std.atomic.Value(u32),
+
+        fn create(mem: Allocator, len: usize) !*Index {
+            const self = try mem.create(Index);
+            errdefer mem.destroy(self);
+            self.slots = try mem.alloc(std.atomic.Value(u32), len);
+            @memset(self.slots, .init(0));
+            return self;
+        }
+
+        fn destroy(self: *Index, mem: Allocator) void {
+            mem.free(self.slots);
+            mem.destroy(self);
+        }
+    };
 
     pub fn deinit(self: *SymbolTable, mem: Allocator) void {
-        for (self.names.items) |n| mem.free(n);
-        self.names.deinit(mem);
-        self.encodings.deinit(mem);
-        self.ids.deinit(mem);
+        const preset = self.preset.names.len;
+        for (preset..self.count()) |i| mem.free(self.entryAt(i).bytes);
+        for (&self.chunks, 0..) |*c, k| {
+            if (c.raw) |p| mem.free(p[0 .. chunk_base << @intCast(k)]);
+        }
+        if (self.index.raw) |x| x.destroy(mem);
+        for (self.retired.items) |x| x.destroy(mem);
+        self.retired.deinit(mem);
     }
 
+    /// Interns `name` with no String. For an ASCII name, or a table outside any
+    /// runtime; `Runtime.intern` makes the String a non-ASCII name needs.
     pub fn intern(self: *SymbolTable, mem: Allocator, name: []const u8) !SymbolId {
-        return self.internWithEncoding(mem, name, null);
-    }
-
-    pub fn internWithEncoding(self: *SymbolTable, mem: Allocator, name: []const u8, enc: ?u8) !SymbolId {
         if (self.lookup(name)) |id| return id;
-
-        const owned = try mem.dupe(u8, name);
-        errdefer mem.free(owned);
-
-        const enc_byte: u8 = blk: {
-            for (name) |b| {
-                if (b & 0x80 != 0) break :blk enc orelse 1; // 1 = utf_8, 0 = us_ascii
-            }
-            break :blk 0;
-        };
-
-        const id: SymbolId = @fromBackingInt(@intCast(self.count()));
-        try self.names.append(mem, owned);
-        errdefer _ = self.names.pop();
-        try self.encodings.append(mem, enc_byte);
-        errdefer _ = self.encodings.pop();
-
-        try self.ids.put(mem, owned, id);
-        return id;
+        return self.insert(mem, try mem.dupe(u8, name), Value.absent);
     }
 
-    pub fn encodingOf(self: *const SymbolTable, id: SymbolId) u8 {
-        std.debug.assert(self.isInterned(id));
-        const i: usize = @backingInt(id);
-        const preset = self.preset.names;
-        return if (i < preset.len) 0 else self.encodings.items[i - preset.len];
+    /// Adds `owned`, which the table takes, with `str` as its String, unless another
+    /// thread added it first: then `owned` is freed and that id returned.
+    pub fn insert(self: *SymbolTable, mem: Allocator, owned: []const u8, str: Value) !SymbolId {
+        errdefer mem.free(owned);
+        self.acquire();
+        defer self.lock.unlock();
+        if (self.lookup(owned)) |id| {
+            mem.free(owned);
+            return id;
+        }
+        const i = self.count();
+        if (i >= std.math.maxInt(u32)) return error.OutOfMemory;
+        const index = try self.reserveIndex(mem);
+        const e = try self.ensureEntry(mem, i);
+        e.bytes = owned;
+        e.str.store(str, .monotonic);
+        self.added.store(@intCast(i + 1 - self.preset.names.len), .release);
+        put(index, owned, @intCast(i));
+        return @fromBackingInt(@intCast(i));
     }
 
     pub fn nameOf(self: *const SymbolTable, id: SymbolId) []const u8 {
         std.debug.assert(self.isInterned(id));
         const i: usize = @backingInt(id);
         const preset = self.preset.names;
-        return if (i < preset.len) preset[i] else self.names.items[i - preset.len];
+        return if (i < preset.len) preset[i] else self.entryAt(i).bytes;
+    }
+
+    /// The symbol's String, or null when none has been made yet.
+    pub fn stringOf(self: *const SymbolTable, id: SymbolId) ?Value {
+        std.debug.assert(self.isInterned(id));
+        const c = self.chunks[chunkOf(@backingInt(id)).k].load(.acquire) orelse return null;
+        const v = c[chunkOf(@backingInt(id)).off].str.load(.acquire);
+        return if (v == Value.absent) null else v;
+    }
+
+    /// Records `str` as the symbol's String unless one is already there, and returns
+    /// whichever won.
+    pub fn publishString(self: *SymbolTable, mem: Allocator, id: SymbolId, str: Value) !Value {
+        const i: usize = @backingInt(id);
+        const e = if (self.chunks[chunkOf(i).k].load(.acquire)) |c| &c[chunkOf(i).off] else blk: {
+            self.acquire();
+            defer self.lock.unlock();
+            break :blk try self.ensureEntry(mem, i);
+        };
+        return e.str.cmpxchgStrong(Value.absent, str, .acq_rel, .acquire) orelse str;
     }
 
     pub fn isInterned(self: *const SymbolTable, id: SymbolId) bool {
@@ -110,16 +164,91 @@ pub const SymbolTable = struct {
     }
 
     pub fn lookup(self: *const SymbolTable, name: []const u8) ?SymbolId {
-        return self.preset.ids.get(name) orelse self.ids.get(name);
+        if (self.preset.ids.get(name)) |id| return id;
+        const index = self.index.load(.acquire) orelse return null;
+        const mask = index.slots.len - 1;
+        var at = hashOf(name) & mask;
+        while (true) : (at = (at + 1) & mask) {
+            const v = index.slots[at].load(.acquire);
+            if (v == 0) return null;
+            if (std.mem.eql(u8, self.entryAt(v - 1).bytes, name)) return @fromBackingInt(v - 1);
+        }
     }
 
     pub fn count(self: *const SymbolTable) usize {
-        return self.preset.names.len + self.names.items.len;
+        return self.preset.names.len + self.added.load(.acquire);
+    }
+
+    /// Visits each symbol's String as a root slot.
+    pub fn forEachRoot(self: *SymbolTable, ctx: anytype, comptime visit: fn (@TypeOf(ctx), *Value) void) void {
+        for (&self.chunks, 0..) |*c, k| {
+            const p = c.raw orelse continue;
+            for (p[0 .. chunk_base << @intCast(k)]) |*e| {
+                if (e.str.raw.isHeapObject()) visit(ctx, &e.str.raw);
+            }
+        }
+    }
+
+    fn acquire(self: *SymbolTable) void {
+        while (!self.lock.tryLock()) std.Thread.yield() catch {};
+    }
+
+    fn chunkOf(i: usize) struct { k: usize, off: usize } {
+        const j = i + chunk_base;
+        const k = std.math.log2_int(usize, j) - std.math.log2_int(usize, chunk_base);
+        return .{ .k = k, .off = j - (chunk_base << @intCast(k)) };
+    }
+
+    fn entryAt(self: *const SymbolTable, i: usize) *Entry {
+        const at = chunkOf(i);
+        return &self.chunks[at.k].load(.acquire).?[at.off];
+    }
+
+    /// Under `lock`.
+    fn ensureEntry(self: *SymbolTable, mem: Allocator, i: usize) !*Entry {
+        const at = chunkOf(i);
+        if (self.chunks[at.k].raw) |c| return &c[at.off];
+        const c = try mem.alloc(Entry, chunk_base << @intCast(at.k));
+        @memset(c, .{});
+        self.chunks[at.k].store(c.ptr, .release);
+        return &c[at.off];
+    }
+
+    /// Under `lock`: an index with room for one more name, grown and republished
+    /// first if it is half full.
+    fn reserveIndex(self: *SymbolTable, mem: Allocator) !*Index {
+        const names = self.added.raw;
+        if (self.index.raw) |x| {
+            if ((names + 1) * 2 <= x.slots.len) return x;
+        }
+        const old = self.index.raw;
+        var len: usize = if (old) |x| x.slots.len * 2 else 1024;
+        while ((names + 1) * 2 > len) len *= 2;
+        const grown = try Index.create(mem, len);
+        errdefer grown.destroy(mem);
+        if (old != null) try self.retired.ensureUnusedCapacity(mem, 1);
+        const preset = self.preset.names.len;
+        for (preset..preset + names) |i| put(grown, self.entryAt(i).bytes, @intCast(i));
+        self.index.store(grown, .release);
+        if (old) |x| self.retired.appendAssumeCapacity(x);
+        return grown;
+    }
+
+    fn put(index: *Index, name: []const u8, id: u32) void {
+        const mask = index.slots.len - 1;
+        var at = hashOf(name) & mask;
+        while (index.slots[at].raw != 0) at = (at + 1) & mask;
+        index.slots[at].store(id + 1, .release);
+    }
+
+    fn hashOf(name: []const u8) usize {
+        return @truncate(std.hash.Wyhash.hash(0, name));
     }
 };
 
 const testing = std.testing;
 const Process = @import("process.zig").Process;
+const RString = @import("string.zig").RString;
 
 test "interning the same name twice gives the same id and does not grow the table" {
     const mem = testing.allocator;
@@ -215,4 +344,77 @@ test "interpolated symbol" {
     const sym = try vm.evalString(mem, "x = 'hello'; :\"#{x} world\"");
     try testing.expect(sym.isSymbol());
     try testing.expectEqualStrings("hello world", vm.id2name(sym.toSymbolId()));
+}
+
+const Interner = struct {
+    syms: *SymbolTable,
+    tag: usize,
+    shared: [shared_names]SymbolId = undefined,
+    failed: bool = false,
+
+    const shared_names = 300;
+    const own_names = 3000;
+
+    fn run(self: *Interner) void {
+        self.work() catch {
+            self.failed = true;
+        };
+    }
+
+    fn work(self: *Interner) !void {
+        const mem = std.heap.smp_allocator;
+        var buf: [32]u8 = undefined;
+        for (0..own_names) |i| {
+            const own = try std.fmt.bufPrint(&buf, "t{d}_{d}", .{ self.tag, i });
+            const id = try self.syms.intern(mem, own);
+            if (!std.mem.eql(u8, self.syms.nameOf(id), own)) return error.WrongName;
+            const shared = try std.fmt.bufPrint(&buf, "shared_{d}", .{i % shared_names});
+            const sid = try self.syms.intern(mem, shared);
+            if (self.syms.lookup(shared) != sid) return error.WrongLookup;
+            if (i < shared_names) self.shared[i] = sid;
+        }
+    }
+};
+
+test "threads interning overlapping names agree on every id" {
+    const mem = std.heap.smp_allocator;
+    var syms: SymbolTable = .{};
+    defer syms.deinit(mem);
+
+    var workers: [8]Interner = undefined;
+    var threads: [8]std.Thread = undefined;
+    for (&workers, &threads, 0..) |*w, *t, i| {
+        w.* = .{ .syms = &syms, .tag = i };
+        t.* = try std.Thread.spawn(.{}, Interner.run, .{w});
+    }
+    for (threads) |t| t.join();
+
+    for (workers) |w| {
+        try testing.expect(!w.failed);
+        try testing.expectEqualSlices(SymbolId, &workers[0].shared, &w.shared);
+    }
+    try testing.expectEqual(Interner.shared_names + workers.len * Interner.own_names, syms.count());
+    var buf: [32]u8 = undefined;
+    for (0..workers.len) |t| for (0..Interner.own_names) |i| {
+        const name = try std.fmt.bufPrint(&buf, "t{d}_{d}", .{ t, i });
+        try testing.expectEqualStrings(name, syms.nameOf(syms.lookup(name).?));
+    };
+}
+
+test "Symbol#name and #to_s return the symbol's frozen String, in its encoding" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\a = :plain.name
+        \\GC.start
+        \\l = "caf\xE9".force_encoding("ISO-8859-1").to_sym
+        \\[a.frozen?, a.equal?(:plain.to_s), a.encoding, :"é".encoding, l.encoding, l.name.encoding,
+        \\ "abc".force_encoding("ISO-8859-1").to_sym.encoding].inspect
+    );
+    try testing.expectEqualStrings(
+        "[true, true, #<Encoding:US-ASCII>, #<Encoding:UTF-8>, #<Encoding:ISO-8859-1>, #<Encoding:ISO-8859-1>, #<Encoding:US-ASCII>]",
+        out.cast(RString).slice(),
+    );
 }

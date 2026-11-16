@@ -39,6 +39,7 @@ const RProcess = thread.RProcess;
 const ThreadState = thread.ThreadState;
 const REncoding = @import("encoding.zig").REncoding;
 const encoding = @import("encoding.zig");
+const coderange = @import("encoding/coderange.zig");
 const regexp = @import("regexp.zig");
 const RRegexp = regexp.RRegexp;
 const RMatchData = regexp.RMatchData;
@@ -633,7 +634,37 @@ pub const Runtime = struct {
     }
 
     pub fn intern(self: *Runtime, string: []const u8) !SymbolId {
-        return try self.symbols.intern(self.mem, string);
+        return self.internWithEncoding(string, .utf_8);
+    }
+
+    /// `enc` matters only for a name with non-ASCII bytes; an ASCII name's symbol is
+    /// US-ASCII. Allocates; `string` may point into the heap.
+    pub fn internWithEncoding(self: *Runtime, string: []const u8, enc: encoding.Index) !SymbolId {
+        const syms = &self.symbols;
+        if (syms.lookup(string)) |id| return id;
+        // Copied first: making the String can move a heap `string`.
+        const owned = try self.mem.dupe(u8, string);
+        if (coderange.searchNonAscii(owned) == null) return syms.insert(self.mem, owned, Value.absent);
+        const str = self.newFrozenStringIn(owned, enc) catch |err| {
+            self.mem.free(owned);
+            return err;
+        };
+        return syms.insert(self.mem, owned, str);
+    }
+
+    /// The symbol's frozen String, what `Symbol#name` returns: the same object every
+    /// time.
+    pub fn symbolString(self: *Runtime, id: SymbolId) !Value {
+        const syms = &self.symbols;
+        if (syms.stringOf(id)) |s| return s;
+        // Only ASCII names get here; the rest have one from the start.
+        const str = try self.newFrozenStringIn(syms.nameOf(id), .us_ascii);
+        return syms.publishString(self.mem, id, str);
+    }
+
+    pub fn symbolEncoding(self: *Runtime, id: SymbolId) encoding.Index {
+        const s = self.symbols.stringOf(id) orelse return .us_ascii;
+        return s.encodingIndex();
     }
 
     pub fn isInterned(self: *Runtime, string: []const u8) ?SymbolId {
@@ -2762,6 +2793,7 @@ pub const Runtime = struct {
                 if (slot.isHeapObject()) visit(ctx, slot);
             }
         }
+        self.symbols.forEachRoot(ctx, visit);
         self.c_handles.forEachRoot(self, ctx, visit);
         // The per-thread handle stacks are scanned via each thread's `scanRoots`; the
         // main thread exists from `makeMainThread` on, so there is no separate default.

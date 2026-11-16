@@ -1031,7 +1031,7 @@ pub const RString = struct {
     }
 
     fn strToSym(rt: *Runtime, recv: Value) Error!Value {
-        return Value.fromSymbolId(try rt.symbols.internWithEncoding(rt.mem, recv.cast(RString).slice(), @backingInt(recv.encodingIndex())));
+        return Value.fromSymbolId(try rt.internWithEncoding(recv.cast(RString).slice(), recv.encodingIndex()));
     }
 
     fn strDup(rt: *Runtime, recv: Value) Error!Value {

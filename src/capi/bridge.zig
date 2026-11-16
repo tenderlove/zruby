@@ -1909,7 +1909,7 @@ pub export fn rb_intern2(name: [*]const u8, len: c_long) callconv(.c) usize {
 pub export fn rb_intern_str(c_str: usize) callconv(.c) usize {
     const rt = getActiveRuntime();
     const str = toVal(rt, c_str);
-    const sym_id = rt.symbols.internWithEncoding(rt.mem, str.cast(RString).slice(), @backingInt(str.encodingIndex())) catch |err| raiseErr(rt, err);
+    const sym_id = rt.internWithEncoding(str.cast(RString).slice(), str.encodingIndex()) catch |err| raiseErr(rt, err);
     return symIdToCId(rt, sym_id);
 }
 
@@ -1923,9 +1923,7 @@ pub export fn rb_id2name(id: usize) callconv(.c) ?[*:0]const u8 {
 pub export fn rb_id2str(id: usize) callconv(.c) usize {
     const rt = getActiveRuntime();
     const sym_id = cIdToSymId(rt, id);
-    const slice = rt.symbols.nameOf(sym_id);
-    const enc: encoding.Index = @fromBackingInt(rt.symbols.encodingOf(sym_id));
-    return toC(rt, unwrap(rt, rt.newFrozenStringIn(slice, enc)));
+    return toC(rt, unwrap(rt, rt.symbolString(sym_id)));
 }
 
 pub export fn rb_sym2str(c_sym: usize) callconv(.c) usize {
@@ -2517,7 +2515,7 @@ pub export fn rb_enc_get(c_obj: usize) callconv(.c) *const anyopaque {
     const rt = getActiveRuntime();
     const obj = toVal(rt, c_obj);
     if (obj.isString()) return encPtrOf(obj.encodingIndex());
-    if (obj.isSymbol()) return encPtrOf(@fromBackingInt(rt.symbols.encodingOf(obj.toSymbolId())));
+    if (obj.isSymbol()) return encPtrOf(rt.symbolEncoding(obj.toSymbolId()));
     if (REncoding.indexOf(obj)) |idx| return encPtrOf(idx);
     return encPtrOf(.ascii_8bit);
 }

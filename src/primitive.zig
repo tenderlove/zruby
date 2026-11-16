@@ -400,9 +400,7 @@ fn symProcStore(rt: *Runtime, sym: Value, proc: Value) Error!Value {
 }
 
 fn symToS(rt: *Runtime, sym: Value) Error!Value {
-    const bytes = rt.symbols.nameOf(sym.toSymbolId());
-    const enc: encoding.Index = if (coderange.searchNonAscii(bytes) == null) .us_ascii else .utf_8;
-    return rt.newStringIn(bytes, enc);
+    return rt.symbolString(sym.toSymbolId());
 }
 
 fn symKeyNeedsQuote(rt: *Runtime, sym: Value) Error!Value {

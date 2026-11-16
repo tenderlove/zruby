@@ -7,6 +7,18 @@ class Symbol
   end
 
   # @frozen
+  #: () -> String
+  def name
+    Primitive.rb_builtin_sym_to_s(self)
+  end
+
+  # @frozen
+  #: () -> Encoding
+  def encoding
+    to_s.encoding
+  end
+
+  # @frozen
   #: () -> Symbol
   def to_sym
     self
