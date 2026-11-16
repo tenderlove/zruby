@@ -73,22 +73,45 @@ pub const private_mask = fieldMask("layout") | fieldMask("capacity");
 pub const Shape = struct {
     edge_name: SymbolId,
     parent: ShapeId,
-    child: ShapeId,
+    child: std.atomic.Value(u32) = .init(@backingInt(ShapeId.none)),
     field_count: u8,
+
+    pub fn firstChild(self: *const Shape) ShapeId {
+        return @fromBackingInt(@intCast(self.child.load(.acquire)));
+    }
 };
 
-const Edge = bitpack struct(u51) {
-    parent: ShapeId,
-    name: SymbolId,
-};
-
+/// Shapes never move or change once published, so `find` and `indexOf` never lock.
+/// Adding a shape takes `lock`.
 pub const ShapeTree = struct {
     arena: []Shape,
-    next: u32 = 0, // bump cursor: one past the last id, so not a ShapeId itself
-    edges: std.AutoHashMapUnmanaged(Edge, ShapeId) = .empty,
+    next: std.atomic.Value(u32) = .init(0),
+    /// `(parent, name)` -> child, for every child but a parent's first.
+    index: std.atomic.Value(?*Index) = .init(null),
+    retired: std.ArrayList(*Index) = .empty,
+    indexed: u32 = 0,
+    lock: std.atomic.Mutex = .unlocked,
     limit: u32,
 
     const Self = @This();
+
+    /// Open addressing over child ids; 0 (the root, never a child) is empty.
+    const Index = struct {
+        slots: []std.atomic.Value(u32),
+
+        fn create(mem: Allocator, len: usize) !*Index {
+            const self = try mem.create(Index);
+            errdefer mem.destroy(self);
+            self.slots = try mem.alloc(std.atomic.Value(u32), len);
+            @memset(self.slots, .init(0));
+            return self;
+        }
+
+        fn destroy(self: *Index, mem: Allocator) void {
+            mem.free(self.slots);
+            mem.destroy(self);
+        }
+    };
 
     pub fn init() !Self {
         return initCapacity(@backingInt(ShapeId.none));
@@ -113,73 +136,79 @@ pub const ShapeTree = struct {
 
         // The root has to be offset 0, because that is the shape id a freshly
         // allocated object is born with.
-        const r = self.alloc().?;
-        std.debug.assert(r == .root);
-        self.arena[r.index()] = .{
+        self.arena[0] = .{
             .edge_name = @fromBackingInt(@intCast(0)),
             .parent = .none,
-            .child = .none,
             .field_count = 0,
         };
+        self.next.raw = 1;
 
         return self;
     }
 
     pub fn deinit(self: *Self, mem: Allocator) void {
-        self.edges.deinit(mem);
+        if (self.index.raw) |x| x.destroy(mem);
+        for (self.retired.items) |x| x.destroy(mem);
+        self.retired.deinit(mem);
         std.posix.munmap(@alignCast(std.mem.sliceAsBytes(self.arena)));
         self.* = undefined;
     }
 
     pub fn at(self: *const Self, id: ShapeId) *Shape {
-        std.debug.assert(id.index() < self.next);
+        std.debug.assert(id.index() < self.count());
         return &self.arena[id.index()];
     }
 
     pub fn count(self: *const Self) u32 {
-        return self.next;
-    }
-
-    fn alloc(self: *Self) ?ShapeId {
-        if (self.next >= self.limit) return null;
-        defer self.next += 1;
-        return @fromBackingInt(@intCast(self.next));
+        return self.next.load(.acquire);
     }
 
     /// The child of `parent` that adds `name`, if it already exists.
     pub fn find(self: *const Self, parent: ShapeId, name: SymbolId) ?ShapeId {
-        const p = self.at(parent);
-        // Inline slot first: most shapes have exactly one child, and this path
-        // touches no hash table.
-        if (p.child != .none and self.at(p.child).edge_name == name) return p.child;
-        return self.edges.get(.{ .parent = parent, .name = name });
+        const first = self.at(parent).firstChild();
+        if (first != .none and self.at(first).edge_name == name) return first;
+        const index = self.index.load(.acquire) orelse return null;
+        const mask = index.slots.len - 1;
+        var i = hashOf(parent, name) & mask;
+        while (true) : (i = (i + 1) & mask) {
+            const v = index.slots[i].load(.acquire);
+            if (v == 0) return null;
+            const s = self.at(@fromBackingInt(@intCast(v)));
+            if (s.parent == parent and s.edge_name == name) return @fromBackingInt(@intCast(v));
+        }
     }
 
     pub fn transition(self: *Self, mem: Allocator, parent: ShapeId, name: SymbolId) !?ShapeId {
         if (self.find(parent, name)) |existing| return existing;
 
+        while (!self.lock.tryLock()) std.Thread.yield() catch {};
+        defer self.lock.unlock();
+        if (self.find(parent, name)) |existing| return existing;
+
         // `field_count` is a u8, so a shape 255 ivars deep stops here and the
         // caller goes complex
-        const parent_count = self.at(parent).field_count;
-        if (parent_count == std.math.maxInt(u8)) return null;
+        const p = self.at(parent);
+        if (p.field_count == std.math.maxInt(u8)) return null;
+        const n = self.next.raw;
+        if (n >= self.limit) return null;
 
-        // Reserve the map slot before bumping: a failure here must not leave a
-        // shape allocated that nothing can reach.
-        const spill = self.at(parent).child != .none;
-        if (spill) try self.edges.ensureUnusedCapacity(mem, 1);
+        // Room is made before the shape exists: a failure here must not leave one
+        // allocated that nothing can reach.
+        const first = p.firstChild() == .none;
+        const index = if (first) null else try self.reserveIndex(mem);
 
-        const id = self.alloc() orelse return null;
-        self.arena[id.index()] = .{
+        const id: ShapeId = @fromBackingInt(@intCast(n));
+        self.arena[n] = .{
             .edge_name = name,
             .parent = parent,
-            .child = .none,
-            .field_count = parent_count + 1,
+            .field_count = p.field_count + 1,
         };
-
-        if (spill) {
-            self.edges.putAssumeCapacity(.{ .parent = parent, .name = name }, id);
+        self.next.store(n + 1, .release);
+        if (index) |x| {
+            self.put(x, id);
+            self.indexed += 1;
         } else {
-            self.at(parent).child = id;
+            p.child.store(@backingInt(id), .release);
         }
         return id;
     }
@@ -192,6 +221,41 @@ pub const ShapeTree = struct {
             cur = s.parent;
         }
         return null;
+    }
+
+    /// Under `lock`: an index with room for one more child, grown and republished
+    /// first if it is half full.
+    fn reserveIndex(self: *Self, mem: Allocator) !*Index {
+        const old = self.index.raw;
+        if (old) |x| {
+            if ((self.indexed + 1) * 2 <= x.slots.len) return x;
+        }
+        var len: usize = if (old) |x| x.slots.len * 2 else 1024;
+        while ((self.indexed + 1) * 2 > len) len *= 2;
+        const grown = try Index.create(mem, len);
+        errdefer grown.destroy(mem);
+        if (old) |x| {
+            try self.retired.ensureUnusedCapacity(mem, 1);
+            for (x.slots) |*v| {
+                if (v.raw != 0) self.put(grown, @fromBackingInt(@intCast(v.raw)));
+            }
+        }
+        self.index.store(grown, .release);
+        if (old) |x| self.retired.appendAssumeCapacity(x);
+        return grown;
+    }
+
+    fn put(self: *const Self, index: *Index, id: ShapeId) void {
+        const s = &self.arena[id.index()];
+        const mask = index.slots.len - 1;
+        var i = hashOf(s.parent, s.edge_name) & mask;
+        while (index.slots[i].raw != 0) i = (i + 1) & mask;
+        index.slots[i].store(@backingInt(id), .release);
+    }
+
+    fn hashOf(parent: ShapeId, name: SymbolId) usize {
+        const key = (@as(u64, @backingInt(parent)) << 32) | @backingInt(name);
+        return @truncate(std.hash.int(key));
     }
 };
 
@@ -213,7 +277,7 @@ test "the root is offset 0, parentless, and has no fields" {
     try testing.expectEqual(1, tree.count());
     const r = tree.at(.root);
     try testing.expectEqual(ShapeId.none, r.parent); // the only parentless shape
-    try testing.expectEqual(ShapeId.none, r.child);
+    try testing.expectEqual(ShapeId.none, r.firstChild());
     try testing.expectEqual(0, r.field_count);
 }
 
@@ -249,7 +313,7 @@ test "a second child spills to the edge map and both stay findable" {
     const sy = (try tree.transition(mem, .root, y)).?;
     try testing.expect(sx != sy);
 
-    // The first child lives inline in `root.child`, the second in the map, and
+    // The first child lives inline in `root.child`, the second in the index, and
     // lookup has to find either.
     try testing.expectEqual(sx, tree.find(.root, x).?);
     try testing.expectEqual(sy, tree.find(.root, y).?);
@@ -258,6 +322,60 @@ test "a second child spills to the edge map and both stay findable" {
     // Both are one field deep: they are siblings, not a chain.
     try testing.expectEqual(1, tree.at(sx).field_count);
     try testing.expectEqual(1, tree.at(sy).field_count);
+}
+
+const Transitioner = struct {
+    tree: *ShapeTree,
+    tag: u32,
+    shared: [shared_names]ShapeId = undefined,
+    failed: bool = false,
+
+    const shared_names = 64;
+    const own_names = 2000;
+
+    fn run(self: *Transitioner) void {
+        self.work() catch {
+            self.failed = true;
+        };
+    }
+
+    fn work(self: *Transitioner) !void {
+        const mem = std.heap.smp_allocator;
+        // Every thread adds the same first ivars to the root and to each other's
+        // shapes, then a chain of its own: siblings race for the same edges.
+        for (0..shared_names) |i| {
+            self.shared[i] = (try self.tree.transition(mem, .root, @fromBackingInt(@intCast(i)))).?;
+        }
+        var cur = self.shared[self.tag % shared_names];
+        for (0..own_names) |i| {
+            const name: SymbolId = @fromBackingInt(@intCast(1000 + self.tag * own_names + i));
+            const sib = (try self.tree.transition(mem, self.shared[i % shared_names], name)).?;
+            if (self.tree.find(self.shared[i % shared_names], name) != sib) return error.Lost;
+            if (i % 50 == 0) cur = (try self.tree.transition(mem, cur, @fromBackingInt(@backingInt(name) + 1_000_000))).?;
+        }
+    }
+};
+
+test "threads adding the same transitions agree on every shape" {
+    var tree = try ShapeTree.init();
+    defer tree.deinit(std.heap.smp_allocator);
+
+    var workers: [8]Transitioner = undefined;
+    var threads: [8]std.Thread = undefined;
+    for (&workers, &threads, 0..) |*w, *t, i| {
+        w.* = .{ .tree = &tree, .tag = @intCast(i) };
+        t.* = try std.Thread.spawn(.{}, Transitioner.run, .{w});
+    }
+    for (threads) |t| t.join();
+
+    for (workers) |w| {
+        try testing.expect(!w.failed);
+        try testing.expectEqualSlices(ShapeId, &workers[0].shared, &w.shared);
+    }
+    // No (parent, name) was added twice.
+    const own = Transitioner.own_names;
+    const expected = 1 + Transitioner.shared_names + workers.len * (own + own / 50);
+    try testing.expectEqual(expected, tree.count());
 }
 
 test "order of definition produces distinct shapes and distinct indices" {
