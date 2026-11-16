@@ -11,7 +11,7 @@ pub const IdTable = struct {
     len: u32,
     /// Capacity minus one; capacity is a power of two.
     mask: u32,
-    // `cap` values follow the header, then `cap` u32 keys.
+    // `cap` values follow the header, then `cap` u32 keys, then `cap` flag bytes.
 
     /// No interned id reaches this: it would take four billion symbols.
     const empty_key = std.math.maxInt(u32);
@@ -28,6 +28,7 @@ pub const IdTable = struct {
         };
         @memset(tbl.values(), Value.absent);
         @memset(tbl.keys(), empty_key);
+        @memset(tbl.flagBytes(), 0);
         return Value.fromHeapPtr(tbl);
     }
 
@@ -36,7 +37,7 @@ pub const IdTable = struct {
     }
 
     pub fn cellSize(cap: u32) usize {
-        const bytes = @sizeOf(IdTable) + cap * (@sizeOf(Value) + @sizeOf(u32));
+        const bytes = @sizeOf(IdTable) + cap * (@sizeOf(Value) + @sizeOf(u32) + 1);
         return std.mem.alignForward(usize, bytes, @alignOf(IdTable));
     }
 
@@ -54,6 +55,14 @@ pub const IdTable = struct {
         const bytes: [*]u8 = @ptrCast(self);
         const base: [*]u32 = @ptrCast(@alignCast(bytes + @sizeOf(IdTable) + self.capacity() * @sizeOf(Value)));
         return base[0..self.capacity()];
+    }
+
+    /// Per-entry bits the owner gives meaning to, such as a constant's privacy. Zero
+    /// for a new key.
+    fn flagBytes(self: *IdTable) []u8 {
+        const bytes: [*]u8 = @ptrCast(self);
+        const cap = self.capacity();
+        return (bytes + @sizeOf(IdTable) + cap * (@sizeOf(Value) + @sizeOf(u32)))[0..cap];
     }
 
     /// Fibonacci hashing: ids are small dense integers, so a multiply spreads them.
@@ -75,6 +84,22 @@ pub const IdTable = struct {
         return self.values()[i];
     }
 
+    pub const Entry = struct { value: Value, flags: u8 };
+
+    pub fn getEntry(self: *IdTable, id: SymbolId) ?Entry {
+        const i = self.probe(@backingInt(id));
+        if (self.keys()[i] == empty_key) return null;
+        return .{ .value = self.values()[i], .flags = self.flagBytes()[i] };
+    }
+
+    /// False when `id` is not there.
+    pub fn setFlags(self: *IdTable, id: SymbolId, flags: u8) bool {
+        const i = self.probe(@backingInt(id));
+        if (self.keys()[i] == empty_key) return false;
+        self.flagBytes()[i] = flags;
+        return true;
+    }
+
     /// Insert or rebind `id`. `error.FullTable` when a new key would push the load
     /// past one half; the owner grows and retries. Never allocates.
     pub fn put(self: *IdTable, heap: *Heap, id: SymbolId, value: Value) error{FullTable}!void {
@@ -84,6 +109,7 @@ pub const IdTable = struct {
         if (self.keys()[i] == empty_key) {
             if ((self.len + 1) * 2 > self.capacity()) return error.FullTable;
             self.keys()[i] = key;
+            self.flagBytes()[i] = 0;
             self.len += 1;
         }
         heap.writeRef(Value.fromHeapPtr(self), &self.values()[i], value);
@@ -94,6 +120,7 @@ pub const IdTable = struct {
     pub fn remove(self: *IdTable, heap: *Heap, id: SymbolId) bool {
         const ks = self.keys();
         const vs = self.values();
+        const fs = self.flagBytes();
         var hole = self.probe(@backingInt(id));
         if (ks[hole] == empty_key) return false;
         var j = hole;
@@ -105,18 +132,19 @@ pub const IdTable = struct {
             const stays = if (hole <= j) h > hole and h <= j else h > hole or h <= j;
             if (stays) continue;
             ks[hole] = ks[j];
+            fs[hole] = fs[j];
             heap.writeRef(Value.fromHeapPtr(self), &vs[hole], vs[j]);
             hole = j;
         }
         ks[hole] = empty_key;
+        fs[hole] = 0;
         vs[hole] = Value.absent;
         self.len -= 1;
         return true;
     }
 
-    /// A copy at twice the capacity. Rehashed into the fresh cell with plain stores,
-    /// the same as `ConstTable.grow`: a young object holding old references needs no
-    /// barrier.
+    /// A copy at twice the capacity. Rehashed into the fresh cell with plain stores: a
+    /// young object holding old references needs no barrier.
     pub fn grow(self: *IdTable, rt: *Runtime) !Value {
         const scope = rt.newScope();
         defer scope.release();
@@ -126,11 +154,12 @@ pub const IdTable = struct {
         // Nothing allocates from here on, so both pointers stay put.
         const old = held.ptr();
         const new = new_val.cast(IdTable);
-        for (old.keys(), old.values()) |key, value| {
+        for (old.keys(), old.values(), old.flagBytes()) |key, value, flags| {
             if (key == empty_key) continue;
             const i = new.probe(key);
             new.keys()[i] = key;
             new.values()[i] = value;
+            new.flagBytes()[i] = flags;
         }
         new.len = old.len;
         return new_val;
@@ -144,11 +173,12 @@ pub const IdTable = struct {
         const new_val = try init(rt, held.ptr().capacity());
         const old = held.ptr();
         const new = new_val.cast(IdTable);
-        for (old.keys(), old.values()) |key, value| {
+        for (old.keys(), old.values(), old.flagBytes()) |key, value, flags| {
             if (key == empty_key) continue;
             const i = new.probe(key);
             new.keys()[i] = key;
             new.values()[i] = value;
+            new.flagBytes()[i] = flags;
         }
         new.len = old.len;
         return new_val;
@@ -163,6 +193,12 @@ pub const IdTable = struct {
     pub fn forEachKey(self: *IdTable, ctx: anytype, comptime visit: fn (@TypeOf(ctx), SymbolId) void) void {
         for (self.keys()) |key| {
             if (key != empty_key) visit(ctx, @fromBackingInt(key));
+        }
+    }
+
+    pub fn forEachEntry(self: *IdTable, ctx: anytype, comptime visit: fn (@TypeOf(ctx), SymbolId, Entry) error{OutOfMemory}!void) error{OutOfMemory}!void {
+        for (self.keys(), self.values(), self.flagBytes()) |key, value, flags| {
+            if (key != empty_key) try visit(ctx, @fromBackingInt(key), .{ .value = value, .flags = flags });
         }
     }
 };
@@ -228,4 +264,45 @@ test "IdTable: the collector sees each value and nothing else" {
     // A classless cell: the string is the only reference.
     try testing.expectEqual(1, c.n);
     try testing.expectEqual(str.get(), c.last);
+}
+
+test "IdTable: flags follow their entry through a grow and a removal" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+    const rt = vm.runtime();
+
+    const scope = rt.newScope();
+    defer scope.release();
+    const tbl = scope.hold(IdTable, try IdTable.initDefault(rt));
+
+    const n = 40;
+    for (0..n) |i| {
+        const id: SymbolId = @fromBackingInt(@intCast(i));
+        tbl.ptr().put(rt.heap, id, Value.fromInt(@intCast(i))) catch |err| switch (err) {
+            error.FullTable => {
+                tbl.set(try tbl.ptr().grow(rt));
+                try tbl.ptr().put(rt.heap, id, Value.fromInt(@intCast(i)));
+            },
+        };
+        if (i % 3 == 0) try testing.expect(tbl.ptr().setFlags(id, 1));
+    }
+    // Removals shift later entries back; their flags have to move with them.
+    for (0..n) |i| if (i % 5 == 0) try testing.expect(tbl.ptr().remove(rt.heap, @fromBackingInt(@intCast(i))));
+
+    const t = tbl.ptr();
+    for (0..n) |i| {
+        const e = t.getEntry(@fromBackingInt(@intCast(i)));
+        if (i % 5 == 0) {
+            try testing.expectEqual(null, e);
+            continue;
+        }
+        try testing.expectEqual(Value.fromInt(@intCast(i)), e.?.value);
+        try testing.expectEqual(@as(u8, if (i % 3 == 0) 1 else 0), e.?.flags);
+    }
+    try testing.expect(!t.setFlags(@fromBackingInt(@intCast(999)), 1));
+
+    // Rebinding keeps the flags; a fresh key starts at zero.
+    try t.put(rt.heap, @fromBackingInt(@intCast(3)), Value.fromInt(-3));
+    try testing.expectEqual(@as(u8, 1), t.getEntry(@fromBackingInt(@intCast(3))).?.flags);
 }

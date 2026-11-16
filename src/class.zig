@@ -54,12 +54,11 @@ pub const RClass = struct {
 
     pub const Constant = struct { name: SymbolId, value: Value, private: bool = false };
 
+    /// `IdTable` flag for a constant made private with `private_constant`.
+    const const_private: u8 = 1;
+
     /// Slots in a class's initial `RFields`
     const initial_fields_cap: u8 = 4;
-
-    /// Slots in a class's first `ConstTable`. Small: most classes name a handful of
-    /// constants, and the table grows (spills to a bigger cell) once that lands.
-    const initial_const_cap: usize = 4;
 
     pub fn init(rt: *Runtime, classpath: Value, super: Value, class: Value) !Value {
         return initWithLayout(rt, .class, classpath, super, class, Value.absent);
@@ -153,7 +152,6 @@ pub const RClass = struct {
     }
 
     /// Look up a constant by name, or `null` if this class defines none by that name.
-    /// A binary search: `constSet` keeps the table sorted by `SymbolId`.
     /// A pending autoload holds `Value.absent` and reads as missing here; see
     /// `constEntry` for the raw slot.
     pub fn constGet(self: *RClass, name: SymbolId) ?Value {
@@ -163,12 +161,19 @@ pub const RClass = struct {
 
     pub fn constEntry(self: *RClass, name: SymbolId) ?Value {
         if (!self.constants.isHeapObject()) return null;
-        return self.constants.cast(ConstTable).get(name);
+        return self.constants.cast(IdTable).get(name);
     }
 
-    pub fn constLookupEntry(self: *RClass, name: SymbolId) ?*Constant {
+    pub fn constLookupEntry(self: *RClass, name: SymbolId) ?Constant {
         if (!self.constants.isHeapObject()) return null;
-        return self.constants.cast(ConstTable).getEntry(name);
+        const e = self.constants.cast(IdTable).getEntry(name) orelse return null;
+        return .{ .name = name, .value = e.value, .private = e.flags & const_private != 0 };
+    }
+
+    /// False when this class defines no constant `name`.
+    pub fn setConstPrivate(self: *RClass, name: SymbolId, private: bool) bool {
+        if (!self.constants.isHeapObject()) return false;
+        return self.constants.cast(IdTable).setFlags(name, if (private) const_private else 0);
     }
 
     pub fn isAutoload(self: *RClass, name: SymbolId) bool {
@@ -177,21 +182,21 @@ pub const RClass = struct {
 
     pub fn constRemove(self: *RClass, heap: *Heap, name: SymbolId) void {
         if (!self.constants.isHeapObject()) return;
-        self.constants.cast(ConstTable).remove(heap, name);
+        _ = self.constants.cast(IdTable).remove(heap, name);
     }
 
     pub fn removeAutoloadPlaceholder(self: *RClass, heap: *Heap, name: SymbolId) void {
         std.debug.assert(self.constants.isHeapObject());
 
         if (self.isAutoload(name)) {
-            self.constants.cast(ConstTable).remove(heap, name);
+            _ = self.constants.cast(IdTable).remove(heap, name);
         }
     }
 
     /// True if const is defined on _this_ class, otherwise false
     pub fn constDefined(self: *RClass, name: SymbolId) bool {
         if (!self.constants.isHeapObject()) return false;
-        return self.constants.cast(ConstTable).includes(name);
+        return self.constants.cast(IdTable).get(name) != null;
     }
 
     pub fn constSet(self: *RClass, rt: *Runtime, name: SymbolId, value: Value) !void {
@@ -204,19 +209,19 @@ pub const RClass = struct {
         const val = scope.holdRef(value);
 
         if (!cls.ptr().constants.isHeapObject()) {
-            const table = try ConstTable.init(rt, initial_const_cap);
+            const table = try IdTable.initDefault(rt);
             // `cls.ptr()` re-derives after the allocation; repoint through the barrier.
             rt.heap.writeRef(cls.get(), &cls.ptr().constants, table);
         }
 
-        cls.ptr().constants.cast(ConstTable).put(rt.heap, name, val.get()) catch |err| switch (err) {
+        cls.ptr().constants.cast(IdTable).put(rt.heap, name, val.get()) catch |err| switch (err) {
             error.FullTable => {
-                const grown = try cls.ptr().constants.cast(ConstTable).grow(rt);
+                const grown = try cls.ptr().constants.cast(IdTable).grow(rt);
                 // Re-derived after the allocation, then repointed (old class -> young
                 // table) through the barrier.
                 rt.heap.writeRef(cls.get(), &cls.ptr().constants, grown);
                 // Room now; the same insert cannot report `FullTable` again.
-                cls.ptr().constants.cast(ConstTable).put(rt.heap, name, val.get()) catch unreachable;
+                cls.ptr().constants.cast(IdTable).put(rt.heap, name, val.get()) catch unreachable;
             },
         };
 
@@ -359,7 +364,7 @@ pub const RClass = struct {
         }
 
         if (o.ptr().constants.isHeapObject()) {
-            const ct = try o.ptr().constants.cast(ConstTable).clone(rt);
+            const ct = try o.ptr().constants.cast(IdTable).clone(rt);
             rt.heap.writeRef(d.get(), &d.ptr().constants, ct);
         }
 
@@ -526,18 +531,24 @@ pub const RClass = struct {
         const inherit = args.len == 0 or args[0].isTruthy();
 
         // Gathered before the Array exists, so nothing moves under the walk.
-        var names: std.ArrayList(SymbolId) = .empty;
-        defer names.deinit(rt.mem);
+        const Collect = struct {
+            rt: *Runtime,
+            names: std.ArrayList(SymbolId) = .empty,
+            fn add(self: *@This(), name: SymbolId, e: IdTable.Entry) error{OutOfMemory}!void {
+                if (e.flags & const_private != 0) return;
+                if (std.mem.indexOfScalar(SymbolId, self.names.items, name) != null) return;
+                try self.names.append(self.rt.mem, name);
+            }
+        };
+        var collect: Collect = .{ .rt = rt };
+        defer collect.names.deinit(rt.mem);
+        const names = &collect.names;
         var c = recv;
         while (c.isHeapObject()) : (c = c.cast(RClass).super) {
             const node = c.resolveIClass();
             if (node == rt.cObject and recv != rt.cObject) break;
             const tbl = node.cast(RClass).constants;
-            if (tbl.isHeapObject()) for (tbl.cast(ConstTable).slice()) |e| {
-                if (e.private) continue;
-                if (std.mem.indexOfScalar(SymbolId, names.items, e.name) != null) continue;
-                try names.append(rt.mem, e.name);
-            };
+            if (tbl.isHeapObject()) try tbl.cast(IdTable).forEachEntry(&collect, Collect.add);
             if (!inherit) break;
         }
 
@@ -943,8 +954,7 @@ pub const RClass = struct {
                 return rt.raisef(rt.eTypeError, "{s} is not a symbol nor a string", .{rt.nameOfClassOf(a)});
 
             const id = rt.isInterned(name) orelse return raiseUndefinedConstant(rt, recv, name);
-            const entry = recv.cast(RClass).constLookupEntry(id) orelse return raiseUndefinedConstant(rt, recv, name);
-            entry.private = is_private;
+            if (!recv.cast(RClass).setConstPrivate(id, is_private)) return raiseUndefinedConstant(rt, recv, name);
         }
         return recv;
     }
@@ -1313,144 +1323,6 @@ pub const RClass = struct {
         try rt.definePrivateFrozenMethod(rt.cModule, "module_function", modModuleFunction);
     }
 };
-
-pub const ConstTable = struct {
-    header: ObjectHeader,
-    len: usize,
-    cap: usize,
-    // `cap` inline `RClass.Constant` entries follow the header, addressed by offset.
-
-    pub fn init(rt: *Runtime, cap: usize) !Value {
-        const words = try rt.heap.allocCell(ConstTable.cellSize(cap));
-        const tbl: *ConstTable = @ptrCast(words.ptr);
-        tbl.* = .{
-            .header = .{ .bits = .{ .layout = .const_table } },
-            .len = 0,
-            .cap = cap,
-        };
-        return Value.fromHeapPtr(tbl);
-    }
-    /// Total cell size for a table of `cap` entries, aligned for the next object.
-    fn cellSize(cap: usize) usize {
-        return std.mem.alignForward(usize, @sizeOf(ConstTable) + cap * @sizeOf(RClass.Constant), @alignOf(ConstTable));
-    }
-
-    fn base(self: *ConstTable) [*]RClass.Constant {
-        const bytes: [*]u8 = @ptrCast(self);
-        return @ptrCast(@alignCast(bytes + @sizeOf(ConstTable)));
-    }
-
-    fn slice(self: *ConstTable) []RClass.Constant {
-        return self.base()[0..self.len];
-    }
-
-    fn orderByName(key: u32, entry: RClass.Constant) std.math.Order {
-        return std.math.order(key, @backingInt(entry.name));
-    }
-
-    fn insertionPoint(self: *ConstTable, name: SymbolId) usize {
-        return std.sort.lowerBound(RClass.Constant, self.slice(), @backingInt(name), orderByName);
-    }
-
-    fn getEntry(self: *ConstTable, name: SymbolId) ?*RClass.Constant {
-        const items = self.slice();
-        const idx = self.insertionPoint(name);
-        if (idx < items.len and items[idx].name == name) return &items[idx];
-        return null;
-    }
-
-    fn get(self: *ConstTable, name: SymbolId) ?Value {
-        return if (self.getEntry(name)) |e| e.value else null;
-    }
-
-    fn includes(self: *ConstTable, name: SymbolId) bool {
-        return self.getEntry(name) != null;
-    }
-
-    /// Insert or rebind `name`. Returns `error.FullTable` when there is no
-    /// room for a new entry. This method never allocates, so it never moves
-    /// anything.
-    fn put(self: *ConstTable, heap: *Heap, name: SymbolId, value: Value) !void {
-        const entries = self.base();
-        const idx = self.insertionPoint(name);
-        if (idx < self.len and entries[idx].name == name) {
-            // Rebinding an existing constant: a reference store through the barrier.
-            heap.writeRef(Value.fromHeapPtr(self), &entries[idx].value, value);
-            return;
-        }
-        // No room for a new entry: hand it back to the owner to grow and retry.
-        if (self.len == self.cap) return error.FullTable;
-        // Open a slot at `idx` by shifting the tail up one. No new object-to-object edge
-        // — these are references the table already holds — but each one lands in a
-        // *different slot*, and the barrier tracks slots, so it has to see them.
-        var i = self.len;
-        while (i > idx) : (i -= 1) {
-            entries[i].name = entries[i - 1].name;
-            entries[i].private = entries[i - 1].private;
-            heap.writeRef(Value.fromHeapPtr(self), &entries[i].value, entries[i - 1].value);
-        }
-        entries[idx].name = name;
-        entries[idx].private = false;
-        // The one genuinely new reference goes through the barrier.
-        heap.writeRef(Value.fromHeapPtr(self), &entries[idx].value, value);
-        self.len += 1;
-    }
-
-    fn remove(self: *ConstTable, heap: *Heap, name: SymbolId) void {
-        const entries = self.base();
-        const idx = self.insertionPoint(name);
-        if (idx >= self.len or entries[idx].name != name) return;
-        var i = idx;
-        while (i + 1 < self.len) : (i += 1) {
-            entries[i].name = entries[i + 1].name;
-            entries[i].private = entries[i + 1].private;
-            heap.writeRef(Value.fromHeapPtr(self), &entries[i].value, entries[i + 1].value);
-        }
-        self.len -= 1;
-        entries[self.len].value = Value.absent;
-        entries[self.len].private = false;
-    }
-
-    fn grow(self: *ConstTable, rt: *Runtime) !Value {
-        const scope = rt.newScope();
-        defer scope.release();
-        const held = scope.hold(ConstTable, Value.fromHeapPtr(self));
-
-        const new_val = try ConstTable.init(rt, held.ptr().cap * 2);
-        // Re-derived once after the allocation; nothing allocates from here on, so a
-        // raw pointer is stable for the rest of the function.
-        const old = held.ptr();
-        const new = new_val.cast(ConstTable);
-        // Bulk-copy into the fresh (youngest) cell: storing existing references into a
-        // new object creates no old->young edge, so no per-entry write barrier.
-        @memcpy(new.base()[0..old.len], old.slice());
-        new.len = old.len;
-        return new_val;
-    }
-
-    pub fn clone(self: *ConstTable, rt: *Runtime) !Value {
-        const scope = rt.newScope();
-        defer scope.release();
-        const held = scope.hold(ConstTable, Value.fromHeapPtr(self));
-
-        const new_val = try ConstTable.init(rt, held.ptr().cap);
-        const old = held.ptr();
-        const new = new_val.cast(ConstTable);
-        @memcpy(new.base()[0..old.len], old.slice());
-        new.len = old.len;
-        return new_val;
-    }
-};
-
-pub fn constTableCellSize(v: Value) usize {
-    return ConstTable.cellSize(v.cast(ConstTable).cap);
-}
-
-pub fn constTableForEachRef(v: Value, ctx: anytype, comptime visit: fn (@TypeOf(ctx), *Value) void) void {
-    for (v.cast(ConstTable).slice()) |*c| {
-        if (c.value.isHeapObject()) visit(ctx, &c.value);
-    }
-}
 
 const testing = std.testing;
 const Process = @import("process.zig").Process;

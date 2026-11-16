@@ -53,7 +53,6 @@ pub const Layout = enum(u8) {
     array_buffer,
     class,
     module,
-    const_table,
     id_table,
     hash,
     set,
@@ -909,7 +908,7 @@ pub fn objCloneSingletonClass(rt: *Runtime, dest_val: Value, orig_val: Value) Er
         rt.heap.writeRef(dest_meta.get(), &dest_meta.ptr().method_table, mt);
     }
     if (om.ptr().constants.isHeapObject()) {
-        const ct = try om.ptr().constants.cast(class.ConstTable).clone(rt);
+        const ct = try om.ptr().constants.cast(IdTable).clone(rt);
         rt.heap.writeRef(dest_meta.get(), &dest_meta.ptr().constants, ct);
     }
     return dest.get();
@@ -1069,7 +1068,6 @@ fn baseSizeOf(v: Value) usize {
         .float => @sizeOf(RFloat),
         // Variable-length like the buffers above: header + inline constant entries.
         // The type is private to `class.zig`, so the size comes from there.
-        .const_table => class.constTableCellSize(v),
         .id_table => IdTable.cellSize(v.cast(IdTable).mask + 1),
         .weak_list => WeakList.cellSize(v.cast(WeakList).cap),
         .iseq => RISeq.cellSize(
@@ -1184,7 +1182,6 @@ pub fn forEachReference(
         .fiber => RFiber.forEachReference(v, ctx, visit),
         // Each entry's value is a reference; the names are `SymbolId`s, not objects.
         // `class.zig` owns the entry layout and walks it.
-        .const_table => class.constTableForEachRef(v, ctx, visit),
         // Keys are `SymbolId`s; only the values are references.
         .id_table => v.cast(IdTable).forEachRef(ctx, visit),
         // Only through `forEachWeakReference`.
@@ -1353,7 +1350,7 @@ pub fn forEachWeakReference(
 
 pub fn finalize(v: Value) void {
     switch (v.header().bits.layout) {
-        .string, .array, .range, .array_buffer, .class, .module, .iclass, .const_table, .id_table, .hash, .set, .st_hash, .method, .method_def, .bound_method, .iseq, .call_info, .cref, .block, .object, .fields, .exception, .match_data, .thread, .bignum, .weak_list, .float, .struct_ => {},
+        .string, .array, .range, .array_buffer, .class, .module, .iclass, .id_table, .hash, .set, .st_hash, .method, .method_def, .bound_method, .iseq, .call_info, .cref, .block, .object, .fields, .exception, .match_data, .thread, .bignum, .weak_list, .float, .struct_ => {},
         .fiber => RFiber.finalize(v),
         .io => io.finalizeIO(v),
         .regexp => RRegexp.finalize(v),

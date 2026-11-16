@@ -1017,7 +1017,7 @@ test "a class traces its constant table, so a constant-only value survives" {
     _ = gc.collect(heap, proc.getVm());
     _ = try RString.init(rt, "unrooted garbage", Value.absent);
 
-    // Root only the class. The secret survives via class -> const_table -> value; the
+    // Root only the class. The secret survives via class -> constant table -> value; the
     // garbage, which nothing references, is reclaimed.
     try testing.expectEqual(1, gc.collect(heap, proc.getVm()).freed);
     const moved = holder.get().cast(RClass).constGet(name).?;
