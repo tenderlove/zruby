@@ -218,6 +218,10 @@ pub const Process = struct {
         return try Compiler.compileCFG(mem, code, path, .{ .sealed = !self.vm.rt.allow_redef, .frozen_string_literal = self.vm.rt.frozen_string_literal });
     }
 
+    pub fn compileCFGReporting(self: *Process, mem: std.mem.Allocator, code: []const u8, path: []const u8, message: *?[]const u8) !*Function {
+        return try Compiler.compileCFGReporting(mem, code, path, .{ .sealed = !self.vm.rt.allow_redef, .frozen_string_literal = self.vm.rt.frozen_string_literal }, message);
+    }
+
     pub fn compileStringWithPath(self: *Process, mem: std.mem.Allocator, path: []const u8, code: []const u8) !Value {
         return try Compiler.compileStringWithPath(mem, self.vm.rt, path, code);
     }

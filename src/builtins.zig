@@ -3156,6 +3156,7 @@ test "a failure the VM used to report as a Zig error is a rescuable exception" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
+    vm.allowRedefinition();
 
     // Top-level `self` is `main`, and CRuby names an object that has a singleton by
     // itself rather than by its class — so not "an instance of Object".
@@ -3850,6 +3851,7 @@ test "coerce_to :str converts implicitly, the way CRuby's String arguments do" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
+    vm.allowRedefinition();
 
     const v = try vm.evalString(mem,
         \\def t

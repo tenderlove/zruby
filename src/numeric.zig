@@ -716,7 +716,11 @@ test "Integer and Float coerce into Rational and Complex" {
 test "numeric coercion errors are CRuby's" {
     // A user `coerce` reaches the operator it was asked for, and a comparator answering
     // nil is its own failure.
-    try expectInspect(
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+    vm.allowRedefinition();
+    const out = try vm.evalString(mem,
         \\class Meters
         \\  def initialize(n) = @n = n
         \\  def coerce(other) = [Meters.new(other), self]
@@ -730,9 +734,10 @@ test "numeric coercion errors are CRuby's" {
         \\  "#{e.class}: #{e.message}"
         \\end
         \\[1 + Meters.new(2), raised { 1 < Meters.new(2) }, raised { 1r / 0 }, raised { 0 ** -1 }, raised { 1r + "x" }, raised { 1.0 < "x" }, raised { (1+2i).to_i }, raised { Rational(nil) }].inspect
-    ,
-        \\["1+2", "ArgumentError: comparison of Integer with Meters failed: comparator returned nil", "ZeroDivisionError: divided by 0", "ZeroDivisionError: divided by 0", "TypeError: String can't be coerced into Rational", "ArgumentError: comparison of Float with String failed: coercion was not possible", "RangeError: can't convert 1+2i into Integer", "TypeError: can't convert nil into Rational"]
     );
+    try testing.expectEqualStrings(
+        \\["1+2", "ArgumentError: comparison of Integer with Meters failed: comparator returned nil", "ZeroDivisionError: divided by 0", "ZeroDivisionError: divided by 0", "TypeError: String can't be coerced into Rational", "ArgumentError: comparison of Float with String failed: coercion was not possible", "RangeError: can't convert 1+2i into Integer", "TypeError: can't convert nil into Rational"]
+    , out.cast(RString).slice());
 }
 
 test "Rational rounding and conversions" {

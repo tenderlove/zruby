@@ -361,14 +361,27 @@ fn runCompile(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, 
     const ascii_opts = ascii_printer.Options{ .origins = origins, .memory_ssa = memory_ssa, .types = types };
 
     if (res.args.hir != 0 or res.args.@"live-ranges" != 0 or res.args.regalloc != 0) {
-        const cfg = try proc.compileCFG(alloc, src, path);
+        const cfg = try compileCFGOrExit(io, proc, alloc, src, path);
 
         if (res.args.hir != 0) try emit(io, ascii_printer.printHir, .{ cfg, gpa, ascii_opts });
         if (res.args.@"live-ranges" != 0) try emit(io, live_ranges_printer.print, .{ cfg, gpa });
         if (res.args.regalloc) |num_regs| try emit(io, allocation_printer.print, .{ cfg, gpa, num_regs });
     }
     if (res.args.lir != 0) {
-        const iseq = try proc.compileStringWithPath(alloc, path, src);
+        const iseq = proc.compileStringWithPath(alloc, path, src) catch |err| switch (err) {
+            error.RubyException => {
+                const rt = proc.runtime();
+                var out: std.Io.Writer.Allocating = .init(rt.mem);
+                defer out.deinit();
+                showUncaught(&out.writer, rt.errinfo, &rt.symbols, path) catch {};
+                var ebuf: [512]u8 = undefined;
+                var efw = std.Io.File.stderr().writerStreaming(io, &ebuf);
+                efw.interface.writeAll(out.written()) catch {};
+                efw.interface.flush() catch {};
+                std.process.exit(1);
+            },
+            else => return err,
+        };
         if (origins) {
             try emit(io, vm_interp.dumpOrigins, .{ gpa, proc.runtime(), iseq });
         } else {
@@ -377,13 +390,27 @@ fn runCompile(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, 
     }
 
     if (res.args.cfg) |format| {
-        const cfg = try proc.compileCFG(alloc, src, path);
+        const cfg = try compileCFGOrExit(io, proc, alloc, src, path);
         switch (format) {
             .iongraph => try emit(io, IonGraph.print, .{ cfg, gpa }),
             // The same printer `--hir` uses, so it takes the same modifiers.
             .ascii => try emit(io, ascii_printer.printHir, .{ cfg, gpa, ascii_opts }),
         }
     }
+}
+
+fn compileCFGOrExit(io: std.Io, proc: *Process, alloc: std.mem.Allocator, src: []const u8, path: []const u8) !*Function {
+    var message: ?[]const u8 = null;
+    return proc.compileCFGReporting(alloc, src, path, &message) catch |err| switch (err) {
+        error.SyntaxError, error.TypeError => {
+            var ebuf: [512]u8 = undefined;
+            var efw = std.Io.File.stderr().writerStreaming(io, &ebuf);
+            efw.interface.print("{s}\n", .{message orelse @errorName(err)}) catch {};
+            efw.interface.flush() catch {};
+            std.process.exit(1);
+        },
+        else => return err,
+    };
 }
 
 /// Run one printer against stdout: set up a buffered writer, call `print_fn`

@@ -404,6 +404,95 @@ fn transfer(insn: *Insn, types: []const TypeSet, returns: ReturnTable, bind: Bin
 
 const frozen_core = "RubyVM::FrozenCore";
 
+const source = @import("../source.zig");
+
+pub const TypeError = struct {
+    origin: source.OriginId,
+    message: []const u8,
+};
+
+/// Checks a simplified CFG for statically impossible `checkdecl`s and statically
+/// bound calls whose arguments match no RBS overload. Caller frees `message`.
+pub fn checkTypes(mem: std.mem.Allocator, rpo: []const *BasicBlock, types: []const TypeSet, returns: ReturnTable, bind: Binding) !?TypeError {
+    for (rpo) |bb| {
+        var it = bb.instructionIter(.{});
+        while (it.next()) |insn| {
+            switch (insn.data) {
+                .checkdecl => |x| if (x.class == null) {
+                    const in = types[x.in.resolve().id];
+                    if (!in.isBottom() and in.intersect(x.types).isBottom()) {
+                        var exp_buf: [256]u8 = undefined;
+                        var got_buf: [256]u8 = undefined;
+                        const exp = TypeSet.declaredNameWithPath(&exp_buf, x.types.toBits(), null);
+                        const got = formatTypeSet(&got_buf, in);
+                        return .{
+                            .origin = insn.origin,
+                            .message = try std.fmt.allocPrint(mem, "expected {s}, got {s}", .{ exp, got }),
+                        };
+                    }
+                },
+                inline .call, .callself => |x| {
+                    if (x.flags.super or x.flags.dispatch or x.flags.has_splat or x.flags.has_forward or x.flags.has_kwsplat or x.flags.kw_names.len > 0) continue;
+                    const recv = recvType(x, types, bind.self);
+                    const class = bindsTo(x, recv, bind) orelse continue;
+
+                    var has_class_rule = false;
+                    var has_arity_match = false;
+                    const argc = x.params.len;
+                    const typed_len = @min(argc, max_typed_args);
+                    var matched = false;
+                    for (returns.named(x.name)) |r| {
+                        if (!std.mem.eql(u8, r.class, class)) continue;
+                        has_class_rule = true;
+                        if (!r.accepts(argc)) continue;
+                        has_arity_match = true;
+                        const ok = for (0..typed_len) |i| {
+                            const arg = types[x.params[i].resolve().id];
+                            if (arg.isBottom() or arg.atoms.contains(.object)) continue;
+                            if (arg.atoms.intersectWith(r.param(argc, i).atoms).count() == 0) break false;
+                        } else true;
+                        if (ok) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if (!has_class_rule or matched) continue;
+                    if (!has_arity_match) {
+                        return .{
+                            .origin = insn.origin,
+                            .message = try std.fmt.allocPrint(mem, "wrong number of arguments for {s}#{s} (given {d})", .{ class, x.name, argc }),
+                        };
+                    }
+                    var args_buf: [256]u8 = undefined;
+                    const args_str = formatArgTypes(&args_buf, x.params[0..typed_len], types);
+                    return .{
+                        .origin = insn.origin,
+                        .message = try std.fmt.allocPrint(mem, "no overload of {s}#{s} accepts ({s})", .{ class, x.name, args_str }),
+                    };
+                },
+                else => {},
+            }
+        }
+    }
+    return null;
+}
+
+fn formatTypeSet(buf: []u8, set: TypeSet) []const u8 {
+    if (set.className()) |name| return name;
+    const s = TypeSet.declaredNameWithPath(buf, set.toBits(), null);
+    return if (s.len > 0) s else "untyped";
+}
+
+fn formatArgTypes(buf: []u8, args: []const *Insn, types: []const TypeSet) []const u8 {
+    var w = std.Io.Writer.fixed(buf);
+    for (args, 0..) |a, i| {
+        if (i > 0) w.writeAll(", ") catch {};
+        var abuf: [128]u8 = undefined;
+        w.writeAll(formatTypeSet(&abuf, types[a.resolve().id])) catch {};
+    }
+    return w.buffered();
+}
+
 pub fn analyze(mem: std.mem.Allocator, rpo: []const *BasicBlock, insn_count: u64, returns: ReturnTable, bind: Binding) ![]TypeSet {
     const types = try mem.alloc(TypeSet, insn_count);
     @memset(types, .bottom);

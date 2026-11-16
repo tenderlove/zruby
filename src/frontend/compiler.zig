@@ -54,6 +54,9 @@ pub const Compiler = struct {
     origins_owned: bool = true,
     /// Set with `error.SyntaxError`, in `allocator`.
     syntax_error: ?[]const u8 = null,
+    /// Set with `error.TypeError`, in `allocator`.
+    type_error: ?[]const u8 = null,
+    raw_type_error: ?type_lattice.TypeError = null,
 
     warnings: std.ArrayList(Warning) = .empty,
 
@@ -110,6 +113,7 @@ pub const Compiler = struct {
         var warnings: std.ArrayList(Warning) = .empty;
         const encoded = compileISeqReportingInternal(alloc, code, path, .{ .sealed = !rt.allow_redef, .frozen_string_literal = rt.frozen_string_literal }, &message, &warnings) catch |err| switch (err) {
             error.SyntaxError => return rt.raiseWith(rt.eSyntaxError, message.?),
+            error.TypeError => return rt.raiseWith(rt.eTypeError, message.?),
             else => |e| return e,
         };
 
@@ -181,6 +185,7 @@ pub const Compiler = struct {
 
         const res = cc.compile(&scope_node, null) catch |err| {
             if (err == error.SyntaxError) message.* = cc.syntax_error;
+            if (err == error.TypeError) message.* = cc.type_error;
             return err;
         };
         if (warnings_out) |out| {
@@ -251,6 +256,7 @@ pub const Compiler = struct {
         var scope_node = try prism.pmNewScopeNode(root_node);
         const cfg = cc.compile(&scope_node, parent orelse fallback) catch |err| switch (err) {
             error.SyntaxError => return rt.raiseWith(rt.eSyntaxError, cc.syntax_error.?),
+            error.TypeError => return rt.raiseWith(rt.eTypeError, cc.type_error.?),
             else => |e| return e,
         };
         defer cfg.deinit();
@@ -315,6 +321,7 @@ pub const Compiler = struct {
         self.finals.deinit(allocator);
         for (self.warnings.items) |w| allocator.free(w.message);
         self.warnings.deinit(allocator);
+        if (self.raw_type_error) |e| allocator.free(e.message);
         allocator.destroy(self);
     }
 
@@ -334,7 +341,16 @@ pub const Compiler = struct {
     }
 
     /// `parent` is the scope a run-time `eval` string sits in, or null for a file.
-    pub fn compile(cc: *Compiler, node: *prism.pm_scope_node_t, parent: ?*Scope) error{ EmptyInstructionSequence, NotImplementedError, OutOfMemory, SyntaxError, UninitializedEnvSlot }!*function.Function {
+    pub fn compile(cc: *Compiler, node: *prism.pm_scope_node_t, parent: ?*Scope) error{ EmptyInstructionSequence, NotImplementedError, OutOfMemory, SyntaxError, TypeError, UninitializedEnvSlot }!*function.Function {
+        errdefer if (cc.raw_type_error) |terr| {
+            if (cc.origins.locate(terr.origin)) |loc| {
+                cc.type_error = std.fmt.allocPrint(cc.allocator, "{s}:{d}: {s}", .{ loc.path, loc.pos.line, terr.message }) catch null;
+            } else {
+                cc.type_error = cc.allocator.dupe(u8, terr.message) catch null;
+            }
+            cc.allocator.free(terr.message);
+            cc.raw_type_error = null;
+        };
         const scope = try compileScopeNode(cc, parent, node);
         const root = try scope.cfg(cc.allocator);
 
@@ -358,7 +374,7 @@ pub const Compiler = struct {
         return root;
     }
 
-    fn compileNode(cc: *Compiler, scope: *Scope, node: *const c.pm_node_t) error{ NotImplementedError, OutOfMemory, SyntaxError, UninitializedEnvSlot }!*Insn {
+    fn compileNode(cc: *Compiler, scope: *Scope, node: *const c.pm_node_t) error{ NotImplementedError, OutOfMemory, SyntaxError, TypeError, UninitializedEnvSlot }!*Insn {
         // std.debug.print("--> compiling type {s} {} op: {any}\n", .{c.pm_node_type(node.*.type), op});
         const saved_origin = scope.current_origin;
         defer scope.current_origin = saved_origin;
@@ -2329,7 +2345,7 @@ pub const Compiler = struct {
     }
 
     /// Leave for `exits` unless every element of the literal `node` is defined.
-    fn definedPrecheckElements(cc: *Compiler, scope: *Scope, node: *const c.pm_node_t, exits: *DefinedExits) error{ NotImplementedError, OutOfMemory, SyntaxError, UninitializedEnvSlot }!void {
+    fn definedPrecheckElements(cc: *Compiler, scope: *Scope, node: *const c.pm_node_t, exits: *DefinedExits) error{ NotImplementedError, OutOfMemory, SyntaxError, TypeError, UninitializedEnvSlot }!void {
         const list: *const c.pm_node_list_t = switch (node.*.type) {
             c.PM_ARRAY_NODE => &@as(*const c.pm_array_node_t, @ptrCast(@alignCast(node))).*.elements,
             c.PM_HASH_NODE => &@as(*const c.pm_hash_node_t, @ptrCast(@alignCast(node))).*.elements,
@@ -2364,7 +2380,7 @@ pub const Compiler = struct {
     }
 
     /// Leave for `exits` unless `node` is defined.
-    fn definedPrecheck(cc: *Compiler, scope: *Scope, node: *const c.pm_node_t, exits: *DefinedExits) error{ NotImplementedError, OutOfMemory, SyntaxError, UninitializedEnvSlot }!void {
+    fn definedPrecheck(cc: *Compiler, scope: *Scope, node: *const c.pm_node_t, exits: *DefinedExits) error{ NotImplementedError, OutOfMemory, SyntaxError, TypeError, UninitializedEnvSlot }!void {
         if (staticDefined(node) != null) return;
         try cc.definedPrecheckValue(scope, try cc.compileDefinedExpr(scope, node, exits), exits);
     }
@@ -2592,6 +2608,7 @@ pub const Compiler = struct {
         cc.scope_ids += 1;
 
         scope.origins = cc.origins;
+        scope.type_error_out = &cc.raw_type_error;
         scope.current_origin = try cc.originOf(ast_node);
 
         // A `for` body takes each element as a block takes `|x|`.
@@ -5393,7 +5410,7 @@ pub const Compiler = struct {
         rest: ?*c.pm_node_t,
         rights: []const [*c]c.pm_node_t,
         preps: *TargetPreps,
-    ) error{ NotImplementedError, OutOfMemory, SyntaxError, UninitializedEnvSlot }!void {
+    ) error{ NotImplementedError, OutOfMemory, SyntaxError, TypeError, UninitializedEnvSlot }!void {
         for (lefts) |target| try cc.prepareTarget(scope, target, preps);
         if (rest) |rest_node| {
             if (try restTarget(rest_node)) |target| try cc.prepareTarget(scope, target, preps);
@@ -5406,7 +5423,7 @@ pub const Compiler = struct {
         scope: *Scope,
         target: *const c.pm_node_t,
         preps: *TargetPreps,
-    ) error{ NotImplementedError, OutOfMemory, SyntaxError, UninitializedEnvSlot }!void {
+    ) error{ NotImplementedError, OutOfMemory, SyntaxError, TypeError, UninitializedEnvSlot }!void {
         switch (c.PM_NODE_TYPE(target)) {
             c.PM_CALL_TARGET_NODE => {
                 const t: *const c.pm_call_target_node_t = @ptrCast(@alignCast(target));
@@ -5473,7 +5490,7 @@ pub const Compiler = struct {
         target: *const c.pm_node_t,
         value: *Insn,
         preps: *TargetPreps,
-    ) error{ NotImplementedError, OutOfMemory, SyntaxError, UninitializedEnvSlot }!void {
+    ) error{ NotImplementedError, OutOfMemory, SyntaxError, TypeError, UninitializedEnvSlot }!void {
         switch (c.PM_NODE_TYPE(target)) {
             c.PM_LOCAL_VARIABLE_TARGET_NODE => {
                 const t: *const c.pm_local_variable_target_node_t = @ptrCast(@alignCast(target));
@@ -5609,7 +5626,7 @@ pub const Compiler = struct {
         rights: []const [*c]c.pm_node_t,
         value: *Insn,
         preps: *TargetPreps,
-    ) error{ NotImplementedError, OutOfMemory, SyntaxError, UninitializedEnvSlot }!void {
+    ) error{ NotImplementedError, OutOfMemory, SyntaxError, TypeError, UninitializedEnvSlot }!void {
         const already = try scope.newBlock();
         const coerce = try scope.newBlock();
         const merge = try scope.newBlock();
@@ -5694,7 +5711,7 @@ pub const Compiler = struct {
         node: *const c.pm_multi_target_node_t,
         value: *Insn,
         preps: *TargetPreps,
-    ) error{ NotImplementedError, OutOfMemory, SyntaxError, UninitializedEnvSlot }!void {
+    ) error{ NotImplementedError, OutOfMemory, SyntaxError, TypeError, UninitializedEnvSlot }!void {
         const lefts = if (node.*.lefts.size > 0) node.*.lefts.nodes[0..node.*.lefts.size] else &.{};
         const rights = if (node.*.rights.size > 0) node.*.rights.nodes[0..node.*.rights.size] else &.{};
         try cc.distribute(scope, lefts, node.*.rest, rights, value, preps);

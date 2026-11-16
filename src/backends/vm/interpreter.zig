@@ -8045,6 +8045,7 @@ test "** refuses an argument it cannot coerce" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
+    vm.allowRedefinition();
 
     const out = (try vm.evalString(mem,
         \\ def t
@@ -8276,6 +8277,40 @@ test "ZRuby::Types.of introspects ivar and method types in debug builds" {
     ));
 }
 
+test "compile-time type checking rejects static type errors before running" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const e1 = try vm.expectRaises(mem, vm.eTypeError(),
+        \\ class Foo
+        \\   # @rbs @n: Integer
+        \\   def bump
+        \\     @n += "hello"
+        \\   end
+        \\ end
+    );
+    try testing.expect(std.mem.indexOf(u8, e1.getMessage().?.slice(), "no overload of Integer#+ accepts (String)") != null);
+
+    const e2 = try vm.expectRaises(mem, vm.eTypeError(),
+        \\ class Foo
+        \\   # @rbs @n: Integer
+        \\   def bad
+        \\     @n = "hello"
+        \\   end
+        \\ end
+    );
+    try testing.expect(std.mem.indexOf(u8, e2.getMessage().?.slice(), "expected Integer, got String") != null);
+
+    const e3 = try vm.expectRaises(mem, vm.eTypeError(),
+        \\ #: () -> Integer
+        \\ def bad_ret
+        \\   "hello"
+        \\ end
+    );
+    try testing.expect(std.mem.indexOf(u8, e3.getMessage().?.slice(), "expected Integer, got String") != null);
+}
+
 test "Float#>= compares against Floats and Integers" {
     const mem = testing.allocator;
 
@@ -8295,6 +8330,7 @@ test "Float#>= refuses an argument it cannot coerce" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
+    vm.allowRedefinition();
 
     const out = (try vm.evalString(mem,
         \\ def t
@@ -8390,6 +8426,7 @@ test "Integer#<< refuses a width it cannot convert" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
+    vm.allowRedefinition();
 
     const out = (try vm.evalString(mem,
         \\ def t
@@ -8786,6 +8823,7 @@ test "eval reports a method it cannot dispatch" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
+    vm.allowRedefinition();
 
     // `main` is the receiver, since a bare call at the top level is a call on `self`.
     try expectRaise(mem, vm, "no_such_method 1", vm.eNoMethodError(), "undefined method 'no_such_method' for main");

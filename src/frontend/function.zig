@@ -578,20 +578,29 @@ pub const Function = struct {
     }
 
     /// Renumbers when it adds instructions, updating `insn_count`.
-    fn foldTypeTests(mem: std.mem.Allocator, arena: std.mem.Allocator, rpo: []const *BasicBlock, insn_count: *u64, bind: type_lattice.Binding, dom: *const dominators.DominatorTree) !usize {
+    fn foldTypeTests(mem: std.mem.Allocator, arena: std.mem.Allocator, rpo: []const *BasicBlock, insn_count: *u64, bind: type_lattice.Binding, dom: *const dominators.DominatorTree, err_out: ?*?type_lattice.TypeError) !usize {
         const types = try type_lattice.analyze(mem, rpo, insn_count.*, type_lattice.builtin_return_types, bind);
         defer mem.free(types);
         const folded = try type_lattice.fold(arena, rpo, types, bind);
         // After the fold, which reads `types` by id and would miss a new guard's.
         const narrowed = if (bind.trusted or bind.sealed) try type_lattice.narrowBranches(arena, rpo, types, dom) else 0;
-        if (folded + narrowed > 0) insn_count.* = try numberInsns(rpo);
+        if (folded + narrowed > 0) {
+            insn_count.* = try numberInsns(rpo);
+        } else if (try type_lattice.checkTypes(mem, rpo, types, type_lattice.builtin_return_types, bind)) |terr| {
+            if (err_out) |out| {
+                out.* = terr;
+            } else {
+                mem.free(terr.message);
+            }
+            return error.TypeError;
+        }
         return folded + narrowed;
     }
 
     /// `arena` is the function's instruction arena, for the instructions a pass adds.
     /// Takes ownership of `start`, and answers the order of the graph it leaves.
     /// `insn_count` bounds the ids `start`'s instructions are numbered with.
-    fn simplify(mem: std.mem.Allocator, arena: std.mem.Allocator, start: RPO, start_insn_count: u64, bind: type_lattice.Binding) !RPO {
+    fn simplify(mem: std.mem.Allocator, arena: std.mem.Allocator, start: RPO, start_insn_count: u64, bind: type_lattice.Binding, err_out: ?*?type_lattice.TypeError) !RPO {
         const head = start.numbered.blocks[0];
         var insn_count = start_insn_count;
         var current = start;
@@ -616,7 +625,7 @@ pub const Function = struct {
 
             const mem_stores_removed = try memory_ssa.DSE.run(mem, rpo);
 
-            const folded = try foldTypeTests(mem, arena, rpo, &insn_count, bind, &dom);
+            const folded = try foldTypeTests(mem, arena, rpo, &insn_count, bind, &dom, err_out);
 
             const changed = try cleanPass(mem, rpo, insn_count, false);
             if (!changed and forwarded == 0 and stores_removed == 0 and folded == 0 and mem_stores_removed == 0) {
@@ -642,8 +651,15 @@ pub const Function = struct {
         trusted: bool,
         sealed: bool,
         self_guard: TypeSet,
+        err_out: ?*?type_lattice.TypeError,
     ) !*Function {
-        // Owns `start` from here on.
+        // Owns `start`, `arena_in`, and `children` from here on.
+        var arena = arena_in;
+        errdefer arena.deinit();
+        errdefer {
+            for (children) |c| c.deinit();
+            mem.free(children);
+        }
         const cfg = mem.create(Function) catch |err| {
             start.deinit(mem);
             return err;
@@ -651,9 +667,8 @@ pub const Function = struct {
         errdefer mem.destroy(cfg);
 
         // Copied out after `simplify`, which may allocate from it.
-        var arena = arena_in;
         const head = start.numbered.blocks[0];
-        const rpo = (try simplify(mem, arena.allocator(), start, insn_count, .{ .trusted = trusted, .sealed = sealed, .self = self_guard })).numbered.blocks;
+        const rpo = (try simplify(mem, arena.allocator(), start, insn_count, .{ .trusted = trusted, .sealed = sealed, .self = self_guard }, err_out)).numbered.blocks;
         errdefer mem.free(rpo);
         if (std.debug.runtime_safety) try verifyHir(mem, name, rpo, locals);
 
@@ -796,7 +811,7 @@ pub const Function = struct {
 
     // An explicit error set: an inferred one cannot close over its own recursion.
     /// `nesting` is the `ClassTable` key this method was gathered under; its blocks share it.
-    pub fn tryInline(self: *Function, map: *const ClassTable, nesting: []const u8) error{ OutOfMemory, UninitializedEnvSlot }!void {
+    pub fn tryInline(self: *Function, map: *const ClassTable, nesting: []const u8) error{ OutOfMemory, UninitializedEnvSlot, TypeError }!void {
         std.debug.assert(self.trusted);
 
         for (self.children) |child| try child.tryInline(map, nesting);
@@ -1284,7 +1299,7 @@ pub const Function = struct {
 
     /// Re-run the pipeline after a splice and adopt the new block order.
     fn resimplify(self: *Function) !void {
-        const rpo = (try simplify(self.mem, self.arena.allocator(), try reversePostOrder(self.mem, self.head, self.block_names), self.insn_count, self.binding())).numbered.blocks;
+        const rpo = (try simplify(self.mem, self.arena.allocator(), try reversePostOrder(self.mem, self.head, self.block_names), self.insn_count, self.binding(), null)).numbered.blocks;
         self.mem.free(self.blocks);
         self.blocks = rpo;
         self.block_names = rpo.len;
@@ -4011,7 +4026,7 @@ fn expectFullySimplified(cfg: *Function) !void {
     // `cond` on a determined operand means the fold missed a round.
     var dom = try dominators.build(cfg.mem, .number(cfg.blocks));
     defer dom.deinit(cfg.mem);
-    try std.testing.expectEqual(0, try Function.foldTypeTests(cfg.mem, cfg.arena.allocator(), cfg.blocks, &cfg.insn_count, cfg.binding(), &dom));
+    try std.testing.expectEqual(0, try Function.foldTypeTests(cfg.mem, cfg.arena.allocator(), cfg.blocks, &cfg.insn_count, cfg.binding(), &dom, null));
     try std.testing.expect(!try Function.cleanPass(cfg.mem, cfg.blocks, cfg.insn_count, false));
 }
 

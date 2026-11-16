@@ -7,6 +7,7 @@ const encoding = @import("../encoding.zig");
 const regexp = @import("../regexp.zig");
 const function = @import("function.zig");
 const Function = function.Function;
+const type_lattice = @import("type_lattice.zig");
 const BasicBlock = @import("basic_block.zig").BasicBlock;
 const RPO = @import("basic_block.zig").RPO;
 const source = @import("../source.zig");
@@ -169,6 +170,7 @@ pub const Scope = struct {
     arena: std.heap.ArenaAllocator,
 
     origins: ?*source.OriginTable = null,
+    type_error_out: ?*?type_lattice.TypeError = null,
 
     current_origin: source.OriginId = .none,
     children: std.ArrayList(*Function) = .empty,
@@ -363,6 +365,7 @@ pub const Scope = struct {
     /// into the new CFG, then calls the regular `deinit` on the now-empty
     /// scope. No special teardown logic here — `deinit` handles everything.
     pub fn cfg(self: *Scope, mem: std.mem.Allocator) !*Function {
+        errdefer self.deinit();
         for (self.blocks.items) |block| {
             assert(block.sealed);
             assert(block.filled or block.dead);
@@ -417,6 +420,7 @@ pub const Scope = struct {
             self.trusted,
             self.sealed,
             self.self_guard orelse .top,
+            self.type_error_out,
         );
 
         cfg_ptr.origins = self.origins;

@@ -899,6 +899,7 @@ test "Array#index finds by identity-then-==, or by block, and an argument wins" 
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
+    vm.allowRedefinition();
 
     const v = try vm.evalString(mem,
         \\def t

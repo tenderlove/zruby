@@ -1838,6 +1838,7 @@ test "String#ljust pads on the right in characters, repeating and truncating the
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
+    vm.allowRedefinition();
 
     const v = try vm.evalString(mem,
         \\def t
@@ -1862,6 +1863,7 @@ test "String#* converts its count like NUM2LONG, and Float#ceil rounds up" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
+    vm.allowRedefinition();
 
     const v = try vm.evalString(mem,
         \\def t
@@ -2133,6 +2135,7 @@ test "String#delete_prefix and delete_prefix! strip a matching prefix" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
+    vm.allowRedefinition();
 
     const out = try vm.evalString(mem,
         \\f = "hello".freeze
