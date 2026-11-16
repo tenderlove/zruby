@@ -5,11 +5,14 @@ const build_options = @import("build_options");
 const Value = @import("value.zig").Value;
 const RString = @import("string.zig").RString;
 const RClass = @import("class.zig").RClass;
+const RIvarType = @import("class.zig").RIvarType;
 const RArray = @import("array.zig").RArray;
 const ArrayBuffer = @import("array.zig").ArrayBuffer;
 const RRange = @import("range.zig").RRange;
 const RMethod = @import("method.zig").RMethod;
 const RMethodDef = @import("method.zig").RMethodDef;
+const RMethodType = @import("method.zig").RMethodType;
+const RMethodObj = @import("method.zig").RMethodObj;
 const RCRef = @import("method.zig").RCRef;
 const RBlock = @import("method.zig").RBlock;
 const RISeq = @import("iseq.zig").RISeq;
@@ -476,6 +479,14 @@ pub const Runtime = struct {
         try RProcess.initialize(self);
         try RIO.initialize(self);
         try env.initialize(self);
+
+        if (build_options.debug_types) {
+            const scope = self.newScope();
+            defer scope.release();
+            const mZRuby = scope.holdRef(try self.defineModule("ZRuby"));
+            const mTypes = scope.holdRef(try self.defineModuleUnder(mZRuby.get(), "Types"));
+            try self.defineSingletonMethod(mTypes.get(), "of", typesOf);
+        }
 
         self.mRubyVM = try self.defineModule("RubyVM");
         self.cFrozenCore = try self.defineClassUnder(self.mRubyVM, "FrozenCore", self.cBasicObject);
@@ -1982,6 +1993,65 @@ pub const Runtime = struct {
         if (v.isSymbol()) return v.toSymbolId();
         if (v.isString()) return self.intern(v.cast(RString).slice());
         return self.raisef(self.eTypeError, "{s} is not a symbol nor a string", .{self.nameOfClassOf(v)});
+    }
+
+    fn typesOf(rt: *Runtime, _: Value, target: Value) Error!Value {
+        if (target.isHeapObject() and target.header().bits.layout == .bound_method) {
+            const entry = target.cast(RMethodObj).entry;
+            const mt_val = entry.cast(RMethod).def.cast(RMethodDef).method_type;
+            if (!mt_val.isHeapObject()) return Value.qnil;
+            var buf: [1024]u8 = undefined;
+            return rt.newString(mt_val.cast(RMethodType).format(rt, &buf));
+        }
+
+        if (!target.isClass() and !target.isModule()) {
+            return rt.raisef(rt.eTypeError, "expected Class, Module, Method, or UnboundMethod, got {s}", .{rt.nameOfClassOf(target)});
+        }
+
+        const scope = rt.newScope();
+        defer scope.release();
+        const tgt = scope.holdRef(target);
+        const out = scope.holdRef(try RHash.init(rt, 2, rt.cHash));
+        const ivars = scope.holdRef(try RHash.init(rt, 0, rt.cHash));
+        const methods = scope.holdRef(try RHash.init(rt, 0, rt.cHash));
+
+        const KeyCollector = struct {
+            mem: std.mem.Allocator,
+            list: std.ArrayList(SymbolId) = .empty,
+            fn visit(ctx: *@This(), id: SymbolId) void {
+                ctx.list.append(ctx.mem, id) catch {};
+            }
+        };
+
+        var ivar_keys: KeyCollector = .{ .mem = rt.mem };
+        defer ivar_keys.list.deinit(rt.mem);
+        const ivar_tbl = tgt.get().cast(RClass).ivar_types;
+        if (ivar_tbl.isHeapObject()) ivar_tbl.cast(IdTable).forEachKey(&ivar_keys, KeyCollector.visit);
+        for (ivar_keys.list.items) |sym| {
+            const it_val = tgt.get().cast(RClass).ivar_types.cast(IdTable).get(sym).?;
+            var buf: [512]u8 = undefined;
+            const s = try rt.newString(it_val.cast(RIvarType).format(&buf));
+            _ = try RHash.hashAset(rt, ivars.get(), Value.fromSymbolId(sym), s);
+        }
+
+        var method_keys: KeyCollector = .{ .mem = rt.mem };
+        defer method_keys.list.deinit(rt.mem);
+        const method_tbl = tgt.get().resolveIClass().cast(RClass).method_table;
+        if (method_tbl.isHeapObject()) method_tbl.cast(IdTable).forEachKey(&method_keys, KeyCollector.visit);
+        for (method_keys.list.items) |sym| {
+            const m_val = tgt.get().resolveIClass().cast(RClass).method_table.cast(IdTable).get(sym).?;
+            const mt_val = m_val.cast(RMethod).def.cast(RMethodDef).method_type;
+            if (!mt_val.isHeapObject()) continue;
+            var buf: [1024]u8 = undefined;
+            const s = try rt.newString(mt_val.cast(RMethodType).format(rt, &buf));
+            _ = try RHash.hashAset(rt, methods.get(), Value.fromSymbolId(sym), s);
+        }
+
+        const k_ivars = Value.fromSymbolId(try rt.intern("ivars"));
+        const k_methods = Value.fromSymbolId(try rt.intern("methods"));
+        _ = try RHash.hashAset(rt, out.get(), k_ivars, ivars.get());
+        _ = try RHash.hashAset(rt, out.get(), k_methods, methods.get());
+        return out.get();
     }
 
     /// Is `mod` in the receiver's ancestry?

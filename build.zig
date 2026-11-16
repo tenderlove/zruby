@@ -632,6 +632,13 @@ pub fn build(b: *std.Build) void {
 
     const target = b.standardTargetOptions(.{});
 
+    // Standard optimization options allow the person running `zig build` to select
+    // between Debug, ReleaseSafe, ReleaseFast, and ReleaseSmall. Here we do not
+    // set a preferred release mode, allowing the user to decide how to optimize.
+    const optimize = b.standardOptimizeOption(.{});
+
+    const debug_types = b.option(bool, "debug-types", "Enable ZRuby::Types introspection") orelse (optimize == .debug);
+
     const platform = rubyPlatform(b, target);
 
     const build_opts = b.addOptions();
@@ -639,6 +646,7 @@ pub fn build(b: *std.Build) void {
     build_opts.addOption(bool, "gc_stress", gc_stress);
     build_opts.addOption(bool, "gc_verify_barriers", gc_verify_barriers);
     build_opts.addOption(bool, "lift_round_trip", lift_round_trip);
+    build_opts.addOption(bool, "debug_types", debug_types);
 
     build_opts.addOption([]const u8, "zruby_version", @import("build.zig.zon").version);
     build_opts.addOption([]const u8, "ruby_version", ruby_version);
@@ -653,11 +661,6 @@ pub fn build(b: *std.Build) void {
     // Imported by `src/frontend/type_lattice.zig`, so every module that reaches
     // the frontend needs it.
     const rbs_signatures_mod = b.createModule(.{ .root_source_file = rbsSignatures(b, prism_gen, prism_src) });
-
-    // Standard optimization options allow the person running `zig build` to select
-    // between Debug, ReleaseSafe, ReleaseFast, and ReleaseSmall. Here we do not
-    // set a preferred release mode, allowing the user to decide how to optimize.
-    const optimize = b.standardOptimizeOption(.{});
 
     const translate_prism = b.addTranslateC(.{
         .root_source_file = b.path("src/frontend/prism_c.h"),

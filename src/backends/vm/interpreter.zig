@@ -8219,6 +8219,63 @@ test "declared instance variable types are checked on writes and across GC" {
     try testing.expectEqualStrings("expected M::Bar, got String", try declFailure(vm, mem, "SubFoo.new(1, M::Bar.new).instance_variable_set(:@b, 'bad')"));
 }
 
+test "ZRuby::Types is absent unless debug_types is enabled, and RMethodType survives GC" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    if (!build_options.debug_types) {
+        try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "!defined?(ZRuby::Types)"));
+    }
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\ class MT
+        \\   # @final
+        \\   #: (Integer) -> String
+        \\   def go(n) = n.to_s
+        \\ end
+        \\ GC.start
+        \\ MT.new.go(1) == "1"
+    ));
+}
+
+test "ZRuby::Types.of introspects ivar and method types in debug builds" {
+    if (!build_options.debug_types) return error.SkipZigTest;
+
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\ module M
+        \\   class Bar; end
+        \\ end
+        \\ class Foo
+        \\   # @rbs @n: Integer
+        \\   # @rbs @s: String?
+        \\   # @rbs @b: M::Bar
+        \\
+        \\   # @final
+        \\   #: (Integer, ?String) -> M::Bar
+        \\   def go(n, s = "x")
+        \\     @n = n
+        \\     @s = s
+        \\     @b = M::Bar.new
+        \\   end
+        \\
+        \\   def untyped_m
+        \\   end
+        \\ end
+        \\ GC.start
+        \\ info = ZRuby::Types.of(Foo)
+        \\ info[:ivars] == { :@n => "Integer", :@s => "String | nil", :@b => "M::Bar" } &&
+        \\   info[:methods] == { :go => "@final (n: Integer, s: String) -> M::Bar" } &&
+        \\   ZRuby::Types.of(Foo.instance_method(:go)) == "@final (n: Integer, s: String) -> M::Bar" &&
+        \\   ZRuby::Types.of(Foo.new.method(:go)) == "@final (n: Integer, s: String) -> M::Bar" &&
+        \\   ZRuby::Types.of(Foo.instance_method(:untyped_m)).nil?
+    ));
+}
+
 test "Float#>= compares against Floats and Integers" {
     const mem = testing.allocator;
 

@@ -129,6 +129,7 @@ pub const Scope = struct {
     exact_self_guards: std.ArrayList(*Insn) = .empty,
     /// The return type a user method declares, checked wherever it returns.
     return_check: ?rbs.Check = null,
+    param_checks: []const rbs.Param = &.{},
     lock: rbs.Lock = .none,
     self_class: ?[]const u8 = null,
     trusted: bool = false,

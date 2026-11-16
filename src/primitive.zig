@@ -227,6 +227,7 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_backref_set", regexp.backrefSet, .initMany(&.{ .object, .nil })),
     Builtin.of("rb_rescue_class", rescueClass, .initMany(&.{ .class, .module })),
     Builtin.of("rb_define_ivar_type", defineIvarType, .initOne(.nil)),
+    Builtin.of("rb_define_method_type", defineMethodType, .initOne(.nil)),
     Builtin.of("rb_thread_spawn", @import("thread.zig").RThread.spawnPrimitive, .top),
     Builtin.of("rb_thread_join", @import("thread.zig").RThread.joinPrimitive, .top),
     Builtin.of("rb_thread_status", @import("thread.zig").RThread.statusPrimitive, .initMany(&.{ .symbol, .false_, .nil })),
@@ -559,6 +560,65 @@ fn defineIvarType(rt: *Runtime, cls: Value, name: Value, atoms: Value, class_pat
     const bits: @import("object.zig").TypeSet.Bits = @intCast(atoms.toInt());
     const path = if (class_path.isNil()) Value.absent else class_path;
     try @import("class.zig").RClass.setIvarType(cls, rt, name.toSymbolId(), bits, path, rt.currentCref());
+    return Value.qnil;
+}
+
+fn defineMethodType(
+    rt: *Runtime,
+    recv_or_nil: Value,
+    name_sym: Value,
+    is_singleton: Value,
+    lock_val: Value,
+    ret_atoms_or_nil: Value,
+    ret_path_or_nil: Value,
+    params_arr_or_nil: Value,
+) Error!Value {
+    const method_mod = @import("method.zig");
+    const class_mod = @import("class.zig");
+    const IdTable = @import("id_table.zig").IdTable;
+
+    const scope = rt.newScope();
+    defer scope.release();
+    const cr = scope.holdRef(rt.currentCref());
+    const ret_path = scope.holdRef(if (ret_path_or_nil.isNil()) Value.absent else ret_path_or_nil);
+    const params_arr = scope.holdRef(params_arr_or_nil);
+
+    const target_cls = if (is_singleton == Value.qtrue)
+        try rt.singletonClassOf(recv_or_nil)
+    else
+        try cr.get().cast(method_mod.RCRef).definitionTarget(rt);
+
+    if (!target_cls.isHeapObject()) return Value.qnil;
+    const mt_val = target_cls.resolveIClass().cast(class_mod.RClass).method_table;
+    if (!mt_val.isHeapObject()) return Value.qnil;
+    const m_val = mt_val.cast(IdTable).get(name_sym.toSymbolId()) orelse return Value.qnil;
+    const def_ref = scope.holdRef(m_val.cast(method_mod.RMethod).def);
+
+    const ret_it = scope.holdRef(if (ret_atoms_or_nil.isNil())
+        Value.absent
+    else
+        try class_mod.RIvarType.init(rt, @intCast(ret_atoms_or_nil.toInt()), ret_path.get(), cr.get()));
+
+    var pnames = scope.holdRef(Value.absent);
+    var ptypes = scope.holdRef(Value.absent);
+    if (!params_arr.get().isNil()) {
+        const count = params_arr.get().cast(RArray).len() / 3;
+        pnames.set(try RArray.init(rt, count, rt.cArray));
+        ptypes.set(try RArray.init(rt, count, rt.cArray));
+        for (0..count) |i| {
+            const slice = params_arr.get().cast(RArray).slice();
+            const pname = slice[i * 3];
+            const patoms: @import("object.zig").TypeSet.Bits = @intCast(slice[i * 3 + 1].toInt());
+            const ppath = if (slice[i * 3 + 2].isNil()) Value.absent else slice[i * 3 + 2];
+            const pit = try class_mod.RIvarType.init(rt, patoms, ppath, cr.get());
+            try ptypes.get().cast(RArray).push(rt, pit);
+            try pnames.get().cast(RArray).push(rt, pname);
+        }
+    }
+
+    const lock: @import("frontend/rbs.zig").Lock = @enumFromInt(@as(u2, @intCast(lock_val.toInt())));
+    const mt = try method_mod.RMethodType.init(rt, cr.get(), lock, ret_it.get(), pnames.get(), ptypes.get());
+    rt.heap.writeRef(def_ref.get(), &def_ref.get().cast(method_mod.RMethodDef).method_type, mt);
     return Value.qnil;
 }
 

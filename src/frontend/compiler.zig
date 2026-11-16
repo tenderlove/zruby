@@ -976,6 +976,26 @@ pub const Compiler = struct {
         const method_name = cc.stringFromId(node.*.name);
         const scope_node = try prism.pmNewScopeNode(@ptrCast(node));
         const method_scope = try cc.compileScopeNode(scope, &scope_node);
+
+        var type_arena: std.heap.ArenaAllocator = .init(cc.allocator);
+        defer type_arena.deinit();
+        const ta = type_arena.allocator();
+        const m_lock = method_scope.lock;
+        const m_ret: ?rbs.Check = if (method_scope.return_check) |r| .{
+            .atoms = r.atoms,
+            .class = if (r.class) |cpath| try ta.dupe(u8, cpath) else null,
+        } else null;
+        const m_params = try ta.alloc(rbs.Param, method_scope.param_checks.len);
+        for (method_scope.param_checks, m_params) |src, *dst| {
+            dst.* = .{
+                .name = try ta.dupe(u8, src.name),
+                .check = .{
+                    .atoms = src.check.atoms,
+                    .class = if (src.check.class) |cpath| try ta.dupe(u8, cpath) else null,
+                },
+            };
+        }
+
         const method_cfg = try method_scope.cfg(cc.allocator);
 
         const positionals: usize = if (node.*.parameters) |params|
@@ -1000,6 +1020,36 @@ pub const Compiler = struct {
             }
         } else {
             _ = try scope.pushDefineMethod(method_name, method_cfg);
+        }
+
+        if (cc.builtin_table == null and (m_params.len > 0 or m_ret != null or m_lock != .none)) {
+            const target_insn = recv_op orelse try scope.pushLoadNil();
+            const sym = try scope.pushLoadSymbol(method_name);
+            const is_sing = if (recv_op != null) try scope.pushLoadTrue() else try scope.pushLoadFalse();
+            const lock_insn = try scope.pushLoadi(@intFromEnum(m_lock));
+            const ret_atoms = if (m_ret) |r| try scope.pushLoadi(@intCast(r.atoms.toBits())) else try scope.pushLoadNil();
+            const ret_path = if (m_ret) |r|
+                (if (r.class) |p| try scope.pushLoadString(p, .utf_8) else try scope.pushLoadNil())
+            else
+                try scope.pushLoadNil();
+            const params_arr = if (m_params.len == 0)
+                try scope.pushLoadNil()
+            else blk: {
+                var items: std.ArrayList(*Insn) = .empty;
+                defer items.deinit(cc.allocator);
+                for (m_params) |p| {
+                    try items.append(cc.allocator, try scope.pushLoadSymbol(p.name));
+                    try items.append(cc.allocator, try scope.pushLoadi(@intCast(p.check.atoms.toBits())));
+                    try items.append(cc.allocator, if (p.check.class) |cp| try scope.pushLoadString(cp, .utf_8) else try scope.pushLoadNil());
+                }
+                const arr = try scope.pushNewArray(try scope.pushLoadi(items.items.len));
+                for (items.items, 0..) |item, i| {
+                    try scope.pushAset(arr, try scope.pushLoadi(i), item);
+                }
+                break :blk arr;
+            };
+            const idx = comptime primitive.indexOf(&primitive.table, "rb_define_method_type").?;
+            _ = try scope.pushInvokeBuiltin(idx, "rb_define_method_type", &.{ target_insn, sym, is_sing, lock_insn, ret_atoms, ret_path, params_arr });
         }
 
         return try scope.pushLoadSymbol(method_name);
@@ -3017,6 +3067,7 @@ pub const Compiler = struct {
                     .message = try cc.allocator.dupe(u8, w),
                 });
             }
+            scope.param_checks = declared.params;
             scope.return_check = declared.ret;
         }
         scope.lock = declared.lock;

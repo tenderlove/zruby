@@ -44,6 +44,11 @@ pub const RIvarType = struct {
         };
         return Value.fromHeapPtr(it);
     }
+
+    pub fn format(self: *const RIvarType, buf: []u8) []const u8 {
+        const path = if (self.class_path.isHeapObject()) self.class_path.cast(RString).slice() else null;
+        return object.TypeSet.declaredNameWithPath(buf, self.atoms, path);
+    }
 };
 
 pub const RClass = struct {

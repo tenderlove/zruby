@@ -29,6 +29,7 @@ const RRange = @import("range.zig").RRange;
 const ArrayBuffer = @import("array.zig").ArrayBuffer;
 const RMethod = @import("method.zig").RMethod;
 const RMethodDef = @import("method.zig").RMethodDef;
+const RMethodType = @import("method.zig").RMethodType;
 const RMethodObj = @import("method.zig").RMethodObj;
 const RCRef = @import("method.zig").RCRef;
 const RBlock = @import("method.zig").RBlock;
@@ -80,6 +81,7 @@ pub const Layout = enum(u8) {
     float,
     struct_,
     ivar_type,
+    method_type,
 };
 
 pub const Atom = enum {
@@ -224,6 +226,15 @@ pub const TypeSet = struct {
     }
 
     pub fn declaredName(buf: []u8, bits: Bits, class_val: ?Value) []const u8 {
+        var name_buf: [128]u8 = undefined;
+        const path = if (class_val) |k|
+            (if (k.isHeapObject() and (k.isClass() or k.isModule())) k.cast(RClass).class2name(&name_buf) else "?")
+        else
+            null;
+        return declaredNameWithPath(buf, bits, path);
+    }
+
+    pub fn declaredNameWithPath(buf: []u8, bits: Bits, class_path: ?[]const u8) []const u8 {
         var w = std.Io.Writer.fixed(buf);
         const set = fromBits(bits);
         var first = true;
@@ -233,10 +244,7 @@ pub const TypeSet = struct {
                 f.* = false;
             }
         }.put;
-        if (class_val) |k| {
-            var name_buf: [128]u8 = undefined;
-            sep(&w, &first, if (k.isHeapObject() and (k.isClass() or k.isModule())) k.cast(RClass).class2name(&name_buf) else "?");
-        }
+        if (class_path) |p| sep(&w, &first, p);
         if (set.contains(.fixnum) or set.contains(.bignum)) sep(&w, &first, "Integer");
         const named = [_]struct { Atom, []const u8 }{
             .{ .flonum, "Float" }, .{ .symbol, "Symbol" }, .{ .string, "String" }, .{ .array, "Array" }, .{ .hash, "Hash" },
@@ -1117,6 +1125,7 @@ fn baseSizeOf(v: Value) usize {
         // The type is private to `class.zig`, so the size comes from there.
         .id_table => IdTable.cellSize(v.cast(IdTable).mask + 1),
         .ivar_type => @sizeOf(class.RIvarType),
+        .method_type => @sizeOf(RMethodType),
         .weak_list => WeakList.cellSize(v.cast(WeakList).cap),
         .iseq => RISeq.cellSize(
             v.cast(RISeq).insn_len,
@@ -1297,21 +1306,30 @@ pub fn forEachReference(
             if (m.def.isHeapObject()) visit(ctx, &m.def);
             if (m.owner.isHeapObject()) visit(ctx, &m.owner);
         },
-        .method_def => switch (v.cast(RMethodDef).kind) {
-            .iseq => {
-                const d = v.cast(RMethodDef);
-                if (d.code.iseq.isHeapObject()) visit(ctx, &d.code.iseq);
-                if (d.cref.isHeapObject()) visit(ctx, &d.cref);
-            },
-            .bmethod => {
-                const d = v.cast(RMethodDef);
-                if (d.code.iseq.isHeapObject()) visit(ctx, &d.code.iseq);
-                if (d.cref.isHeapObject()) visit(ctx, &d.cref);
-                if (d.ep.isHeapObject()) visit(ctx, &d.ep);
-                if (d.block.isHeapObject()) visit(ctx, &d.block);
-            },
-            // A code address, a symbol id, or no body at all; none has a cref.
-            .native, .cext, .block_given, .block_call, .zsuper, .send, .public_send, .method_call, .ivar_get, .ivar_set, .struct_aref, .struct_aset, .binding => {},
+        .method_def => {
+            const d = v.cast(RMethodDef);
+            if (d.method_type.isHeapObject()) visit(ctx, &d.method_type);
+            switch (d.kind) {
+                .iseq => {
+                    if (d.code.iseq.isHeapObject()) visit(ctx, &d.code.iseq);
+                    if (d.cref.isHeapObject()) visit(ctx, &d.cref);
+                },
+                .bmethod => {
+                    if (d.code.iseq.isHeapObject()) visit(ctx, &d.code.iseq);
+                    if (d.cref.isHeapObject()) visit(ctx, &d.cref);
+                    if (d.ep.isHeapObject()) visit(ctx, &d.ep);
+                    if (d.block.isHeapObject()) visit(ctx, &d.block);
+                },
+                // A code address, a symbol id, or no body at all; none has a cref.
+                .native, .cext, .block_given, .block_call, .zsuper, .send, .public_send, .method_call, .ivar_get, .ivar_set, .struct_aref, .struct_aset, .binding => {},
+            }
+        },
+        .method_type => {
+            const mt = v.cast(RMethodType);
+            if (mt.cref.isHeapObject()) visit(ctx, &mt.cref);
+            if (mt.ret.isHeapObject()) visit(ctx, &mt.ret);
+            if (mt.param_names.isHeapObject()) visit(ctx, &mt.param_names);
+            if (mt.param_types.isHeapObject()) visit(ctx, &mt.param_types);
         },
         // `entry` is the one that fails silently: unvisited, a live `Method` has its
         // def and bytecode swept from under it.
@@ -1404,7 +1422,7 @@ pub fn forEachWeakReference(
 
 pub fn finalize(v: Value) void {
     switch (v.header().bits.layout) {
-        .string, .array, .range, .array_buffer, .class, .module, .iclass, .id_table, .hash, .set, .st_hash, .method, .method_def, .bound_method, .iseq, .call_info, .cref, .block, .object, .fields, .exception, .match_data, .thread, .bignum, .weak_list, .float, .struct_, .ivar_type => {},
+        .string, .array, .range, .array_buffer, .class, .module, .iclass, .id_table, .hash, .set, .st_hash, .method, .method_def, .bound_method, .iseq, .call_info, .cref, .block, .object, .fields, .exception, .match_data, .thread, .bignum, .weak_list, .float, .struct_, .ivar_type, .method_type => {},
         .fiber => RFiber.finalize(v),
         .io => io.finalizeIO(v),
         .regexp => RRegexp.finalize(v),
