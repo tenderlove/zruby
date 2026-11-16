@@ -3655,6 +3655,33 @@ test "a self call only a final method answers is checked against its return, so 
     try std.testing.expectEqual(1, countInsnsOf(fib, .checkdecl));
 }
 
+test "declared ivar types narrow reads and fold proven writes" {
+    const allocator = std.testing.allocator;
+    const cfg = try compileSealedScope(allocator, "<test>",
+        \\ class C
+        \\   # @rbs @n: Integer
+        \\   def inc
+        \\     @n + 1
+        \\   end
+        \\   def set_const
+        \\     @n = 1
+        \\   end
+        \\   def set_arg(x)
+        \\     @n = x
+        \\   end
+        \\ end
+    );
+    defer cfg.deinit();
+    const cls = cfg.children[0];
+    const inc = cls.children[0];
+    const set_const = cls.children[1];
+    const set_arg = cls.children[2];
+
+    try std.testing.expectEqual(1, countInsnsOf(inc, .add));
+    try std.testing.expectEqual(0, countInsnsOf(set_const, .checkdecl));
+    try std.testing.expectEqual(1, countInsnsOf(set_arg, .checkdecl));
+}
+
 test "is_a? on a known heap class folds to a type test in trusted code" {
     const allocator = std.testing.allocator;
 

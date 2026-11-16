@@ -82,6 +82,8 @@ pub const Compiler = struct {
     /// `self` is an instance of: `lexical_path` in a class body, null in a module, a
     /// singleton class, or a block.
     enclosing_self_class: ?[]const u8 = null,
+    enclosing_ivar_decls: []const rbs.IvarDecl = &.{},
+    method_ivar_decls: []const rbs.IvarDecl = &.{},
     finals: std.StringHashMapUnmanaged(Final) = .empty,
 
     pub fn compileFile(allocator: std.mem.Allocator, rt: *Runtime, io: std.Io, path: []const u8) !Value {
@@ -2128,6 +2130,12 @@ pub const Compiler = struct {
         // `.object`, which says nothing about its methods' self).
         cc.enclosing_self_type = if (cc.lexical_path) |p| type_lattice.typeSetForClassName(p) else null;
 
+        const saved_ivar_decls = cc.enclosing_ivar_decls;
+        defer cc.enclosing_ivar_decls = saved_ivar_decls;
+        var ivar_arena: std.heap.ArenaAllocator = .init(cc.allocator);
+        defer ivar_arena.deinit();
+        cc.enclosing_ivar_decls = try cc.collectIvarDecls(ivar_arena.allocator(), node.*.body, node.*.base.location.start, prism.locEnd(node.*.base.location));
+
         const scope_node = try prism.pmNewScopeNode(@ptrCast(node));
         const class_scope = try cc.compileScopeNode(scope, &scope_node);
         const body_cfg = try class_scope.cfg(cc.allocator);
@@ -2483,11 +2491,18 @@ pub const Compiler = struct {
 
         const saved_method_self_type = cc.method_self_type;
         defer cc.method_self_type = saved_method_self_type;
+        const saved_method_ivar_decls = cc.method_ivar_decls;
+        defer cc.method_ivar_decls = saved_method_ivar_decls;
         switch (c.PM_NODE_TYPE(ast_node)) {
             c.PM_BLOCK_NODE, c.PM_LAMBDA_NODE, c.PM_FOR_NODE, c.PM_POST_EXECUTION_NODE => {},
-            c.PM_DEF_NODE => cc.method_self_type = self_types,
+            c.PM_DEF_NODE => {
+                const def_node: *const c.pm_def_node_t = @ptrCast(@alignCast(ast_node));
+                cc.method_self_type = self_types;
+                cc.method_ivar_decls = if (def_node.*.receiver == null) cc.enclosing_ivar_decls else &.{};
+            },
             else => if (!eval_body) {
                 cc.method_self_type = null;
+                cc.method_ivar_decls = &.{};
             },
         }
 
@@ -2936,6 +2951,19 @@ pub const Compiler = struct {
             };
         }
 
+        if (c.PM_NODE_TYPE(ast_node) == c.PM_CLASS_NODE or c.PM_NODE_TYPE(ast_node) == c.PM_MODULE_NODE) {
+            if (cc.builtin_table == null and cc.enclosing_ivar_decls.len > 0) {
+                const self_insn = try scope.readSelf();
+                const def_ivar_idx = comptime primitive.indexOf(&primitive.table, "rb_define_ivar_type").?;
+                for (cc.enclosing_ivar_decls) |decl| {
+                    const sym = try scope.pushLoadSymbol(decl.name);
+                    const atoms = try scope.pushLoadi(@intCast(decl.check.atoms.toBits()));
+                    const path = if (decl.check.class) |p| try scope.pushLoadString(p, .utf_8) else try scope.pushLoadNil();
+                    _ = try scope.pushInvokeBuiltin(def_ivar_idx, "rb_define_ivar_type", &.{ self_insn, sym, atoms, path });
+                }
+            }
+        }
+
         if (scope.is_block and !eval_body) {
             const redo_target = try scope.newBlock();
             try scope.pushJump(redo_target);
@@ -2998,6 +3026,52 @@ pub const Compiler = struct {
     fn checkReturn(cc: *Compiler, scope: *Scope, target: *Scope, val: *Insn) !*Insn {
         const check = target.return_check orelse return val;
         return cc.checkDeclared(scope, val, check);
+    }
+
+    fn collectIvarDecls(cc: *Compiler, arena: std.mem.Allocator, body: ?*const c.pm_node_t, start: u32, end: u32) ![]const rbs.IvarDecl {
+        if (cc.builtin_table != null) return &.{};
+        const raw_comments = try prism.classBodyComments(cc.allocator, cc.parser, body, start, end);
+        defer cc.allocator.free(raw_comments);
+        if (raw_comments.len == 0) return &.{};
+
+        const lines = try cc.allocator.alloc(rbs.CommentLine, raw_comments.len);
+        defer cc.allocator.free(lines);
+        for (raw_comments, 0..) |cm, i| {
+            lines[i] = .{ .text = cm.text, .line = prism.lineAt(cc.parser, cm.start) };
+        }
+
+        const parsed = try rbs.readIvars(arena, lines);
+        for (parsed.warnings) |w| {
+            try cc.warnings.append(cc.allocator, .{
+                .path = cc.origins.sources.file(cc.file).path,
+                .line = w.line,
+                .message = try cc.allocator.dupe(u8, w.message),
+            });
+        }
+        return parsed.decls;
+    }
+
+    fn declaredIvarCheck(cc: *Compiler, name: []const u8) ?rbs.Check {
+        if (cc.builtin_table != null) return null;
+        for (cc.method_ivar_decls) |d| {
+            if (std.mem.eql(u8, d.name, name)) return d.check;
+        }
+        return null;
+    }
+
+    fn readSelfIvar(cc: *Compiler, scope: *Scope, name: []const u8) !*Insn {
+        const read = try scope.pushSelfInstanceVariableRead(name);
+        if (cc.declaredIvarCheck(name)) |ck| {
+            if (!ck.atoms.contains(.nil)) return try cc.checkDeclared(scope, read, ck);
+            if (ck.class == null) return try scope.pushGuardType(read, ck.atoms);
+        }
+        return read;
+    }
+
+    fn writeSelfIvar(cc: *Compiler, scope: *Scope, name: []const u8, value: *Insn) !*Insn {
+        const checked = if (cc.declaredIvarCheck(name)) |ck| try cc.checkDeclared(scope, value, ck) else value;
+        _ = try scope.pushSelfInstanceVariableWrite(name, checked);
+        return checked;
     }
 
     fn checkDeclared(cc: *Compiler, scope: *Scope, val: *Insn, check: rbs.Check) !*Insn {
@@ -3581,17 +3655,17 @@ pub const Compiler = struct {
     }
 
     fn compileInstanceVariableOperatorWriteNode(self: *Compiler, scope: *Scope, node: *const c.pm_instance_variable_operator_write_node_t) !*Insn {
-        const current_value = try scope.pushSelfInstanceVariableRead(self.stringFromId(node.*.name));
+        const name = self.stringFromId(node.*.name);
+        const current_value = try self.readSelfIvar(scope, name);
         const op = self.stringFromId(node.*.binary_operator);
 
         const new_value = try scope.pushCall(current_value, op, &.{try self.compileNode(scope, node.*.value)});
-        _ = try scope.pushSelfInstanceVariableWrite(self.stringFromId(node.*.name), new_value);
-        return new_value;
+        return try self.writeSelfIvar(scope, name, new_value);
     }
 
     fn compileInstanceVariableOrWriteNode(self: *Compiler, scope: *Scope, node: *const c.pm_instance_variable_or_write_node_t) !*Insn {
         const name = self.stringFromId(node.*.name);
-        const current = try scope.pushSelfInstanceVariableRead(name);
+        const current = try self.readSelfIvar(scope, name);
 
         const on_true = try scope.newBlock();
         const on_false = try scope.newBlock();
@@ -3607,8 +3681,7 @@ pub const Compiler = struct {
         // Falsy: the RHS is stored and is the expression's value. This arm jumps to
         // merge first, so it is merge's predecessor 0 — the phi lists it first.
         scope.setCurrentBlock(on_false);
-        const rhs = try self.compileNode(scope, node.*.value);
-        _ = try scope.pushSelfInstanceVariableWrite(name, rhs);
+        const rhs = try self.writeSelfIvar(scope, name, try self.compileNode(scope, node.*.value));
         try scope.pushJump(merge);
 
         // Truthy: the slot keeps what it had, and nothing is written.
@@ -3625,7 +3698,7 @@ pub const Compiler = struct {
 
     fn compileInstanceVariableAndWriteNode(self: *Compiler, scope: *Scope, node: *const c.pm_instance_variable_and_write_node_t) !*Insn {
         const name = self.stringFromId(node.*.name);
-        const current = try scope.pushSelfInstanceVariableRead(name);
+        const current = try self.readSelfIvar(scope, name);
 
         const on_true = try scope.newBlock();
         const on_false = try scope.newBlock();
@@ -3639,8 +3712,7 @@ pub const Compiler = struct {
 
         // Truthy: the RHS is stored and is the expression's value.
         scope.setCurrentBlock(on_true);
-        const rhs = try self.compileNode(scope, node.*.value);
-        _ = try scope.pushSelfInstanceVariableWrite(name, rhs);
+        const rhs = try self.writeSelfIvar(scope, name, try self.compileNode(scope, node.*.value));
         try scope.pushJump(merge);
 
         // Falsy: nothing is written.
@@ -3656,13 +3728,12 @@ pub const Compiler = struct {
     }
 
     fn compileInstanceVariableReadNode(cc: *Compiler, scope: *Scope, node: *const c.pm_instance_variable_read_node_t) !*Insn {
-        return try scope.pushSelfInstanceVariableRead(cc.stringFromId(node.*.name));
+        return try cc.readSelfIvar(scope, cc.stringFromId(node.*.name));
     }
 
     fn compileInstanceVariableWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_instance_variable_write_node_t) !*Insn {
         const value = try cc.compileNode(scope, @ptrCast(node.*.value));
-        _ = try scope.pushSelfInstanceVariableWrite(cc.stringFromId(node.*.name), value);
-        return value;
+        return try cc.writeSelfIvar(scope, cc.stringFromId(node.*.name), value);
     }
 
     fn compilePrimitiveCall(cc: *Compiler, scope: *Scope, node: *const c.pm_call_node_t, name: []const u8, tbl: []const primitive.Builtin) !*Insn {
@@ -3749,10 +3820,9 @@ pub const Compiler = struct {
         const ivar = prism.Prism.unwrapSymbol(@ptrCast(@alignCast(args[1])));
 
         if (c.PM_NODE_TYPE(args[0]) == c.PM_SELF_NODE) {
-            if (!write) return try scope.pushSelfInstanceVariableRead(ivar);
+            if (!write) return try cc.readSelfIvar(scope, ivar);
             const value = try cc.compileNode(scope, args[2]);
-            _ = try scope.pushSelfInstanceVariableWrite(ivar, value);
-            return value;
+            return try cc.writeSelfIvar(scope, ivar, value);
         }
         const recv = try cc.compileNode(scope, args[0]);
         if (!write) return try scope.pushInstanceVariableRead(recv, ivar);
@@ -5200,6 +5270,12 @@ pub const Compiler = struct {
         cc.lexical_path = try cc.nestedPath(path);
         cc.enclosing_self_class = null;
 
+        const saved_ivar_decls = cc.enclosing_ivar_decls;
+        defer cc.enclosing_ivar_decls = saved_ivar_decls;
+        var ivar_arena: std.heap.ArenaAllocator = .init(cc.allocator);
+        defer ivar_arena.deinit();
+        cc.enclosing_ivar_decls = try cc.collectIvarDecls(ivar_arena.allocator(), node.*.body, node.*.base.location.start, prism.locEnd(node.*.base.location));
+
         const scope_node = try prism.pmNewScopeNode(@ptrCast(node));
         const module_scope = try cc.compileScopeNode(scope, &scope_node);
         const body_cfg = try module_scope.cfg(cc.allocator);
@@ -5723,6 +5799,9 @@ pub const Compiler = struct {
         const saved_self_class = self.enclosing_self_class;
         defer self.enclosing_self_class = saved_self_class;
         self.enclosing_self_class = null;
+        const saved_ivar_decls = self.enclosing_ivar_decls;
+        defer self.enclosing_ivar_decls = saved_ivar_decls;
+        self.enclosing_ivar_decls = &.{};
 
         const scope_node = try prism.pmNewScopeNode(@ptrCast(node));
         const class_scope = try self.compileScopeNode(scope, &scope_node);

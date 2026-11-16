@@ -378,6 +378,51 @@ pub fn leadingComments(parser: *const c.pm_parser_t, node: *const c.pm_node_t) L
     return .{ .parser = parser, .at = node.location.start };
 }
 
+pub const Span = struct { start: u32, end: u32 };
+
+/// Comments inside a class/module body, excluding comments inside nested
+/// `class`, `module`, `singleton_class`, or `def` nodes.
+pub fn classBodyComments(
+    alloc: std.mem.Allocator,
+    parser: *const c.pm_parser_t,
+    body: ?*const c.pm_node_t,
+    start: u32,
+    end: u32,
+) ![]Comment {
+    var nested: std.ArrayList(Span) = .empty;
+    defer nested.deinit(alloc);
+    if (body) |b| try collectNestedScopeSpans(alloc, b, &nested);
+
+    var out: std.ArrayList(Comment) = .empty;
+    var it = c.pm_parser_comments_first(parser);
+    while (it) |cm| : (it = c.pm_comment_next(cm)) {
+        const loc = c.pm_comment_location(cm);
+        const cm_end = locEnd(loc);
+        if (loc.start < start or cm_end > end) continue;
+        const in_nested = for (nested.items) |sp| {
+            if (loc.start >= sp.start and cm_end <= sp.end) break true;
+        } else false;
+        if (in_nested) continue;
+        try out.append(alloc, .{ .text = text(parser, loc), .start = loc.start, .end = cm_end, .kind = c.pm_comment_type(cm) });
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+fn collectNestedScopeSpans(alloc: std.mem.Allocator, node: *const c.pm_node_t, out: *std.ArrayList(Span)) !void {
+    switch (c.PM_NODE_TYPE(node)) {
+        c.PM_CLASS_NODE, c.PM_MODULE_NODE, c.PM_SINGLETON_CLASS_NODE, c.PM_DEF_NODE => {
+            try out.append(alloc, .{ .start = node.location.start, .end = locEnd(node.location) });
+        },
+        c.PM_STATEMENTS_NODE => {
+            const stmts: *const c.pm_statements_node_t = @ptrCast(@alignCast(node));
+            for (stmts.*.body.nodes[0..stmts.*.body.size]) |child| {
+                try collectNestedScopeSpans(alloc, child, out);
+            }
+        },
+        else => {},
+    }
+}
+
 /// Pull the type out of an rbs-inline self annotation: `# @rbs self: <Type>`.
 pub fn rbsSelfType(comment_text: []const u8) ?[]const u8 {
     if (comment_text.len == 0 or comment_text[0] != '#') return null;

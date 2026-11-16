@@ -530,6 +530,38 @@ pub const Value = enum(u64) {
         const obj = scope.hold(ObjectHeader, self);
         const held = scope.holdRef(val);
 
+        if (rt.any_ivar_types) {
+            if (RClass.getIvarType(rt.classOf(self), name)) |it| {
+                const it_ref = scope.holdRef(Value.fromHeapPtr(it));
+                var resolved_class: ?Value = null;
+                if (it_ref.get().cast(@import("class.zig").RIvarType).class_path.isHeapObject()) {
+                    const init_path = it_ref.get().cast(@import("class.zig").RIvarType).class_path.cast(RString).slice();
+                    var pos: usize = if (std.mem.startsWith(u8, init_path, "::")) 2 else 0;
+                    const owner_val = if (pos == 2) rt.cObject else it_ref.get().cast(@import("class.zig").RIvarType).cref;
+                    var owner = scope.holdRef(owner_val);
+                    const total = init_path.len;
+                    while (pos <= total) {
+                        const slice = it_ref.get().cast(@import("class.zig").RIvarType).class_path.cast(RString).slice();
+                        const next_sep = std.mem.indexOfPos(u8, slice, pos, "::") orelse total;
+                        const seg = slice[pos..next_sep];
+                        pos = next_sep + 2;
+                        const sym = try rt.intern(seg);
+                        owner.set(try rt.constLookup(owner.get(), sym));
+                    }
+                    resolved_class = owner.get();
+                }
+                const atoms = it_ref.get().cast(@import("class.zig").RIvarType).atoms;
+                const ok = object.TypeSet.atomIn(held.get(), atoms) or
+                    (resolved_class != null and rt.isKindOf(held.get(), resolved_class.?));
+                if (!ok) {
+                    var buf: [256]u8 = undefined;
+                    const expected = object.TypeSet.declaredName(&buf, atoms, resolved_class);
+                    const err = rt.raisef(rt.eTypeError, "expected {s}, got {s}", .{ expected, object.TypeSet.conversionName(rt, held.get()) });
+                    return if (err == error.RubyException) rt.raiseFatal() else err;
+                }
+            }
+        }
+
         // Make sure we have fields to store IVs
         try obj.ptr().prepareFields(rt);
 

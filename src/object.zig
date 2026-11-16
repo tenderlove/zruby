@@ -79,6 +79,7 @@ pub const Layout = enum(u8) {
     weak_list,
     float,
     struct_,
+    ivar_type,
 };
 
 pub const Atom = enum {
@@ -202,6 +203,52 @@ pub const TypeSet = struct {
 
     pub fn toBits(self: TypeSet) Bits {
         return self.atoms.bits.mask;
+    }
+
+    pub inline fn atomIn(v: Value, bits: Bits) bool {
+        const set = fromBits(bits);
+        if (v.isFixnum()) return set.contains(.fixnum);
+        return atomInSlow(v, set);
+    }
+
+    noinline fn atomInSlow(v: Value, set: TypeSet) bool {
+        const atom = v.atomOf() orelse return false;
+        return set.contains(atom);
+    }
+
+    pub fn conversionName(rt: *Runtime, v: Value) []const u8 {
+        if (v.isNil()) return "nil";
+        if (v == Value.qtrue) return "true";
+        if (v == Value.qfalse) return "false";
+        return rt.nameOfClassOf(v);
+    }
+
+    pub fn declaredName(buf: []u8, bits: Bits, class_val: ?Value) []const u8 {
+        var w = std.Io.Writer.fixed(buf);
+        const set = fromBits(bits);
+        var first = true;
+        const sep = struct {
+            fn put(wr: *std.Io.Writer, f: *bool, name: []const u8) void {
+                wr.print("{s}{s}", .{ if (f.*) "" else " | ", name }) catch {};
+                f.* = false;
+            }
+        }.put;
+        if (class_val) |k| {
+            var name_buf: [128]u8 = undefined;
+            sep(&w, &first, if (k.isHeapObject() and (k.isClass() or k.isModule())) k.cast(RClass).class2name(&name_buf) else "?");
+        }
+        if (set.contains(.fixnum) or set.contains(.bignum)) sep(&w, &first, "Integer");
+        const named = [_]struct { Atom, []const u8 }{
+            .{ .flonum, "Float" }, .{ .symbol, "Symbol" }, .{ .string, "String" }, .{ .array, "Array" }, .{ .hash, "Hash" },
+        };
+        for (named) |n| if (set.contains(n[0])) sep(&w, &first, n[1]);
+        if (set.contains(.true_) and set.contains(.false_)) {
+            sep(&w, &first, "bool");
+        } else if (set.contains(.true_)) {
+            sep(&w, &first, "true");
+        } else if (set.contains(.false_)) sep(&w, &first, "false");
+        if (set.contains(.nil)) sep(&w, &first, "nil");
+        return w.buffered();
     }
 
     pub fn withClass(self: TypeSet, name: []const u8) TypeSet {
@@ -1069,6 +1116,7 @@ fn baseSizeOf(v: Value) usize {
         // Variable-length like the buffers above: header + inline constant entries.
         // The type is private to `class.zig`, so the size comes from there.
         .id_table => IdTable.cellSize(v.cast(IdTable).mask + 1),
+        .ivar_type => @sizeOf(class.RIvarType),
         .weak_list => WeakList.cellSize(v.cast(WeakList).cap),
         .iseq => RISeq.cellSize(
             v.cast(RISeq).insn_len,
@@ -1171,6 +1219,12 @@ pub fn forEachReference(
             if (cls.activated_refinements.isHeapObject()) visit(ctx, &cls.activated_refinements);
             if (cls.refined_class.isHeapObject()) visit(ctx, &cls.refined_class);
             if (cls.defined_at.isHeapObject()) visit(ctx, &cls.defined_at);
+            if (cls.ivar_types.isHeapObject()) visit(ctx, &cls.ivar_types);
+        },
+        .ivar_type => {
+            const it = v.cast(class.RIvarType);
+            if (it.class_path.isHeapObject()) visit(ctx, &it.class_path);
+            if (it.cref.isHeapObject()) visit(ctx, &it.cref);
         },
         .thread => {
             const th = v.cast(RThread);
@@ -1350,7 +1404,7 @@ pub fn forEachWeakReference(
 
 pub fn finalize(v: Value) void {
     switch (v.header().bits.layout) {
-        .string, .array, .range, .array_buffer, .class, .module, .iclass, .id_table, .hash, .set, .st_hash, .method, .method_def, .bound_method, .iseq, .call_info, .cref, .block, .object, .fields, .exception, .match_data, .thread, .bignum, .weak_list, .float, .struct_ => {},
+        .string, .array, .range, .array_buffer, .class, .module, .iclass, .id_table, .hash, .set, .st_hash, .method, .method_def, .bound_method, .iseq, .call_info, .cref, .block, .object, .fields, .exception, .match_data, .thread, .bignum, .weak_list, .float, .struct_, .ivar_type => {},
         .fiber => RFiber.finalize(v),
         .io => io.finalizeIO(v),
         .regexp => RRegexp.finalize(v),

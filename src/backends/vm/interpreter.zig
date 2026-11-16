@@ -2379,7 +2379,7 @@ pub const VM = struct {
             },
             .istype => {
                 const x: GuardType = @bitCast(v.words[pc]);
-                regs[x.dst] = Value.fromBool(atomIn(regs[x.src], x.types));
+                regs[x.dst] = Value.fromBool(object.TypeSet.atomIn(regs[x.src], x.types));
                 pc += 1;
                 continue :vm v.step(publish, pc);
             },
@@ -2387,14 +2387,14 @@ pub const VM = struct {
                 const x: CheckType = @bitCast(v.words[pc]);
                 const src = regs[x.src];
                 // A value whose layout has no atom is in no set, so it misses.
-                if (!atomIn(src, x.types)) {
+                if (!object.TypeSet.atomIn(src, x.types)) {
                     self.ec.sp = sp;
                     // An Integer that is not a Fixnum is right in kind and wrong in size.
                     const err = if (src.isBignum())
                         self.rt.raiseWith(self.rt.eRangeError, "bignum too big to convert into 'long'")
                     else
                         self.rt.raisef(self.rt.eTypeError, "no implicit conversion of {s} into {s}", .{
-                            conversionName(self.rt, src),
+                            object.TypeSet.conversionName(self.rt, src),
                             coerceTargetName(x.types),
                         });
                     try self.intoHandler(err, cursor, entry_sp);
@@ -2419,16 +2419,16 @@ pub const VM = struct {
             .checkdecl => {
                 const x: CheckDecl = @bitCast(v.words[pc]);
                 const src = regs[x.src];
-                const ok = atomIn(src, x.types) or
+                const ok = object.TypeSet.atomIn(src, x.types) or
                     (x.class != CheckDecl.no_class and self.rt.isKindOf(src, regs[x.class]));
                 if (!ok) {
                     self.ec.sp = sp;
                     var buf: [256]u8 = undefined;
                     const class = if (x.class == CheckDecl.no_class) null else regs[x.class];
-                    const expected = declaredName(&buf, x.types, class);
+                    const expected = object.TypeSet.declaredName(&buf, x.types, class);
                     // Fatal, so the method's caller can't rescue its way past a broken
                     // contract. The `TypeError` it carries has the backtrace, which says where.
-                    const err = self.rt.raisef(self.rt.eTypeError, "expected {s}, got {s}", .{ expected, conversionName(self.rt, src) });
+                    const err = self.rt.raisef(self.rt.eTypeError, "expected {s}, got {s}", .{ expected, object.TypeSet.conversionName(self.rt, src) });
                     const fatal = if (err == error.RubyException) blk: {
                         self.captureBacktrace(fp, pc) catch {};
                         break :blk self.rt.raiseFatal();
@@ -4302,53 +4302,6 @@ pub const CheckDecl = bitpack struct(u64) {
 /// Whether `v` has one of the atoms in `bits`. Deliberately `noinline`: `run` is one huge
 /// function whose Debug stack frame is already huge, and every local inlined into it
 /// shrinks how deep native-to-Ruby re-entry can nest on a fixed C stack.
-inline fn atomIn(v: Value, bits: object.TypeSet.Bits) bool {
-    const set = object.TypeSet.fromBits(bits);
-    if (v.isFixnum()) return set.contains(.fixnum);
-    return atomInSlow(v, set);
-}
-
-noinline fn atomInSlow(v: Value, set: object.TypeSet) bool {
-    // A value whose layout has no atom (`.range`, ...) is in no set.
-    const atom = v.atomOf() orelse return false;
-    return set.contains(atom);
-}
-
-fn conversionName(rt: *Runtime, v: Value) []const u8 {
-    if (v.isNil()) return "nil";
-    if (v == Value.qtrue) return "true";
-    if (v == Value.qfalse) return "false";
-    return rt.nameOfClassOf(v);
-}
-
-fn declaredName(buf: []u8, bits: object.TypeSet.Bits, class: ?Value) []const u8 {
-    var w = std.Io.Writer.fixed(buf);
-    const set = object.TypeSet.fromBits(bits);
-    var first = true;
-    const sep = struct {
-        fn put(wr: *std.Io.Writer, f: *bool, name: []const u8) void {
-            wr.print("{s}{s}", .{ if (f.*) "" else " | ", name }) catch {};
-            f.* = false;
-        }
-    }.put;
-    if (class) |k| {
-        var name_buf: [128]u8 = undefined;
-        sep(&w, &first, if (k.isHeapObject() and (k.isClass() or k.isModule())) k.cast(RClass).class2name(&name_buf) else "?");
-    }
-    if (set.contains(.fixnum) or set.contains(.bignum)) sep(&w, &first, "Integer");
-    const named = [_]struct { object.Atom, []const u8 }{
-        .{ .flonum, "Float" }, .{ .symbol, "Symbol" }, .{ .string, "String" }, .{ .array, "Array" }, .{ .hash, "Hash" },
-    };
-    for (named) |n| if (set.contains(n[0])) sep(&w, &first, n[1]);
-    if (set.contains(.true_) and set.contains(.false_)) {
-        sep(&w, &first, "bool");
-    } else if (set.contains(.true_)) {
-        sep(&w, &first, "true");
-    } else if (set.contains(.false_)) sep(&w, &first, "false");
-    if (set.contains(.nil)) sep(&w, &first, "nil");
-    return w.buffered();
-}
-
 /// A human name for a `coerce_to` target set, for its `TypeError` message. Only
 /// the sets the `coerce_to` primitive can name reach here; anything else is the
 /// compiler emitting a target it never should.
@@ -8199,6 +8152,71 @@ test "an annotation's class names resolve the way the method body's would" {
         \\ end
         \\ A::C.new.m(A::B.new, A::B.new) == :ok
     ));
+}
+
+test "declared instance variable types are checked on writes and across GC" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\ module M
+        \\   class Bar; end
+        \\ end
+        \\ class Foo
+        \\   # @rbs @n: Integer
+        \\   # @rbs @s: String?
+        \\   # @rbs @b: M::Bar
+        \\
+        \\   def initialize(n, b)
+        \\     @n = n
+        \\     @b = b
+        \\   end
+        \\
+        \\   def bump
+        \\     @n += 1
+        \\   end
+        \\
+        \\   def set_s(v)
+        \\     @s ||= v
+        \\   end
+        \\
+        \\   def set_s_and(v)
+        \\     @s &&= v
+        \\   end
+        \\
+        \\   def bad_n(x)
+        \\     @n = x
+        \\   end
+        \\
+        \\   def bad_b(x)
+        \\     @b = x
+        \\   end
+        \\
+        \\   def read_n
+        \\     @n
+        \\   end
+        \\
+        \\   def read_s
+        \\     @s
+        \\   end
+        \\ end
+        \\ class SubFoo < Foo; end
+        \\
+        \\ f = Foo.new(1, M::Bar.new)
+        \\ f.read_s.nil? && f.bump == 2 && f.set_s("hi") == "hi" && f.set_s_and("bye") == "bye"
+    ));
+
+    try testing.expectEqualStrings("expected Integer, got String", try declFailure(vm, mem, "Foo.new('no', M::Bar.new)"));
+    try testing.expectEqualStrings("expected Integer, got nil", try declFailure(vm, mem, "Foo.allocate.read_n"));
+    try testing.expectEqualStrings("expected Integer, got String", try declFailure(vm, mem, "Foo.new(1, M::Bar.new).bad_n('no')"));
+    try testing.expectEqualStrings("expected M::Bar, got Integer", try declFailure(vm, mem, "Foo.new(1, M::Bar.new).bad_b(42)"));
+
+    // Runtime enforcement via instance_variable_set, subclasses, and surviving GC.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "GC.start; Foo.new(1, M::Bar.new).instance_variable_set(:@n, 99) == 99"));
+    try testing.expectEqualStrings("expected Integer, got String", try declFailure(vm, mem, "Foo.new(1, M::Bar.new).instance_variable_set(:@n, 'bad')"));
+    try testing.expectEqualStrings("expected Integer, got String", try declFailure(vm, mem, "SubFoo.new(1, M::Bar.new).instance_variable_set(:@n, 'bad')"));
+    try testing.expectEqualStrings("expected M::Bar, got String", try declFailure(vm, mem, "SubFoo.new(1, M::Bar.new).instance_variable_set(:@b, 'bad')"));
 }
 
 test "Float#>= compares against Floats and Integers" {

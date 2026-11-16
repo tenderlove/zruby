@@ -226,6 +226,7 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_backref_get", regexp.backrefGet, .initMany(&.{ .object, .nil })).leaf(),
     Builtin.of("rb_backref_set", regexp.backrefSet, .initMany(&.{ .object, .nil })),
     Builtin.of("rb_rescue_class", rescueClass, .initMany(&.{ .class, .module })),
+    Builtin.of("rb_define_ivar_type", defineIvarType, .initOne(.nil)),
     Builtin.of("rb_thread_spawn", @import("thread.zig").RThread.spawnPrimitive, .top),
     Builtin.of("rb_thread_join", @import("thread.zig").RThread.joinPrimitive, .top),
     Builtin.of("rb_thread_status", @import("thread.zig").RThread.statusPrimitive, .initMany(&.{ .symbol, .false_, .nil })),
@@ -552,6 +553,13 @@ fn excRescuable(rt: *Runtime, exc: Value) Error!Value {
     if (!exc.isHeapObject()) return Value.qtrue;
     const class = exc.classOf();
     return Value.fromBool(class != rt.cThrowData and class != rt.cFatal and class != rt.cThreadKill and class != rt.cClassBreak and class != rt.cClassNext);
+}
+
+fn defineIvarType(rt: *Runtime, cls: Value, name: Value, atoms: Value, class_path: Value) Error!Value {
+    const bits: @import("object.zig").TypeSet.Bits = @intCast(atoms.toInt());
+    const path = if (class_path.isNil()) Value.absent else class_path;
+    try @import("class.zig").RClass.setIvarType(cls, rt, name.toSymbolId(), bits, path, rt.currentCref());
+    return Value.qnil;
 }
 
 /// A class a `rescue` clause names, checked before anything calls its `===`.

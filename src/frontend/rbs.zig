@@ -24,6 +24,27 @@ pub const Annotations = struct {
     warnings: []const []const u8 = &.{},
 };
 
+pub const IvarDecl = struct {
+    name: []const u8,
+    check: Check,
+    line: i32 = 0,
+};
+
+pub const IvarWarning = struct {
+    line: i32,
+    message: []const u8,
+};
+
+pub const IvarAnnotations = struct {
+    decls: []const IvarDecl = &.{},
+    warnings: []const IvarWarning = &.{},
+};
+
+pub const CommentLine = struct {
+    text: []const u8,
+    line: i32,
+};
+
 /// The parameter names a method type's positionals and keywords line up against.
 pub const Shape = struct {
     requireds: []const []const u8,
@@ -99,6 +120,62 @@ pub fn read(arena: std.mem.Allocator, comments: []const []const u8, shape: Shape
         ret = null;
     }
     return .{ .params = params.items, .ret = ret, .lock = lock, .warnings = warnings.items };
+}
+
+pub fn readIvars(arena: std.mem.Allocator, comments: []const CommentLine) Error!IvarAnnotations {
+    var decls: std.ArrayList(IvarDecl) = .empty;
+    var warnings: std.ArrayList(IvarWarning) = .empty;
+
+    for (comments) |cm| {
+        const body = if (cm.text.len > 0 and cm.text[0] == '#') cm.text[1..] else continue;
+        const trimmed = std.mem.trimStart(u8, body, " \t");
+        if (!isRbsAnnotation(trimmed)) continue;
+        const after_tag = std.mem.trimStart(u8, trimmed[4..], " \t");
+        if (!std.mem.startsWith(u8, after_tag, "@")) continue;
+
+        const src = try arena.dupeSentinel(u8, body, 0);
+        const parser = c.rbs_parser_new(c.rbs_string_new(src.ptr, src.ptr + src.len), c.RBS_ENCODING_UTF_8_ENTRY, 0, @intCast(src.len)) orelse {
+            try warnings.append(arena, .{ .line = cm.line, .message = "the RBS parser would not start" });
+            continue;
+        };
+        defer c.rbs_parser_free(parser);
+
+        var annotation: ?*c.rbs_ast_ruby_annotations_t = null;
+        _ = c.rbs_parse_inline_leading_annotation(parser, @ptrCast(&annotation));
+        if (parser.*.@"error") |err| {
+            try warnings.append(arena, .{
+                .line = cm.line,
+                .message = try std.fmt.allocPrint(arena, "bad RBS annotation `{s}`: {s}", .{ strip(body), std.mem.span(err.*.message) }),
+            });
+            continue;
+        }
+
+        const node: *c.rbs_node_t = @ptrCast(annotation orelse continue);
+        if (node.type != c.RBS_AST_RUBY_ANNOTATIONS_INSTANCE_VARIABLE_ANNOTATION) continue;
+
+        var reader_warnings: std.ArrayList([]const u8) = .empty;
+        const r: Reader = .{ .arena = arena, .src = src, .warnings = &reader_warnings };
+        const a = as(c.rbs_ast_ruby_annotations_instance_variable_annotation_t, node);
+        const name = r.text(a.ivar_name_location);
+        const ck = (try r.check(a.type)) orelse {
+            for (reader_warnings.items) |w| try warnings.append(arena, .{ .line = cm.line, .message = w });
+            continue;
+        };
+        for (reader_warnings.items) |w| try warnings.append(arena, .{ .line = cm.line, .message = w });
+
+        var updated = false;
+        for (decls.items) |*d| {
+            if (std.mem.eql(u8, d.name, name)) {
+                d.check = ck;
+                d.line = cm.line;
+                updated = true;
+                break;
+            }
+        }
+        if (!updated) try decls.append(arena, .{ .name = name, .check = ck, .line = cm.line });
+    }
+
+    return .{ .decls = decls.items, .warnings = warnings.items };
 }
 
 /// `# @final` or `# @frozen`, a line of its own beside the method type, as Sorbet
@@ -339,4 +416,25 @@ test "rdoc directives are treated as prose" {
     const a = try readOne(arena.allocator(), &.{ "# :stopdoc:", "# :nodoc:", "# :startdoc:" }, shape);
     try testing.expectEqual(0, a.params.len);
     try testing.expect(a.ret == null);
+}
+
+test "instance variable annotations are parsed from class body comments" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const parsed = try readIvars(arena.allocator(), &.{
+        .{ .text = "# @rbs @n: Integer", .line = 2 },
+        .{ .text = "# @rbs @name: String?", .line = 3 },
+        .{ .text = "# @rbs @node: A::B", .line = 4 },
+        .{ .text = "# @rbs x: Integer", .line = 5 },
+        .{ .text = "# just prose", .line = 6 },
+    });
+
+    try testing.expectEqual(0, parsed.warnings.len);
+    try testing.expectEqual(3, parsed.decls.len);
+    try testing.expectEqualStrings("@n", parsed.decls[0].name);
+    try testing.expect(parsed.decls[0].check.atoms.eql(.initMany(&.{ .fixnum, .bignum })));
+    try testing.expectEqualStrings("@name", parsed.decls[1].name);
+    try testing.expect(parsed.decls[1].check.atoms.eql(.initMany(&.{ .string, .nil })));
+    try testing.expectEqualStrings("@node", parsed.decls[2].name);
+    try testing.expectEqualStrings("A::B", parsed.decls[2].check.class.?);
 }

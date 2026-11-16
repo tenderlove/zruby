@@ -22,6 +22,30 @@ const symbol = @import("symbol.zig");
 const SymbolId = symbol.SymbolId;
 const SymbolTable = symbol.SymbolTable;
 
+pub const RIvarType = struct {
+    header: ObjectHeader,
+    atoms: object.TypeSet.Bits,
+    class_path: Value,
+    cref: Value,
+
+    pub fn init(rt: *Runtime, atoms: object.TypeSet.Bits, class_path: Value, cref: Value) !Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const path = scope.holdRef(class_path);
+        const cr = scope.holdRef(cref);
+
+        const words = try rt.heap.allocCell(@sizeOf(RIvarType));
+        const it: *RIvarType = @ptrCast(words.ptr);
+        it.* = .{
+            .header = .{ .bits = .{ .layout = .ivar_type } },
+            .atoms = atoms,
+            .class_path = path.get(),
+            .cref = cr.get(),
+        };
+        return Value.fromHeapPtr(it);
+    }
+};
+
 pub const RClass = struct {
     header: ObjectHeader,
     /// Own ivars (`RFields`), placed at the spilled `RObject` fields offset so `object.zig` accessors work unchanged.
@@ -46,6 +70,7 @@ pub const RClass = struct {
     activated_refinements: Value = Value.absent,
     refined_class: Value = Value.absent,
     defined_at: Value = Value.absent,
+    ivar_types: Value = Value.absent,
     is_refinement: bool = false,
 
     comptime {
@@ -136,6 +161,46 @@ pub const RClass = struct {
 
     pub fn setClasspath(self: *RClass, heap: *Heap, classpath: Value) void {
         heap.writeRef(Value.fromHeapPtr(self), &self.classpath, classpath);
+    }
+
+    pub fn setIvarType(self_val: Value, rt: *Runtime, name: SymbolId, atoms: object.TypeSet.Bits, class_path: Value, cref: Value) !void {
+        const scope = rt.newScope();
+        defer scope.release();
+        const cls = scope.holdRef(self_val);
+        const path = scope.holdRef(class_path);
+        const cr = scope.holdRef(cref);
+
+        const it_val = scope.holdRef(try RIvarType.init(rt, atoms, path.get(), cr.get()));
+
+        if (!cls.get().cast(RClass).ivar_types.isHeapObject()) {
+            const tbl = try IdTable.initDefault(rt);
+            rt.heap.writeRef(cls.get(), &cls.get().cast(RClass).ivar_types, tbl);
+        }
+
+        const tbl_val = cls.get().cast(RClass).ivar_types;
+        tbl_val.cast(IdTable).put(rt.heap, name, it_val.get()) catch |err| switch (err) {
+            error.FullTable => {
+                const grown = try tbl_val.cast(IdTable).grow(rt);
+                rt.heap.writeRef(cls.get(), &cls.get().cast(RClass).ivar_types, grown);
+                grown.cast(IdTable).put(rt.heap, name, it_val.get()) catch unreachable;
+            },
+        };
+        rt.any_ivar_types = true;
+    }
+
+    pub fn getIvarType(self_val: Value, name: SymbolId) ?*RIvarType {
+        var cur = self_val;
+        while (cur.isHeapObject()) {
+            const actual = cur.resolveIClass();
+            if (actual.isHeapObject()) {
+                const cls = actual.cast(RClass);
+                if (cls.ivar_types.isHeapObject()) {
+                    if (cls.ivar_types.cast(IdTable).get(name)) |v| return v.cast(RIvarType);
+                }
+            }
+            cur = cur.cast(RClass).super;
+        }
+        return null;
     }
 
     pub fn chainMethodTable(node: Value) Value {
