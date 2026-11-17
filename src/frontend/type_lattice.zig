@@ -730,6 +730,14 @@ pub fn fold(arena: std.mem.Allocator, rpo: []const *BasicBlock, types: []const T
                         folded += 1;
                     }
                 },
+                // A guard on a value already known to be that narrow proves nothing.
+                .guardtype => |x| {
+                    if (insn.alias != null) continue;
+                    const in = types[x.in.resolve().id];
+                    if (in.isBottom() or !in.intersect(x.types).eql(in)) continue;
+                    insn.alias = x.in.resolve();
+                    folded += 1;
+                },
                 // A block that can't be nil can't raise, and the pure guard leaves it dead with its `makeblock`.
                 .checkblock => |x| if (types[x.block.resolve().id].isOnly(.block)) {
                     insn.data = .{ .guardtype = .{ .in = x.block, .types = .initOne(.block) } };

@@ -582,6 +582,7 @@ pub const Function = struct {
         const types = try type_lattice.analyze(mem, rpo, insn_count.*, type_lattice.builtin_return_types, bind);
         defer mem.free(types);
         const folded = try type_lattice.fold(arena, rpo, types, bind);
+        if (folded > 0) Scope.resolveAllOperands(rpo);
         // After the fold, which reads `types` by id and would miss a new guard's.
         const narrowed = if (bind.trusted or bind.sealed) try type_lattice.narrowBranches(arena, rpo, types, dom) else 0;
         if (folded + narrowed > 0) {
@@ -3248,6 +3249,23 @@ test "a test of one ivar read narrows the later reads of it" {
     );
     defer cfg.deinit();
     try std.testing.expectEqual(1, countInsnsOf(cfg.children[0].children[0], .add));
+}
+
+test "a declared return type an ivar read already proves leaves one guard" {
+    const allocator = std.testing.allocator;
+
+    const cfg = try compileSealedScope(allocator, "<test>",
+        \\ class Foo
+        \\   # @rbs @n: Integer?
+        \\
+        \\   #: () -> Integer?
+        \\   def foo
+        \\     @n
+        \\   end
+        \\ end
+    );
+    defer cfg.deinit();
+    try std.testing.expectEqual(1, countInsnsOf(cfg.children[0].children[0], .guardtype));
 }
 
 test "saturating_succ lowers to a saturating_add with no dispatch left" {
