@@ -375,6 +375,11 @@ pub const TypeSet = struct {
         return init(self.atoms.differenceWith(falsy), self.classOf());
     }
 
+    /// What's left once a truthiness test fails.
+    pub fn onlyFalsy(self: TypeSet) TypeSet {
+        return .{ .atoms = self.atoms.intersectWith(falsy) };
+    }
+
     pub fn definitelyFalsy(self: TypeSet) bool {
         return !self.isBottom() and self.atoms.subsetOf(falsy);
     }

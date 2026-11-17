@@ -12,7 +12,7 @@ class NilClass
   end
 
   # @frozen
-  #: () -> bool
+  #: () -> true
   def nil?
     true
   end

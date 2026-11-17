@@ -621,6 +621,10 @@ pub const Function = struct {
             } else 0;
             if (forwarded > 0) Scope.resolveAllOperands(rpo);
 
+            // After forwarding, which is what puts two reads' guards on one load.
+            const deduped = try type_lattice.dedupeGuards(mem, rpo, &dom);
+            if (deduped > 0) Scope.resolveAllOperands(rpo);
+
             const stores_removed = try heap_ssa.eliminateDeadStores(mem, rpo, insn_count);
 
             const mem_stores_removed = try memory_ssa.DSE.run(mem, rpo);
@@ -628,7 +632,7 @@ pub const Function = struct {
             const folded = try foldTypeTests(mem, arena, rpo, &insn_count, bind, &dom, err_out);
 
             const changed = try cleanPass(mem, rpo, insn_count, false);
-            if (!changed and forwarded == 0 and stores_removed == 0 and folded == 0 and mem_stores_removed == 0) {
+            if (!changed and forwarded == 0 and deduped == 0 and stores_removed == 0 and folded == 0 and mem_stores_removed == 0) {
                 if (std.debug.runtime_safety) assertNoEmptyPhis(rpo);
                 return current;
             }
@@ -3213,6 +3217,37 @@ test "a branch on an atom test narrows the value on both sides" {
     );
     defer not_taken.deinit();
     try std.testing.expectEqual(1, countInsnsOf(not_taken.children[0], .add));
+}
+
+test "a failed truthiness test narrows the value to its falsy atoms" {
+    const allocator = std.testing.allocator;
+
+    // `rb_hash_entry_next` returns a fixnum or nil, so in the `else` `at` is nil
+    // and the second test of it folds away.
+    const cfg = try compileBuiltinScope(allocator, "<narrow:test>",
+        \\ def f(h)
+        \\   at = Primitive.rb_hash_entry_next(h, 0, 0, 0)
+        \\   if at then 0 else (at ? 1 : 2) end
+        \\ end
+    );
+    defer cfg.deinit();
+    try std.testing.expectEqual(1, countInsnsOf(cfg.children[0], .cond));
+}
+
+test "a test of one ivar read narrows the later reads of it" {
+    const allocator = std.testing.allocator;
+
+    const cfg = try compileSealedScope(allocator, "<test>",
+        \\ class Foo
+        \\   # @rbs @n: Integer?
+        \\
+        \\   def foo
+        \\     if @n then @n + 123 else 0 end
+        \\   end
+        \\ end
+    );
+    defer cfg.deinit();
+    try std.testing.expectEqual(1, countInsnsOf(cfg.children[0].children[0], .add));
 }
 
 test "saturating_succ lowers to a saturating_add with no dispatch left" {

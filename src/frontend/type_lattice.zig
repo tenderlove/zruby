@@ -174,6 +174,8 @@ pub fn typeSetForRbsName(name: []const u8) ?TypeSet {
     // `bool` is not one class, and RBS writes `nil` for NilClass's one instance.
     if (std.mem.eql(u8, name, "bool")) return .initMany(&.{ .true_, .false_ });
     if (std.mem.eql(u8, name, "nil")) return .initOne(.nil);
+    if (std.mem.eql(u8, name, "true")) return .initOne(.true_);
+    if (std.mem.eql(u8, name, "false")) return .initOne(.false_);
     // Not RBS: zruby's own name for an Integer that cannot be a bignum, for the
     // builtins that can promise one (a length, a hash, a `<=>`).
     if (std.mem.eql(u8, name, "fix")) return .initOne(.fixnum);
@@ -575,11 +577,39 @@ const call_folds = std.StaticStringMap(CallFold).initComptime(.{
     .{ "block_given?", .block_given },
 });
 
-/// What a `cond` proves about the value it tested, where only one path reaches the
-/// branch: truthy on the taken side of a truthiness test, and on either side of an
-/// atom test, in or out of the atoms. Guard the value at the top of the branch and
-/// point the uses the branch dominates at the guard. Only guards that pick up a use
-/// are made, so a second run over the same graph finds nothing.
+/// Aliases a `guardtype` to an identical one that dominates it, so a test of one
+/// read narrows the others. Blocks arrive in RPO, so a dominator's guards are seen first.
+pub fn dedupeGuards(mem: std.mem.Allocator, rpo: []const *BasicBlock, dom: *const DominatorTree) !usize {
+    const Seen = struct { guard: *Insn, block: *BasicBlock };
+    var seen: std.ArrayList(Seen) = .empty;
+    defer seen.deinit(mem);
+
+    var deduped: usize = 0;
+    for (rpo) |bb| {
+        var it = bb.instructionIter(.{});
+        next: while (it.next()) |insn| {
+            if (insn.alias != null or insn.data != .guardtype) continue;
+            const g = insn.data.guardtype;
+            for (seen.items) |s| {
+                const d = s.guard.data.guardtype;
+
+                // If the guard's `in` is different, or the types are different, continue
+                if (d.in.resolve() != g.in.resolve() or !d.types.eql(g.types)) continue;
+
+                // If it's not the same block, or this block doesn't dominate skip
+                if (s.block != bb and !dom.dominates(s.block, bb)) continue;
+
+                // Otherwise alias the insn to the "seen" one
+                insn.alias = s.guard;
+                deduped += 1;
+                continue :next;
+            }
+            try seen.append(mem, .{ .guard = insn, .block = bb });
+        }
+    }
+    return deduped;
+}
+
 pub fn narrowBranches(arena: std.mem.Allocator, rpo: []const *BasicBlock, types: []const TypeSet, dom: *const DominatorTree) !usize {
     var narrowed: usize = 0;
     for (rpo) |bb| {
@@ -606,6 +636,7 @@ pub fn narrowBranches(arena: std.mem.Allocator, rpo: []const *BasicBlock, types:
         // `top` would guard nearly everything for nothing a fold can use.
         if (set.hasEveryAtom()) continue;
         if (try narrowEdge(arena, rpo, dom, c.truthy, c.falsy, tested, set, set.withoutFalsy())) narrowed += 1;
+        if (try narrowEdge(arena, rpo, dom, c.falsy, c.truthy, tested, set, set.onlyFalsy())) narrowed += 1;
     }
     return narrowed;
 }
