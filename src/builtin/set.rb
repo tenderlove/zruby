@@ -1,4 +1,10 @@
 class Set
+  # @frozen
+  #: (*untyped) -> instance
+  def self.[] *ary
+    new ary
+  end
+
   # `to_a` snapshots in insertion order, so this yields in insertion order too and a
   # `delete` from inside the block cannot disturb the walk.
   # @frozen
