@@ -31,6 +31,19 @@ pub const RIO = struct {
     pid: std.c.pid_t = -1,
     readable: bool = true,
     writable: bool = true,
+    c_fptr: ?*CRbIoT = null,
+
+    pub const CRbIoT = extern struct {
+        self: usize,
+        fd: c_int,
+        mode: c_int,
+        encs: extern struct {
+            enc: ?*anyopaque = null,
+            enc2: ?*anyopaque = null,
+            ecflags: c_int = 0,
+            ecopts: usize = 0,
+        } = .{},
+    };
 
     pub fn init(rt: *Runtime, class: Value, fd: i32, autoclose: bool) !Value {
         const scope = rt.newScope();
@@ -68,6 +81,10 @@ pub const RIO = struct {
 pub fn finalizeIO(v: Value) void {
     const rio = v.cast(RIO);
     if (rio.autoclose) rio.closeFd();
+    if (rio.c_fptr) |p| {
+        std.heap.c_allocator.destroy(p);
+        rio.c_fptr = null;
+    }
 }
 
 /// The IO chokepoints. One syscall attempt each; `null` means "this fd is non-blocking

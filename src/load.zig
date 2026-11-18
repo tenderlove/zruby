@@ -294,7 +294,7 @@ fn loadCExt(rt: *Runtime, path_z: [*:0]const u8, path: []const u8) Error!Value {
     rt.vm.ec.c_call_frame = &c_frame;
     defer rt.vm.ec.c_call_frame = c_frame.prev;
 
-    init_fn();
+    try bridge.callCInit(init_fn);
     return .qtrue;
 }
 

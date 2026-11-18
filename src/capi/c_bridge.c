@@ -195,6 +195,27 @@ VALUE rb_sprintf(const char *fmt, ...) {
     return res;
 }
 
+extern VALUE rb_str_cat_cstr(VALUE str, const char *ptr);
+extern VALUE rb_enc_associate(VALUE obj, void *enc);
+
+VALUE rb_str_catf(VALUE str, const char *fmt, ...) {
+    char buf[4096];
+    va_list ap;
+    va_start(ap, fmt);
+    format_ruby_va(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    return rb_str_cat_cstr(str, buf);
+}
+
+VALUE rb_enc_sprintf(void *enc, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    VALUE res = rb_vsprintf(fmt, ap);
+    va_end(ap);
+    if (enc) rb_enc_associate(res, enc);
+    return res;
+}
+
 VALUE rb_funcall(VALUE recv, VALUE mid, int argc, ...) {
     va_list ap;
     va_start(ap, argc);
@@ -374,7 +395,6 @@ extern void rb_str_buf_cat2(void);
 extern void rb_str_buf_cat_ascii(void);
 extern void rb_str_buf_append(void);
 extern void rb_str_cat(void);
-extern void rb_str_cat_cstr(void);
 extern void rb_str_append(void);
 extern void rb_str_concat(void);
 extern void rb_str_plus(void);
@@ -523,7 +543,6 @@ extern void rb_enc_from_encoding(void);
 extern void rb_to_encoding(void);
 extern void rb_find_encoding(void);
 extern void rb_to_encoding_index(void);
-extern void rb_enc_associate(void);
 extern void rb_enc_associate_index(void);
 extern void rb_enc_copy(void);
 extern void rb_enc_check(void);
@@ -576,6 +595,48 @@ extern void rb_io_addstr(void);
 extern void rb_io_print(void);
 extern void rb_io_printf(void);
 extern void rb_io_puts(void);
+extern void rb_absint_size(void);
+extern void rb_assoc_new(void);
+extern void rb_attr(void);
+extern void rb_block_call(void);
+extern void rb_class_superclass(void);
+extern void rb_cstr_to_inum(void);
+extern void rb_f_notimplement(void);
+extern void rb_hash_set_ifnone(void);
+extern void rb_integer_pack(void);
+extern void rb_io_check_readable(void);
+extern void rb_io_check_writable(void);
+extern void rb_io_descriptor(void);
+extern void rb_io_set_nonblock(void);
+extern void rb_iv_get(void);
+extern void rb_iv_set(void);
+extern void rb_long2int(void);
+extern void rb_memhash(void);
+extern void rb_obj_dup(void);
+extern void rb_out_of_int(void);
+extern void rb_path2class(void);
+extern void rb_ractor_local_storage_ptr_newkey(void);
+extern void rb_ractor_local_storage_ptr(void);
+extern void rb_ractor_local_storage_ptr_set(void);
+extern void rb_require(void);
+extern void rb_aref(void);
+extern void rb_during_gc(void);
+extern void rb_singleton_class(void);
+extern void rb_str_drop_bytes(void);
+extern void rb_str_locktmp(void);
+extern void rb_str_new4(void);
+extern void rb_str_unlocktmp(void);
+extern void rb_syserr_new(void);
+extern void rb_thread_call_with_gvl(void);
+extern void rb_thread_call_without_gvl(void);
+extern void rb_data_object_wrap(void);
+extern void rb_obj_clone(void);
+extern void rb_obj_call_init(void);
+extern void zruby_io_get_open_file(void);
+extern VALUE rb_cTime;
+extern VALUE rb_mWaitReadable;
+extern VALUE rb_mWaitWritable;
+extern VALUE ruby_verbose;
 
 __attribute__((used)) void * const zruby_keep_symbols[] = {
     (void *)zruby_call_c_func,
@@ -875,4 +936,48 @@ __attribute__((used)) void * const zruby_keep_symbols[] = {
     (void *)rb_io_print,
     (void *)rb_io_printf,
     (void *)rb_io_puts,
+    (void *)rb_str_catf,
+    (void *)rb_enc_sprintf,
+    (void *)rb_absint_size,
+    (void *)rb_assoc_new,
+    (void *)rb_attr,
+    (void *)rb_block_call,
+    (void *)rb_class_superclass,
+    (void *)rb_cstr_to_inum,
+    (void *)rb_f_notimplement,
+    (void *)rb_hash_set_ifnone,
+    (void *)rb_integer_pack,
+    (void *)rb_io_check_readable,
+    (void *)rb_io_check_writable,
+    (void *)rb_io_descriptor,
+    (void *)rb_io_set_nonblock,
+    (void *)rb_iv_get,
+    (void *)rb_iv_set,
+    (void *)rb_long2int,
+    (void *)rb_memhash,
+    (void *)rb_obj_dup,
+    (void *)rb_out_of_int,
+    (void *)rb_path2class,
+    (void *)rb_ractor_local_storage_ptr_newkey,
+    (void *)rb_ractor_local_storage_ptr,
+    (void *)rb_ractor_local_storage_ptr_set,
+    (void *)rb_require,
+    (void *)rb_aref,
+    (void *)rb_during_gc,
+    (void *)rb_singleton_class,
+    (void *)rb_str_drop_bytes,
+    (void *)rb_str_locktmp,
+    (void *)rb_str_new4,
+    (void *)rb_str_unlocktmp,
+    (void *)rb_syserr_new,
+    (void *)rb_thread_call_with_gvl,
+    (void *)rb_thread_call_without_gvl,
+    (void *)rb_data_object_wrap,
+    (void *)rb_obj_clone,
+    (void *)rb_obj_call_init,
+    (void *)zruby_io_get_open_file,
+    (void *)&rb_cTime,
+    (void *)&rb_mWaitReadable,
+    (void *)&rb_mWaitWritable,
+    (void *)&ruby_verbose,
 };

@@ -29,6 +29,24 @@ typedef pid_t rb_pid_t;
 #ifndef NORETURN
 #define NORETURN(x) __attribute__((__noreturn__)) x
 #endif
+#ifndef PRINTF_ARGS
+#define PRINTF_ARGS(decl, string_index, first_to_check) decl __attribute__((format(printf, string_index, first_to_check)))
+#endif
+#ifndef RUBY_ASSERT
+#define RUBY_ASSERT(expr) ((expr) ? (void)0 : rb_bug("RUBY_ASSERT failed: %s", #expr))
+#endif
+#ifndef _
+#define _(args) args
+#endif
+#ifndef RUBY_EXTERN
+#define RUBY_EXTERN extern
+#endif
+#ifndef InitVM
+#define InitVM(ext) do { void InitVM_##ext(void); InitVM_##ext(); } while (0)
+#endif
+#ifndef InitVM_EXT
+#define InitVM_EXT(ext) void InitVM_##ext(void)
+#endif
 #ifndef UNREACHABLE
 #define UNREACHABLE __builtin_unreachable()
 #endif
@@ -289,6 +307,7 @@ void rb_global_variable(VALUE *addr);
 #define RB_INT2FIX(i) (((VALUE)(i) << 1) | RUBY_FIXNUM_FLAG)
 #define INT2FIX(i) RB_INT2FIX(i)
 #define LONG2FIX(i) RB_INT2FIX(i)
+#define ST2FIX(h) LONG2FIX((long)(h))
 #define RB_CHR2FIX(x) RB_INT2FIX((long)((x)&0xff))
 #define CHR2FIX(x) RB_CHR2FIX(x)
 #define RB_FIX2LONG(v) ((long)(((intptr_t)(v)) >> 1))
@@ -422,6 +441,15 @@ void **rb_data_object_ptr_ref(VALUE obj);
     ((sval) = (type *)rb_check_typeddata((obj), (data_type)))
 #define Check_TypedStruct(v, t) rb_check_typeddata((VALUE)(v), (t))
 
+typedef void (*RUBY_DATA_FUNC)(void *);
+VALUE rb_data_object_wrap(VALUE klass, void *datap, RUBY_DATA_FUNC dmark, RUBY_DATA_FUNC dfree);
+#define Data_Wrap_Struct(klass, mark, free, sval) \
+    rb_data_object_wrap((klass), (sval), (RUBY_DATA_FUNC)(mark), (RUBY_DATA_FUNC)(free))
+#define Data_Make_Struct(klass, type, mark, free, sval) \
+    ((sval) = ZALLOC(type), Data_Wrap_Struct((klass), (mark), (free), (sval)))
+#define Data_Get_Struct(obj, type, sval) \
+    ((sval) = (type *)DATA_PTR(obj))
+
 /* String and Array accessors via C-API functions */
 char *rb_rstring_ptr(VALUE str);
 long rb_rstring_len(VALUE str);
@@ -477,6 +505,9 @@ VALUE rb_str_append(VALUE str, VALUE str2);
 VALUE rb_str_concat(VALUE str, VALUE str2);
 VALUE rb_str_plus(VALUE str1, VALUE str2);
 VALUE rb_str_dup(VALUE str);
+VALUE rb_str_new4(VALUE str);
+#define rb_str_resurrect rb_str_dup
+VALUE rb_str_drop_bytes(VALUE str, long len);
 VALUE rb_str_substr(VALUE str, long beg, long len);
 VALUE rb_str_subseq(VALUE str, long beg, long len);
 void rb_str_modify(VALUE str);
@@ -494,6 +525,7 @@ VALUE rb_convert_type(VALUE val, int type, const char *tname, const char *method
 VALUE rb_check_convert_type(VALUE val, int type, const char *tname, const char *method);
 VALUE rb_sprintf(const char *format, ...);
 VALUE rb_vsprintf(const char *format, va_list ap);
+VALUE rb_str_catf(VALUE str, const char *format, ...);
 void rb_str_locktmp(VALUE str);
 void rb_str_unlocktmp(VALUE str);
 
@@ -502,6 +534,24 @@ VALUE rb_ary_new(void);
 VALUE rb_ary_new_capa(long capa);
 #define rb_ary_new2 rb_ary_new_capa
 VALUE rb_ary_new_from_args(long n, ...);
+#define rb_ary_new3 rb_ary_new_from_args
+VALUE rb_assoc_new(VALUE car, VALUE cdr);
+VALUE rb_obj_dup(VALUE obj);
+VALUE rb_obj_clone(VALUE obj);
+void rb_obj_call_init(VALUE obj, int argc, const VALUE *argv);
+VALUE rb_singleton_class(VALUE obj);
+VALUE rb_class_superclass(VALUE klass);
+VALUE rb_path2class(const char *path);
+VALUE rb_require(const char *fname);
+VALUE rb_aref(VALUE obj, VALUE key);
+VALUE rb_iv_get(VALUE obj, const char *name);
+VALUE rb_iv_set(VALUE obj, const char *name, VALUE val);
+void rb_attr(VALUE klass, ID id, int read, int write, int ex);
+VALUE rb_f_notimplement(int argc, const VALUE *argv, VALUE obj);
+int rb_during_gc(void);
+int rb_long2int(long val);
+void rb_out_of_int(SIGNED_VALUE num);
+VALUE rb_syserr_new(int n, const char *mesg);
 VALUE rb_ary_new_from_values(long n, const VALUE *elts);
 #define rb_ary_new4 rb_ary_new_from_values
 VALUE rb_ary_push(VALUE ary, VALUE item);
@@ -529,6 +579,8 @@ VALUE rb_hash_lookup(VALUE hash, VALUE key);
 VALUE rb_hash_lookup2(VALUE hash, VALUE key, VALUE def);
 size_t rb_hash_size_num(VALUE hash);
 #define RHASH_SIZE(h) rb_hash_size_num(h)
+VALUE rb_hash_set_ifnone(VALUE hash, VALUE ifnone);
+#define RHASH_SET_IFNONE(h, v) rb_hash_set_ifnone((h), (v))
 
 /* Class, Module, Method, and Constant definitions */
 typedef VALUE (*rb_alloc_func_t)(VALUE klass);
@@ -599,6 +651,24 @@ VALUE rb_funcall(VALUE recv, ID mid, int n, ...);
 VALUE rb_funcallv(VALUE recv, ID mid, int argc, const VALUE *argv);
 VALUE rb_funcallv_kw(VALUE recv, ID mid, int argc, const VALUE *argv, int kw_splat);
 #define rb_funcall2 rb_funcallv
+#define rb_funcall3 rb_funcallv
+
+#define RB_BLOCK_CALL_FUNC_ARGLIST(yielded_arg, callback_arg) \
+    VALUE yielded_arg, VALUE callback_arg, int argc, const VALUE *argv, VALUE blockarg
+typedef VALUE (*rb_block_call_func_t)(VALUE yielded_arg, VALUE callback_arg, int argc, const VALUE *argv, VALUE blockarg);
+VALUE rb_block_call(VALUE obj, ID mid, int argc, const VALUE *argv, rb_block_call_func_t proc, VALUE data2);
+
+#define INTEGER_PACK_MSWORD_FIRST 0x01
+#define INTEGER_PACK_LSWORD_FIRST 0x02
+#define INTEGER_PACK_MSBYTE_FIRST 0x10
+#define INTEGER_PACK_LSBYTE_FIRST 0x20
+#define INTEGER_PACK_BIG_ENDIAN (INTEGER_PACK_MSWORD_FIRST | INTEGER_PACK_MSBYTE_FIRST)
+#define INTEGER_PACK_LITTLE_ENDIAN (INTEGER_PACK_LSWORD_FIRST | INTEGER_PACK_LSBYTE_FIRST)
+#define INTEGER_PACK_NEGATIVE 0x100
+size_t rb_absint_size(VALUE val, int *nlz_bits_ret);
+int rb_integer_pack(VALUE val, void *words, size_t numwords, size_t wordsize, size_t nails, int flags);
+VALUE rb_cstr_to_inum(const char *str, int base, int badcheck);
+st_index_t rb_memhash(const void *ptr, long len);
 VALUE rb_check_funcall(VALUE recv, ID mid, int argc, const VALUE *argv);
 VALUE rb_call_super(int argc, const VALUE *argv);
 VALUE rb_call_super_kw(int argc, const VALUE *argv, int kw_splat);
@@ -636,6 +706,7 @@ VALUE rb_ivar_defined(VALUE obj, ID id);
 VALUE rb_attr_get(VALUE obj, ID id);
 VALUE rb_obj_alloc(VALUE klass);
 VALUE rb_obj_class(VALUE obj);
+#define CLASS_OF(obj) rb_obj_class(obj)
 const char *rb_obj_classname(VALUE obj);
 const char *rb_class2name(VALUE klass);
 VALUE rb_obj_is_kind_of(VALUE obj, VALUE klass);
@@ -698,12 +769,16 @@ extern VALUE rb_cRegexp;
 extern VALUE rb_cRange;
 extern VALUE rb_cStruct;
 extern VALUE rb_cIO;
+extern VALUE rb_cTime;
 extern VALUE rb_cEncoding;
 
 extern VALUE rb_mKernel;
 extern VALUE rb_mComparable;
 extern VALUE rb_mEnumerable;
 extern VALUE rb_mErrno;
+extern VALUE rb_mWaitReadable;
+extern VALUE rb_mWaitWritable;
+extern VALUE ruby_verbose;
 
 /* Standard exceptions */
 extern VALUE rb_eException;

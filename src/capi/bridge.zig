@@ -28,6 +28,9 @@ const VM = @import("../backends/vm/interpreter.zig").VM;
 const hp = @import("handle_pool.zig");
 const HandlePool = hp.HandlePool;
 const HandleSlot = hp.HandleSlot;
+const io_mod = @import("../io.zig");
+const RIO = io_mod.RIO;
+const blocking_mod = @import("../blocking.zig");
 const SymbolId = @import("../symbol.zig").SymbolId;
 
 pub const CCallFrame = struct {
@@ -119,12 +122,16 @@ pub export var rb_cRegexp: usize = 0;
 pub export var rb_cRange: usize = 0;
 pub export var rb_cStruct: usize = 0;
 pub export var rb_cIO: usize = 0;
+pub export var rb_cTime: usize = 0;
 pub export var rb_cEncoding: usize = 0;
 
 pub export var rb_mKernel: usize = 0;
 pub export var rb_mComparable: usize = 0;
 pub export var rb_mEnumerable: usize = 0;
 pub export var rb_mErrno: usize = 0;
+pub export var rb_mWaitReadable: usize = 0;
+pub export var rb_mWaitWritable: usize = 0;
+pub export var ruby_verbose: usize = Value.qfalse.raw();
 
 pub export var rb_eException: usize = 0;
 pub export var rb_eStandardError: usize = 0;
@@ -189,12 +196,15 @@ pub fn initGlobals(rt: *Runtime) !void {
     rb_cRange = try makeGlobal(rt, rt.cRange);
     rb_cStruct = try makeGlobal(rt, topConst(rt, "Struct", rt.cObject));
     rb_cIO = try makeGlobal(rt, rt.cIO);
+    rb_cTime = try makeGlobal(rt, topConst(rt, "Time", rt.cObject));
     rb_cEncoding = try makeGlobal(rt, rt.cEncoding);
 
     rb_mKernel = try makeGlobal(rt, rt.mKernel);
     rb_mComparable = try makeGlobal(rt, topConst(rt, "Comparable", rt.mKernel));
     rb_mEnumerable = try makeGlobal(rt, topConst(rt, "Enumerable", rt.mKernel));
     rb_mErrno = try makeGlobal(rt, rt.mErrno);
+    rb_mWaitReadable = try makeGlobal(rt, rt.cIO.cast(RClass).constGet(try rt.intern("WaitReadable")) orelse rt.mKernel);
+    rb_mWaitWritable = try makeGlobal(rt, rt.cIO.cast(RClass).constGet(try rt.intern("WaitWritable")) orelse rt.mKernel);
 
     rb_eException = try makeGlobal(rt, rt.cException);
     rb_eStandardError = try makeGlobal(rt, rt.eStandardError);
@@ -377,6 +387,54 @@ pub export fn ruby_xfree(ptr: ?*anyopaque) callconv(.c) void {
 // ============================================================================
 // TypedData & User Flags & Write Barriers
 // ============================================================================
+
+const legacy_data_type_noop: CRbDataType = .{
+    .wrap_struct_name = "Data",
+    .function = .{ .dmark = null, .dfree = null, .dsize = null, .dcompact = null },
+    .parent = null,
+    .data = null,
+    .flags = 0,
+};
+
+const legacy_data_type_xfree: CRbDataType = .{
+    .wrap_struct_name = "Data",
+    .function = .{ .dmark = null, .dfree = &ruby_xfree, .dsize = null, .dcompact = null },
+    .parent = null,
+    .data = null,
+    .flags = 0,
+};
+
+pub export fn rb_data_object_wrap(
+    c_klass: usize,
+    datap: ?*anyopaque,
+    dmark: ?*const fn (?*anyopaque) callconv(.c) void,
+    dfree: ?*const fn (?*anyopaque) callconv(.c) void,
+) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    const klass = if (c_klass == 0) rt.cObject else toVal(rt, c_klass);
+    const dtype: *const CRbDataType = if (dmark == null and dfree == null)
+        &legacy_data_type_noop
+    else if (dmark == null and @intFromPtr(dfree) == std.math.maxInt(usize))
+        &legacy_data_type_xfree
+    else blk: {
+        const dt = std.heap.c_allocator.create(CRbDataType) catch |err| raiseErr(rt, err);
+        dt.* = .{
+            .wrap_struct_name = "Data",
+            .function = .{
+                .dmark = dmark,
+                .dfree = dfree,
+                .dsize = null,
+                .dcompact = null,
+            },
+            .parent = null,
+            .data = null,
+            .flags = 0,
+        };
+        break :blk dt;
+    };
+    const v = RData.initCExt(rt, klass, dtype, datap) catch |err| raiseErr(rt, err);
+    return toC(rt, v);
+}
 
 pub export fn rb_data_typed_object_wrap(c_klass: usize, datap: ?*anyopaque, c_type: ?*const CRbDataType) callconv(.c) usize {
     const rt = getActiveRuntime();
@@ -601,6 +659,19 @@ fn cextAllocAdapter(rt: *Runtime, klass: Value) Error!Value {
     const raised = zruby_call_c_func(@ptrCast(func), 0, 0, c_klass, null, &out_c_val);
     if (raised != 0) return error.RubyException;
     return rt.c_handles.toValue(out_c_val);
+}
+
+pub fn callCInit(init_fn: *const fn () callconv(.c) void) Error!void {
+    const trampoline = struct {
+        fn run(fn_addr: usize) callconv(.c) usize {
+            const f: *const fn () callconv(.c) void = @ptrFromInt(fn_addr);
+            f();
+            return Value.qnil.raw();
+        }
+    }.run;
+    var out_c_val: usize = 0;
+    const raised = zruby_call_c_func(@ptrCast(&trampoline), 0, 0, @intFromPtr(init_fn), null, &out_c_val);
+    if (raised != 0) return error.RubyException;
 }
 
 pub export fn rb_define_alloc_func(c_klass: usize, func: ?*const fn (usize) callconv(.c) usize) callconv(.c) void {
@@ -1762,14 +1833,18 @@ pub export fn rb_class2name(c_klass: usize) callconv(.c) [*:0]const u8 {
     return rt.c_handles.setOwnedCStr(slot, name) catch "Object";
 }
 
+inline fn cBool(b: bool) usize {
+    return if (b) Value.qtrue.raw() else 0;
+}
+
 pub export fn rb_obj_is_kind_of(c_obj: usize, c_klass: usize) callconv(.c) usize {
     const rt = getActiveRuntime();
-    return Value.fromBool(rt.isKindOf(toVal(rt, c_obj), toVal(rt, c_klass))).raw();
+    return cBool(rt.isKindOf(toVal(rt, c_obj), toVal(rt, c_klass)));
 }
 
 pub export fn rb_obj_is_instance_of(c_obj: usize, c_klass: usize) callconv(.c) usize {
     const rt = getActiveRuntime();
-    return Value.fromBool(rt.realClassOf(toVal(rt, c_obj)) == toVal(rt, c_klass)).raw();
+    return cBool(rt.realClassOf(toVal(rt, c_obj)) == toVal(rt, c_klass));
 }
 
 pub export fn rb_respond_to(c_obj: usize, id: usize) callconv(.c) c_int {
@@ -1786,7 +1861,7 @@ pub export fn rb_obj_respond_to(c_obj: usize, id: usize, _: c_int) callconv(.c) 
 pub export fn rb_equal(c_obj1: usize, c_obj2: usize) callconv(.c) usize {
     const rt = getActiveRuntime();
     const b = unwrapVoidOrBool(rt, rt.equal(toVal(rt, c_obj1), toVal(rt, c_obj2)));
-    return Value.fromBool(b).raw();
+    return cBool(b);
 }
 
 fn unwrapVoidOrBool(rt: *Runtime, res: Error!bool) bool {
@@ -1817,7 +1892,7 @@ pub export fn rb_ivar_defined(c_obj: usize, id: usize) callconv(.c) usize {
     const rt = getActiveRuntime();
     const obj = toVal(rt, c_obj);
     const sym_id = cIdToSymId(rt, id);
-    return Value.fromBool(obj.ivarDefined(rt, sym_id)).raw();
+    return cBool(obj.ivarDefined(rt, sym_id));
 }
 
 pub export fn rb_gv_get(name: [*:0]const u8) callconv(.c) usize {
@@ -2352,6 +2427,13 @@ pub export fn rb_hash_size_num(c_hash: usize) callconv(.c) usize {
     const h = toVal(rt, c_hash);
     if (!h.isHash()) return 0;
     return h.cast(RHash).size();
+}
+
+pub export fn rb_hash_set_ifnone(c_hash: usize, c_val: usize) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    const h = toVal(rt, c_hash);
+    const val = toVal(rt, c_val);
+    return toC(rt, unwrap(rt, hash_mod.primHashSetDefault(rt, h, val, Value.qfalse)));
 }
 
 // ============================================================================
@@ -3224,4 +3306,429 @@ pub export fn rb_io_puts(argc: c_int, argv: ?[*]const usize, c_out: usize) callc
         unwrapVoid(rt, ioPutsOne(rt, held_out.get(), toVal(rt, argv.?[i]), &seen));
     }
     return Value.qnil.raw();
+}
+
+fn requireOpenIO(rt: *Runtime, c_io: usize) *RIO {
+    const v = toVal(rt, c_io);
+    if (!v.isIO()) raiseErr(rt, rt.raisef(rt.eTypeError, "wrong argument type {s} (expected IO)", .{rt.nameOfClassOf(v)}));
+    const rio = v.cast(RIO);
+    if (rio.fd < 0) raiseErr(rt, rt.raiseWith(rt.eIOError, "closed stream"));
+    return rio;
+}
+
+pub export fn zruby_io_get_open_file(c_io: usize) callconv(.c) *RIO.CRbIoT {
+    const rt = getActiveRuntime();
+    const rio = requireOpenIO(rt, c_io);
+    const fptr = rio.c_fptr orelse blk: {
+        const p = std.heap.c_allocator.create(RIO.CRbIoT) catch raiseErr(rt, error.OutOfMemory);
+        if (!rio.autoclose) rt.heap.registerFinalizer(toVal(rt, c_io));
+        const r2 = toVal(rt, c_io).cast(RIO);
+        r2.c_fptr = p;
+        break :blk p;
+    };
+    const r = toVal(rt, c_io).cast(RIO);
+    var mode: c_int = 0;
+    if (r.readable) mode |= 0x1;
+    if (r.writable) mode |= 0x2;
+    if (r.append) mode |= 0x40;
+    fptr.* = .{ .self = c_io, .fd = r.fd, .mode = mode };
+    return fptr;
+}
+
+pub export fn rb_io_descriptor(c_io: usize) callconv(.c) c_int {
+    const rt = getActiveRuntime();
+    return requireOpenIO(rt, c_io).fd;
+}
+
+pub export fn rb_io_check_readable(fptr: *RIO.CRbIoT) callconv(.c) void {
+    const rt = getActiveRuntime();
+    const rio = requireOpenIO(rt, fptr.self);
+    if (!rio.readable) raiseErr(rt, rt.raiseWith(rt.eIOError, "not opened for reading"));
+}
+
+pub export fn rb_io_check_writable(fptr: *RIO.CRbIoT) callconv(.c) void {
+    const rt = getActiveRuntime();
+    const rio = requireOpenIO(rt, fptr.self);
+    if (!rio.writable) raiseErr(rt, rt.raiseWith(rt.eIOError, "not opened for writing"));
+}
+
+pub export fn rb_io_set_nonblock(fptr: *RIO.CRbIoT) callconv(.c) void {
+    const rt = getActiveRuntime();
+    const rio = requireOpenIO(rt, fptr.self);
+    io_mod.setNonblock(rio.fd) catch raiseErr(rt, rt.raiseWith(rt.eIOError, "fcntl(2) failed"));
+}
+
+var vm_thread_id: ?std.Thread.Id = null;
+
+pub export fn rb_thread_call_without_gvl(
+    func: *const fn (?*anyopaque) callconv(.c) ?*anyopaque,
+    data1: ?*anyopaque,
+    ubf: ?*const anyopaque,
+    data2: ?*anyopaque,
+) callconv(.c) ?*anyopaque {
+    _ = ubf;
+    _ = data2;
+    const rt = getActiveRuntime();
+    unwrapVoid(rt, rt.checkThreadInterrupt(false));
+
+    const NoGvlJob = struct {
+        job: blocking_mod.Job,
+        func: *const fn (?*anyopaque) callconv(.c) ?*anyopaque,
+        data1: ?*anyopaque,
+        result: ?*anyopaque = null,
+
+        fn run(j: *blocking_mod.Job) void {
+            const self: *@This() = @fieldParentPtr("job", j);
+            self.result = self.func(self.data1);
+        }
+    };
+
+    const prev_tid = vm_thread_id;
+    vm_thread_id = std.Thread.getCurrentId();
+    defer vm_thread_id = prev_tid;
+
+    var job: NoGvlJob = .{
+        .job = .{ .run = NoGvlJob.run },
+        .func = func,
+        .data1 = data1,
+    };
+    rt.scheduler.runBlocking(&job.job);
+    unwrapVoid(rt, rt.checkThreadInterrupt(false));
+    return job.result;
+}
+
+pub export fn rb_thread_call_with_gvl(
+    func: *const fn (?*anyopaque) callconv(.c) ?*anyopaque,
+    data1: ?*anyopaque,
+) callconv(.c) ?*anyopaque {
+    // Only invoke directly when already on the VM thread; a worker thread inside
+    // `rb_thread_call_without_gvl` cannot safely re-enter the VM/GC.
+    if (vm_thread_id) |tid| {
+        if (std.Thread.getCurrentId() != tid) return null;
+    }
+    return func(data1);
+}
+
+pub export fn rb_assoc_new(c_car: usize, c_cdr: usize) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    const scope = rt.newScope();
+    defer scope.release();
+    const car = scope.holdRef(toVal(rt, c_car));
+    const cdr = scope.holdRef(toVal(rt, c_cdr));
+    const ary = unwrap(rt, RArray.init(rt, 2, rt.cArray));
+    ary.cast(RArray).pushPresized(rt.heap, car.get());
+    ary.cast(RArray).pushPresized(rt.heap, cdr.get());
+    return toC(rt, ary);
+}
+
+pub export fn rb_obj_dup(c_obj: usize) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    return toC(rt, unwrap(rt, rt.callRuby(toVal(rt, c_obj), "dup", &.{})));
+}
+
+pub export fn rb_obj_clone(c_obj: usize) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    return toC(rt, unwrap(rt, rt.callRuby(toVal(rt, c_obj), "clone", &.{})));
+}
+
+pub export fn rb_obj_call_init(c_obj: usize, argc: c_int, argv: ?[*]const usize) callconv(.c) void {
+    const rt = getActiveRuntime();
+    const scope = rt.newScope();
+    defer scope.release();
+    const obj = scope.holdRef(toVal(rt, c_obj));
+    const n: usize = if (argc <= 0) 0 else @intCast(argc);
+    var stack_buf: [16]Value = undefined;
+    const args: []Value = if (n <= stack_buf.len)
+        stack_buf[0..n]
+    else
+        rt.mem.alloc(Value, n) catch |err| raiseErr(rt, err);
+    defer if (n > stack_buf.len) rt.mem.free(args);
+    if (argv) |av| {
+        for (0..n) |i| args[i] = toVal(rt, av[i]);
+    }
+    _ = unwrap(rt, rt.callRuby(obj.get(), "initialize", args));
+}
+
+pub export fn rb_singleton_class(c_obj: usize) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    return toC(rt, unwrap(rt, rt.singletonClassOf(toVal(rt, c_obj))));
+}
+
+pub export fn rb_class_superclass(c_klass: usize) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    const v = toVal(rt, c_klass);
+    if (!v.isClass()) return Value.qnil.raw();
+    return toC(rt, v.cast(RClass).super);
+}
+
+pub export fn rb_path2class(path_ptr: [*:0]const u8) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    const path = std.mem.span(path_ptr);
+    var cur = rt.cObject;
+    var it = std.mem.splitSequence(u8, path, "::");
+    while (it.next()) |seg| {
+        if (seg.len == 0) continue;
+        const id = rt.intern(seg) catch |err| raiseErr(rt, err);
+        cur = cur.cast(RClass).constGet(id) orelse
+            raiseErr(rt, rt.raisef(rt.eArgumentError, "undefined class/module {s}", .{path}));
+    }
+    return toC(rt, cur);
+}
+
+pub export fn rb_require(fname_ptr: [*:0]const u8) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    const s = unwrap(rt, rt.newString(std.mem.span(fname_ptr)));
+    return toC(rt, unwrap(rt, rt.callRuby(rt.top_self, "require", &.{s})));
+}
+
+pub export fn rb_aref(c_obj: usize, c_key: usize) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    return toC(rt, unwrap(rt, rt.callRuby(toVal(rt, c_obj), "[]", &.{toVal(rt, c_key)})));
+}
+
+pub export fn rb_iv_get(c_obj: usize, name_ptr: [*:0]const u8) callconv(.c) usize {
+    return rb_ivar_get(c_obj, rb_intern(name_ptr));
+}
+
+pub export fn rb_iv_set(c_obj: usize, name_ptr: [*:0]const u8, c_val: usize) callconv(.c) usize {
+    return rb_ivar_set(c_obj, rb_intern(name_ptr), c_val);
+}
+
+pub export fn rb_attr(c_klass: usize, id_val: usize, read: c_int, write: c_int, _: c_int) callconv(.c) void {
+    const rt = getActiveRuntime();
+    const scope = rt.newScope();
+    defer scope.release();
+    const klass = scope.holdRef(toVal(rt, c_klass));
+    const sym = Value.fromSymbolId(cIdToSymId(rt, id_val));
+    if (read != 0) _ = unwrap(rt, rt.callRuby(klass.get(), "attr_reader", &.{sym}));
+    if (write != 0) _ = unwrap(rt, rt.callRuby(klass.get(), "attr_writer", &.{sym}));
+}
+
+pub export fn rb_f_notimplement(_: c_int, _: ?[*]const usize, _: usize) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    raiseErr(rt, rt.raiseWith(rt.eNotImplementedError, "not implemented"));
+}
+
+pub export fn rb_during_gc() callconv(.c) c_int {
+    return 0;
+}
+
+pub export fn rb_out_of_int(num: c_long) callconv(.c) noreturn {
+    const rt = getActiveRuntime();
+    raiseErr(rt, rt.raisef(rt.eRangeError, "integer {d} too big to convert to 'int'", .{num}));
+}
+
+pub export fn rb_long2int(val: c_long) callconv(.c) c_int {
+    return std.math.cast(c_int, val) orelse rb_out_of_int(val);
+}
+
+pub export fn rb_syserr_new(n: c_int, mesg: ?[*:0]const u8) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    const msg = if (mesg) |m| unwrap(rt, rt.newString(std.mem.span(m))) else Value.qnil;
+    return toC(rt, unwrap(rt, rt.callRuby(rt.eSystemCallError, "new", &.{ msg, Value.fromInt(n) })));
+}
+
+pub export fn rb_str_new4(c_str: usize) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    const v = toVal(rt, c_str);
+    if (v.isString() and v.isFrozen()) return c_str;
+    const dup = unwrap(rt, RString.initFrom(rt, v, rt.cString));
+    dup.freeze();
+    return toC(rt, dup);
+}
+
+pub export fn rb_str_drop_bytes(c_str: usize, len: c_long) callconv(.c) usize {
+    if (len <= 0) return c_str;
+    const rt = getActiveRuntime();
+    const v = toVal(rt, c_str);
+    if (!v.isString()) raiseErr(rt, rt.raiseWith(rt.eTypeError, "expected String"));
+    if (v.isFrozen()) raiseErr(rt, rt.raiseFrozen(v));
+    const rs = v.cast(RString);
+    const cur = rs.slice();
+    const drop: usize = @min(@as(usize, @intCast(len)), cur.len);
+    const rem = cur.len - drop;
+    if (rem > 0) std.mem.copyForwards(u8, @constCast(cur[0..rem]), cur[drop..]);
+    rb_str_set_len(c_str, @intCast(rem));
+    return c_str;
+}
+
+const BlockCallFunc = *const fn (usize, usize, c_int, ?[*]const usize, usize) callconv(.c) usize;
+
+const CBlockTarget = struct {
+    var klass: Value = Value.absent;
+
+    fn ensureClass(rt: *Runtime) Error!Value {
+        if (klass != Value.absent) return klass;
+        const c = try rt.defineClass("ZRubyCBlockTarget", rt.cObject);
+        try rt.defineFrozenMethod(c, "call", callTrampoline);
+        klass = c;
+        return c;
+    }
+
+    fn callTrampoline(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        const pair = recv.cast(RArray).slice();
+        const fn_bytes = pair[0].cast(RString).slice();
+        const func_addr = std.mem.readInt(usize, fn_bytes[0..@sizeOf(usize)], .little);
+        const proc: BlockCallFunc = @ptrFromInt(func_addr);
+        const data2 = toC(rt, pair[1]);
+
+        var c_args: [16]usize = undefined;
+        const n = @min(args.len, c_args.len);
+        for (0..n) |i| c_args[i] = toC(rt, args[i]);
+        const yielded = if (n > 0) c_args[0] else Value.qnil.raw();
+        const res = proc(yielded, data2, @intCast(n), if (n > 0) &c_args else null, Value.qnil.raw());
+        return toVal(rt, res);
+    }
+};
+
+pub export fn rb_block_call(
+    c_obj: usize,
+    mid: usize,
+    argc: c_int,
+    argv: ?[*]const usize,
+    proc: ?BlockCallFunc,
+    data2: usize,
+) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    const scope = rt.newScope();
+    defer scope.release();
+
+    const recv = scope.holdRef(toVal(rt, c_obj));
+    const uargc: usize = if (argc > 0) @intCast(argc) else 0;
+    const zargs = rt.mem.alloc(Value, uargc) catch raiseErr(rt, error.OutOfMemory);
+    defer rt.mem.free(zargs);
+    for (0..uargc) |i| zargs[i] = toVal(rt, argv.?[i]);
+
+    const blk = if (proc) |p| blk: {
+        const cls = unwrap(rt, CBlockTarget.ensureClass(rt));
+        var fn_buf: [@sizeOf(usize)]u8 = undefined;
+        std.mem.writeInt(usize, &fn_buf, @intFromPtr(p), .little);
+        const fn_str = scope.holdRef(unwrap(rt, rt.newString(&fn_buf)));
+        const d2 = scope.holdRef(toVal(rt, data2));
+        const pair = scope.holdRef(unwrap(rt, RArray.init(rt, 2, cls)));
+        pair.get().cast(RArray).pushPresized(rt.heap, fn_str.get());
+        pair.get().cast(RArray).pushPresized(rt.heap, d2.get());
+        const m_obj = scope.holdRef(unwrap(rt, rt.callRuby(pair.get(), "method", &.{Value.fromSymbolId(unwrapIntern(rt, "call"))})));
+        break :blk unwrap(rt, rt.callRuby(m_obj.get(), "to_proc", &.{}));
+    } else rt.vm.cextBlock();
+
+    const id: SymbolId = @enumFromInt(@as(u32, @intCast(mid)));
+    return toC(rt, unwrap(rt, rt.dispatchWithBlock(id, recv.get(), zargs, blk)));
+}
+
+fn unwrapIntern(rt: *Runtime, name: []const u8) SymbolId {
+    return rt.intern(name) catch |err| raiseErr(rt, err);
+}
+
+fn intBitLen(v: Value, negative: *bool) usize {
+    if (v.isFixnum()) {
+        const n = v.toInt();
+        negative.* = n < 0;
+        const abs: u64 = @abs(n);
+        return if (abs == 0) 0 else 64 - @clz(abs);
+    }
+    const big = v.cast(RBignum);
+    negative.* = big.isNegative();
+    const ds = big.digits();
+    var i = ds.len;
+    while (i > 0) {
+        i -= 1;
+        if (ds[i] != 0) return i * 64 + (64 - @clz(ds[i]));
+    }
+    return 0;
+}
+
+pub export fn rb_absint_size(c_val: usize, nlz_bits_ret: ?*c_int) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    const v = toVal(rt, c_val);
+    if (!v.isInteger()) raiseErr(rt, rt.raiseWith(rt.eTypeError, "expected Integer"));
+    var neg = false;
+    const bits = intBitLen(v, &neg);
+    if (nlz_bits_ret) |p| {
+        p.* = if (bits == 0) 0 else @intCast((8 - (bits & 7)) & 7);
+    }
+    return (bits + 7) / 8;
+}
+
+pub export fn rb_integer_pack(
+    c_val: usize,
+    words_ptr: [*]u8,
+    numwords: usize,
+    wordsize: usize,
+    nails: usize,
+    flags: c_int,
+) callconv(.c) c_int {
+    _ = nails;
+    const rt = getActiveRuntime();
+    const v = toVal(rt, c_val);
+    if (!v.isInteger()) raiseErr(rt, rt.raiseWith(rt.eTypeError, "expected Integer"));
+    var neg = false;
+    const bits = intBitLen(v, &neg);
+    const total_bytes = numwords * wordsize;
+    const out = words_ptr[0..total_bytes];
+    @memset(out, 0);
+    if (bits == 0) return 0;
+
+    const needed = (bits + 7) / 8;
+    const overflow = needed > total_bytes;
+    const copy_bytes = @min(needed, total_bytes);
+    const big_endian = (flags & 0x10) != 0; // INTEGER_PACK_MSBYTE_FIRST
+
+    if (v.isFixnum()) {
+        const abs: u64 = @abs(v.toInt());
+        for (0..copy_bytes) |b| {
+            const byte: u8 = @truncate(abs >> @intCast(b * 8));
+            if (big_endian) {
+                out[total_bytes - 1 - b] = byte;
+            } else {
+                out[b] = byte;
+            }
+        }
+    } else {
+        const ds = v.cast(RBignum).digits();
+        for (0..copy_bytes) |b| {
+            const limb = ds[b / 8];
+            const byte: u8 = @truncate(limb >> @intCast((b % 8) * 8));
+            if (big_endian) {
+                out[total_bytes - 1 - b] = byte;
+            } else {
+                out[b] = byte;
+            }
+        }
+    }
+    const sign: c_int = if (neg) -1 else 1;
+    return if (overflow) sign * 2 else sign;
+}
+
+pub export fn rb_cstr_to_inum(str_ptr: [*:0]const u8, base: c_int, badcheck: c_int) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    const s = unwrap(rt, rt.newString(std.mem.span(str_ptr)));
+    if (badcheck != 0) {
+        return toC(rt, unwrap(rt, rt.callRuby(rt.top_self, "Integer", &.{ s, Value.fromInt(base) })));
+    }
+    return toC(rt, unwrap(rt, rt.callRuby(s, "to_i", &.{Value.fromInt(base)})));
+}
+
+pub export fn rb_memhash(ptr: ?[*]const u8, len: c_long) callconv(.c) usize {
+    if (ptr == null or len <= 0) return 0;
+    return @truncate(std.hash.Wyhash.hash(0, ptr.?[0..@intCast(len)]));
+}
+
+var ractor_local_slots: std.ArrayList(?*anyopaque) = .empty;
+
+pub export fn rb_ractor_local_storage_ptr_newkey(_: ?*const anyopaque) callconv(.c) c_uint {
+    const idx: c_uint = @intCast(ractor_local_slots.items.len);
+    ractor_local_slots.append(std.heap.c_allocator, null) catch @panic("OOM");
+    return idx;
+}
+
+pub export fn rb_ractor_local_storage_ptr(key: c_uint) callconv(.c) ?*anyopaque {
+    if (key >= ractor_local_slots.items.len) return null;
+    return ractor_local_slots.items[key];
+}
+
+pub export fn rb_ractor_local_storage_ptr_set(key: c_uint, ptr: ?*anyopaque) callconv(.c) void {
+    if (key < ractor_local_slots.items.len) {
+        ractor_local_slots.items[key] = ptr;
+    }
 }

@@ -48,6 +48,13 @@ size_t rb_io_memsize(const rb_io_t *fptr);
 void rb_eof_error(void);
 #define rb_io_taint_check(io) ((void)0)
 
+rb_io_t *zruby_io_get_open_file(VALUE io);
+#define GetOpenFile(obj, fptr) ((fptr) = zruby_io_get_open_file(obj))
+int rb_io_descriptor(VALUE io);
+void rb_io_check_readable(rb_io_t *fptr);
+void rb_io_check_writable(rb_io_t *fptr);
+void rb_io_set_nonblock(rb_io_t *fptr);
+
 VALUE rb_io_write(VALUE io, VALUE str);
 VALUE rb_io_addstr(VALUE io, VALUE str);
 VALUE rb_io_print(int argc, const VALUE *argv, VALUE out);
