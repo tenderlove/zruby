@@ -83,6 +83,15 @@ pub const Gc = struct {
 
     pub fn writeRef(_: *Gc, heap: *Heap, obj: Value, slot: *Value, value: Value) void {
         slot.* = value;
+        barrier(heap, obj, slot, value);
+    }
+
+    pub fn publishRef(_: *Gc, heap: *Heap, obj: Value, slot: *Value, value: Value) void {
+        @atomicStore(Value, slot, value, .release);
+        barrier(heap, obj, slot, value);
+    }
+
+    fn barrier(heap: *Heap, obj: Value, slot: *Value, value: Value) void {
         // `src` has to be a real cell: MMTk reads the log bit out of `obj`'s side
         // metadata, and an immediate would index that table with a tagged word. Every
         // call site passes a `Value.fromHeapPtr` or a heap-valued local, and this is

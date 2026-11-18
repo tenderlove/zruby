@@ -38,6 +38,8 @@ pub const Shared = struct {
     global_variables: Value = Value.absent,
 
     next_object_id: std.atomic.Value(u64) = .init(1),
+    /// The main Ractor is 0.
+    next_ractor_id: std.atomic.Value(u32) = .init(1),
 
     c_handles: HandlePool,
 
@@ -172,4 +174,133 @@ test "a second Ractor's runtime shares classes and globals but not threads" {
 
     const back = try proc.evalString(mem, "GC.start; [Greeter.new.hi, $main_thread.equal?(Thread.current)].inspect");
     try testing.expectEqualStrings("[\"hi\", true]", back.cast(RString).slice());
+}
+
+/// Runs `code` on `rt` from this OS thread, with `from` parked meanwhile.
+fn evalAs(mem: std.mem.Allocator, from: *Runtime, rt: *Runtime, code: []const u8) ![]u8 {
+    from.shared.barrier.park(from, .{ .fiber = @frameAddress() });
+    defer from.shared.barrier.unpark(from);
+    rt.shared.barrier.unpark(rt);
+    defer rt.shared.barrier.park(rt, .scheduler);
+    const out = try rt.vm.evalString(mem, code);
+    return mem.dupe(u8, out.cast(RString).slice());
+}
+
+test "only the Ractor that made a class changes its methods and constants" {
+    const mem = testing.allocator;
+    const proc = try @import("process.zig").Process.init(mem);
+    defer proc.deinit(mem);
+    _ = try proc.evalString(mem, "class Greeter; end");
+
+    const rt2 = try Runtime.initRactor(proc.runtime());
+    const got = try evalAs(mem, proc.runtime(), rt2,
+        \\mine = Class.new
+        \\mine.define_method(:hi) { :hi }
+        \\mine.const_set(:K, 1)
+        \\[(Greeter.define_method(:x) { } rescue $!.message), (Greeter.const_set(:K, 1) rescue $!.message),
+        \\ (Greeter.send(:remove_const, :K) rescue $!.message), (begin; def top_level = 1; rescue => e; e.message; end),
+        \\ mine.new.hi, mine::K].inspect
+    );
+    defer mem.free(got);
+    try testing.expectEqualStrings(
+        "[\"can not modify Greeter because it is created by another Ractor\", " ++
+            "\"can not set constants of classes/modules created by another Ractor\", " ++
+            "\"can not set constants of classes/modules created by another Ractor\", " ++
+            "\"can not modify Object because it is created by another Ractor\", :hi, 1]",
+        got,
+    );
+}
+
+const TableWriter = struct {
+    rt: *Runtime,
+    work: @import("handle.zig").Ref,
+    class: @import("handle.zig").Ref,
+    call: @import("symbol.zig").SymbolId,
+    done: std.atomic.Value(bool) = .init(false),
+    result: anyerror!Value = Value.qnil,
+
+    fn run(self: *TableWriter) void {
+        const b = &self.rt.shared.barrier;
+        b.unpark(self.rt);
+        defer b.park(self.rt, .scheduler);
+        defer self.done.store(true, .release);
+        self.rt.adoptThread();
+        self.result = self.rt.dispatch(self.call, self.work.get(), &.{ self.class.get(), Value.fromInt(600) });
+    }
+};
+
+test "another Ractor finds a class's methods and constants while its owner changes them" {
+    const mem = testing.allocator;
+    const proc = try @import("process.zig").Process.init(mem);
+    defer proc.deinit(mem);
+    const main = proc.runtime();
+    const IdTable = @import("id_table.zig").IdTable;
+    const RClass = @import("class.zig").RClass;
+
+    const scope = main.newScope();
+    defer scope.release();
+    // Every name is added, rebound, and removed again while the stable ones stay put,
+    // and the tables grow past several capacities on the way. The `pre` names sit ahead
+    // of the stable ones in their probe runs, so removing them must not cut a run.
+    const work = scope.holdRef(try proc.evalString(mem,
+        \\->(c, n) do
+        \\  n.times do |i|
+        \\    c.define_method(:"m#{i}") { i }
+        \\    c.define_method(:"m#{i}") { -i }
+        \\    c.const_set(:"K#{i}", i)
+        \\    c.send(:remove_method, :"m#{i - 4}") if i >= 4
+        \\    c.send(:remove_const, :"K#{i - 4}") if i >= 4
+        \\    c.send(:remove_method, :"pre#{i}") if i < 200
+        \\    c.send(:remove_const, :"P#{i}") if i < 200
+        \\    GC.start if i % 50 == 0
+        \\  end
+        \\  true
+        \\end
+    ));
+    const call = try main.intern("call");
+
+    const rt2 = try Runtime.initRactor(main);
+    const made = try evalAs(mem, main, rt2,
+        \\$c = Class.new
+        \\200.times { |i| $c.define_method(:"pre#{i}") { i }; $c.const_set(:"P#{i}", i) }
+        \\16.times { |i| $c.define_method(:"stable#{i}") { i }; $c.const_set(:"S#{i}", i) }
+        \\"ok"
+    );
+    mem.free(made);
+    const scope2 = rt2.newScope();
+    defer scope2.release();
+    main.shared.barrier.park(main, .{ .fiber = @frameAddress() });
+    main.shared.barrier.unpark(rt2);
+    const cls_val = try rt2.vm.evalString(mem, "$c");
+    var writer: TableWriter = .{ .rt = rt2, .work = scope2.holdRef(work.get()), .class = scope2.holdRef(cls_val), .call = call };
+    main.shared.barrier.park(rt2, .scheduler);
+    main.shared.barrier.unpark(main);
+    const cls = scope.holdRef(writer.class.get());
+
+    var methods: [16]@import("symbol.zig").SymbolId = undefined;
+    var consts: [16]@import("symbol.zig").SymbolId = undefined;
+    var buf: [16]u8 = undefined;
+    for (0..16) |i| {
+        methods[i] = try main.intern(try std.fmt.bufPrint(&buf, "stable{d}", .{i}));
+        consts[i] = try main.intern(try std.fmt.bufPrint(&buf, "S{d}", .{i}));
+    }
+
+    const thread = try std.Thread.spawn(.{}, TableWriter.run, .{&writer});
+    var misses: usize = 0;
+    var rounds: usize = 0;
+    while (!writer.done.load(.acquire)) : (rounds += 1) {
+        const c = cls.get().cast(RClass);
+        for (methods, consts) |m, k| {
+            if (c.methodTable().cast(IdTable).get(m) == null) misses += 1;
+            if (c.constGet(k) == null) misses += 1;
+        }
+        main.shared.barrier.safepoint(main);
+    }
+    main.shared.barrier.park(main, .{ .fiber = @frameAddress() });
+    thread.join();
+    main.shared.barrier.unpark(main);
+
+    try testing.expectEqual(Value.qtrue, try writer.result);
+    try testing.expectEqual(0, misses);
+    try testing.expect(rounds > 0);
 }

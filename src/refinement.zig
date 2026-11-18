@@ -106,7 +106,7 @@ fn refImportMethods(rt: *Runtime, self: Value, args: []const Value) Error!Value 
             defer rt.mem.free(msg);
             try rt.warn(null, null, msg);
         }
-        const mt = mod.get().cast(RClass).method_table;
+        const mt = mod.get().cast(RClass).methodTable();
         if (!mt.isHeapObject()) continue;
 
         const tbl = mt.cast(IdTable);

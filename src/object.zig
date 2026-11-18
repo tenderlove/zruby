@@ -997,13 +997,13 @@ pub fn objCloneSingletonClass(rt: *Runtime, dest_val: Value, orig_val: Value) Er
     const om = scope.hold(class.RClass, orig_meta);
     const dest_meta = scope.hold(class.RClass, try rt.singletonClassOf(dest.get()));
 
-    if (om.ptr().method_table.isHeapObject()) {
-        const mt = try om.ptr().method_table.cast(IdTable).clone(rt);
-        rt.heap.writeRef(dest_meta.get(), &dest_meta.ptr().method_table, mt);
+    if (om.ptr().methodTable().isHeapObject()) {
+        const mt = try om.ptr().methodTable().cast(IdTable).clone(rt);
+        rt.heap.publishRef(dest_meta.get(), &dest_meta.ptr().method_table, mt);
     }
-    if (om.ptr().constants.isHeapObject()) {
-        const ct = try om.ptr().constants.cast(IdTable).clone(rt);
-        rt.heap.writeRef(dest_meta.get(), &dest_meta.ptr().constants, ct);
+    if (om.ptr().constTable().isHeapObject()) {
+        const ct = try om.ptr().constTable().cast(IdTable).clone(rt);
+        rt.heap.publishRef(dest_meta.get(), &dest_meta.ptr().constants, ct);
     }
     return dest.get();
 }
@@ -1255,9 +1255,9 @@ pub fn forEachReference(
             if (cls.classpath.isHeapObject()) visit(ctx, &cls.classpath);
             // The constant table keeps its values alive: a class holds its constants,
             // so tracing here is why a class-only constant is not swept.
-            if (cls.constants.isHeapObject()) visit(ctx, &cls.constants);
+            if (cls.constTable().isHeapObject()) visit(ctx, &cls.constants);
             // The method table keeps its methods (and, later, their bytecode) alive.
-            if (cls.method_table.isHeapObject()) visit(ctx, &cls.method_table);
+            if (cls.methodTable().isHeapObject()) visit(ctx, &cls.method_table);
             if (cls.attached.isHeapObject()) visit(ctx, &cls.attached);
             if (cls.includers.isHeapObject()) visit(ctx, &cls.includers);
             if (cls.origin.isHeapObject()) visit(ctx, &cls.origin);

@@ -447,8 +447,17 @@ pub const Gc = struct {
         return fresh.bump(n).?;
     }
 
-    pub fn writeRef(self: *Gc, _: *Heap, obj: Value, slot: *Value, value: Value) void {
+    pub fn writeRef(self: *Gc, heap: *Heap, obj: Value, slot: *Value, value: Value) void {
         slot.* = value;
+        self.recordWrite(heap, obj, slot, value);
+    }
+
+    pub fn publishRef(self: *Gc, heap: *Heap, obj: Value, slot: *Value, value: Value) void {
+        @atomicStore(Value, slot, value, .release);
+        self.recordWrite(heap, obj, slot, value);
+    }
+
+    fn recordWrite(self: *Gc, _: *Heap, obj: Value, slot: *Value, value: Value) void {
         _ = obj;
         if (!self.gc_verify_barriers) return;
         // Immediates are recorded like anything else. A slot holding one is not an

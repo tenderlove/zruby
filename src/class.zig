@@ -71,6 +71,9 @@ pub const RClass = struct {
     size_estimate: usize = 0,
     /// Made while the builtins load. See `Runtime.checkRedefinable`.
     builtin: bool = false,
+    /// The Ractor that made it, and the only one that may change its method and
+    /// constant tables. See `Runtime.checkClassOwner`.
+    owner: u32 = 0,
     refinements: Value = Value.absent,
     activated_refinements: Value = Value.absent,
     refined_class: Value = Value.absent,
@@ -86,6 +89,16 @@ pub const RClass = struct {
 
     /// `IdTable` flag for a constant made private with `private_constant`.
     const const_private: u8 = 1;
+
+    /// The method table, read without a lock: its owner replaces it with
+    /// `publishRef` when it grows.
+    pub fn methodTable(self: *const RClass) Value {
+        return @atomicLoad(Value, &self.method_table, .acquire);
+    }
+
+    pub fn constTable(self: *const RClass) Value {
+        return @atomicLoad(Value, &self.constants, .acquire);
+    }
 
     /// Slots in a class's initial `RFields`
     const initial_fields_cap: u8 = 4;
@@ -133,6 +146,7 @@ pub const RClass = struct {
             .classpath = path.get(),
             .attached = att.get(),
             .builtin = rt.booting,
+            .owner = rt.ractor_id,
         };
         return Value.fromHeapPtr(cls);
     }
@@ -210,7 +224,7 @@ pub const RClass = struct {
 
     pub fn chainMethodTable(node: Value) Value {
         if (!node.isIClass() and node.cast(RClass).origin != Value.absent) return Value.absent;
-        return node.resolveIClass().cast(RClass).method_table;
+        return node.resolveIClass().cast(RClass).methodTable();
     }
 
     pub fn isPrependedHead(node: Value) bool {
@@ -230,20 +244,20 @@ pub const RClass = struct {
     }
 
     pub fn constEntry(self: *RClass, name: SymbolId) ?Value {
-        if (!self.constants.isHeapObject()) return null;
-        return self.constants.cast(IdTable).get(name);
+        if (!self.constTable().isHeapObject()) return null;
+        return self.constTable().cast(IdTable).get(name);
     }
 
     pub fn constLookupEntry(self: *RClass, name: SymbolId) ?Constant {
-        if (!self.constants.isHeapObject()) return null;
-        const e = self.constants.cast(IdTable).getEntry(name) orelse return null;
+        if (!self.constTable().isHeapObject()) return null;
+        const e = self.constTable().cast(IdTable).getEntry(name) orelse return null;
         return .{ .name = name, .value = e.value, .private = e.flags & const_private != 0 };
     }
 
     /// False when this class defines no constant `name`.
     pub fn setConstPrivate(self: *RClass, name: SymbolId, private: bool) bool {
-        if (!self.constants.isHeapObject()) return false;
-        return self.constants.cast(IdTable).setFlags(name, if (private) const_private else 0);
+        if (!self.constTable().isHeapObject()) return false;
+        return self.constTable().cast(IdTable).setFlags(name, if (private) const_private else 0);
     }
 
     pub fn isAutoload(self: *RClass, name: SymbolId) bool {
@@ -251,25 +265,26 @@ pub const RClass = struct {
     }
 
     pub fn constRemove(self: *RClass, heap: *Heap, name: SymbolId) void {
-        if (!self.constants.isHeapObject()) return;
-        _ = self.constants.cast(IdTable).remove(heap, name);
+        if (!self.constTable().isHeapObject()) return;
+        _ = self.constTable().cast(IdTable).remove(heap, name);
     }
 
     pub fn removeAutoloadPlaceholder(self: *RClass, heap: *Heap, name: SymbolId) void {
-        std.debug.assert(self.constants.isHeapObject());
+        std.debug.assert(self.constTable().isHeapObject());
 
         if (self.isAutoload(name)) {
-            _ = self.constants.cast(IdTable).remove(heap, name);
+            _ = self.constTable().cast(IdTable).remove(heap, name);
         }
     }
 
     /// True if const is defined on _this_ class, otherwise false
     pub fn constDefined(self: *RClass, name: SymbolId) bool {
-        if (!self.constants.isHeapObject()) return false;
-        return self.constants.cast(IdTable).get(name) != null;
+        if (!self.constTable().isHeapObject()) return false;
+        return self.constTable().cast(IdTable).get(name) != null;
     }
 
     pub fn constSet(self: *RClass, rt: *Runtime, name: SymbolId, value: Value) !void {
+        try rt.checkConstOwner(Value.fromHeapPtr(self));
         // Hold self.  We're going to allocate stuff, and that could cause self to
         // move.  Every read below goes through the handle, so each one re-derives
         // against wherever the class ended up.
@@ -278,20 +293,20 @@ pub const RClass = struct {
         const cls = scope.hold(RClass, Value.fromHeapPtr(self));
         const val = scope.holdRef(value);
 
-        if (!cls.ptr().constants.isHeapObject()) {
+        if (!cls.ptr().constTable().isHeapObject()) {
             const table = try IdTable.initDefault(rt);
             // `cls.ptr()` re-derives after the allocation; repoint through the barrier.
-            rt.heap.writeRef(cls.get(), &cls.ptr().constants, table);
+            rt.heap.publishRef(cls.get(), &cls.ptr().constants, table);
         }
 
-        cls.ptr().constants.cast(IdTable).put(rt.heap, name, val.get()) catch |err| switch (err) {
+        cls.ptr().constTable().cast(IdTable).put(rt.heap, name, val.get()) catch |err| switch (err) {
             error.FullTable => {
-                const grown = try cls.ptr().constants.cast(IdTable).grow(rt);
+                const grown = try cls.ptr().constTable().cast(IdTable).grow(rt);
                 // Re-derived after the allocation, then repointed (old class -> young
                 // table) through the barrier.
-                rt.heap.writeRef(cls.get(), &cls.ptr().constants, grown);
+                rt.heap.publishRef(cls.get(), &cls.ptr().constants, grown);
                 // Room now; the same insert cannot report `FullTable` again.
-                cls.ptr().constants.cast(IdTable).put(rt.heap, name, val.get()) catch unreachable;
+                cls.ptr().constTable().cast(IdTable).put(rt.heap, name, val.get()) catch unreachable;
             },
         };
 
@@ -433,23 +448,23 @@ pub const RClass = struct {
             if (sup.isClass()) try rt.appendWeak(sup, "subclasses", d.get());
         }
 
-        if (o.ptr().constants.isHeapObject()) {
-            const ct = try o.ptr().constants.cast(IdTable).clone(rt);
-            rt.heap.writeRef(d.get(), &d.ptr().constants, ct);
+        if (o.ptr().constTable().isHeapObject()) {
+            const ct = try o.ptr().constTable().cast(IdTable).clone(rt);
+            rt.heap.publishRef(d.get(), &d.ptr().constants, ct);
         }
 
-        if (o.ptr().method_table.isHeapObject()) {
-            const mt = try o.ptr().method_table.cast(IdTable).clone(rt);
-            rt.heap.writeRef(d.get(), &d.ptr().method_table, mt);
+        if (o.ptr().methodTable().isHeapObject()) {
+            const mt = try o.ptr().methodTable().cast(IdTable).clone(rt);
+            rt.heap.publishRef(d.get(), &d.ptr().method_table, mt);
         }
 
         const orig_meta = rt.classOf(o.get());
         if (orig_meta.isHeapObject() and orig_meta.cast(RClass).attached == o.get()) {
             const om = scope.hold(RClass, orig_meta);
-            if (om.ptr().method_table.isHeapObject()) {
+            if (om.ptr().methodTable().isHeapObject()) {
                 const dest_meta = scope.hold(RClass, try rt.singletonClassOf(d.get()));
-                const meta_mt = try om.ptr().method_table.cast(IdTable).clone(rt);
-                rt.heap.writeRef(dest_meta.get(), &dest_meta.ptr().method_table, meta_mt);
+                const meta_mt = try om.ptr().methodTable().cast(IdTable).clone(rt);
+                rt.heap.publishRef(dest_meta.get(), &dest_meta.ptr().method_table, meta_mt);
             }
         }
 
@@ -617,7 +632,7 @@ pub const RClass = struct {
         while (c.isHeapObject()) : (c = c.cast(RClass).super) {
             const node = c.resolveIClass();
             if (node == rt.cObject and recv != rt.cObject) break;
-            const tbl = node.cast(RClass).constants;
+            const tbl = node.cast(RClass).constTable();
             if (tbl.isHeapObject()) try tbl.cast(IdTable).forEachEntry(&collect, Collect.add);
             if (!inherit) break;
         }
@@ -638,6 +653,7 @@ pub const RClass = struct {
         if (!isConstName(rt.id2name(id))) {
             return rt.raisef(rt.eNameError, "'{s}' is not allowed as a constant variable name", .{rt.id2name(id)});
         }
+        try rt.checkConstOwner(mod.get());
         const cls = mod.get().cast(RClass);
         const old = cls.constEntry(id) orelse {
             var buf: [128]u8 = undefined;
@@ -694,7 +710,7 @@ pub const RClass = struct {
         defer collect.names.deinit(rt.mem);
         var c = recv;
         while (c.isHeapObject()) : (c = c.cast(RClass).super) {
-            const mt = if (inherit) chainMethodTable(c) else c.resolveIClass().cast(RClass).method_table;
+            const mt = if (inherit) chainMethodTable(c) else c.resolveIClass().cast(RClass).methodTable();
             if (mt.isHeapObject()) {
                 collect.table = mt.cast(IdTable);
                 mt.cast(IdTable).forEachKey(&collect, Collect.visit);
@@ -732,7 +748,7 @@ pub const RClass = struct {
 
         var c = recv;
         while (c.isHeapObject()) : (c = c.cast(RClass).super) {
-            const mt = if (inherit) chainMethodTable(c) else c.resolveIClass().cast(RClass).method_table;
+            const mt = if (inherit) chainMethodTable(c) else c.resolveIClass().cast(RClass).methodTable();
             if (mt.isHeapObject()) {
                 if (mt.cast(IdTable).get(id)) |mv| {
                     if (mv == .qundef) return Value.qfalse;
@@ -807,7 +823,7 @@ pub const RClass = struct {
 
         var c = cur;
         while (c.isHeapObject() and (c.cast(RClass).attached != Value.absent or c.isLayout(.iclass))) : (c = c.cast(RClass).super) {
-            const mt = if (recur) chainMethodTable(c) else c.resolveIClass().cast(RClass).method_table;
+            const mt = if (recur) chainMethodTable(c) else c.resolveIClass().cast(RClass).methodTable();
             if (mt.isHeapObject()) {
                 collect.table = mt.cast(IdTable);
                 mt.cast(IdTable).forEachKey(&collect, Collect.visit);
@@ -1012,6 +1028,7 @@ pub const RClass = struct {
     }
 
     fn setConstVisibility(rt: *Runtime, recv: Value, args: []const Value, is_private: bool) Error!Value {
+        try rt.checkConstOwner(recv);
         if (recv.isFrozen()) return rt.raiseFrozen(recv);
         if (args.len == 0) return recv;
 

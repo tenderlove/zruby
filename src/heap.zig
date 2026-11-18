@@ -65,6 +65,12 @@ pub const Heap = struct {
         self.gc.writeRef(self, obj, slot, value);
     }
 
+    /// `writeRef` for a slot other Ractors read without a lock: a release store,
+    /// so whatever `value` points at is complete before a reader can see it.
+    pub fn publishRef(self: *Heap, obj: Value, slot: *Value, value: Value) void {
+        self.gc.publishRef(self, obj, slot, value);
+    }
+
     /// Ask the collector to run `object.finalize` on `obj` once it dies.
     /// Only DataType needs this for now.
     pub fn registerFinalizer(self: *Heap, obj: Value) void {

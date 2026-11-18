@@ -210,7 +210,7 @@ const Dumper = struct {
     fn writeExtended(self: *Dumper, klass_arg: Value, check: bool) Error!void {
         var klass = klass_arg;
         if (check and klass.cast(RClass).attached != Value.absent) {
-            const m_tbl = klass.cast(RClass).method_table;
+            const m_tbl = klass.cast(RClass).methodTable();
             const has_methods = m_tbl.isHeapObject() and m_tbl.cast(SymbolIdHash).size() > 0;
             const has_ivars = (try shapeIvarCount(self.rt, klass)) > 0;
             if (has_methods or has_ivars) {

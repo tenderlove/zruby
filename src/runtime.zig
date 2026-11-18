@@ -257,6 +257,8 @@ pub const Runtime = struct {
     eUndefinedConversionError: Value = Value.absent,
 
     interrupt: std.atomic.Value(u32) = .init(0),
+    /// 0 for the main Ractor.
+    ractor_id: u32 = 0,
     /// Guarded by `shared.barrier.mutex`.
     parked: barrier_mod.Parked = .scheduler,
     in_trap: bool = false,
@@ -331,6 +333,7 @@ pub const Runtime = struct {
         // The class fields and config never change after boot, so they are copied;
         // everything below is this Ractor's own.
         rt.* = parent.*;
+        rt.ractor_id = parent.shared.next_ractor_id.fetchAdd(1, .monotonic);
         rt.scheduler = .{ .preemption = parent.scheduler.preemption };
         rt.prng = .init(@bitCast(seed));
         rt.boot_seed = @bitCast(seed);
@@ -369,6 +372,19 @@ pub const Runtime = struct {
         self.scheduler.deinit(self.mem);
         self.mem.destroy(self.vm);
         self.heap.deinit(self.mem);
+    }
+
+    /// A class's method table has one writer: the Ractor that made the class.
+    pub fn checkClassOwner(self: *Runtime, class: Value) Error!void {
+        const cls = class.resolveIClass().cast(RClass);
+        if (cls.owner == self.ractor_id) return;
+        var buf: [128]u8 = undefined;
+        return self.raisef(self.eRuntimeError, "can not modify {s} because it is created by another Ractor", .{cls.class2name(&buf)});
+    }
+
+    pub fn checkConstOwner(self: *Runtime, class: Value) Error!void {
+        if (class.resolveIClass().cast(RClass).owner == self.ractor_id) return;
+        return self.raiseWith(self.eRuntimeError, "can not set constants of classes/modules created by another Ractor");
     }
 
     /// From a collecting Ractor: park at the next safepoint.
@@ -1621,15 +1637,16 @@ pub const Runtime = struct {
     /// `remove_method`: drop this class's own entry, so lookup goes on to the
     /// ancestors, unlike `undefMethod`, which blocks them.
     pub fn removeMethod(self: *Runtime, class: Value, id: SymbolId) !void {
+        try self.checkClassOwner(class);
         if (class.isFrozen()) return self.raiseFrozen(class);
-        const mt = class.cast(RClass).method_table;
+        const mt = class.cast(RClass).methodTable();
         const own = if (mt.isHeapObject()) mt.cast(IdTable).get(id) else null;
         if (own == null or own.? == .qundef) {
             var buf: [128]u8 = undefined;
             return self.raisef(self.eNameError, "method '{s}' not defined in {s}", .{ self.id2name(id), class.cast(RClass).class2name(&buf) });
         }
         try self.checkRedefinable(class, id);
-        _ = class.cast(RClass).method_table.cast(IdTable).remove(self.heap, id);
+        _ = class.cast(RClass).methodTable().cast(IdTable).remove(self.heap, id);
         if (id == self.id_initialize) self.recomputeIvarEstimate(class);
     }
 
@@ -1840,6 +1857,7 @@ pub const Runtime = struct {
     }
 
     fn methodTableSet(self: *Runtime, class: Value, id: SymbolId, m: Value) !void {
+        try self.checkClassOwner(class);
         const scope = self.newScope();
         defer scope.release();
         // The class is held because the table allocation below can move it.
@@ -1852,16 +1870,16 @@ pub const Runtime = struct {
         std.debug.assert(m == .qundef or m.cast(RMethod).name == id);
 
         std.debug.assert(self.shared.symbols.isInterned(id));
-        if (!cls.ptr().method_table.isHeapObject()) {
+        if (!cls.ptr().methodTable().isHeapObject()) {
             const mt = try IdTable.initDefault(self);
-            self.heap.writeRef(cls.get(), &cls.ptr().method_table, mt);
+            self.heap.publishRef(cls.get(), &cls.ptr().method_table, mt);
         }
-        cls.ptr().method_table.cast(IdTable).put(self.heap, id, meth.get()) catch |err| switch (err) {
+        cls.ptr().methodTable().cast(IdTable).put(self.heap, id, meth.get()) catch |err| switch (err) {
             error.FullTable => {
                 // The table is a cell of its own size, so growing repoints the class.
-                const grown = try cls.ptr().method_table.cast(IdTable).grow(self);
-                self.heap.writeRef(cls.get(), &cls.ptr().method_table, grown);
-                cls.ptr().method_table.cast(IdTable).put(self.heap, id, meth.get()) catch unreachable;
+                const grown = try cls.ptr().methodTable().cast(IdTable).grow(self);
+                self.heap.publishRef(cls.get(), &cls.ptr().method_table, grown);
+                cls.ptr().methodTable().cast(IdTable).put(self.heap, id, meth.get()) catch unreachable;
             },
         };
 
@@ -1986,7 +2004,7 @@ pub const Runtime = struct {
                 if (cr.refinements.cast(hash.IdentityHash).get(target)) |ref_ic| {
                     var ri = ref_ic;
                     while (ri.isHeapObject() and ri.isIClass() and ri.cast(RClass).is_refinement) : (ri = ri.cast(RClass).super) {
-                        const rmt = ri.resolveIClass().cast(RClass).method_table;
+                        const rmt = ri.resolveIClass().cast(RClass).methodTable();
                         if (rmt.isHeapObject()) {
                             if (rmt.cast(IdTable).get(id)) |mv| {
                                 if (skip_def != null and mv != .qundef and mv.cast(RMethod).def == skip_def.?) continue;
@@ -2269,6 +2287,7 @@ pub const Runtime = struct {
     }
 
     pub fn exportMethod(self: *Runtime, class: Value, id: SymbolId, visi: RMethod.Visibility) !void {
+        try self.checkClassOwner(class);
         // Start at origin so visibility changes target this class's methods, not prepended ones.
         const origin = class.cast(RClass).origin;
         var chain = if (origin.isHeapObject()) origin else class;
