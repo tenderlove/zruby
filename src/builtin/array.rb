@@ -427,6 +427,32 @@ class Array
   end
 
   # @frozen
+  #: (untyped) -> Integer?
+  def <=> other
+    unless Primitive.rb_builtin_is_array(other)
+      return nil unless Primitive.rb_respond_to(other, :to_ary)
+      converted = other.to_ary
+      return nil if converted.nil?
+      unless Primitive.rb_builtin_is_array(converted)
+        raise TypeError, "can't convert #{other.class} to Array (#{other.class}#to_ary gives #{converted.class})"
+      end
+      other = converted
+    end
+    return 0 unless Primitive.rb_recursion_push(:<=>, self, other)
+    begin
+      i = 0
+      until i >= length || i >= other.length
+        cmp = self[i] <=> other[i]
+        return cmp unless cmp == 0
+        i = i.saturating_succ
+      end
+      length <=> other.length
+    ensure
+      Primitive.rb_recursion_pop(:<=>, self, other)
+    end
+  end
+
+  # @frozen
   #: () -> fix
   def hash
     return 0 unless Primitive.rb_recursion_push(:hash, self, nil)
