@@ -1022,12 +1022,7 @@ pub fn builtinIoAccessMode(rt: *Runtime, recv: Value) Error!Value {
 /// `mode` is a String like "r+" or an Integer of `File::Constants` flags; `perm`
 /// is the Integer mode a created file gets.
 pub fn builtinFileOpen(rt: *Runtime, path_arg: Value, mode_arg: Value, perm_arg: Value, raw_fd_arg: Value) Error!Value {
-    const oflag: std.c.O = if (mode_arg.isFixnum())
-        @bitCast(std.math.cast(u32, mode_arg.toInt()) orelse return rt.raiseWith(rt.eArgumentError, "invalid access mode"))
-    else if (mode_arg.isString())
-        parseMode(mode_arg.cast(RString).slice()) orelse return rt.raisef(rt.eArgumentError, "invalid access mode {s}", .{mode_arg.cast(RString).slice()})
-    else
-        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(mode_arg)});
+    const oflag = try parseModeVal(rt, mode_arg);
     if (!perm_arg.isFixnum()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(perm_arg)});
     const perm: std.c.mode_t = @intCast(perm_arg.toInt() & 0o7777);
     const raw_fd = !raw_fd_arg.isIO() and raw_fd_arg.isTruthy();
@@ -1909,7 +1904,9 @@ pub fn builtinFileUmask(rt: *Runtime, mask_arg: Value) Error!Value {
 }
 
 fn parseMode(mode: []const u8) ?std.c.O {
-    const m = if (mode.len > 0 and mode[mode.len - 1] == 'b') mode[0 .. mode.len - 1] else mode;
+    const colon = std.mem.indexOfScalar(u8, mode, ':') orelse mode.len;
+    const base = mode[0..colon];
+    const m = if (base.len > 0 and (base[base.len - 1] == 'b' or base[base.len - 1] == 't')) base[0 .. base.len - 1] else base;
     const eql = std.mem.eql;
     if (eql(u8, m, "r")) return .{ .ACCMODE = .RDONLY };
     if (eql(u8, m, "r+")) return .{ .ACCMODE = .RDWR };
