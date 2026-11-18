@@ -12,6 +12,13 @@ class Array
   #   def unshift: (*untyped) -> Array
   #   def to_s: () -> String
 
+  # @frozen
+  #: (*untyped) -> Array
+  def self.[] *ary
+    return ary if equal?(Array)
+    allocate.replace(ary)
+  end
+
   # `Array.new(3)` -> `[nil, nil, nil]`, `Array.new(3, :x)` -> three `:x`, and
   # `Array.new(3) { |i| ... }` -> the block's answer per index. `Class#new`
   # allocates an empty Array and hands the arguments — and the block — here.
