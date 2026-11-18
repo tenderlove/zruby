@@ -260,8 +260,14 @@ module Kernel
     locations&.map { |loc| loc.to_s }
   end
 
+  # @frozen
+  #: (Symbol | String, ?bool) -> bool
+  def respond_to_missing? method_name, include_all = false
+    false
+  end
+
   module_function :catch, :throw, :caller_locations, :caller
-  private :at_exit, :lambda, :proc, :initialize_dup, :initialize_copy
+  private :at_exit, :lambda, :proc, :initialize_dup, :initialize_copy, :respond_to_missing?
 
   # @frozen
   #: (untyped, ?Integer) -> Integer

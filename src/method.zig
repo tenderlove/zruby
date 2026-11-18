@@ -463,7 +463,7 @@ pub const RMethod = struct {
 
     fn unboundBind(rt: *Runtime, recv: Value, obj: Value) runtime.Error!Value {
         const m = recv.cast(RMethodObj);
-        if (!rt.isKindOf(obj, m.owner)) {
+        if (m.owner.isClass() and !rt.isKindOf(obj, m.owner)) {
             var buf: [128]u8 = undefined;
             return rt.raisef(rt.eTypeError, "bind argument must be an instance of {s}", .{m.owner.cast(RClass).class2name(&buf)});
         }
@@ -474,7 +474,7 @@ pub const RMethod = struct {
         if (args.len < 1) return rt.raisef(rt.eArgumentError, "wrong number of arguments (given 0, expected 1+)", .{});
         const obj = args[0];
         const m = recv.cast(RMethodObj);
-        if (!rt.isKindOf(obj, m.owner)) {
+        if (m.owner.isClass() and !rt.isKindOf(obj, m.owner)) {
             var buf: [128]u8 = undefined;
             return rt.raisef(rt.eTypeError, "bind argument must be an instance of {s}", .{m.owner.cast(RClass).class2name(&buf)});
         }
@@ -1029,7 +1029,7 @@ pub fn primitiveDefineMethod(rt: *Runtime, targetv: Value, name: Value, bodyv: V
     if (body.get().isLayout(.bound_method)) {
         const mobj = body.get();
         const owner = mobj.cast(RMethodObj).owner;
-        if (!Runtime.chainHas(target.get(), owner)) {
+        if (owner.isClass() and !Runtime.chainHas(target.get(), owner)) {
             var buf: [128]u8 = undefined;
             return rt.raisef(
                 rt.eTypeError,
