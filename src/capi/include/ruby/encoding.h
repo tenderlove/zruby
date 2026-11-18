@@ -92,6 +92,8 @@ VALUE rb_enc_interned_str_cstr(const char *ptr, const rb_encoding *enc);
 VALUE rb_enc_str_buf_cat(VALUE str, const char *ptr, long len, const rb_encoding *enc);
 VALUE rb_str_conv_enc(VALUE str, const rb_encoding *from, const rb_encoding *to);
 VALUE rb_str_conv_enc_opts(VALUE str, const rb_encoding *from, const rb_encoding *to, int ecflags, VALUE ecopts);
+VALUE rb_str_export_to_enc(VALUE str, const rb_encoding *enc);
+int rb_enc_get_index(VALUE obj);
 VALUE rb_external_str_new_with_enc(const char *ptr, long len, const rb_encoding *eenc);
 VALUE rb_enc_sprintf(const rb_encoding *enc, const char *format, ...);
 

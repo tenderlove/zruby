@@ -151,6 +151,7 @@ pub export var rb_eEOFError: usize = 0;
 pub export var rb_eSystemCallError: usize = 0;
 pub export var rb_eEncodingError: usize = 0;
 pub export var rb_eEncCompatError: usize = 0;
+pub export var rb_eNoMemError: usize = 0;
 
 pub export var rb_rs: usize = Value.qnil.raw();
 pub export var rb_default_rs: usize = Value.qnil.raw();
@@ -224,6 +225,7 @@ pub fn initGlobals(rt: *Runtime) !void {
     rb_eSystemCallError = try makeGlobal(rt, rt.eSystemCallError);
     rb_eEncodingError = try makeGlobal(rt, rt.eEncodingError);
     rb_eEncCompatError = try makeGlobal(rt, rt.eCompatibilityError);
+    rb_eNoMemError = try makeGlobal(rt, topConst(rt, "NoMemoryError", rt.cException));
 
     const scope = rt.newScope();
     defer scope.release();
@@ -3461,6 +3463,12 @@ pub export fn rb_class_superclass(c_klass: usize) callconv(.c) usize {
     return toC(rt, v.cast(RClass).super);
 }
 
+pub export fn rb_path_to_class(c_path: usize) callconv(.c) usize {
+    var path = c_path;
+    const ptr = rb_string_value_cstr(&path);
+    return rb_path2class(@ptrCast(ptr));
+}
+
 pub export fn rb_path2class(path_ptr: [*:0]const u8) callconv(.c) usize {
     const rt = getActiveRuntime();
     const path = std.mem.span(path_ptr);
@@ -3696,6 +3704,15 @@ pub export fn rb_integer_pack(
             }
         }
     }
+    if ((flags & 0x80) != 0 and neg) {
+        var carry: u16 = 1;
+        for (0..total_bytes) |b| {
+            const idx = if (big_endian) total_bytes - 1 - b else b;
+            const sum: u16 = @as(u16, ~out[idx]) + carry;
+            out[idx] = @truncate(sum);
+            carry = sum >> 8;
+        }
+    }
     const sign: c_int = if (neg) -1 else 1;
     return if (overflow) sign * 2 else sign;
 }
@@ -3731,4 +3748,81 @@ pub export fn rb_ractor_local_storage_ptr_set(key: c_uint, ptr: ?*anyopaque) cal
     if (key < ractor_local_slots.items.len) {
         ractor_local_slots.items[key] = ptr;
     }
+}
+
+pub export fn rb_ary_delete_at(c_ary: usize, pos: c_long) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    return toC(rt, unwrap(rt, rt.callRuby(toVal(rt, c_ary), "delete_at", &.{Value.fromInt(pos)})));
+}
+
+pub export fn rb_apply(c_recv: usize, mid: usize, c_args: usize) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    const scope = rt.newScope();
+    defer scope.release();
+    const recv = scope.holdRef(toVal(rt, c_recv));
+    const args_val = toVal(rt, c_args);
+    const slice: []const Value = if (args_val.isNil())
+        &.{}
+    else if (args_val.isArray())
+        args_val.cast(RArray).slice()
+    else
+        raiseErr(rt, rt.raiseWith(rt.eTypeError, "rb_apply: args must be an Array"));
+    const name = rt.id2name(cIdToSymId(rt, mid));
+    return toC(rt, unwrap(rt, rt.callRuby(recv.get(), name, slice)));
+}
+
+pub export fn rb_hash_foreach(
+    c_hash: usize,
+    func: *const fn (usize, usize, usize) callconv(.c) c_int,
+    farg: usize,
+) callconv(.c) void {
+    const rt = getActiveRuntime();
+    const scope = rt.newScope();
+    defer scope.release();
+    const h = scope.holdRef(toVal(rt, c_hash));
+    if (!h.get().isHash()) {
+        raiseErr(rt, rt.raisef(rt.eTypeError, "wrong argument type {s} (expected Hash)", .{rt.nameOfClassOf(h.get())}));
+    }
+    const bound = h.get().cast(RHash).entryBound();
+    const rebuilds = h.get().cast(RHash).rebuilds();
+    var idx: usize = 0;
+    while (true) {
+        const at = h.get().cast(RHash).nextLiveEntry(idx, bound, rebuilds) catch
+            raiseErr(rt, RHash.raiseModified(rt));
+        const pos = at orelse break;
+        const pair = h.get().cast(RHash).entryAt(pos) orelse break;
+        const ret = func(toC(rt, pair.key), toC(rt, pair.value), farg);
+        if (ret == 1) break; // ST_STOP
+        idx = pos + 1;
+    }
+}
+
+pub export fn rb_thread_current() callconv(.c) usize {
+    const rt = getActiveRuntime();
+    return toC(rt, unwrap(rt, rt.callRuby(rt.cThread, "current", &.{})));
+}
+
+pub export fn rb_thread_local_aref(c_thr: usize, id: usize) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    const sym = Value.fromSymbolId(cIdToSymId(rt, id));
+    return toC(rt, unwrap(rt, rt.callRuby(toVal(rt, c_thr), "[]", &.{sym})));
+}
+
+pub export fn rb_thread_local_aset(c_thr: usize, id: usize, c_val: usize) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    const sym = Value.fromSymbolId(cIdToSymId(rt, id));
+    return toC(rt, unwrap(rt, rt.callRuby(toVal(rt, c_thr), "[]=", &.{ sym, toVal(rt, c_val) })));
+}
+
+pub export fn rb_str_encode(c_str: usize, c_to: usize, _: c_int, _: usize) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    return toC(rt, unwrap(rt, rt.callRuby(toVal(rt, c_str), "encode", &.{toVal(rt, c_to)})));
+}
+
+pub export fn rb_str_export_to_enc(c_str: usize, enc: ?*const anyopaque) callconv(.c) usize {
+    return rb_str_conv_enc(c_str, null, enc);
+}
+
+pub export fn rb_enc_get_index(c_obj: usize) callconv(.c) c_int {
+    return rb_enc_to_index(rb_enc_get(c_obj));
 }

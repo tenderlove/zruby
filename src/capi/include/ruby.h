@@ -10,6 +10,8 @@
 #include <limits.h>
 #include <errno.h>
 #include <ctype.h>
+#include <time.h>
+#include <unistd.h>
 #include <sys/types.h>
 #include "ruby/config.h"
 #include "ruby/version.h"
@@ -486,6 +488,7 @@ VALUE rb_interned_str_cstr(const char *ptr);
 #define rb_str_new_literal(str) rb_str_new((str), (long)sizeof(str) - 1)
 VALUE rb_usascii_str_new(const char *ptr, long len);
 VALUE rb_usascii_str_new_cstr(const char *ptr);
+#define rb_usascii_str_new2 rb_usascii_str_new_cstr
 #define rb_usascii_str_new_lit(str) rb_usascii_str_new((str), (long)sizeof(str) - 1)
 VALUE rb_utf8_str_new(const char *ptr, long len);
 VALUE rb_utf8_str_new_cstr(const char *ptr);
@@ -542,6 +545,7 @@ void rb_obj_call_init(VALUE obj, int argc, const VALUE *argv);
 VALUE rb_singleton_class(VALUE obj);
 VALUE rb_class_superclass(VALUE klass);
 VALUE rb_path2class(const char *path);
+VALUE rb_path_to_class(VALUE path);
 VALUE rb_require(const char *fname);
 VALUE rb_aref(VALUE obj, VALUE key);
 VALUE rb_iv_get(VALUE obj, const char *name);
@@ -581,6 +585,13 @@ size_t rb_hash_size_num(VALUE hash);
 #define RHASH_SIZE(h) rb_hash_size_num(h)
 VALUE rb_hash_set_ifnone(VALUE hash, VALUE ifnone);
 #define RHASH_SET_IFNONE(h, v) rb_hash_set_ifnone((h), (v))
+enum st_retval {
+    ST_CONTINUE,
+    ST_STOP,
+    ST_DELETE,
+    ST_CHECK
+};
+void rb_hash_foreach(VALUE hash, int (*func)(VALUE, VALUE, VALUE), VALUE farg);
 
 /* Class, Module, Method, and Constant definitions */
 typedef VALUE (*rb_alloc_func_t)(VALUE klass);
@@ -649,6 +660,7 @@ VALUE rb_cstr2inum(const char *str, int base);
 
 VALUE rb_funcall(VALUE recv, ID mid, int n, ...);
 VALUE rb_funcallv(VALUE recv, ID mid, int argc, const VALUE *argv);
+VALUE rb_apply(VALUE recv, ID mid, VALUE args);
 VALUE rb_funcallv_kw(VALUE recv, ID mid, int argc, const VALUE *argv, int kw_splat);
 #define rb_funcall2 rb_funcallv
 #define rb_funcall3 rb_funcallv
@@ -664,7 +676,10 @@ VALUE rb_block_call(VALUE obj, ID mid, int argc, const VALUE *argv, rb_block_cal
 #define INTEGER_PACK_LSBYTE_FIRST 0x20
 #define INTEGER_PACK_BIG_ENDIAN (INTEGER_PACK_MSWORD_FIRST | INTEGER_PACK_MSBYTE_FIRST)
 #define INTEGER_PACK_LITTLE_ENDIAN (INTEGER_PACK_LSWORD_FIRST | INTEGER_PACK_LSBYTE_FIRST)
+#define INTEGER_PACK_NATIVE_BYTE_ORDER INTEGER_PACK_LITTLE_ENDIAN
+#define INTEGER_PACK_2COMP 0x80
 #define INTEGER_PACK_NEGATIVE 0x100
+#define HAVE_RB_INTEGER_PACK 1
 size_t rb_absint_size(VALUE val, int *nlz_bits_ret);
 int rb_integer_pack(VALUE val, void *words, size_t numwords, size_t wordsize, size_t nails, int flags);
 VALUE rb_cstr_to_inum(const char *str, int base, int badcheck);
@@ -737,6 +752,7 @@ NORETURN(void rb_raise(VALUE exc, const char *fmt, ...));
 NORETURN(void rb_exc_raise(VALUE exc));
 VALUE rb_exc_new(VALUE etype, const char *ptr, long len);
 VALUE rb_exc_new_cstr(VALUE etype, const char *s);
+#define rb_exc_new2 rb_exc_new_cstr
 VALUE rb_exc_new_str(VALUE etype, VALUE str);
 NORETURN(void rb_sys_fail(const char *mesg));
 NORETURN(void rb_sys_fail_str(VALUE mesg));
@@ -744,10 +760,16 @@ NORETURN(void rb_syserr_fail(int e, const char *mesg));
 NORETURN(void rb_syserr_fail_str(int e, VALUE mesg));
 NORETURN(void rb_notimplement(void));
 NORETURN(void rb_bug(const char *fmt, ...));
+NORETURN(void rb_fatal(const char *fmt, ...));
+VALUE rb_ary_delete_at(VALUE ary, long pos);
+VALUE rb_str_encode(VALUE str, VALUE to, int ecflags, VALUE ecopts);
 void rb_warn(const char *fmt, ...);
 void rb_warning(const char *fmt, ...);
 VALUE rb_errinfo(void);
 void rb_set_errinfo(VALUE err);
+VALUE rb_thread_current(void);
+VALUE rb_thread_local_aref(VALUE thread, ID id);
+VALUE rb_thread_local_aset(VALUE thread, ID id, VALUE val);
 
 /* Core classes and modules */
 extern VALUE rb_cBasicObject;
@@ -799,6 +821,7 @@ extern VALUE rb_eEOFError;
 extern VALUE rb_eSystemCallError;
 extern VALUE rb_eEncodingError;
 extern VALUE rb_eEncCompatError;
+extern VALUE rb_eNoMemError;
 
 #ifdef __cplusplus
 }

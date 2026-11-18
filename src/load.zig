@@ -299,8 +299,21 @@ fn loadCExt(rt: *Runtime, path_z: [*:0]const u8, path: []const u8) Error!Value {
 }
 
 fn resolve(rt: *Runtime, candidate: []const u8, named_direct: bool) Error!Value {
-    // Named outright, so there is no second candidate to fall back to.
-    if (named_direct) return (try canonicalize(rt, candidate)) orelse .qnil;
+    // Named outright, so there is no second candidate to fall back to
+    // (except `.so` -> `.bundle` on macOS, matching CRuby).
+    if (named_direct) {
+        if (try canonicalize(rt, candidate)) |c| return c;
+        if (builtin.os.tag == .macos and std.mem.endsWith(u8, candidate, ".so")) {
+            var with_bundle: [std.fs.max_path_bytes]u8 = undefined;
+            const stem_len = candidate.len - 3;
+            if (stem_len + ".bundle".len < with_bundle.len) {
+                @memcpy(with_bundle[0..stem_len], candidate[0..stem_len]);
+                @memcpy(with_bundle[stem_len..][0..".bundle".len], ".bundle");
+                if (try canonicalize(rt, with_bundle[0 .. stem_len + ".bundle".len])) |c| return c;
+            }
+        }
+        return .qnil;
+    }
 
     var with_ext: [std.fs.max_path_bytes]u8 = undefined;
 

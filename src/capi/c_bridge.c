@@ -329,6 +329,16 @@ void rb_bug(const char *fmt, ...) {
     abort();
 }
 
+void rb_fatal(const char *fmt, ...) {
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    format_ruby_va(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    fprintf(stderr, "[FATAL] %s\n", buf);
+    abort();
+}
+
 extern void ruby_abi_version(void);
 extern void ruby_xmalloc(void);
 extern void ruby_xmalloc2(void);
@@ -630,6 +640,17 @@ extern void rb_syserr_new(void);
 extern void rb_thread_call_with_gvl(void);
 extern void rb_thread_call_without_gvl(void);
 extern void rb_data_object_wrap(void);
+extern void rb_ary_delete_at(void);
+extern void rb_apply(void);
+extern void rb_str_encode(void);
+extern void rb_str_export_to_enc(void);
+extern void rb_enc_get_index(void);
+extern void rb_hash_foreach(void);
+extern void rb_thread_current(void);
+extern void rb_thread_local_aref(void);
+extern void rb_thread_local_aset(void);
+extern void rb_path_to_class(void);
+extern VALUE rb_eNoMemError;
 extern void rb_obj_clone(void);
 extern void rb_obj_call_init(void);
 extern void zruby_io_get_open_file(void);
@@ -973,6 +994,18 @@ __attribute__((used)) void * const zruby_keep_symbols[] = {
     (void *)rb_thread_call_with_gvl,
     (void *)rb_thread_call_without_gvl,
     (void *)rb_data_object_wrap,
+    (void *)rb_fatal,
+    (void *)rb_ary_delete_at,
+    (void *)rb_apply,
+    (void *)rb_str_encode,
+    (void *)rb_str_export_to_enc,
+    (void *)rb_enc_get_index,
+    (void *)rb_hash_foreach,
+    (void *)rb_thread_current,
+    (void *)rb_thread_local_aref,
+    (void *)rb_thread_local_aset,
+    (void *)rb_path_to_class,
+    (void *)&rb_eNoMemError,
     (void *)rb_obj_clone,
     (void *)rb_obj_call_init,
     (void *)zruby_io_get_open_file,
