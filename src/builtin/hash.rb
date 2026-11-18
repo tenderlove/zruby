@@ -11,6 +11,18 @@ class Hash
   alias length size
 
   # @frozen
+  #: (untyped) -> Hash?
+  def self.try_convert obj
+    return obj if obj.is_a?(Hash)
+    return nil unless Primitive.rb_respond_to(obj, :to_hash)
+    res = obj.to_hash
+    unless res.nil? || res.is_a?(Hash)
+      raise TypeError, "can't convert #{obj.class} into Hash (#{obj.class}#to_hash gives #{res.class})"
+    end
+    res
+  end
+
+  # @frozen
   #: (*untyped, ?capacity: Integer?) ?{ (Hash, untyped) -> untyped } -> self
   def initialize *args, capacity: nil, &block
     if args.length > 1

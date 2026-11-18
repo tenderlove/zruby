@@ -443,6 +443,186 @@ class String
   end
 
   # @frozen
+  #: (String) -> String
+  def delete_suffix suffix
+    suffix = Primitive.coerce_to(suffix, :str)
+    if Primitive.rb_str_affix_p(self, suffix, true)
+      byteslice(0, bytesize - suffix.bytesize)
+    else
+      dup
+    end
+  end
+
+  # @frozen
+  #: (String) -> String?
+  def delete_suffix! suffix
+    raise FrozenError, "can't modify frozen String: #{inspect}" if frozen?
+    suffix = Primitive.coerce_to(suffix, :str)
+    return nil if suffix.empty?
+    if Primitive.rb_str_affix_p(self, suffix, true)
+      replace(byteslice(0, bytesize - suffix.bytesize))
+    else
+      nil
+    end
+  end
+
+  # @frozen
+  #: () -> self
+  def clear
+    replace("")
+  end
+
+  # @frozen
+  #: () -> String
+  def chr
+    empty? ? "" : self[0]
+  end
+
+  alias slice []
+
+  # @frozen
+  #: () ?{ (Integer) -> void } -> (self | Enumerator)
+  def each_byte
+    return to_enum(:each_byte) { bytesize } unless block_given?
+    i = 0
+    while i < bytesize
+      yield getbyte(i)
+      i = i.saturating_succ
+    end
+    self
+  end
+
+  # @frozen
+  #: () -> String
+  def reverse
+    return dup if bytesize <= 1
+    out = byteslice(0, 0)
+    cs = chars
+    i = cs.length - 1
+    while i >= 0
+      out << cs[i]
+      i -= 1
+    end
+    out
+  end
+
+  # @frozen
+  #: () -> self
+  def reverse!
+    raise FrozenError, "can't modify frozen String: #{inspect}" if frozen?
+    replace(reverse)
+  end
+
+  # @frozen
+  #: () -> String
+  def chop
+    str = dup
+    str.chop!
+    str
+  end
+
+  # @frozen
+  #: () -> String?
+  def chop!
+    raise FrozenError, "can't modify frozen String: #{inspect}" if frozen?
+    return nil if empty?
+    n = bytesize
+    if n >= 2 && getbyte(n - 2) == 13 && getbyte(n - 1) == 10
+      replace(byteslice(0, n - 2))
+    else
+      last_len = self[-1].bytesize
+      replace(byteslice(0, n - last_len))
+    end
+  end
+
+  # @frozen
+  #: (Integer, ?String) -> String
+  def center width, padstr = " "
+    width = Primitive.coerce_to(width, :long)
+    padstr = Primitive.coerce_to(padstr, :str)
+    raise ArgumentError, "zero width padding" if padstr.empty?
+    len = length
+    return dup if width <= len
+    total = width - len
+    left = total / 2
+    right = total - left
+    pad_len = padstr.length
+    out = byteslice(0, 0)
+    if left > 0
+      out << (padstr * (left / pad_len))
+      rem = left % pad_len
+      out << padstr[0, rem] if rem > 0
+    end
+    out << self
+    if right > 0
+      out << (padstr * (right / pad_len))
+      rem = right % pad_len
+      out << padstr[0, rem] if rem > 0
+    end
+    out
+  end
+
+  # @frozen
+  #: (*String) -> self
+  def prepend *strs
+    raise FrozenError, "can't modify frozen String: #{inspect}" if frozen?
+    return self if strs.empty?
+    prefix = byteslice(0, 0)
+    strs.each { |s| prefix << Primitive.coerce_to(s, :str) }
+    insert(0, prefix)
+  end
+
+  # @frozen
+  #: (String | Regexp) -> [String, String, String]
+  def partition sep
+    if sep.is_a?(Regexp)
+      idx = index(sep)
+      if idx
+        m = $~
+        return [m.pre_match, m[0], m.post_match]
+      end
+      return [dup, "", ""]
+    end
+    sep = Primitive.coerce_to(sep, :str)
+    idx = index(sep)
+    return [dup, "", ""] unless idx
+    [self[0, idx], self[idx, sep.length], self[idx + sep.length, length - idx - sep.length]]
+  end
+
+  # @frozen
+  #: (String | Regexp) -> [String, String, String]
+  def rpartition sep
+    if sep.is_a?(Regexp)
+      idx = rindex(sep)
+      if idx
+        m = $~
+        return [m.pre_match, m[0], m.post_match]
+      end
+      return ["", "", dup]
+    end
+    sep = Primitive.coerce_to(sep, :str)
+    idx = rindex(sep)
+    return ["", "", dup] unless idx
+    [self[0, idx], self[idx, sep.length], self[idx + sep.length, length - idx - sep.length]]
+  end
+
+  # @frozen
+  #: (*String) -> Integer
+  def count *selectors
+    raise ArgumentError, "wrong number of arguments (given 0, expected 1+)" if selectors.empty?
+    parsed = selectors.map do |sel|
+      s = Primitive.coerce_to(sel, :str)
+      raise Encoding::CompatibilityError, "incompatible character encodings: #{encoding} and #{s.encoding}" unless Encoding.compatible?(self, s)
+      parse_char_selector(s)
+    end
+    n = 0
+    each_char do |ch|
+      n += 1 if parsed.all? { |neg, set| set.include?(ch) != neg }
+    end
+    n
+  end
+
+  # @frozen
   #: (?String?) -> String
   def chomp(rs = $/)
     str = dup
@@ -563,5 +743,59 @@ class String
     at = bytesize
     at -= 1 while at > start && strip_byte?(getbyte(at - 1))
     at
+  end
+
+  # Parse a `String#count` / `delete` / `squeeze` selector into `[negated, Set]`.
+  # @frozen
+  #: (String) -> [bool, Set]
+  def parse_char_selector sel
+    neg = false
+    cs = sel.chars
+    idx = 0
+    if cs.length > 1 && cs[0] == "^"
+      neg = true
+      idx = 1
+    end
+    set = Set.new
+    tokens = []
+    while idx < cs.length
+      ch = cs[idx]
+      if ch == "\\" && idx + 1 < cs.length
+        tokens << [cs[idx + 1], true]
+        idx += 2
+      else
+        tokens << [ch, false]
+        idx += 1
+      end
+    end
+    i = 0
+    while i < tokens.length
+      ch, escaped = tokens[i]
+      if i + 2 < tokens.length && !tokens[i + 1][1] && tokens[i + 1][0] == "-"
+        hi = tokens[i + 2][0]
+        if ch.bytesize == 1 && hi.bytesize == 1
+          b = ch.getbyte(0)
+          e = hi.getbyte(0)
+          raise ArgumentError, "invalid range \"#{ch}-#{hi}\" in string transliteration" if b > e
+          while b <= e
+            set.add(b.chr(encoding))
+            b += 1
+          end
+        else
+          cur = ch
+          raise ArgumentError, "invalid range \"#{ch}-#{hi}\" in string transliteration" if cur > hi
+          while cur <= hi
+            set.add(cur)
+            break if cur == hi
+            cur = cur.succ
+          end
+        end
+        i += 3
+      else
+        set.add(ch)
+        i += 1
+      end
+    end
+    [neg, set]
   end
 end
