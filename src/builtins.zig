@@ -476,7 +476,7 @@ test "a module forgets an includer once it dies" {
     const keep = vm.constGet(try vm.intern("Keep")).?;
     var live: usize = 0;
     var kept = false;
-    for (mixin.cast(RClass).includers.cast(WeakList).slots()) |ic| {
+    for (mixin.cast(RClass).weakList("includers").cast(WeakList).slots()) |ic| {
         if (!ic.isHeapObject()) continue;
         live += 1;
         if (ic.cast(RClass).attached == vm.runtime().classOf(keep)) kept = true;

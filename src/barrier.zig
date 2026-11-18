@@ -38,6 +38,14 @@ pub const Barrier = struct {
         self.running += 1;
     }
 
+    /// Lock `m`, parked while waiting: the holder may allocate and stop the world.
+    pub fn lock(self: *Barrier, rt: *Runtime, m: *Io.Mutex) void {
+        if (m.tryLock()) return;
+        self.park(rt, .{ .fiber = @frameAddress() });
+        m.lockUncancelable(rt.io);
+        self.unpark(rt);
+    }
+
     /// Park and unpark at once: lets a pending stop through.
     pub fn safepoint(self: *Barrier, rt: *Runtime) void {
         self.park(rt, .{ .fiber = @frameAddress() });
@@ -79,6 +87,36 @@ pub const Barrier = struct {
         self.stopped = false;
         for (rt.shared.ractors.items) |r| r.clearSafepoint();
         self.cond.broadcast(rt.io);
+    }
+};
+
+/// A lock its holder may take again, so code under it can call anything else that
+/// takes it. Waiters park, so the holder may allocate and stop the world. Keyed by
+/// Ractor: nothing under it may switch fibers.
+pub const RecursiveLock = struct {
+    mutex: Io.Mutex = .init,
+    owner: std.atomic.Value(u32) = .init(none),
+    depth: u32 = 0,
+
+    const none = std.math.maxInt(u32);
+
+    pub fn lock(self: *RecursiveLock, rt: *Runtime) void {
+        // Only this Ractor ever stores its own id, so a stale read can't match.
+        if (self.owner.load(.monotonic) == rt.ractor_id) {
+            self.depth += 1;
+            return;
+        }
+        rt.shared.barrier.lock(rt, &self.mutex);
+        self.owner.store(rt.ractor_id, .monotonic);
+        self.depth = 1;
+    }
+
+    pub fn unlock(self: *RecursiveLock, rt: *Runtime) void {
+        std.debug.assert(self.owner.load(.monotonic) == rt.ractor_id);
+        self.depth -= 1;
+        if (self.depth > 0) return;
+        self.owner.store(none, .monotonic);
+        self.mutex.unlock(rt.io);
     }
 };
 
@@ -136,4 +174,20 @@ test "two Ractors on two OS threads allocate and collect at the same time" {
 
     try testing.expectEqual(Value.qtrue, try mine);
     try testing.expectEqual(Value.qtrue, try worker.result);
+}
+
+test "a Ractor takes a recursive lock again while holding it, and releases it with its last unlock" {
+    const mem = testing.allocator;
+    const proc = try @import("process.zig").Process.init(mem);
+    defer proc.deinit(mem);
+    const rt = proc.runtime();
+
+    var l: RecursiveLock = .{};
+    l.lock(rt);
+    l.lock(rt);
+    l.unlock(rt);
+    try testing.expect(!l.mutex.tryLock());
+    l.unlock(rt);
+    try testing.expect(l.mutex.tryLock());
+    l.mutex.unlock(rt.io);
 }

@@ -38,6 +38,9 @@ pub const Shared = struct {
     global_variables: Value = Value.absent,
 
     next_object_id: std.atomic.Value(u64) = .init(1),
+    /// Held to change a superclass chain or a `subclasses`/`includers` list: an
+    /// include can splice into classes other Ractors own. Readers take no lock.
+    hierarchy: @import("barrier.zig").RecursiveLock = .{},
     /// The main Ractor is 0.
     next_ractor_id: std.atomic.Value(u32) = .init(1),
 
@@ -211,6 +214,33 @@ test "only the Ractor that made a class changes its methods and constants" {
     );
 }
 
+test "only the Ractor that made a class sets its ivars and class variables, or changes its ancestors" {
+    const mem = testing.allocator;
+    const proc = try @import("process.zig").Process.init(mem);
+    defer proc.deinit(mem);
+    _ = try proc.evalString(mem, "class Greeter; @g = :g; def hi = :hi; end");
+
+    const rt2 = try Runtime.initRactor(proc.runtime());
+    const got = try evalAs(mem, proc.runtime(), rt2,
+        \\sub = Class.new(Greeter) { @s = :s; class_variable_set(:@@v, 1); include Comparable }
+        \\[(Greeter.instance_variable_set(:@a, 1) rescue $!.message), (Greeter.class_variable_set(:@@v, 1) rescue $!.message),
+        \\ (Greeter.include(Enumerable) rescue $!.message), (Greeter.prepend(Enumerable) rescue $!.message),
+        \\ (Greeter.send(:private, :hi) rescue $!.message), (Greeter.dup rescue $!.message),
+        \\ Greeter.instance_variable_get(:@g), sub.instance_variable_get(:@s), sub.class_variable_get(:@@v),
+        \\ sub.ancestors.include?(Comparable), sub.new.hi].inspect
+    );
+    defer mem.free(got);
+    try testing.expectEqualStrings(
+        "[\"can not set instance variables of classes/modules created by another Ractor (@a from Greeter)\", " ++
+            "\"can not set class variable @@v of Greeter, which was created by another Ractor\", " ++
+            "\"can not modify Greeter because it is created by another Ractor\", " ++
+            "\"can not modify Greeter because it is created by another Ractor\", " ++
+            "\"can not modify Greeter because it is created by another Ractor\", " ++
+            "\"can not copy a class/module created by another Ractor\", :g, :s, 1, true, :hi]",
+        got,
+    );
+}
+
 const TableWriter = struct {
     rt: *Runtime,
     work: @import("handle.zig").Ref,
@@ -293,6 +323,84 @@ test "another Ractor finds a class's methods and constants while its owner chang
         for (methods, consts) |m, k| {
             if (c.methodTable().cast(IdTable).get(m) == null) misses += 1;
             if (c.constGet(k) == null) misses += 1;
+        }
+        main.shared.barrier.safepoint(main);
+    }
+    main.shared.barrier.park(main, .{ .fiber = @frameAddress() });
+    thread.join();
+    main.shared.barrier.unpark(main);
+
+    try testing.expectEqual(Value.qtrue, try writer.result);
+    try testing.expectEqual(0, misses);
+    try testing.expect(rounds > 0);
+}
+
+
+test "another Ractor reads a class's ivars and ancestors while its owner changes them" {
+    const mem = testing.allocator;
+    const proc = try @import("process.zig").Process.init(mem);
+    defer proc.deinit(mem);
+    const main = proc.runtime();
+
+    const scope = main.newScope();
+    defer scope.release();
+    // The ivars outgrow several field cells, the includes and a prepend splice into
+    // the chain above the stable methods, and visibility changes replace their entries.
+    const work = scope.holdRef(try proc.evalString(mem,
+        \\->(c, n) do
+        \\  (n / 2).times do |i|
+        \\    if i < 200
+        \\      c.instance_variable_set(:"@i#{i}", i)
+        \\      c.instance_variable_set(:"@i#{i}", -i)
+        \\    end
+        \\    c.include(Module.new { define_method(:"x#{i}") { i } })
+        \\    c.prepend(Module.new) if i == 10
+        \\    Class.new(c) if i % 10 == 0
+        \\    k = i % 16
+        \\    c.send(:private, :"stable#{k}")
+        \\    c.send(:public, :"stable#{k}")
+        \\    GC.start if i % 50 == 0
+        \\  end
+        \\  true
+        \\end
+    ));
+    const call = try main.intern("call");
+
+    const rt2 = try Runtime.initRactor(main);
+    const made = try evalAs(mem, main, rt2,
+        \\$c = Class.new { include(Module.new { def from_module = 1 }) }
+        \\16.times { |i| $c.define_method(:"stable#{i}") { i }; $c.instance_variable_set(:"@s#{i}", i) }
+        \\"ok"
+    );
+    mem.free(made);
+    const scope2 = rt2.newScope();
+    defer scope2.release();
+    main.shared.barrier.park(main, .{ .fiber = @frameAddress() });
+    main.shared.barrier.unpark(rt2);
+    const cls_val = try rt2.vm.evalString(mem, "$c");
+    var writer: TableWriter = .{ .rt = rt2, .work = scope2.holdRef(work.get()), .class = scope2.holdRef(cls_val), .call = call };
+    main.shared.barrier.park(rt2, .scheduler);
+    main.shared.barrier.unpark(main);
+    const cls = scope.holdRef(writer.class.get());
+
+    var methods: [17]@import("symbol.zig").SymbolId = undefined;
+    var ivars: [16]@import("symbol.zig").SymbolId = undefined;
+    var buf: [16]u8 = undefined;
+    for (0..16) |i| {
+        methods[i] = try main.intern(try std.fmt.bufPrint(&buf, "stable{d}", .{i}));
+        ivars[i] = try main.intern(try std.fmt.bufPrint(&buf, "@s{d}", .{i}));
+    }
+    methods[16] = try main.intern("from_module");
+
+    const thread = try std.Thread.spawn(.{}, TableWriter.run, .{&writer});
+    var misses: usize = 0;
+    var rounds: usize = 0;
+    while (!writer.done.load(.acquire)) : (rounds += 1) {
+        for (methods) |m| {
+            if (main.findInstanceMethod(cls.get(), m) == null) misses += 1;
+        }
+        for (ivars, 0..) |iv, i| {
+            if (cls.get().ivarGet(main, iv) != Value.fromInt(@intCast(i))) misses += 1;
         }
         main.shared.barrier.safepoint(main);
     }

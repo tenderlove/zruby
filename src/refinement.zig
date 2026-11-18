@@ -95,7 +95,7 @@ fn refImportMethods(rt: *Runtime, self: Value, args: []const Value) Error!Value 
 
     for (args) |arg| {
         const mod = scope.holdRef(arg);
-        if (mod.get().cast(RClass).super != .qnil) {
+        if (mod.get().cast(RClass).getSuper() != .qnil) {
             const name_val = try rt.funcall(mod.get(), try rt.intern("inspect"), &.{});
             const name_slice = name_val.cast(RString).slice();
             const msg = try std.fmt.allocPrint(
@@ -160,7 +160,7 @@ fn addActivatedRefinement(rt: *Runtime, activated: Value, target: Value, ref_mod
 
     const prev = act.get().cast(IdentityHash).get(tgt.get()) orelse Value.absent;
     var c = prev;
-    while (c.isHeapObject() and c.isIClass()) : (c = c.cast(RClass).super) {
+    while (c.isHeapObject() and c.isIClass()) : (c = c.cast(RClass).getSuper()) {
         if (c.resolveIClass() == ref.get()) return;
     }
 
@@ -243,7 +243,7 @@ fn usingRefinement(rt: *Runtime, cref_v: Value, target_v: Value, ref_v: Value) E
 
     const prev = cref.ptr().refinements.cast(IdentityHash).get(target.get()) orelse Value.absent;
     var p = prev;
-    while (p.isHeapObject() and p.isIClass()) : (p = p.cast(RClass).super) {
+    while (p.isHeapObject() and p.isIClass()) : (p = p.cast(RClass).getSuper()) {
         if (p.resolveIClass() == ref.get()) return;
     }
 
@@ -260,7 +260,7 @@ fn usingModuleRecursive(rt: *Runtime, cref_v: Value, mod_v: Value) Error!void {
     const cref = scope.holdRef(cref_v);
     const mod = scope.holdRef(mod_v);
 
-    const super = mod.get().cast(RClass).super;
+    const super = mod.get().cast(RClass).getSuper();
     if (super.isHeapObject()) {
         try usingModuleRecursive(rt, cref.get(), super);
     }
@@ -366,7 +366,7 @@ fn modUsedRefinements(rt: *Runtime, _: Value) Error!Value {
         var it = h.get().cast(IdentityHash).iterator();
         while (it.next() catch break) |pair| {
             var ic = pair.value;
-            while (ic.isHeapObject() and ic.isIClass()) : (ic = ic.cast(RClass).super) {
+            while (ic.isHeapObject() and ic.isIClass()) : (ic = ic.cast(RClass).getSuper()) {
                 try out.get().cast(RArray).push(rt, ic.resolveIClass());
             }
         }
@@ -460,7 +460,7 @@ fn inheritRefinementIClassChain(rt: *Runtime, dst_cref: Value, target_v: Value, 
     const dst = scope.holdRef(dst_cref);
     const target = scope.holdRef(target_v);
     const ic = scope.holdRef(ic_v);
-    try inheritRefinementIClassChain(rt, dst.get(), target.get(), ic.get().cast(RClass).super);
+    try inheritRefinementIClassChain(rt, dst.get(), target.get(), ic.get().cast(RClass).getSuper());
     try usingRefinement(rt, dst.get(), target.get(), ic.get().resolveIClass());
 }
 

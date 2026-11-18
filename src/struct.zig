@@ -50,7 +50,7 @@ pub const RStruct = struct {
 fn membersOf(rt: *Runtime, class: Value) ?Value {
     const id = rt.isInterned("__members__") orelse return null;
     var k = class;
-    while (k.isHeapObject()) : (k = k.cast(RClass).super) {
+    while (k.isHeapObject()) : (k = k.cast(RClass).getSuper()) {
         if (k.isIClass()) continue;
         const m = k.ivarGet(rt, id);
         if (m.isArray()) return m;

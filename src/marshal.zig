@@ -94,7 +94,7 @@ fn shapeIvarCount(rt: *Runtime, v: Value) !usize {
 
 fn isSubclassOf(sub: Value, sup: Value) bool {
     var cur = sub;
-    while (cur.isHeapObject()) : (cur = cur.cast(RClass).super) {
+    while (cur.isHeapObject()) : (cur = cur.cast(RClass).getSuper()) {
         if (cur.resolveIClass() == sup) return true;
     }
     return false;
@@ -216,7 +216,7 @@ const Dumper = struct {
             if (has_methods or has_ivars) {
                 return self.rt.raiseWith(self.rt.eTypeError, "singleton can't be dumped");
             }
-            klass = klass.cast(RClass).super;
+            klass = klass.cast(RClass).getSuper();
         }
         while (klass.isHeapObject() and klass.isLayout(.iclass)) {
             const origin = klass.resolveIClass();
@@ -225,7 +225,7 @@ const Dumper = struct {
                 try self.writeByte(TYPE_EXTENDED);
                 try self.writeUnique(path);
             }
-            klass = klass.cast(RClass).super;
+            klass = klass.cast(RClass).getSuper();
         }
     }
 

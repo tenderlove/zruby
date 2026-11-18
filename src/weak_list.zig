@@ -38,9 +38,9 @@ pub const WeakList = struct {
         return base[0..self.cap];
     }
 
-    /// The entries, nil where one has died.
+    /// The entries, nil where one has died. Safe to read while one writer appends.
     pub fn slots(self: *WeakList) []Value {
-        return self.allSlots()[0..self.len];
+        return self.allSlots()[0..@atomicLoad(u32, &self.len, .acquire)];
     }
 
     /// Add `v`, reusing a dead entry's slot when there is one. The list is a new
@@ -50,12 +50,12 @@ pub const WeakList = struct {
         const self = list.cast(WeakList);
         for (self.slots()) |*slot| {
             if (slot.isHeapObject()) continue;
-            rt.heap.writeRef(list, slot, v);
+            rt.heap.publishRef(list, slot, v);
             return list;
         }
         if (self.len < self.cap) {
             rt.heap.writeRef(list, &self.allSlots()[self.len], v);
-            self.len += 1;
+            @atomicStore(u32, &self.len, self.len + 1, .release);
             return list;
         }
 

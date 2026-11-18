@@ -442,12 +442,20 @@ pub const ObjectHeader = extern struct {
         heap.writeRef(Value.fromHeapPtr(self), &self.class, klass);
     }
 
+    /// Atomic, because another Ractor reads a class's shape while its owner adds
+    /// ivars, and may set `flags` in the same word.
     pub fn shape(self: *const ObjectHeader) ShapeWord {
-        return self.bits.shape;
+        return @bitCast(@atomicLoad(u32, shapeHalf(@constCast(self)), .acquire));
     }
 
+    /// Release: a reader that sees the new shape sees the fields it describes.
     pub fn setShape(self: *ObjectHeader, word: ShapeWord) void {
-        self.bits.shape = word;
+        @atomicStore(u32, shapeHalf(self), @bitCast(word), .release);
+    }
+
+    fn shapeHalf(self: *ObjectHeader) *u32 {
+        const halves: *[2]u32 = @ptrCast(&self.bits);
+        return &halves[if (@import("builtin").cpu.arch.endian() == .little) 1 else 0];
     }
 
     pub fn fieldSlots(self: *ObjectHeader) []Value {
@@ -460,7 +468,7 @@ pub const ObjectHeader = extern struct {
     pub fn fieldsOwner(self: *ObjectHeader) Value {
         return switch (self.shape().layout) {
             .embedded => Value.fromHeapPtr(self),
-            .spilled => self.fieldSlots()[0],
+            .spilled => self.spilledFields(),
             // No field storage to own: a caller must transition first.
             .side_table, .none => unreachable,
         };
@@ -469,9 +477,14 @@ pub const ObjectHeader = extern struct {
     pub fn fieldsBase(self: *ObjectHeader) []Value {
         return switch (self.shape().layout) {
             .embedded => self.fieldSlots(),
-            .spilled => self.fieldSlots()[0].cast(RFields).slots(),
+            .spilled => self.spilledFields().cast(RFields).slots(),
             .side_table, .none => unreachable,
         };
+    }
+
+    /// Its owner replaces the `RFields` with `publishRef` when it grows.
+    fn spilledFields(self: *ObjectHeader) Value {
+        return @atomicLoad(Value, &self.fieldSlots()[0], .acquire);
     }
 
     /// Give this object, which may have no ivars yet, somewhere to put them.
@@ -572,6 +585,13 @@ fn growFields(rt: *Runtime, obj: handle.Local(ObjectHeader), want: u8) !void {
         const src = obj.ptr().fieldsBase();
         const dst = fresh.get().cast(RFields).slots();
         for (src, dst[0..src.len]) |v, *slot| rt.heap.writeRef(fresh.get(), slot, v);
+    }
+
+    // A spilled object may have readers on other Ractors, who must never see its
+    // fields pointer cleared.
+    if (obj.ptr().shape().layout == .spilled) {
+        rt.heap.publishRef(obj.get(), &obj.ptr().fieldSlots()[0], fresh.get());
+        return;
     }
 
     @memset(obj.ptr().fieldSlots(), Value.qundef);
@@ -675,7 +695,7 @@ pub const RObject = struct {
     }
 
     fn objectAlloc(rt: *Runtime, klass: Value) Error!Value {
-        const size = klass.cast(RClass).size_estimate;
+        const size = klass.cast(RClass).sizeEstimate();
         return RObject.initCapacity(rt, @intCast(size), klass);
     }
 
@@ -1038,7 +1058,9 @@ pub fn mix64(word: u64) u64 {
 pub fn identityHash(v: Value) u64 {
     const bits = &v.header().bits;
     if (bits.flags & has_hash_field != 0) return hashFieldPtr(v).*;
-    bits.flags |= hash_from_address;
+    // A byte of its own, so this can't clobber a shape another Ractor is storing.
+    const flags: *u8 = @ptrCast(@as([*]u8, @ptrCast(bits)) + @bitOffsetOf(ObjectHeader.Bits, "flags") / 8);
+    _ = @atomicRmw(u8, flags, .Or, hash_from_address, .monotonic);
     return mix64(v.raw());
 }
 

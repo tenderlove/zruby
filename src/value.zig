@@ -309,8 +309,8 @@ pub const Value = enum(u64) {
 
     /// The next *real* class up the chain, skipping iclasses
     pub inline fn superclassOf(self: Value) Value {
-        var s = self.cast(RClass).super;
-        while (s.isIClass()) s = s.cast(RClass).super;
+        var s = self.cast(RClass).getSuper();
+        while (s.isIClass()) s = s.cast(RClass).getSuper();
         return s;
     }
 
@@ -323,7 +323,7 @@ pub const Value = enum(u64) {
     pub inline fn realClassOf(self: Value) Value {
         std.debug.assert(self.isHeapObject());
         var cls = self.classOf();
-        while (cls.isHeapObject() and cls.isFakeClass()) cls = cls.cast(RClass).super;
+        while (cls.isHeapObject() and cls.isFakeClass()) cls = cls.cast(RClass).getSuper();
         return cls;
     }
 
@@ -359,7 +359,7 @@ pub const Value = enum(u64) {
         if (!self.isHeapObject()) return Value.qnil;
         const h = self.header();
         const index = rt.shared.shapes.indexOf(h.shape().id, name) orelse return Value.qnil;
-        return h.fieldsBase()[index];
+        return @atomicLoad(Value, &h.fieldsBase()[index], .monotonic);
     }
 
     pub fn ivarDefined(self: Value, rt: *const Runtime, name: SymbolId) bool {
@@ -387,14 +387,14 @@ pub const Value = enum(u64) {
                         front = actual;
                     }
                     target = actual;
-                    found_val = h.fieldsBase()[idx];
+                    found_val = @atomicLoad(Value, &h.fieldsBase()[idx], .monotonic);
                 }
             }
             if (is_first) {
                 is_first = false;
                 cur = cvarFrontKlass(cur);
             } else {
-                cur = cur.cast(RClass).super;
+                cur = cur.cast(RClass).getSuper();
             }
         }
 
@@ -445,7 +445,7 @@ pub const Value = enum(u64) {
                 is_first = false;
                 cur = cvarFrontKlass(cur);
             } else {
-                cur = cur.cast(RClass).super;
+                cur = cur.cast(RClass).getSuper();
             }
         }
 
@@ -461,9 +461,11 @@ pub const Value = enum(u64) {
                     );
                 }
             }
+            try rt.checkCvarOwner(tgt, name);
             return tgt.ivarSet(rt, name, val);
         } else {
             const dest = cvarOwner(self);
+            try rt.checkCvarOwner(dest, name);
             return dest.ivarSet(rt, name, val);
         }
     }
@@ -486,7 +488,7 @@ pub const Value = enum(u64) {
                 is_first = false;
                 cur = cvarFrontKlass(cur);
             } else {
-                cur = cur.cast(RClass).super;
+                cur = cur.cast(RClass).getSuper();
             }
         }
         return false;
@@ -499,7 +501,7 @@ pub const Value = enum(u64) {
                 return attached;
             }
         }
-        return if (klass.isHeapObject()) klass.cast(RClass).super else Value.qnil;
+        return if (klass.isHeapObject()) klass.cast(RClass).getSuper() else Value.qnil;
     }
 
     fn cvarOwner(v: Value) Value {
@@ -509,7 +511,7 @@ pub const Value = enum(u64) {
             if (att.isClass() or att.isModule()) {
                 cur = att;
             } else {
-                cur = cur.cast(RClass).super;
+                cur = cur.cast(RClass).getSuper();
             }
         }
         return cur.resolveIClass();
@@ -517,6 +519,7 @@ pub const Value = enum(u64) {
 
     pub fn ivarSet(self: Value, rt: *Runtime, name: SymbolId, val: Value) runtime.Error!void {
         if (self.isFrozen()) return rt.raiseFrozen(self);
+        if ((self.isClass() or self.isModule()) and isInstanceVarName(rt, name)) try rt.checkIvarOwner(self, name);
 
         const scope = rt.newScope();
         defer scope.release();
@@ -569,7 +572,7 @@ pub const Value = enum(u64) {
         };
 
         try object.ensureFields(rt, obj, index);
-        rt.heap.writeRef(obj.ptr().fieldsOwner(), &obj.ptr().fieldsBase()[index], held.get());
+        rt.heap.publishRef(obj.ptr().fieldsOwner(), &obj.ptr().fieldsBase()[index], held.get());
 
         // Read fresh and assign only the id: `layout` may have changed under us in
         // `ensureFields`, and `capacity` was never ours to write. An overwrite of a
@@ -579,6 +582,12 @@ pub const Value = enum(u64) {
             word.id = id;
             obj.ptr().setShape(word);
         }
+    }
+
+    /// `@x`, not a cvar (stored as an ivar named `@@x`) or a hidden field.
+    fn isInstanceVarName(rt: *const Runtime, name: SymbolId) bool {
+        const s = rt.shared.symbols.nameOf(name);
+        return s.len > 1 and s[0] == '@' and s[1] != '@';
     }
 
     pub fn isFrozen(v: Value) bool {

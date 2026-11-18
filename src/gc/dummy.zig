@@ -408,13 +408,8 @@ pub const Gc = struct {
         return words;
     }
 
-    /// Parked while it waits, so a Ractor collecting with the lock held isn't left
-    /// waiting on this one.
     fn lockHeap(self: *Gc, rt: *Runtime) void {
-        if (self.heap_lock.tryLock()) return;
-        rt.shared.barrier.park(rt, .{ .fiber = @frameAddress() });
-        self.heap_lock.lockUncancelable(rt.io);
-        rt.shared.barrier.unpark(rt);
+        rt.shared.barrier.lock(rt, &self.heap_lock);
     }
 
     fn unlockHeap(self: *Gc, rt: *Runtime) void {

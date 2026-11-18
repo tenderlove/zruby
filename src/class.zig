@@ -172,7 +172,7 @@ pub const RClass = struct {
         if (!v.isHeapObject()) return "#<Object>";
 
         var cls = v.header().class;
-        while (cls.isHeapObject() and cls.isFakeClass()) cls = cls.cast(RClass).super;
+        while (cls.isHeapObject() and cls.isFakeClass()) cls = cls.cast(RClass).getSuper();
         var inner: [64]u8 = undefined;
         const cname = if (cls.isHeapObject()) cls.cast(RClass).class2name(&inner) else "Object";
         return std.fmt.bufPrint(buf, "#<{s}:0x{x:0>16}>", .{ cname, v.raw() }) catch "#<Object>";
@@ -223,16 +223,42 @@ pub const RClass = struct {
     }
 
     pub fn chainMethodTable(node: Value) Value {
-        if (!node.isIClass() and node.cast(RClass).origin != Value.absent) return Value.absent;
+        if (!node.isIClass() and node.cast(RClass).getOrigin() != Value.absent) return Value.absent;
         return node.resolveIClass().cast(RClass).methodTable();
     }
 
     pub fn isPrependedHead(node: Value) bool {
-        return !node.isIClass() and node.cast(RClass).origin != Value.absent;
+        return !node.isIClass() and node.cast(RClass).getOrigin() != Value.absent;
+    }
+
+    /// Read without a lock: an include repoints it with `publishRef`.
+    pub fn getSuper(self: *const RClass) Value {
+        return @atomicLoad(Value, &self.super, .acquire);
+    }
+
+    /// `includers` or `subclasses`, which another Ractor may replace under
+    /// `Runtime.lockHierarchy`.
+    pub fn weakList(self: *const RClass, comptime field: []const u8) Value {
+        return @atomicLoad(Value, &@field(self, field), .acquire);
+    }
+
+    /// Relaxed: an include may recompute it for a class that another Ractor is
+    /// instantiating, and either estimate is fine.
+    pub fn sizeEstimate(self: *const RClass) usize {
+        return @atomicLoad(usize, &self.size_estimate, .monotonic);
+    }
+
+    pub fn setSizeEstimate(self: *RClass, n: usize) void {
+        @atomicStore(usize, &self.size_estimate, n, .monotonic);
+    }
+
+    /// Set once, by the first prepend, after `super` points at it.
+    pub fn getOrigin(self: *const RClass) Value {
+        return @atomicLoad(Value, &self.origin, .acquire);
     }
 
     pub fn setSuper(self: *RClass, heap: *Heap, super: Value) void {
-        heap.writeRef(Value.fromHeapPtr(self), &self.super, super);
+        heap.publishRef(Value.fromHeapPtr(self), &self.super, super);
     }
 
     /// Look up a constant by name, or `null` if this class defines none by that name.
@@ -346,7 +372,7 @@ pub const RClass = struct {
         var mod = target;
         if (mod.isCref()) {
             mod = mod.cast(RCRef).lexical().crefClass();
-            while (mod.cast(RClass).attached != Value.absent) mod = mod.cast(RClass).super;
+            while (mod.cast(RClass).attached != Value.absent) mod = mod.cast(RClass).getSuper();
         }
         if (!mod.isClass() and !mod.isModule()) {
             return rt.raisef(rt.eTypeError, "{s} is not a class/module", .{rt.nameOfClassOf(mod)});
@@ -434,18 +460,23 @@ pub const RClass = struct {
 
         const scope = rt.newScope();
         defer scope.release();
+        if (orig.cast(RClass).owner != rt.ractor_id) return rt.raiseWith(rt.eRuntimeError, "can not copy a class/module created by another Ractor");
         const d = scope.hold(RClass, dest);
         const o = scope.hold(RClass, orig);
 
-        const origin = o.ptr().origin;
-        d.ptr().setSuper(rt.heap, (if (origin.isHeapObject()) origin else o.get()).cast(RClass).super);
+        const origin = o.ptr().getOrigin();
+        d.ptr().setSuper(rt.heap, (if (origin.isHeapObject()) origin else o.get()).cast(RClass).getSuper());
 
         if (o.get().isClass()) {
             d.ptr().alloc_func = o.ptr().alloc_func;
             d.ptr().cext_alloc_func = o.ptr().cext_alloc_func;
-            d.ptr().size_estimate = o.ptr().size_estimate;
-            const sup = d.ptr().super;
-            if (sup.isClass()) try rt.appendWeak(sup, "subclasses", d.get());
+            d.ptr().setSizeEstimate(o.ptr().sizeEstimate());
+            const sup = d.ptr().getSuper();
+            if (sup.isClass()) {
+                rt.lockHierarchy();
+                defer rt.unlockHierarchy();
+                try rt.appendWeak(sup, "subclasses", d.get());
+            }
         }
 
         if (o.ptr().constTable().isHeapObject()) {
@@ -468,13 +499,13 @@ pub const RClass = struct {
             }
         }
 
-        if (o.ptr().origin.isHeapObject()) {
+        if (o.ptr().getOrigin().isHeapObject()) {
             var n: usize = 0;
-            var p = o.ptr().super;
-            while (p != o.ptr().origin) : (p = p.cast(RClass).super) n += 1;
+            var p = o.ptr().getSuper();
+            while (p != o.ptr().getOrigin()) : (p = p.cast(RClass).getSuper()) n += 1;
             const mods = scope.holdRef(try RArray.init(rt, n, rt.cArray));
-            p = o.ptr().super;
-            while (p != o.ptr().origin) : (p = p.cast(RClass).super) mods.get().cast(RArray).pushPresized(rt.heap, p.resolveIClass());
+            p = o.ptr().getSuper();
+            while (p != o.ptr().getOrigin()) : (p = p.cast(RClass).getSuper()) mods.get().cast(RArray).pushPresized(rt.heap, p.resolveIClass());
             // Reverse order so earlier modules stay on top.
             var i = n;
             while (i > 0) {
@@ -593,14 +624,14 @@ pub const RClass = struct {
 
         var n: usize = 0;
         var c = recv;
-        while (c.isHeapObject()) : (c = c.cast(RClass).super) n += 1;
+        while (c.isHeapObject()) : (c = c.cast(RClass).getSuper()) n += 1;
 
         // Sized to the walk so the fill is allocation-free: iclasses and singletons on
         // the chain are named by nothing else, and a growing push would move them
         // out from under the cursor.
         const out = scope.hold(RArray, try RArray.init(rt, n, rt.cArray));
         c = cls.get();
-        while (c.isHeapObject()) : (c = c.cast(RClass).super) {
+        while (c.isHeapObject()) : (c = c.cast(RClass).getSuper()) {
             // Skip the head class; its origin iclass appears after the prepended modules.
             if (isPrependedHead(c)) continue;
             out.ptr().pushPresized(rt.heap, c.resolveIClass());
@@ -629,7 +660,7 @@ pub const RClass = struct {
         defer collect.names.deinit(rt.mem);
         const names = &collect.names;
         var c = recv;
-        while (c.isHeapObject()) : (c = c.cast(RClass).super) {
+        while (c.isHeapObject()) : (c = c.cast(RClass).getSuper()) {
             const node = c.resolveIClass();
             if (node == rt.cObject and recv != rt.cObject) break;
             const tbl = node.cast(RClass).constTable();
@@ -709,7 +740,7 @@ pub const RClass = struct {
         defer collect.seen.deinit(rt.mem);
         defer collect.names.deinit(rt.mem);
         var c = recv;
-        while (c.isHeapObject()) : (c = c.cast(RClass).super) {
+        while (c.isHeapObject()) : (c = c.cast(RClass).getSuper()) {
             const mt = if (inherit) chainMethodTable(c) else c.resolveIClass().cast(RClass).methodTable();
             if (mt.isHeapObject()) {
                 collect.table = mt.cast(IdTable);
@@ -747,7 +778,7 @@ pub const RClass = struct {
         const include_all = args.len >= 3 and args[2].isTruthy();
 
         var c = recv;
-        while (c.isHeapObject()) : (c = c.cast(RClass).super) {
+        while (c.isHeapObject()) : (c = c.cast(RClass).getSuper()) {
             const mt = if (inherit) chainMethodTable(c) else c.resolveIClass().cast(RClass).methodTable();
             if (mt.isHeapObject()) {
                 if (mt.cast(IdTable).get(id)) |mv| {
@@ -822,7 +853,7 @@ pub const RClass = struct {
         defer collect.names.deinit(rt.mem);
 
         var c = cur;
-        while (c.isHeapObject() and (c.cast(RClass).attached != Value.absent or c.isLayout(.iclass))) : (c = c.cast(RClass).super) {
+        while (c.isHeapObject() and (c.cast(RClass).attached != Value.absent or c.isLayout(.iclass))) : (c = c.cast(RClass).getSuper()) {
             const mt = if (recur) chainMethodTable(c) else c.resolveIClass().cast(RClass).methodTable();
             if (mt.isHeapObject()) {
                 collect.table = mt.cast(IdTable);
@@ -1090,7 +1121,7 @@ pub const RClass = struct {
                 if (entry.cast(RMethod).body().kind != .zsuper) {
                     break;
                 }
-                const next_super = curr.cast(RClass).super;
+                const next_super = curr.cast(RClass).getSuper();
                 if (next_super.isHeapObject()) {
                     m = next_super;
                 } else {
@@ -1128,8 +1159,8 @@ pub const RClass = struct {
         // `.super`, not `superclassOf`: that one skips iclasses, which would walk
         // straight past every module `owner` includes. `scopedConstGet` walks it
         // this way.
-        var klass = owner.cast(RClass).super;
-        while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
+        var klass = owner.cast(RClass).getSuper();
+        while (klass.isHeapObject()) : (klass = klass.cast(RClass).getSuper()) {
             const node = klass.resolveIClass();
             if (node.cast(RClass).constDefined(id)) return node;
         }

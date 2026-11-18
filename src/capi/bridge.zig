@@ -650,7 +650,7 @@ pub export fn rb_gc_register_mark_object(c_val: usize) callconv(.c) void {
 fn cextAllocAdapter(rt: *Runtime, klass: Value) Error!Value {
     var k = klass;
     var c_func: ?*const fn (usize) callconv(.c) usize = null;
-    while (k.isHeapObject()) : (k = k.cast(RClass).super) {
+    while (k.isHeapObject()) : (k = k.cast(RClass).getSuper()) {
         if (k.resolveIClass().cast(RClass).cext_alloc_func) |f| {
             c_func = f;
             break;

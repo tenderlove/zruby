@@ -387,6 +387,21 @@ pub const Runtime = struct {
         return self.raiseWith(self.eRuntimeError, "can not set constants of classes/modules created by another Ractor");
     }
 
+    pub fn checkIvarOwner(self: *Runtime, class: Value, name: SymbolId) Error!void {
+        const cls = class.cast(RClass);
+        if (cls.owner == self.ractor_id) return;
+        var buf: [128]u8 = undefined;
+        return self.raisef(self.eRuntimeError, "can not set instance variables of classes/modules created by another Ractor ({s} from {s})", .{ self.shared.symbols.nameOf(name), cls.class2name(&buf) });
+    }
+
+    /// `class` is where the variable lives, which may be above the receiver.
+    pub fn checkCvarOwner(self: *Runtime, class: Value, name: SymbolId) Error!void {
+        const cls = class.cast(RClass);
+        if (cls.owner == self.ractor_id) return;
+        var buf: [128]u8 = undefined;
+        return self.raisef(self.eRuntimeError, "can not set class variable {s} of {s}, which was created by another Ractor", .{ self.shared.symbols.nameOf(name), cls.class2name(&buf) });
+    }
+
     /// From a collecting Ractor: park at the next safepoint.
     pub fn requestSafepoint(self: *Runtime) void {
         _ = self.interrupt.fetchOr(Interrupt.safepoint, .release);
@@ -706,8 +721,12 @@ pub const Runtime = struct {
         // A class with no `initialize` of its own still allocates for the inherited
         // one, and `methodTableSet` will never run for it.
         self.recomputeIvarEstimate(cls.get());
-        const sup = cls.get().cast(RClass).super;
-        if (sup.isClass()) try self.appendWeak(sup, "subclasses", cls.get());
+        const sup = cls.get().cast(RClass).getSuper();
+        if (sup.isClass()) {
+            self.lockHierarchy();
+            defer self.unlockHierarchy();
+            try self.appendWeak(sup, "subclasses", cls.get());
+        }
         return cls.get();
     }
 
@@ -813,7 +832,7 @@ pub const Runtime = struct {
         var super_meta: Value = self.cClass;
         if (obj.get().isClass() or obj.get().isModule()) {
             if (obj.get().isModule()) super_meta = self.cModule;
-            const s = obj.get().cast(RClass).super;
+            const s = obj.get().cast(RClass).getSuper();
             if (s.isClass()) super_meta = try self.singletonClassOf(s);
         } else {
             super_meta = cur;
@@ -905,7 +924,7 @@ pub const Runtime = struct {
     /// keeps that node unique per chain, so the first hit is the only one.
     fn chainNodeFor(klass: Value, owner: Value) ?Value {
         var c = klass;
-        while (c.isHeapObject()) : (c = c.cast(RClass).super) {
+        while (c.isHeapObject()) : (c = c.cast(RClass).getSuper()) {
             if (c.resolveIClass() == owner) return c;
         }
         return null;
@@ -926,20 +945,23 @@ pub const Runtime = struct {
             );
         }
 
-        const below = klass.cast(RClass).origin;
-        try self.checkIncludable(klass, mod, (if (below.isHeapObject()) below else klass).cast(RClass).super);
+        try self.checkClassOwner(klass);
+        const below = klass.cast(RClass).getOrigin();
+        try self.checkIncludable(klass, mod, (if (below.isHeapObject()) below else klass).cast(RClass).getSuper());
 
+        self.lockHierarchy();
+        defer self.unlockHierarchy();
         const scope = self.newScope();
         defer scope.release();
         // Allocating an iclass can move any of these, so the walk reads them all back
         // through handles rather than from the by-value copies it was handed.
         const cls = scope.holdRef(klass);
         // Insert below origin so prepended modules stay ahead of included ones.
-        const origin = klass.cast(RClass).origin;
+        const origin = klass.cast(RClass).getOrigin();
         const insert = scope.holdRef(if (origin.isHeapObject()) origin else klass);
         const cursor = scope.holdRef(mod);
 
-        while (cursor.get().isHeapObject()) : (cursor.set(cursor.get().cast(RClass).super)) {
+        while (cursor.get().isHeapObject()) : (cursor.set(cursor.get().cast(RClass).getSuper())) {
             // Skip the prepended module head; its own methods are visited at its origin iclass.
             if (RClass.isPrependedHead(cursor.get())) continue;
             const owner = cursor.get().resolveIClass();
@@ -947,7 +969,7 @@ pub const Runtime = struct {
 
             // `initIClass` holds both arguments, so reading them here is safe; `insert`
             // is re-read after it returns.
-            const ic = try RClass.initIClass(self, owner, insert.get().cast(RClass).super);
+            const ic = try RClass.initIClass(self, owner, insert.get().cast(RClass).getSuper());
             insert.get().cast(RClass).setSuper(self.heap, ic);
             insert.set(ic);
             self.heap.writeRef(ic, &ic.cast(RClass).attached, cls.get());
@@ -963,32 +985,35 @@ pub const Runtime = struct {
             return self.raisef(self.eTypeError, "wrong argument type {s} (expected Module)", .{self.nameOfClassOf(mod)});
         }
         var m = mod;
-        while (m.isHeapObject()) : (m = m.cast(RClass).super) {
+        while (m.isHeapObject()) : (m = m.cast(RClass).getSuper()) {
             if (m.resolveIClass() == klass) return self.raiseWith(self.eArgumentError, "cyclic prepend detected");
         }
+        try self.checkClassOwner(klass);
         try self.checkIncludable(klass, mod, klass);
 
+        self.lockHierarchy();
+        defer self.unlockHierarchy();
         const scope = self.newScope();
         defer scope.release();
         const cls = scope.holdRef(klass);
         const held_mod = scope.holdRef(mod);
         const cursor = scope.holdRef(held_mod.get());
 
-        if (!cls.get().cast(RClass).origin.isHeapObject()) {
-            const origin = try RClass.initIClass(self, cls.get(), cls.get().cast(RClass).super);
+        if (!cls.get().cast(RClass).getOrigin().isHeapObject()) {
+            const origin = try RClass.initIClass(self, cls.get(), cls.get().cast(RClass).getSuper());
             self.heap.writeRef(origin, &origin.cast(RClass).attached, cls.get());
             cls.get().cast(RClass).setSuper(self.heap, origin);
-            self.heap.writeRef(cls.get(), &cls.get().cast(RClass).origin, origin);
+            self.heap.publishRef(cls.get(), &cls.get().cast(RClass).origin, origin);
         }
 
         const insert = scope.holdRef(cls.get());
-        while (cursor.get().isHeapObject()) : (cursor.set(cursor.get().cast(RClass).super)) {
+        while (cursor.get().isHeapObject()) : (cursor.set(cursor.get().cast(RClass).getSuper())) {
             if (RClass.isPrependedHead(cursor.get())) continue;
             const owner = cursor.get().resolveIClass();
             // Keep existing prepend position; advance insert if it's already below insert.
             var seen = insert.get() == cls.get();
-            var p = cls.get().cast(RClass).super;
-            const found: ?Value = while (p != cls.get().cast(RClass).origin) : (p = p.cast(RClass).super) {
+            var p = cls.get().cast(RClass).getSuper();
+            const found: ?Value = while (p != cls.get().cast(RClass).getOrigin()) : (p = p.cast(RClass).getSuper()) {
                 if (p == insert.get()) seen = true;
                 if (p.resolveIClass() == owner) break p;
             } else null;
@@ -996,17 +1021,17 @@ pub const Runtime = struct {
                 if (seen) insert.set(at);
                 continue;
             }
-            const ic = try RClass.initIClass(self, owner, insert.get().cast(RClass).super);
+            const ic = try RClass.initIClass(self, owner, insert.get().cast(RClass).getSuper());
             insert.get().cast(RClass).setSuper(self.heap, ic);
             insert.set(ic);
             self.heap.writeRef(ic, &ic.cast(RClass).attached, cls.get());
             try self.appendWeak(cursor.get().resolveIClass(), "includers", insert.get());
         }
 
-        if (cls.get().isModule() and cls.get().cast(RClass).includers.isHeapObject()) {
+        if (cls.get().isModule() and cls.get().cast(RClass).weakList("includers").isHeapObject()) {
             var i: usize = 0;
-            while (i < cls.get().cast(RClass).includers.cast(WeakList).slots().len) : (i += 1) {
-                const ic = cls.get().cast(RClass).includers.cast(WeakList).slots()[i];
+            while (i < cls.get().cast(RClass).weakList("includers").cast(WeakList).slots().len) : (i += 1) {
+                const ic = cls.get().cast(RClass).weakList("includers").cast(WeakList).slots()[i];
                 if (ic.isHeapObject()) try self.spliceBefore(ic, held_mod.get());
             }
         }
@@ -1020,14 +1045,14 @@ pub const Runtime = struct {
         const host = scope.holdRef(ic_in.cast(RClass).attached);
         const cursor = scope.holdRef(mod);
         var p = host.get();
-        while (p.isHeapObject() and p.cast(RClass).super != ic.get()) p = p.cast(RClass).super;
+        while (p.isHeapObject() and p.cast(RClass).getSuper() != ic.get()) p = p.cast(RClass).getSuper();
         if (!p.isHeapObject()) return;
         const prev = scope.holdRef(p);
-        while (cursor.get().isHeapObject()) : (cursor.set(cursor.get().cast(RClass).super)) {
+        while (cursor.get().isHeapObject()) : (cursor.set(cursor.get().cast(RClass).getSuper())) {
             if (RClass.isPrependedHead(cursor.get())) continue;
             const owner = cursor.get().resolveIClass();
             if (chainHas(host.get(), owner)) continue;
-            const fresh = try RClass.initIClass(self, owner, prev.get().cast(RClass).super);
+            const fresh = try RClass.initIClass(self, owner, prev.get().cast(RClass).getSuper());
             prev.get().cast(RClass).setSuper(self.heap, fresh);
             prev.set(fresh);
             self.heap.writeRef(fresh, &fresh.cast(RClass).attached, host.get());
@@ -1036,7 +1061,17 @@ pub const Runtime = struct {
         self.recomputeIvarEstimate(host.get());
     }
 
+    /// See `Shared.hierarchy`.
+    pub fn lockHierarchy(self: *Runtime) void {
+        self.shared.hierarchy.lock(self);
+    }
+
+    pub fn unlockHierarchy(self: *Runtime) void {
+        self.shared.hierarchy.unlock(self);
+    }
+
     /// Add `item` to `owner`'s `WeakList` named `field`, making the list if need be.
+    /// Under `lockHierarchy`.
     pub fn appendWeak(self: *Runtime, owner_in: Value, comptime field: []const u8, item_in: Value) !void {
         const scope = self.newScope();
         defer scope.release();
@@ -1044,10 +1079,10 @@ pub const Runtime = struct {
         const item = scope.holdRef(item_in);
         if (!@field(owner.get().cast(RClass), field).isHeapObject()) {
             const list = try WeakList.initDefault(self);
-            self.heap.writeRef(owner.get(), &@field(owner.get().cast(RClass), field), list);
+            self.heap.publishRef(owner.get(), &@field(owner.get().cast(RClass), field), list);
         }
         const list = try WeakList.append(self, @field(owner.get().cast(RClass), field), item.get());
-        self.heap.writeRef(owner.get(), &@field(owner.get().cast(RClass), field), list);
+        self.heap.publishRef(owner.get(), &@field(owner.get().cast(RClass), field), list);
     }
 
     pub fn constSet(self: *Runtime, class: Value, id: SymbolId, val: Value) !void {
@@ -1208,8 +1243,8 @@ pub const Runtime = struct {
             if (constHitIn(s.crefClass(), id)) |hit| return hit;
         }
 
-        var klass = innermost.crefClass().cast(RClass).super;
-        while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
+        var klass = innermost.crefClass().cast(RClass).getSuper();
+        while (klass.isHeapObject()) : (klass = klass.cast(RClass).getSuper()) {
             if (constHitIn(klass.resolveIClass(), id)) |hit| return hit;
         }
 
@@ -1225,8 +1260,8 @@ pub const Runtime = struct {
             if (s.crefClass().cast(RClass).constDefined(id)) return true;
         }
 
-        var klass = innermost.crefClass().cast(RClass).super;
-        while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
+        var klass = innermost.crefClass().cast(RClass).getSuper();
+        while (klass.isHeapObject()) : (klass = klass.cast(RClass).getSuper()) {
             if (klass.resolveIClass().cast(RClass).constDefined(id)) return true;
         }
 
@@ -1239,8 +1274,8 @@ pub const Runtime = struct {
 
         // `.super`, not `superclassOf`: that one skips iclasses, which would walk
         // straight past every module `owner` includes. `crefConstGet` walks it this way.
-        var klass = owner.cast(RClass).super;
-        while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
+        var klass = owner.cast(RClass).getSuper();
+        while (klass.isHeapObject()) : (klass = klass.cast(RClass).getSuper()) {
             if (constHitIn(klass.resolveIClass(), id)) |hit| return hit;
         }
 
@@ -1499,11 +1534,11 @@ pub const Runtime = struct {
             if (self.redefinitionError(class, class, existing)) |r| return self.raiseRedefinitionError(r);
         }
         // A module's method also lands just above each iclass made for it.
-        const includers = class.cast(RClass).includers;
+        const includers = class.cast(RClass).weakList("includers");
         if (!includers.isHeapObject()) return;
         for (includers.cast(WeakList).slots()) |ic| {
             if (!ic.isHeapObject()) continue;
-            const above = ic.cast(RClass).super;
+            const above = ic.cast(RClass).getSuper();
             const existing = self.findInstanceMethod(above, id) orelse continue;
             if (self.redefinitionError(ic.cast(RClass).attached, above, existing)) |err| {
                 var e = err;
@@ -1543,7 +1578,7 @@ pub const Runtime = struct {
             }
         };
         var cursor = mod;
-        while (cursor.isHeapObject()) : (cursor = cursor.cast(RClass).super) {
+        while (cursor.isHeapObject()) : (cursor = cursor.cast(RClass).getSuper()) {
             // Already there, so `includeModule` leaves it where it is.
             if (chainHas(class, cursor.resolveIClass())) continue;
             const mt = RClass.chainMethodTable(cursor);
@@ -1566,15 +1601,15 @@ pub const Runtime = struct {
     /// `entry` itself doesn't count, where a subclass already includes its module.
     fn definerBelow(self: *Runtime, top: Value, class: Value, entry: Value) ?Value {
         const id = entry.cast(RMethod).name;
-        const stop = top.cast(RClass).super;
+        const stop = top.cast(RClass).getSuper();
         var at = class;
-        while (at.isHeapObject() and at != stop) : (at = at.cast(RClass).super) {
+        while (at.isHeapObject() and at != stop) : (at = at.cast(RClass).getSuper()) {
             const mt = RClass.chainMethodTable(at);
             if (!mt.isHeapObject()) continue;
             const found = mt.cast(IdTable).get(id) orelse continue;
             if (found != entry) return class;
         }
-        const subs = class.cast(RClass).subclasses;
+        const subs = class.cast(RClass).weakList("subclasses");
         if (!subs.isHeapObject()) return null;
         for (subs.cast(WeakList).slots()) |sub| {
             if (!sub.isHeapObject()) continue;
@@ -1889,7 +1924,7 @@ pub const Runtime = struct {
     fn recomputeIvarEstimate(self: *Runtime, class: Value) void {
         var total: usize = 0;
         var klass = class;
-        while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
+        while (klass.isHeapObject()) : (klass = klass.cast(RClass).getSuper()) {
             // Advance along `klass`, but read through the iclass: an included module's
             // `initialize` counts, and the iclass is a view onto the module's table.
             const mt = RClass.chainMethodTable(klass);
@@ -1901,7 +1936,7 @@ pub const Runtime = struct {
             total += ivarsAssignedBy(def.iseq());
         }
         // Clamped here so the read side is a bare field access.
-        class.cast(RClass).size_estimate = @min(total, RObject.max_capacity);
+        class.cast(RClass).setSizeEstimate(@min(total, RObject.max_capacity));
     }
 
     /// How many distinct ivars `iseq` assigns.
@@ -1942,7 +1977,7 @@ pub const Runtime = struct {
     pub fn allocFuncFor(self: *const Runtime, class: Value) ?AllocFn {
         _ = self;
         var klass = class;
-        while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
+        while (klass.isHeapObject()) : (klass = klass.cast(RClass).getSuper()) {
             if (klass.resolveIClass().cast(RClass).alloc_func) |f| return f;
         }
         return null;
@@ -1986,7 +2021,7 @@ pub const Runtime = struct {
 
     fn lookupInstanceMethod(class: Value, id: SymbolId) ?Value {
         var klass = class;
-        while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
+        while (klass.isHeapObject()) : (klass = klass.cast(RClass).getSuper()) {
             const mt = RClass.chainMethodTable(klass);
             if (mt.isHeapObject()) {
                 if (mt.cast(IdTable).get(id)) |mv| return mv;
@@ -2003,7 +2038,7 @@ pub const Runtime = struct {
             if (cr.refinements.isHeapObject()) {
                 if (cr.refinements.cast(hash.IdentityHash).get(target)) |ref_ic| {
                     var ri = ref_ic;
-                    while (ri.isHeapObject() and ri.isIClass() and ri.cast(RClass).is_refinement) : (ri = ri.cast(RClass).super) {
+                    while (ri.isHeapObject() and ri.isIClass() and ri.cast(RClass).is_refinement) : (ri = ri.cast(RClass).getSuper()) {
                         const rmt = ri.resolveIClass().cast(RClass).methodTable();
                         if (rmt.isHeapObject()) {
                             if (rmt.cast(IdTable).get(id)) |mv| {
@@ -2023,7 +2058,7 @@ pub const Runtime = struct {
             return lookupInstanceMethod(class, id);
         }
         var klass = class;
-        while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
+        while (klass.isHeapObject()) : (klass = klass.cast(RClass).getSuper()) {
             // Skip origin iclasses for refinements: the head class already checked refinements for this class/module.
             if (!klass.isIClass() or klass.cast(RClass).attached != klass.resolveIClass()) {
                 if (lookupRefinementMethod(klass, id, cref, skip_def)) |mv| return mv;
@@ -2147,22 +2182,22 @@ pub const Runtime = struct {
         // `owner` names the position only when the entry sits where its definition
         // does: the entry is the definition's own, and no iclass proxies it.
         if (e.name == id and !e.owner.isModule()) {
-            const origin = e.owner.cast(RClass).origin;
-            return (if (origin.isHeapObject()) origin else e.owner).cast(RClass).super;
+            const origin = e.owner.cast(RClass).getOrigin();
+            return (if (origin.isHeapObject()) origin else e.owner).cast(RClass).getSuper();
         }
         // Otherwise the position is wherever this chain maps `original_id` to this same
         // definition — the includer's iclass for a module method, and the original
         // owner's node for an alias, whose own `owner` is the aliasing class.
         var k = chain;
-        while (k.isHeapObject()) : (k = k.cast(RClass).super) {
+        while (k.isHeapObject()) : (k = k.cast(RClass).getSuper()) {
             const mt = RClass.chainMethodTable(k);
             if (!mt.isHeapObject()) continue;
             const found = mt.cast(IdTable).get(id) orelse continue;
-            if (found != .qundef and found.cast(RMethod).def == e.def) return k.cast(RClass).super;
+            if (found != .qundef and found.cast(RMethod).def == e.def) return k.cast(RClass).getSuper();
         }
         // Only reachable if the definition left the chain since the lookup — a frame
         // whose method was redefined out from under it. Degrade rather than crash.
-        return e.owner.cast(RClass).super;
+        return e.owner.cast(RClass).getSuper();
     }
 
     /// `superStartInChain` for an entry reached through `findMethod`.
@@ -2289,7 +2324,7 @@ pub const Runtime = struct {
     pub fn exportMethod(self: *Runtime, class: Value, id: SymbolId, visi: RMethod.Visibility) !void {
         try self.checkClassOwner(class);
         // Start at origin so visibility changes target this class's methods, not prepended ones.
-        const origin = class.cast(RClass).origin;
+        const origin = class.cast(RClass).getOrigin();
         var chain = if (origin.isHeapObject()) origin else class;
         var raw = lookupInstanceMethod(chain, id);
         if (raw == null and class.isModule()) {
@@ -2306,8 +2341,15 @@ pub const Runtime = struct {
         if (found.cast(RMethod).visibility == visi) return;
 
         if (found.cast(RMethod).owner == class) {
-            found.cast(RMethod).visibility = visi;
-            return;
+            // A copy rather than a change in place: other Ractors may be holding
+            // the published entry.
+            const scope = self.newScope();
+            defer scope.release();
+            const old = scope.hold(RMethod, found);
+            const cls = scope.holdRef(class);
+            const fresh = try RMethod.init(self, old.ptr().def, cls.get(), id, visi, old.ptr().builtin);
+            fresh.cast(RMethod).lock = old.ptr().lock;
+            return self.methodTableSet(cls.get(), id, fresh);
         }
         try self.defineEntry(class, id, .zsuper, visi);
     }
@@ -2897,7 +2939,7 @@ pub const Runtime = struct {
     /// Use this for anything user facing that wants to look at the class
     pub fn realClassOf(self: *const Runtime, v: Value) Value {
         var cls = self.classOf(v);
-        while (cls.isHeapObject() and cls.isFakeClass()) cls = cls.cast(RClass).super;
+        while (cls.isHeapObject() and cls.isFakeClass()) cls = cls.cast(RClass).getSuper();
         return cls;
     }
 
@@ -3548,10 +3590,10 @@ test "the bootstrap classes including the knot Class.class == Class" {
 
     // And that link is really there, rather than the walk having been made lenient:
     // `Object`'s immediate superclass is the iclass standing for `Kernel`.
-    const spliced = vm.cObject().cast(RClass).super;
+    const spliced = vm.cObject().cast(RClass).getSuper();
     try testing.expect(spliced.isIClass());
     try testing.expectEqual(vm.mKernel(), spliced.resolveIClass());
-    try testing.expectEqual(vm.cBasicObject(), spliced.cast(RClass).super);
+    try testing.expectEqual(vm.cBasicObject(), spliced.cast(RClass).getSuper());
 }
 
 test "classOf answers for every kind of Value, immediates included" {
