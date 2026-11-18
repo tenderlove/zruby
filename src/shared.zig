@@ -24,6 +24,9 @@ pub const Shared = struct {
     /// A copy of the environment captured at boot and exposed through `ENV`.
     environ_map: std.process.Environ.Map = undefined,
     environ_initialized: bool = false,
+    /// Guards `environ_map`, which any Ractor may read or change. Take it with
+    /// `Runtime.lockEnv`.
+    env_lock: std.Io.Mutex = .init,
 
     /// Encoders the transcoders rebuilt on first use.
     transcoders: @import("transcode.zig").Context = .{},
@@ -56,6 +59,23 @@ pub const Shared = struct {
             .c_handles = HandlePool.init(mem),
         };
         return self;
+    }
+
+    /// Atomic: `Encoding.default_external=` may run on any Ractor.
+    pub fn defaultExternal(self: *const Shared) Value {
+        return @atomicLoad(Value, &self.default_external_encoding, .acquire);
+    }
+
+    pub fn setDefaultExternal(self: *Shared, enc: Value) void {
+        @atomicStore(Value, &self.default_external_encoding, enc, .release);
+    }
+
+    pub fn defaultInternal(self: *const Shared) Value {
+        return @atomicLoad(Value, &self.default_internal_encoding, .acquire);
+    }
+
+    pub fn setDefaultInternal(self: *Shared, enc: Value) void {
+        @atomicStore(Value, &self.default_internal_encoding, enc, .release);
     }
 
     /// Visits every `Value` field as a slot.
@@ -450,4 +470,54 @@ test "another Ractor reads a class's ivars and ancestors while its owner changes
     try testing.expectEqual(Value.qtrue, try writer.result);
     try testing.expectEqual(0, misses);
     try testing.expect(rounds > 0);
+}
+
+test "two Ractors change ENV, transcode, and register finalizers at the same time" {
+    const mem = testing.allocator;
+    const proc = try @import("process.zig").Process.init(mem);
+    defer proc.deinit(mem);
+    const main = proc.runtime();
+
+    const scope = main.newScope();
+    defer scope.release();
+    // Each pass on both Ractors races the other for ENV, for building the inverse
+    // maps of encodings neither has used yet, and for the finalizer list.
+    const work = scope.holdRef(try proc.evalString(mem,
+        \\->(tag, n) do
+        \\  encs = %w[ISO-8859-1 ISO-8859-2 ISO-8859-15 Windows-1250 Windows-1252 IBM437]
+        \\  n.times do |i|
+        \\    k = "ZR_#{tag}_#{i}"
+        \\    ENV[k] = i.to_s
+        \\    return "env #{k}" unless ENV[k] == i.to_s
+        \\    ENV["ZR_#{tag}_#{i - 50}"] = nil if i >= 50
+        \\    e = encs[i % encs.size]
+        \\    return "enc #{e}" unless "café".encode(e).bytesize == 4
+        \\    IO.pipe if i % 4 == 0
+        \\    return "default" unless Encoding.default_external.is_a?(Encoding)
+        \\    GC.start if i % 100 == 0
+        \\  end
+        \\  true
+        \\end
+    ));
+    const call = try main.intern("call");
+    const tag_a = scope.holdRef(try main.newString("A"));
+
+    const rt2 = try Runtime.initRactor(main);
+    const scope2 = rt2.newScope();
+    defer scope2.release();
+    main.shared.barrier.park(main, .{ .fiber = @frameAddress() });
+    main.shared.barrier.unpark(rt2);
+    const tag_b = try rt2.newString("B");
+    var other: TableWriter = .{ .rt = rt2, .work = scope2.holdRef(work.get()), .class = scope2.holdRef(tag_b), .call = call };
+    main.shared.barrier.park(rt2, .scheduler);
+    main.shared.barrier.unpark(main);
+
+    const thread = try std.Thread.spawn(.{}, TableWriter.run, .{&other});
+    const mine = main.dispatch(call, work.get(), &.{ tag_a.get(), Value.fromInt(600) });
+    main.shared.barrier.park(main, .{ .fiber = @frameAddress() });
+    thread.join();
+    main.shared.barrier.unpark(main);
+
+    try testing.expectEqual(Value.qtrue, try mine);
+    try testing.expectEqual(Value.qtrue, try other.result);
 }

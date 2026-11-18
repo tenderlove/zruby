@@ -302,10 +302,15 @@ pub const Context = struct {
         }
     }
 
+    /// Built on first use by whichever Ractor gets there; one that loses the race
+    /// frees its copy.
     fn inverse(self: *Context, mem: std.mem.Allocator, index: u16) !*InverseMap {
-        if (self.inverses[index]) |m| return m;
+        if (@atomicLoad(?*InverseMap, &self.inverses[index], .acquire)) |m| return m;
         const m = try InverseMap.build(mem, data.inverses[index]);
-        self.inverses[index] = m;
+        if (@cmpxchgStrong(?*InverseMap, &self.inverses[index], null, m, .acq_rel, .acquire)) |winner| {
+            m.destroy(mem);
+            return winner.?;
+        }
         return m;
     }
 };

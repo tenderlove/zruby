@@ -2749,13 +2749,13 @@ pub export fn rb_filesystem_encindex() callconv(.c) c_int {
 
 pub export fn rb_default_external_encoding() callconv(.c) *const anyopaque {
     const rt = getActiveRuntime();
-    if (REncoding.indexOf(rt.shared.default_external_encoding)) |idx| return encPtrOf(idx);
+    if (REncoding.indexOf(rt.shared.defaultExternal())) |idx| return encPtrOf(idx);
     return encPtrOf(.utf_8);
 }
 
 pub export fn rb_default_internal_encoding() callconv(.c) ?*const anyopaque {
     const rt = getActiveRuntime();
-    if (REncoding.indexOf(rt.shared.default_internal_encoding)) |idx| return encPtrOf(idx);
+    if (REncoding.indexOf(rt.shared.defaultInternal())) |idx| return encPtrOf(idx);
     return null;
 }
 

@@ -1829,25 +1829,30 @@ pub fn builtinBackquote(rt: *Runtime, cmd: Value) Error!Value {
     const cmd_h = scope.hold(RString, cmd);
 
     var attempt: u8 = 0;
-    var child = while (true) {
-        // Re-derived each pass: `gcForFd` below may move the String. `spawn` itself
-        // copies argv out before it allocates anything.
-        const argv = [_][]const u8{ "/bin/sh", "-c", cmd_h.ptr().slice() };
-        break std.process.spawn(rt.io, .{
-            .argv = &argv,
-            .stdout = .pipe,
-            // What `ENV` answers, rather than the environment Zig captured at startup.
-            .environ_map = &rt.shared.environ_map,
-        }) catch |err| switch (err) {
-            error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => {
-                if (attempt < 3) {
-                    attempt += 1;
-                    rt.gcForFd();
-                    continue;
-                }
-                return errno.raise(rt, if (err == error.ProcessFdQuotaExceeded) .MFILE else .NFILE, null, cmd_h.ptr().slice());
-            },
-            else => return rt.raisef(rt.eIOError, "cannot spawn {s} ({s})", .{ cmd_h.ptr().slice(), @errorName(err) }),
+    // `ENV`'s map is passed in, so it is locked across the spawn.
+    var child = spawn: {
+        rt.lockEnv();
+        defer rt.unlockEnv();
+        break :spawn while (true) {
+            // Re-derived each pass: `gcForFd` below may move the String, as may waiting
+            // for the lock. `spawn` itself copies argv out before it allocates anything.
+            const argv = [_][]const u8{ "/bin/sh", "-c", cmd_h.ptr().slice() };
+            break std.process.spawn(rt.io, .{
+                .argv = &argv,
+                .stdout = .pipe,
+                // What `ENV` answers, rather than the environment Zig captured at startup.
+                .environ_map = &rt.shared.environ_map,
+            }) catch |err| switch (err) {
+                error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => {
+                    if (attempt < 3) {
+                        attempt += 1;
+                        rt.gcForFd();
+                        continue;
+                    }
+                    return errno.raise(rt, if (err == error.ProcessFdQuotaExceeded) .MFILE else .NFILE, null, cmd_h.ptr().slice());
+                },
+                else => return rt.raisef(rt.eIOError, "cannot spawn {s} ({s})", .{ cmd_h.ptr().slice(), @errorName(err) }),
+            };
         };
     };
     defer {
@@ -2024,8 +2029,11 @@ pub fn builtinIoPopen(
     if (has_custom_env) {
         env_map = if (unsetenv)
             std.process.Environ.Map.init(rt.mem)
-        else
-            try rt.shared.environ_map.clone(rt.mem);
+        else blk: {
+            rt.lockEnv();
+            defer rt.unlockEnv();
+            break :blk try rt.shared.environ_map.clone(rt.mem);
+        };
         errdefer env_map.deinit();
         if (!env_h.get().isNil()) {
             const pairs = env_h.get().cast(RArray).slice();
@@ -2084,34 +2092,39 @@ pub fn builtinIoPopen(
     const err_to_out = err_to_out_arg.isTruthy();
 
     attempt = 0;
-    const child = while (true) {
-        // Re-derive slices in case `gcForFd` moved Ruby strings.
-        for (argv_h.ptr().slice(), 0..) |item, i| argv[i] = item.cast(RString).slice();
-        const exe_cur: std.process.ReplaceOptions.Exe = if (exe_h.get().isString())
-            .{ .explicit = .{ .dir = std.Io.Dir.cwd(), .path = exe_h.get().cast(RString).slice() } }
-        else
-            exe_opt;
+    // `ENV`'s map may be passed in, so it is locked across the spawn.
+    const child = spawn: {
+        rt.lockEnv();
+        defer rt.unlockEnv();
+        break :spawn while (true) {
+            // Re-derive slices in case `gcForFd`, or waiting for the lock, moved Ruby strings.
+            for (argv_h.ptr().slice(), 0..) |item, i| argv[i] = item.cast(RString).slice();
+            const exe_cur: std.process.ReplaceOptions.Exe = if (exe_h.get().isString())
+                .{ .explicit = .{ .dir = std.Io.Dir.cwd(), .path = exe_h.get().cast(RString).slice() } }
+            else
+                exe_opt;
 
-        break std.process.spawn(rt.io, .{
-            .exe = exe_cur,
-            .argv = argv,
-            .cwd = cwd_opt,
-            .environ_map = if (has_custom_env) &env_map else &rt.shared.environ_map,
-            .stdin = if (writable) .{ .file = child_file } else .inherit,
-            .stdout = if (readable) .{ .file = child_file } else .inherit,
-            .stderr = if (err_to_out) .{ .file = if (readable) child_file else std.Io.File.stdout() } else .inherit,
-        }) catch |err| switch (err) {
-            error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => {
-                if (attempt < 3) {
-                    attempt += 1;
-                    rt.gcForFd();
-                    continue;
-                }
-                return errno.raise(rt, if (err == error.ProcessFdQuotaExceeded) .MFILE else .NFILE, null, argv[0]);
-            },
-            error.FileNotFound => return errno.raise(rt, .NOENT, null, argv[0]),
-            error.AccessDenied => return errno.raise(rt, .ACCES, null, argv[0]),
-            else => return rt.raisef(rt.eIOError, "cannot spawn {s} ({s})", .{ argv[0], @errorName(err) }),
+            break std.process.spawn(rt.io, .{
+                .exe = exe_cur,
+                .argv = argv,
+                .cwd = cwd_opt,
+                .environ_map = if (has_custom_env) &env_map else &rt.shared.environ_map,
+                .stdin = if (writable) .{ .file = child_file } else .inherit,
+                .stdout = if (readable) .{ .file = child_file } else .inherit,
+                .stderr = if (err_to_out) .{ .file = if (readable) child_file else std.Io.File.stdout() } else .inherit,
+            }) catch |err| switch (err) {
+                error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => {
+                    if (attempt < 3) {
+                        attempt += 1;
+                        rt.gcForFd();
+                        continue;
+                    }
+                    return errno.raise(rt, if (err == error.ProcessFdQuotaExceeded) .MFILE else .NFILE, null, argv[0]);
+                },
+                error.FileNotFound => return errno.raise(rt, .NOENT, null, argv[0]),
+                error.AccessDenied => return errno.raise(rt, .ACCES, null, argv[0]),
+                else => return rt.raisef(rt.eIOError, "cannot spawn {s} ({s})", .{ argv[0], @errorName(err) }),
+            };
         };
     };
 

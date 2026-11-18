@@ -474,11 +474,10 @@ pub const RClass = struct {
             d.ptr().alloc_func = o.ptr().alloc_func;
             d.ptr().cext_alloc_func = o.ptr().cext_alloc_func;
             d.ptr().setSizeEstimate(o.ptr().sizeEstimate());
-            const sup = d.ptr().getSuper();
-            if (sup.isClass()) {
+            if (d.ptr().getSuper().isClass()) {
                 rt.lockHierarchy();
                 defer rt.unlockHierarchy();
-                try rt.appendWeak(sup, "subclasses", d.get());
+                try rt.appendWeak(d.ptr().getSuper(), "subclasses", d.get());
             }
         }
 

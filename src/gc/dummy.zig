@@ -245,6 +245,9 @@ pub const Gc = struct {
     weak_slots: std.ArrayList(*Value) = .empty,
     /// Every cell given to `registerFinalizer` and not yet finalized.
     finalizable: std.ArrayList(Value) = .empty,
+    /// Guards `finalizable` and `pins` against Ractors registering at once. Nothing
+    /// under it allocates or reaches a safepoint, so a collection never waits on it.
+    side_lock: std.atomic.Mutex = .unlocked,
 
     /// The cell whose references are being forwarded, for the dangling-reference
     /// report. `absent` while the roots are.
@@ -323,24 +326,36 @@ pub const Gc = struct {
     /// A copying collector never visits a dead cell, so the ones that own native
     /// state are listed here and checked after each trace.
     pub fn registerFinalizer(self: *Gc, obj: Value) void {
+        self.lockSide();
+        defer self.side_lock.unlock();
         self.finalizable.append(self.backing, obj) catch @panic("GC OOM");
+    }
+
+    fn lockSide(self: *Gc) void {
+        while (!self.side_lock.tryLock()) std.Thread.yield() catch {};
     }
 
     /// Forbid relocation of `obj` until `unpin`. Returns true when this call is what
     /// pinned it — see `Heap.pin` for the contract the two backends share.
     pub fn pin(self: *Gc, obj: Value) bool {
         std.debug.assert(obj.isHeapObject());
+        self.lockSide();
+        defer self.side_lock.unlock();
         const gop = self.pins.getOrPut(self.backing, obj.raw()) catch @panic("GC OOM");
         return !gop.found_existing;
     }
 
     pub fn unpin(self: *Gc, obj: Value) bool {
         std.debug.assert(obj.isHeapObject());
+        self.lockSide();
+        defer self.side_lock.unlock();
         return self.pins.remove(obj.raw());
     }
 
-    pub fn isPinned(self: *const Gc, obj: Value) bool {
+    pub fn isPinned(self: *Gc, obj: Value) bool {
         std.debug.assert(obj.isHeapObject());
+        self.lockSide();
+        defer self.side_lock.unlock();
         return self.pins.contains(obj.raw());
     }
 

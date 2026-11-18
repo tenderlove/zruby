@@ -14,28 +14,47 @@ fn envGet(rt: *Runtime, _: Value, key: Value) Error!Value {
     if (!key.isString()) {
         return rt.raisef(rt.eTypeError, "{s} is not a string", .{rt.nameOfClassOf(key)});
     }
-    const value = rt.shared.environ_map.get(key.cast(RString).slice()) orelse return Value.qnil;
+    const scope = rt.newScope();
+    defer scope.release();
+    const key_h = scope.holdRef(key);
+    rt.lockEnv();
+    defer rt.unlockEnv();
+    // Copied while locked: an `ENV[]=` on another Ractor frees the old value.
+    const value = rt.shared.environ_map.get(key_h.get().cast(RString).slice()) orelse return Value.qnil;
     const str = try rt.newString(value);
     str.freeze();
     return str;
 }
 
 fn envSet(rt: *Runtime, _: Value, key: Value, val: Value) Error!Value {
-    const k = try envString(rt, key, "name");
-    if (val.isNil()) {
+    // Locked before taking any slices: waiting for the lock lets a collection move
+    // the Strings.
+    const scope = rt.newScope();
+    defer scope.release();
+    const key_h = scope.holdRef(key);
+    const val_h = scope.holdRef(val);
+    rt.lockEnv();
+    defer rt.unlockEnv();
+    const k = try envString(rt, key_h.get(), "name");
+    if (val_h.get().isNil()) {
         _ = rt.shared.environ_map.swapRemove(k);
         return Value.qnil;
     }
-    const v = try envString(rt, val, "value");
+    const v = try envString(rt, val_h.get(), "value");
     if (k.len == 0 or std.mem.indexOfScalar(u8, k, '=') != null)
         return errno.raisef(rt, .INVAL, null, "setenv({s})", .{k});
     try rt.shared.environ_map.put(k, v);
-    return val;
+    return val_h.get();
 }
 
 /// `ENV.key?`, `has_key?`, `include?` and `member?`
 fn envHasKey(rt: *Runtime, _: Value, key: Value) Error!Value {
-    return Value.fromBool(rt.shared.environ_map.contains(try envString(rt, key, "name")));
+    const scope = rt.newScope();
+    defer scope.release();
+    const key_h = scope.holdRef(key);
+    rt.lockEnv();
+    defer rt.unlockEnv();
+    return Value.fromBool(rt.shared.environ_map.contains(try envString(rt, key_h.get(), "name")));
 }
 
 fn envString(rt: *Runtime, v: Value, what: []const u8) Error![]const u8 {

@@ -738,11 +738,10 @@ pub const Runtime = struct {
         // A class with no `initialize` of its own still allocates for the inherited
         // one, and `methodTableSet` will never run for it.
         self.recomputeIvarEstimate(cls.get());
-        const sup = cls.get().cast(RClass).getSuper();
-        if (sup.isClass()) {
+        if (cls.get().cast(RClass).getSuper().isClass()) {
             self.lockHierarchy();
             defer self.unlockHierarchy();
-            try self.appendWeak(sup, "subclasses", cls.get());
+            try self.appendWeak(cls.get().cast(RClass).getSuper(), "subclasses", cls.get());
         }
         return cls.get();
     }
@@ -966,17 +965,18 @@ pub const Runtime = struct {
         const below = klass.cast(RClass).getOrigin();
         try self.checkIncludable(klass, mod, (if (below.isHeapObject()) below else klass).cast(RClass).getSuper());
 
-        self.lockHierarchy();
-        defer self.unlockHierarchy();
         const scope = self.newScope();
         defer scope.release();
         // Allocating an iclass can move any of these, so the walk reads them all back
-        // through handles rather than from the by-value copies it was handed.
+        // through handles rather than from the by-value copies it was handed. Held
+        // before locking too, since waiting for the lock lets a collection run.
         const cls = scope.holdRef(klass);
-        // Insert below origin so prepended modules stay ahead of included ones.
-        const origin = klass.cast(RClass).getOrigin();
-        const insert = scope.holdRef(if (origin.isHeapObject()) origin else klass);
         const cursor = scope.holdRef(mod);
+        self.lockHierarchy();
+        defer self.unlockHierarchy();
+        // Insert below origin so prepended modules stay ahead of included ones.
+        const origin = cls.get().cast(RClass).getOrigin();
+        const insert = scope.holdRef(if (origin.isHeapObject()) origin else cls.get());
 
         while (cursor.get().isHeapObject()) : (cursor.set(cursor.get().cast(RClass).getSuper())) {
             // Skip the prepended module head; its own methods are visited at its origin iclass.
@@ -1008,13 +1008,13 @@ pub const Runtime = struct {
         try self.checkClassOwner(klass);
         try self.checkIncludable(klass, mod, klass);
 
-        self.lockHierarchy();
-        defer self.unlockHierarchy();
         const scope = self.newScope();
         defer scope.release();
         const cls = scope.holdRef(klass);
         const held_mod = scope.holdRef(mod);
         const cursor = scope.holdRef(held_mod.get());
+        self.lockHierarchy();
+        defer self.unlockHierarchy();
 
         if (!cls.get().cast(RClass).getOrigin().isHeapObject()) {
             const origin = try RClass.initIClass(self, cls.get(), cls.get().cast(RClass).getSuper());
@@ -1076,6 +1076,15 @@ pub const Runtime = struct {
             try self.appendWeak(cursor.get().resolveIClass(), "includers", prev.get());
         }
         self.recomputeIvarEstimate(host.get());
+    }
+
+    /// See `Shared.env_lock`.
+    pub fn lockEnv(self: *Runtime) void {
+        self.shared.barrier.lock(self, &self.shared.env_lock);
+    }
+
+    pub fn unlockEnv(self: *Runtime) void {
+        self.shared.env_lock.unlock(self.io);
     }
 
     /// See `Shared.hierarchy`.

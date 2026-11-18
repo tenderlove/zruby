@@ -246,6 +246,8 @@ pub const Process = struct {
     }
 
     pub fn setEnv(self: *Process, name: []const u8, value: []const u8) !void {
+        self.vm.rt.lockEnv();
+        defer self.vm.rt.unlockEnv();
         try self.vm.rt.shared.environ_map.put(name, value);
     }
 

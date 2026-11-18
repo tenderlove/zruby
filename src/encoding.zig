@@ -148,10 +148,10 @@ pub const REncoding = struct {
             return of(rt, fromName(charmap) orelse .utf_8);
         }
         if (std.ascii.eqlIgnoreCase(n, "external") or std.ascii.eqlIgnoreCase(n, "filesystem")) {
-            return rt.shared.default_external_encoding;
+            return rt.shared.defaultExternal();
         }
         if (std.ascii.eqlIgnoreCase(n, "internal")) {
-            return rt.shared.default_internal_encoding;
+            return rt.shared.defaultInternal();
         }
         return of(rt, fromName(n) orelse
             return rt.raisef(rt.eArgumentError, "unknown encoding name - {s}", .{n}));
@@ -200,7 +200,7 @@ pub const REncoding = struct {
     }
 
     fn defaultExternal(rt: *Runtime, _: Value) Error!Value {
-        return rt.shared.default_external_encoding;
+        return rt.shared.defaultExternal();
     }
 
     fn setDefaultExternal(rt: *Runtime, _: Value, arg: Value) Error!Value {
@@ -208,21 +208,21 @@ pub const REncoding = struct {
             return rt.raisef(rt.eArgumentError, "default external cannot be nil", .{});
         }
         const enc = try find(rt, Value.qnil, arg);
-        rt.shared.default_external_encoding = enc;
+        rt.shared.setDefaultExternal(enc);
         return arg;
     }
 
     fn defaultInternal(rt: *Runtime, _: Value) Error!Value {
-        return rt.shared.default_internal_encoding;
+        return rt.shared.defaultInternal();
     }
 
     fn setDefaultInternal(rt: *Runtime, _: Value, arg: Value) Error!Value {
         if (arg.isNil()) {
-            rt.shared.default_internal_encoding = Value.qnil;
+            rt.shared.setDefaultInternal(Value.qnil);
             return Value.qnil;
         }
         const enc = try find(rt, Value.qnil, arg);
-        rt.shared.default_internal_encoding = enc;
+        rt.shared.setDefaultInternal(enc);
         return arg;
     }
 
@@ -325,7 +325,7 @@ pub const REncoding = struct {
             try h.get().cast(RHash).put(rt, k.get(), v);
         }
         const locale_idx = fromName(rt.locale_charmap_str.cast(RString).slice()) orelse .utf_8;
-        const ext_name = name(indexOf(rt.shared.default_external_encoding).?);
+        const ext_name = name(indexOf(rt.shared.defaultExternal()).?);
         const specials = [_]struct { []const u8, []const u8 }{
             .{ "locale", name(locale_idx) },
             .{ "external", ext_name },
@@ -336,7 +336,7 @@ pub const REncoding = struct {
             const v = try rt.newString(sp[1]);
             try h.get().cast(RHash).put(rt, k.get(), v);
         }
-        if (indexOf(rt.shared.default_internal_encoding)) |int_idx| {
+        if (indexOf(rt.shared.defaultInternal())) |int_idx| {
             const k = scope.holdRef(try rt.newString("internal"));
             const v = try rt.newString(name(int_idx));
             try h.get().cast(RHash).put(rt, k.get(), v);
@@ -552,9 +552,9 @@ pub const REncoding = struct {
         const idx: ?Index = if (std.ascii.eqlIgnoreCase(n, "locale"))
             fromName(rt.locale_charmap_str.cast(RString).slice()) orelse .utf_8
         else if (std.ascii.eqlIgnoreCase(n, "external") or std.ascii.eqlIgnoreCase(n, "filesystem"))
-            indexOf(rt.shared.default_external_encoding)
+            indexOf(rt.shared.defaultExternal())
         else if (std.ascii.eqlIgnoreCase(n, "internal"))
-            indexOf(rt.shared.default_internal_encoding)
+            indexOf(rt.shared.defaultInternal())
         else
             fromName(n);
         if (idx) |i| return .{ .idx = i, .name = name(i) };
@@ -776,7 +776,7 @@ pub const REncoding = struct {
         var explicitly_invalid_replace = true;
         const self_idx = self_str.get().encodingIndex().index();
         const arg1 = scope.holdRef(if (argc == 0) blk: {
-            var a = rt.shared.default_internal_encoding;
+            var a = rt.shared.defaultInternal();
             if (a.isNil()) {
                 if (ecflags == 0) return .{ .enc = null };
                 a = of(rt, self_idx);
@@ -937,8 +937,8 @@ pub const REncoding = struct {
         const charmap = if (codeset.len == 0) "US-ASCII" else codeset;
         rt.locale_charmap_str = try rt.newString(charmap);
         const locale_idx = fromName(charmap) orelse .utf_8;
-        rt.shared.default_external_encoding = of(rt, locale_idx);
-        rt.shared.default_internal_encoding = Value.qnil;
+        rt.shared.setDefaultExternal(of(rt, locale_idx));
+        rt.shared.setDefaultInternal(Value.qnil);
 
         const meta = scope.holdRef(try rt.singletonClassOf(rt.cEncoding));
         try rt.defineFrozenMethod(meta.get(), "find", find);
