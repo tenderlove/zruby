@@ -4,11 +4,30 @@ class File < IO
   end
 
   # @frozen
-  #: (String, ?(String | Integer), ?Integer) ?{ (IO) -> untyped } -> (IO | untyped)
-  def self.open path, mode = "r", perm = 0o666
-    path = path_of path
-    f = Primitive.rb_builtin_file_open(path, mode, perm, false)
-    f.instance_variable_set(:@path, path)
+  #: (String | Integer, ?(String | Integer), ?Integer, **untyped) -> self
+  def initialize path, mode = "r", perm = 0o666, **opts
+    if path.is_a?(Integer) || (!path.is_a?(String) && !Primitive.rb_respond_to(path, :to_path) && !Primitive.rb_respond_to(path, :to_str) && Primitive.rb_respond_to(path, :to_int))
+      fd = Primitive.coerce_to(path, :long)
+      mode = "r" if mode.nil?
+      mode = Primitive.coerce_to(mode, :str) unless Primitive.rb_builtin_is_fixnum(mode)
+      autoclose = opts.fetch(:autoclose, true)
+      Primitive.rb_builtin_io_for_fd(self, fd, mode, autoclose, -1)
+    else
+      path = File.path(path)
+      mode = "r" if mode.nil?
+      perm = 0o666 if perm.nil?
+      mode = Primitive.coerce_to(mode, :str) unless Primitive.rb_builtin_is_fixnum(mode)
+      perm = Primitive.coerce_to(perm, :long)
+      Primitive.rb_builtin_file_open(path, mode, perm, self)
+      @path = path
+    end
+    self
+  end
+
+  # @frozen
+  #: (String | Integer, ?(String | Integer), ?Integer, **untyped) ?{ (File) -> untyped } -> (File | untyped)
+  def self.open path, mode = "r", perm = 0o666, **opts
+    f = new(path, mode, perm, **opts)
     return f unless block_given?
     begin
       yield f

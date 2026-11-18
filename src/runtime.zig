@@ -504,8 +504,7 @@ pub const Runtime = struct {
         try self.undefAllocFunc(self.cFloat);
         try self.undefAllocFunc(self.cRational);
         try self.undefAllocFunc(self.cComplex);
-        try self.undefAllocFunc(self.cIO);
-        try self.undefAllocFunc(self.cFile);
+        try self.defineAllocFunc(self.cIO, IO.RIO.ioAlloc);
         try self.initFileConstants();
 
         inline for (.{ .{ "STDIN", "$stdin", 0 }, .{ "STDOUT", "$stdout", 1 }, .{ "STDERR", "$stderr", 2 } }) |std_io| {

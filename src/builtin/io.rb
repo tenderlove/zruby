@@ -23,6 +23,17 @@ class IO
   end
 
   # @frozen
+  #: (Integer, ?(String | Integer | nil), **untyped) -> self
+  def initialize fd, mode = "r", **opts
+    fd = Primitive.coerce_to(fd, :long)
+    mode = "r" if mode.nil?
+    mode = Primitive.coerce_to(mode, :str) unless Primitive.rb_builtin_is_fixnum(mode)
+    autoclose = opts.fetch(:autoclose, true)
+    Primitive.rb_builtin_io_for_fd(self, fd, mode, autoclose, -1)
+    self
+  end
+
+  # @frozen
   #: () -> self
   def to_io
     self
@@ -383,7 +394,7 @@ class IO
       @sync = other.sync
       return self
     end
-    file = File.open(other, mode || Primitive.rb_io_access_mode(self))
+    file = File.open(File.path(other), mode || Primitive.rb_io_access_mode(self))
     begin
       Primitive.rb_io_reopen(self, file, false)
     ensure

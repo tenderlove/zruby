@@ -49,6 +49,10 @@ pub const RIO = struct {
         return v;
     }
 
+    pub fn ioAlloc(rt: *Runtime, class: Value) Error!Value {
+        return RIO.init(rt, class, -1, false);
+    }
+
     pub fn closeFd(self: *RIO) void {
         if (self.fd >= 0) {
             _ = std.c.close(self.fd);
@@ -1026,7 +1030,10 @@ pub fn builtinFileOpen(rt: *Runtime, path_arg: Value, mode_arg: Value, perm_arg:
         return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(mode_arg)});
     if (!perm_arg.isFixnum()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(perm_arg)});
     const perm: std.c.mode_t = @intCast(perm_arg.toInt() & 0o7777);
-    const raw_fd = raw_fd_arg.isTruthy();
+    const raw_fd = !raw_fd_arg.isIO() and raw_fd_arg.isTruthy();
+    const scope = rt.newScope();
+    defer scope.release();
+    const target = scope.holdRef(raw_fd_arg);
 
     var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
     const path = try cPath(rt, path_arg, &pathbuf);
@@ -1040,7 +1047,14 @@ pub fn builtinFileOpen(rt: *Runtime, path_arg: Value, mode_arg: Value, perm_arg:
         if (job.fd >= 0) {
             if (raw_fd) return Value.fromInt(job.fd);
             const kind = setNonblockUnlessRegular(job.fd);
-            const file = try RIO.init(rt, rt.cFile, job.fd, true);
+            const file = if (target.get().isIO()) blk: {
+                const r = target.get().cast(RIO);
+                if (r.fd >= 0) r.closeFd();
+                r.fd = job.fd;
+                r.autoclose = true;
+                rt.heap.registerFinalizer(target.get());
+                break :blk target.get();
+            } else try RIO.init(rt, rt.cFile, job.fd, true);
             const r = file.cast(RIO);
             r.fifo = kind == .fifo;
             r.regular = kind == .regular;
@@ -1653,7 +1667,14 @@ pub fn builtinIoForFd(rt: *Runtime, klass: Value, fd_or_io: Value, mode_arg: Val
     }
 
     const kind = setNonblockUnlessRegular(fd);
-    const io_v = try RIO.init(rt, klass, fd, autoclose);
+    const io_v = if (klass.isIO()) blk: {
+        const r = klass.cast(RIO);
+        if (r.fd >= 0) r.closeFd();
+        r.fd = fd;
+        r.autoclose = autoclose;
+        if (autoclose) rt.heap.registerFinalizer(klass);
+        break :blk klass;
+    } else try RIO.init(rt, klass, fd, autoclose);
     const rio = io_v.cast(RIO);
     rio.fifo = kind == .fifo;
     rio.regular = kind == .regular;
