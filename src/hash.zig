@@ -786,17 +786,12 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         fn initializeSet(rt: *Runtime) !void {
             comptime std.debug.assert(Self == RSet);
             try rt.defineAllocFunc(rt.cSet, hashAlloc);
-            try rt.defineFrozenMethod(rt.cSet, "initialize", setInitialize);
             try rt.defineFrozenMethod(rt.cSet, "add", setAdd);
-            try rt.defineFrozenMethod(rt.cSet, "<<", setAdd);
             try rt.defineFrozenMethod(rt.cSet, "add?", setAddP);
             try rt.defineFrozenMethod(rt.cSet, "include?", hashIncludes);
-            try rt.defineFrozenMethod(rt.cSet, "member?", hashIncludes);
-            try rt.defineFrozenMethod(rt.cSet, "===", hashIncludes);
             try rt.defineFrozenMethod(rt.cSet, "delete", setDelete);
             try rt.defineFrozenMethod(rt.cSet, "delete?", setDeleteP);
             try rt.defineFrozenMethod(rt.cSet, "size", hashSize);
-            try rt.defineFrozenMethod(rt.cSet, "length", hashSize);
             try rt.defineFrozenMethod(rt.cSet, "empty?", setEmpty);
             try rt.defineFrozenMethod(rt.cSet, "clear", setClear);
             try rt.defineFrozenMethod(rt.cSet, "to_a", setToA);
@@ -1326,6 +1321,13 @@ pub fn primHashDup(rt: *Runtime, h: Value) Error!Value {
 }
 
 pub fn primHashInitializeCopy(rt: *Runtime, dest_arg: Value, orig_arg: Value) Error!Value {
+    if (dest_arg.isHeapObject() and dest_arg.header().bits.layout == .set and
+        orig_arg.isHeapObject() and orig_arg.header().bits.layout == .set)
+    {
+        if (dest_arg == orig_arg) return dest_arg;
+        if (dest_arg.isFrozen()) return rt.raiseFrozen(dest_arg);
+        return RSet.initializeCopy(rt, dest_arg, orig_arg);
+    }
     const d = try expectHash(rt, dest_arg);
     const o = try expectHash(rt, orig_arg);
     if (d == o) return dest_arg;

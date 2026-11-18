@@ -590,6 +590,14 @@ class Set
   include Enumerable
 end
 
+module Enumerable
+  # @frozen
+  #: (?Class, *untyped) ?{ (untyped) -> untyped } -> Set
+  def to_set klass = Set, *args, &block
+    klass.new(self, *args, &block)
+  end
+end
+
 class Range
   include Enumerable
 end
