@@ -264,6 +264,9 @@ pub const Runtime = struct {
     in_trap: bool = false,
 
     sym_proc_cache: Value = Value.qnil,
+    /// A non-main Ractor's own values for `ractor_local_globals`, as an `IdTable`.
+    /// Main keeps them in `shared.global_variables` with the rest.
+    ractor_globals: Value = Value.absent,
 
     /// The lexical scope a top-level program runs in: `Object`, with nothing outside
     /// it. `VM.eval` hands this to the outermost frame as its `%cref` argument, which
@@ -351,8 +354,22 @@ pub const Runtime = struct {
         errdefer rt.detach();
         rt.main_thread.cast(ObjectHeader).setClass(rt.heap, rt.cThread);
         try rt.initTopSelf();
+        try rt.initRactorGlobals(parent);
         barrier.park(rt, .scheduler);
         return rt;
+    }
+
+    /// Its own standard IO on the same fds, and the parent's settings. `parent` is
+    /// parked, so its table holds still.
+    fn initRactorGlobals(self: *Runtime, parent: *Runtime) !void {
+        self.ractor_globals = .absent;
+        inline for (.{ .{ "$stdin", 0 }, .{ "$stdout", 1 }, .{ "$stderr", 2 } }) |std_io| {
+            try self.globalSet(try self.intern(std_io[0]), try IO.RIO.init(self, self.cIO, std_io[1], false));
+        }
+        inline for (.{ "$VERBOSE", "$DEBUG", "$/", "$$" }) |name| {
+            const id = try self.intern(name);
+            try self.globalSet(id, parent.globalGet(id));
+        }
     }
 
     /// Joins `shared`'s Ractor list, running, then makes the heap, VM and main thread.
@@ -1116,18 +1133,50 @@ pub const Runtime = struct {
         return self.vm.backref();
     }
 
-    pub fn globalGet(self: *const Runtime, id: SymbolId) Value {
-        if (id == self.id_last_status) return self.scheduler.current.last_status;
-        if (!self.shared.global_variables.isHeapObject()) return Value.qnil;
-        return self.shared.global_variables.cast(hash.SymbolIdHash).get(&self.shared.symbols, id) orelse Value.qnil;
+    /// The globals a non-main Ractor may touch. Each has its own value per Ractor.
+    const ractor_local_globals = std.StaticStringMap(void).initComptime(.{
+        .{"$stdin"}, .{"$stdout"}, .{"$>"},  .{"$stderr"}, .{"$VERBOSE"}, .{"$-v"}, .{"$-w"},
+        .{"$DEBUG"}, .{"$-d"},     .{"$_"},  .{"$/"},      .{"$-0"},      .{"$-i"}, .{"$-p"},
+        .{"$-l"},    .{"$-a"},     .{"$$"},  .{"$?"},      .{"$~"},       .{"$&"},  .{"$`"},
+        .{"$'"},     .{"$+"},      .{"$!"},  .{"$@"},
+    });
+
+    fn isRactorLocalGlobal(self: *const Runtime, id: SymbolId) bool {
+        return ractor_local_globals.has(self.shared.symbols.nameOf(id));
     }
 
-    pub fn globalDefined(self: *const Runtime, id: SymbolId) bool {
+    /// For Ruby code and C extensions. Zig callers read globals without it.
+    pub fn checkGlobalAccess(self: *Runtime, id: SymbolId) Error!void {
+        if (self.ractor_id == 0 or self.isRactorLocalGlobal(id)) return;
+        return self.raisef(self.eRuntimeError, "can not access global variable {s} from non-main Ractor", .{self.shared.symbols.nameOf(id)});
+    }
+
+    pub fn rubyGlobalSet(self: *Runtime, id: SymbolId, val: Value) !void {
+        try self.checkGlobalAccess(id);
+        try self.globalSet(id, val);
+    }
+
+    /// The table `id` lives in for this Ractor. Only main writes the shared one, so
+    /// any Ractor can read it without a lock.
+    fn globalTable(self: *Runtime, id: SymbolId) *Value {
+        if (self.ractor_id != 0 and self.isRactorLocalGlobal(id)) return &self.ractor_globals;
+        return &self.shared.global_variables;
+    }
+
+    pub fn globalGet(self: *Runtime, id: SymbolId) Value {
+        if (id == self.id_last_status) return self.scheduler.current.last_status;
+        const table = @atomicLoad(Value, self.globalTable(id), .acquire);
+        if (!table.isHeapObject()) return Value.qnil;
+        return table.cast(IdTable).get(id) orelse Value.qnil;
+    }
+
+    pub fn globalDefined(self: *Runtime, id: SymbolId) bool {
         if (id == self.id_last_status) return true;
         const name = self.shared.symbols.nameOf(id);
         if (std.mem.eql(u8, name, "$!") or std.mem.eql(u8, name, "$~")) return true;
-        if (!self.shared.global_variables.isHeapObject()) return false;
-        return self.shared.global_variables.cast(hash.SymbolIdHash).get(&self.shared.symbols, id) != null;
+        const table = @atomicLoad(Value, self.globalTable(id), .acquire);
+        if (!table.isHeapObject()) return false;
+        return table.cast(IdTable).get(id) != null;
     }
 
     pub fn globalSet(self: *Runtime, id: SymbolId, val: Value) !void {
@@ -1135,14 +1184,20 @@ pub const Runtime = struct {
             self.scheduler.current.last_status = val;
             return;
         }
+        const slot = self.globalTable(id);
+        std.debug.assert(self.ractor_id == 0 or slot == &self.ractor_globals);
         // Allocating the table can fire a GC that moves `val`; hold it across the init.
         const scope = self.newScope();
         defer scope.release();
         const held = scope.holdRef(val);
-        if (!self.shared.global_variables.isHeapObject()) {
-            self.shared.global_variables = try hash.SymbolIdHash.init(self, 4, Value.absent);
-        }
-        try self.shared.global_variables.cast(hash.SymbolIdHash).put(&self.shared.symbols, self, id, held.get());
+        // A root, not a heap slot, so the table is published without a barrier.
+        if (!slot.*.isHeapObject()) @atomicStore(Value, slot, try IdTable.initDefault(self), .release);
+        slot.*.cast(IdTable).put(self.heap, id, held.get()) catch |err| switch (err) {
+            error.FullTable => {
+                @atomicStore(Value, slot, try slot.*.cast(IdTable).grow(self), .release);
+                slot.*.cast(IdTable).put(self.heap, id, held.get()) catch unreachable;
+            },
+        };
         bridge.onGlobalSet(self, id, held.get());
     }
 

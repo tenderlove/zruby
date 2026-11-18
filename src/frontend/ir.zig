@@ -838,9 +838,10 @@ pub const Instruction = union(InstructionName) {
             // Env frame slots.
             .getlocal => Effect.readOnly(.Locals),
             .setlocal => Effect.writeOnly(.Locals),
-            .get_global => Effect.readOnly(.Heap),
+            // Both raise from a non-main Ractor for a global it may not touch.
+            .get_global => Effect.readWrite(.Heap, .Raise),
             .loadself => Effect.readOnly(.Self),
-            .set_global => Effect.writeOnly(.Heap),
+            .set_global => Effect.writeOnly(effect.AbstractHeap.Heap.unionWith(.Raise)),
 
             // Constant table. `get_constant` can raise NameError, so it writes
             // `Raise` (which is what keeps it critical); `get_cbase` cannot.

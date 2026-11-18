@@ -149,7 +149,7 @@ pub const Shared = struct {
 const testing = std.testing;
 const RString = @import("string.zig").RString;
 
-test "a second Ractor's runtime shares classes and globals but not threads" {
+test "a second Ractor's runtime shares classes but not threads" {
     const mem = testing.allocator;
     const proc = try @import("process.zig").Process.init(mem);
     defer proc.deinit(mem);
@@ -158,7 +158,7 @@ test "a second Ractor's runtime shares classes and globals but not threads" {
         \\class Greeter
         \\  def hi = "hi"
         \\end
-        \\$main_thread = Thread.current
+        \\MAIN_THREAD = Thread.current
     );
     const main = proc.runtime();
     const rt2 = try Runtime.initRactor(main);
@@ -167,7 +167,7 @@ test "a second Ractor's runtime shares classes and globals but not threads" {
     main.shared.barrier.unpark(rt2);
     const out = try rt2.vm.evalString(mem,
         \\GC.start
-        \\[Greeter.new.hi, $main_thread.equal?(Thread.current), Thread.current.equal?(Thread.main)].inspect
+        \\[Greeter.new.hi, MAIN_THREAD.equal?(Thread.current), Thread.current.equal?(Thread.main)].inspect
     );
     const got = try mem.dupe(u8, out.cast(RString).slice());
     defer mem.free(got);
@@ -175,7 +175,7 @@ test "a second Ractor's runtime shares classes and globals but not threads" {
     main.shared.barrier.unpark(main);
     try testing.expectEqualStrings("[\"hi\", false, true]", got);
 
-    const back = try proc.evalString(mem, "GC.start; [Greeter.new.hi, $main_thread.equal?(Thread.current)].inspect");
+    const back = try proc.evalString(mem, "GC.start; [Greeter.new.hi, MAIN_THREAD.equal?(Thread.current)].inspect");
     try testing.expectEqualStrings("[\"hi\", true]", back.cast(RString).slice());
 }
 
@@ -241,6 +241,45 @@ test "only the Ractor that made a class sets its ivars and class variables, or c
     );
 }
 
+test "another Ractor reaches only its own copies of the Ractor-local globals" {
+    const mem = testing.allocator;
+    const proc = try @import("process.zig").Process.init(mem);
+    defer proc.deinit(mem);
+    _ = try proc.evalString(mem, "$g = 1; $VERBOSE = true");
+
+    const rt2 = try Runtime.initRactor(proc.runtime());
+    const got = try evalAs(mem, proc.runtime(), rt2,
+        \\[($g rescue $!.message), (($g = 2) rescue $!.message), $VERBOSE, ($VERBOSE = nil; $VERBOSE),
+        \\ $stdout.fileno, $stdout.equal?(STDOUT), $$ == Process.pid].inspect
+    );
+    defer mem.free(got);
+    try testing.expectEqualStrings(
+        "[\"can not access global variable $g from non-main Ractor\", " ++
+            "\"can not access global variable $g from non-main Ractor\", true, nil, 1, false, true]",
+        got,
+    );
+    const main_view = try proc.evalString(mem, "[$g, $VERBOSE].inspect");
+    try testing.expectEqualStrings("[1, true]", main_view.cast(RString).slice());
+}
+
+test "any Ractor gets a class's object_id, and only its owner freezes it" {
+    const mem = testing.allocator;
+    const proc = try @import("process.zig").Process.init(mem);
+    defer proc.deinit(mem);
+    _ = try proc.evalString(mem, "class Greeter; end; $id = Greeter.object_id");
+
+    const rt2 = try Runtime.initRactor(proc.runtime());
+    const got = try evalAs(mem, proc.runtime(), rt2,
+        \\c = Class.new
+        \\[Greeter.object_id, (Greeter.freeze rescue $!.message), c.object_id == c.object_id, c.freeze.frozen?].inspect
+    );
+    defer mem.free(got);
+    const want = try proc.evalString(mem,
+        \\[$id, "can not modify Greeter because it is created by another Ractor", true, true].inspect
+    );
+    try testing.expectEqualStrings(want.cast(RString).slice(), got);
+}
+
 const TableWriter = struct {
     rt: *Runtime,
     work: @import("handle.zig").Ref,
@@ -290,18 +329,16 @@ test "another Ractor finds a class's methods and constants while its owner chang
     const call = try main.intern("call");
 
     const rt2 = try Runtime.initRactor(main);
-    const made = try evalAs(mem, main, rt2,
-        \\$c = Class.new
-        \\200.times { |i| $c.define_method(:"pre#{i}") { i }; $c.const_set(:"P#{i}", i) }
-        \\16.times { |i| $c.define_method(:"stable#{i}") { i }; $c.const_set(:"S#{i}", i) }
-        \\"ok"
-    );
-    mem.free(made);
     const scope2 = rt2.newScope();
     defer scope2.release();
     main.shared.barrier.park(main, .{ .fiber = @frameAddress() });
     main.shared.barrier.unpark(rt2);
-    const cls_val = try rt2.vm.evalString(mem, "$c");
+    const cls_val = try rt2.vm.evalString(mem,
+        \\c = Class.new
+        \\200.times { |i| c.define_method(:"pre#{i}") { i }; c.const_set(:"P#{i}", i) }
+        \\16.times { |i| c.define_method(:"stable#{i}") { i }; c.const_set(:"S#{i}", i) }
+        \\c
+    );
     var writer: TableWriter = .{ .rt = rt2, .work = scope2.holdRef(work.get()), .class = scope2.holdRef(cls_val), .call = call };
     main.shared.barrier.park(rt2, .scheduler);
     main.shared.barrier.unpark(main);
@@ -367,17 +404,15 @@ test "another Ractor reads a class's ivars and ancestors while its owner changes
     const call = try main.intern("call");
 
     const rt2 = try Runtime.initRactor(main);
-    const made = try evalAs(mem, main, rt2,
-        \\$c = Class.new { include(Module.new { def from_module = 1 }) }
-        \\16.times { |i| $c.define_method(:"stable#{i}") { i }; $c.instance_variable_set(:"@s#{i}", i) }
-        \\"ok"
-    );
-    mem.free(made);
     const scope2 = rt2.newScope();
     defer scope2.release();
     main.shared.barrier.park(main, .{ .fiber = @frameAddress() });
     main.shared.barrier.unpark(rt2);
-    const cls_val = try rt2.vm.evalString(mem, "$c");
+    const cls_val = try rt2.vm.evalString(mem,
+        \\c = Class.new { include(Module.new { def from_module = 1 }) }
+        \\16.times { |i| c.define_method(:"stable#{i}") { i }; c.instance_variable_set(:"@s#{i}", i) }
+        \\c
+    );
     var writer: TableWriter = .{ .rt = rt2, .work = scope2.holdRef(work.get()), .class = scope2.holdRef(cls_val), .call = call };
     main.shared.barrier.park(rt2, .scheduler);
     main.shared.barrier.unpark(main);
@@ -392,6 +427,7 @@ test "another Ractor reads a class's ivars and ancestors while its owner changes
     }
     methods[16] = try main.intern("from_module");
 
+    const first_id = scope.holdRef(Value.absent);
     const thread = try std.Thread.spawn(.{}, TableWriter.run, .{&writer});
     var misses: usize = 0;
     var rounds: usize = 0;
@@ -402,6 +438,9 @@ test "another Ractor reads a class's ivars and ancestors while its owner changes
         for (ivars, 0..) |iv, i| {
             if (cls.get().ivarGet(main, iv) != Value.fromInt(@intCast(i))) misses += 1;
         }
+        // Asked from a Ractor that doesn't own the class, so it mustn't touch the shape.
+        const id = try @import("object.zig").RObject.objObjectId(main, cls.get());
+        if (first_id.get() == Value.absent) first_id.set(id) else if (id != first_id.get()) misses += 1;
         main.shared.barrier.safepoint(main);
     }
     main.shared.barrier.park(main, .{ .fiber = @frameAddress() });

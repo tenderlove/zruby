@@ -3646,6 +3646,13 @@ pub const VM = struct {
             },
             .ldrglobal => {
                 const x: GetGlobal = @bitCast(v.words[pc]);
+                if (self.rt.ractor_id != 0) {
+                    self.ec.sp = sp;
+                    self.rt.checkGlobalAccess(v.iseq.symbolIds()[x.sym]) catch |err| {
+                        try self.intoHandler(err, cursor, entry_sp);
+                        continue :vm v.step(publish, pc);
+                    };
+                }
                 regs[x.dst] = self.rt.globalGet(v.iseq.symbolIds()[x.sym]);
                 pc += 1;
                 continue :vm v.step(publish, pc);
@@ -3653,7 +3660,10 @@ pub const VM = struct {
             .strglobal => {
                 const x: SetGlobal = @bitCast(v.words[pc]);
                 self.ec.sp = sp;
-                try self.rt.globalSet(v.iseq.symbolIds()[x.sym], regs[x.src]);
+                self.rt.rubyGlobalSet(v.iseq.symbolIds()[x.sym], regs[x.src]) catch |err| {
+                    try self.intoHandler(err, cursor, entry_sp);
+                    continue :vm v.step(publish, pc);
+                };
                 v.reload();
                 pc += 1;
                 continue :vm v.step(publish, pc);

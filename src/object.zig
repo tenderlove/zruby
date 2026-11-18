@@ -614,6 +614,8 @@ pub fn freeze(rt: *Runtime, v: Value) Error!void {
 }
 
 fn reserveObjectIdField(rt: *Runtime, obj: handle.Local(ObjectHeader)) Error!void {
+    // Classes keep their id in `RClass.object_id`.
+    if (obj.get().isClass() or obj.get().isModule() or obj.get().isIClass()) return;
     const word = obj.ptr().shape();
     if (word.has_object_id or word.complex or word.layout == .side_table) return;
     if (word.layout == .none) {
@@ -755,6 +757,21 @@ pub const RObject = struct {
             return id_val;
         }
 
+        if (recv.isClass() or recv.isModule() or recv.isIClass()) {
+            const slot = &recv.cast(RClass).object_id;
+            const have = @atomicLoad(Value, slot, .acquire);
+            if (have != Value.absent) return have;
+            const scope = rt.newScope();
+            defer scope.release();
+            const cls = scope.holdRef(recv);
+            const id_val = try nextObjectId(rt);
+            const fresh = &cls.get().cast(RClass).object_id;
+            if (@cmpxchgStrong(Value, fresh, Value.absent, id_val, .acq_rel, .acquire)) |winner| return winner;
+            // Stored again for the barrier: the swap above told the collector nothing.
+            rt.heap.publishRef(cls.get(), fresh, id_val);
+            return id_val;
+        }
+
         if (recv.header().shape().has_object_id) {
             const shape_id = recv.header().shape().id;
             const idx = rt.shared.shapes.indexOf(shape_id, rt.id_object_id) orelse {
@@ -794,6 +811,7 @@ pub const RObject = struct {
     }
 
     fn objFreeze(rt: *Runtime, recv: Value) Error!Value {
+        if ((recv.isClass() or recv.isModule()) and !recv.isFrozen()) try rt.checkClassOwner(recv);
         const scope = rt.newScope();
         defer scope.release();
         const obj = scope.holdRef(recv);
@@ -1290,6 +1308,7 @@ pub fn forEachReference(
             if (cls.refined_class.isHeapObject()) visit(ctx, &cls.refined_class);
             if (cls.defined_at.isHeapObject()) visit(ctx, &cls.defined_at);
             if (cls.ivar_types.isHeapObject()) visit(ctx, &cls.ivar_types);
+            if (cls.object_id.isHeapObject()) visit(ctx, &cls.object_id);
         },
         .ivar_type => {
             const it = v.cast(class.RIvarType);

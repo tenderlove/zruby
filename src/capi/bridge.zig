@@ -1908,6 +1908,7 @@ pub export fn rb_gv_get(name: [*:0]const u8) callconv(.c) usize {
     var buf: [128]u8 = undefined;
     const gname = if (n.len > 0 and n[0] == '$') n else (std.fmt.bufPrint(&buf, "${s}", .{n}) catch n);
     const id = rt.intern(gname) catch |err| raiseErr(rt, err);
+    rt.checkGlobalAccess(id) catch |err| raiseErr(rt, err);
     return toC(rt, rt.globalGet(id));
 }
 
@@ -1921,6 +1922,7 @@ pub export fn rb_gv_set(name: [*:0]const u8, c_val: usize) callconv(.c) usize {
     defer scope.release();
     const held = scope.holdRef(val);
     const id = rt.intern(gname) catch |err| raiseErr(rt, err);
+    rt.checkGlobalAccess(id) catch |err| raiseErr(rt, err);
     unwrapVoid(rt, rt.globalSet(id, held.get()));
     return c_val;
 }

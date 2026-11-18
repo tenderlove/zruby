@@ -80,6 +80,9 @@ pub const RClass = struct {
     defined_at: Value = Value.absent,
     ivar_types: Value = Value.absent,
     is_refinement: bool = false,
+    /// Kept out of the fields, where adding it would change the shape: any Ractor may
+    /// ask, but only the owner may change the shape.
+    object_id: Value = Value.absent,
 
     comptime {
         std.debug.assert(@offsetOf(RClass, "fields") == @sizeOf(ObjectHeader));
