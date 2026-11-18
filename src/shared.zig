@@ -179,6 +179,7 @@ test "a second Ractor's runtime shares classes but not threads" {
         \\  def hi = "hi"
         \\end
         \\MAIN_THREAD = Thread.current
+        \\MAIN_THREAD_ID = Thread.current.object_id
     );
     const main = proc.runtime();
     const rt2 = try Runtime.initRactor(main);
@@ -187,13 +188,14 @@ test "a second Ractor's runtime shares classes but not threads" {
     main.shared.barrier.unpark(rt2);
     const out = try rt2.vm.evalString(mem,
         \\GC.start
-        \\[Greeter.new.hi, MAIN_THREAD.equal?(Thread.current), Thread.current.equal?(Thread.main)].inspect
+        \\[Greeter.new.hi, MAIN_THREAD_ID == Thread.current.object_id, Thread.current.equal?(Thread.main),
+        \\ (MAIN_THREAD rescue $!.class)].inspect
     );
     const got = try mem.dupe(u8, out.cast(RString).slice());
     defer mem.free(got);
     main.shared.barrier.park(rt2, .scheduler);
     main.shared.barrier.unpark(main);
-    try testing.expectEqualStrings("[\"hi\", false, true]", got);
+    try testing.expectEqualStrings("[\"hi\", false, true, Ractor::IsolationError]", got);
 
     const back = try proc.evalString(mem, "GC.start; [Greeter.new.hi, MAIN_THREAD.equal?(Thread.current)].inspect");
     try testing.expectEqualStrings("[\"hi\", true]", back.cast(RString).slice());
@@ -270,12 +272,12 @@ test "another Ractor reaches only its own copies of the Ractor-local globals" {
     const rt2 = try Runtime.initRactor(proc.runtime());
     const got = try evalAs(mem, proc.runtime(), rt2,
         \\[($g rescue $!.message), (($g = 2) rescue $!.message), $VERBOSE, ($VERBOSE = nil; $VERBOSE),
-        \\ $stdout.fileno, $stdout.equal?(STDOUT), $$ == Process.pid].inspect
+        \\ $stdout.fileno, (STDOUT rescue $!.class), $$ == Process.pid].inspect
     );
     defer mem.free(got);
     try testing.expectEqualStrings(
         "[\"can not access global variable $g from non-main Ractor\", " ++
-            "\"can not access global variable $g from non-main Ractor\", true, nil, 1, false, true]",
+            "\"can not access global variable $g from non-main Ractor\", true, nil, 1, Ractor::IsolationError, true]",
         got,
     );
     const main_view = try proc.evalString(mem, "[$g, $VERBOSE].inspect");
@@ -298,6 +300,41 @@ test "any Ractor gets a class's object_id, and only its owner freezes it" {
         \\[$id, "can not modify Greeter because it is created by another Ractor", true, true].inspect
     );
     try testing.expectEqualStrings(want.cast(RString).slice(), got);
+}
+
+test "another Ractor reads a class's constants and class variables only when they are shareable" {
+    const mem = testing.allocator;
+    const proc = try @import("process.zig").Process.init(mem);
+    defer proc.deinit(mem);
+    _ = try proc.evalString(mem,
+        \\class Greeter
+        \\  LIST = ["hi"]
+        \\  FROZEN = ["hi".freeze].freeze
+        \\  SHALLOW = ["hi"].freeze
+        \\  MADE = Ractor.make_shareable([{a: "hi"}])
+        \\  @@names = ["x"]
+        \\  @@count = 1
+        \\  def self.names = @@names
+        \\  def self.count = @@count
+        \\end
+    );
+
+    const rt2 = try Runtime.initRactor(proc.runtime());
+    const got = try evalAs(mem, proc.runtime(), rt2,
+        \\mine = Class.new { const_set(:LIST, ["mine"]) }
+        \\[(Greeter::LIST rescue [$!.class, $!.message]), Greeter::FROZEN, (Greeter::SHALLOW rescue $!.class),
+        \\ Greeter::MADE, (Greeter.const_get(:LIST) rescue $!.class), mine::LIST,
+        \\ (Greeter.names rescue [$!.class, $!.message]), Greeter.count,
+        \\ (Greeter.freeze rescue $!.class)].inspect
+    );
+    defer mem.free(got);
+    try testing.expectEqualStrings(
+        "[[Ractor::IsolationError, \"can not access non-shareable objects in constant Greeter::LIST of a class/module created by another Ractor.\"], " ++
+            "[\"hi\"], Ractor::IsolationError, [{a: \"hi\"}], Ractor::IsolationError, [\"mine\"], " ++
+            "[Ractor::IsolationError, \"can not read non-shareable class variable @@names of Greeter, which was created by another Ractor\"], 1, " ++
+            "Ractor::IsolationError]",
+        got,
+    );
 }
 
 const TableWriter = struct {

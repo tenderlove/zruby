@@ -77,6 +77,8 @@ pub fn initialize(rt: *Runtime) !void {
     for ([_][]const u8{ "key?", "has_key?", "include?", "member?" }) |name| {
         try rt.defineSingletonFrozenMethod(handle.get(), name, envHasKey);
     }
+    // Every Ractor shares the one `ENV`, behind `Shared.env_lock`.
+    object.markShareable(handle.get());
     _ = try rt.defineConst("ENV", handle.get());
 }
 

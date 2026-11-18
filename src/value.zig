@@ -410,6 +410,10 @@ pub const Value = enum(u64) {
                     );
                 }
             }
+            if (tgt.cast(RClass).owner != rt.ractor_id and !@import("ractor.zig").isShareable(rt, found_val)) {
+                var buf: [128]u8 = undefined;
+                return rt.raisef(rt.eRactorIsolationError, "can not read non-shareable class variable {s} of {s}, which was created by another Ractor", .{ rt.shared.symbols.nameOf(name), tgt.cast(RClass).class2name(&buf) });
+            }
             return found_val;
         }
 

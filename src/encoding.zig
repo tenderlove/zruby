@@ -923,6 +923,8 @@ pub const REncoding = struct {
             // receiver: a compacting collection moves `objs`, invalidating any
             // `RArray` pointer obtained before that allocation.
             const encoding = scope.holdRef(try RData.init(rt, rt.cEncoding, &encoding_data_type, cell));
+            // Immutable, and named by constants every Ractor reads.
+            @import("object.zig").markShareable(encoding.get());
             try objs.get().cast(RArray).push(rt, encoding.get());
         }
         rt.encodings = objs.get();

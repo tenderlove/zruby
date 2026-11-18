@@ -463,7 +463,7 @@ pub const RClass = struct {
 
         const scope = rt.newScope();
         defer scope.release();
-        if (orig.cast(RClass).owner != rt.ractor_id) return rt.raiseWith(rt.eRuntimeError, "can not copy a class/module created by another Ractor");
+        if (orig.cast(RClass).owner != rt.ractor_id) return rt.raiseWith(rt.eRactorIsolationError, "can not copy a class/module created by another Ractor");
         const d = scope.hold(RClass, dest);
         const o = scope.hold(RClass, orig);
 
@@ -1287,7 +1287,8 @@ pub const RClass = struct {
                 if (!try rt.autoloadConst(node.get(), id)) break;
                 continue;
             }
-            return node.get().cast(RClass).constGet(id) orelse break;
+            const val = node.get().cast(RClass).constGet(id) orelse break;
+            return rt.checkConstRead(node.get(), id, val);
         }
         const missing = try rt.intern("const_missing");
         return rt.funcall(mod.get(), missing, &.{Value.fromSymbolId(id)});

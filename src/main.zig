@@ -823,6 +823,7 @@ test {
     _ = @import("object.zig");
     _ = @import("shared.zig");
     _ = @import("barrier.zig");
+    _ = @import("ractor.zig");
     _ = @import("data.zig");
     _ = @import("string.zig");
     _ = @import("transcode.zig");

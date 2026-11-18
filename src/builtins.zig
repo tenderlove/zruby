@@ -68,6 +68,7 @@ pub const core_features = [_]Feature{
     .{ .name = "converter", .file = "<internal:converter>", .source = @embedFile("builtin/converter.rb") },
     .{ .name = "struct", .file = "<internal:struct>", .source = @embedFile("builtin/struct.rb") },
     .{ .name = "gc", .file = "<internal:gc>", .source = @embedFile("builtin/gc.rb") },
+    .{ .name = "ractor", .file = "<internal:ractor>", .source = @embedFile("builtin/ractor.rb") },
     .{ .name = "math", .file = "<internal:math>", .source = @embedFile("builtin/math.rb") },
     .{ .name = "random", .file = "<internal:random>", .source = @embedFile("builtin/random.rb") },
     .{ .name = "marshal", .file = "<internal:marshal>", .source = @embedFile("builtin/marshal.rb") },

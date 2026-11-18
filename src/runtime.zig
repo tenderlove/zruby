@@ -219,6 +219,9 @@ pub const Runtime = struct {
     eInterrupt: Value = Value.absent,
     eRuntimeError: Value = Value.absent,
     eFrozenError: Value = Value.absent,
+    cRactor: Value = Value.absent,
+    eRactorError: Value = Value.absent,
+    eRactorIsolationError: Value = Value.absent,
     eNoMethodError: Value = Value.absent,
     eArgumentError: Value = Value.absent,
     eUncaughtThrowError: Value = Value.absent,
@@ -294,6 +297,7 @@ pub const Runtime = struct {
     id_eq: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
     id_object_id: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
     id_last_status: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
+    id_freeze: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
 
     vm: *VM,
 
@@ -396,19 +400,19 @@ pub const Runtime = struct {
         const cls = class.resolveIClass().cast(RClass);
         if (cls.owner == self.ractor_id) return;
         var buf: [128]u8 = undefined;
-        return self.raisef(self.eRuntimeError, "can not modify {s} because it is created by another Ractor", .{cls.class2name(&buf)});
+        return self.raisef(self.eRactorIsolationError, "can not modify {s} because it is created by another Ractor", .{cls.class2name(&buf)});
     }
 
     pub fn checkConstOwner(self: *Runtime, class: Value) Error!void {
         if (class.resolveIClass().cast(RClass).owner == self.ractor_id) return;
-        return self.raiseWith(self.eRuntimeError, "can not set constants of classes/modules created by another Ractor");
+        return self.raiseWith(self.eRactorIsolationError, "can not set constants of classes/modules created by another Ractor");
     }
 
     pub fn checkIvarOwner(self: *Runtime, class: Value, name: SymbolId) Error!void {
         const cls = class.cast(RClass);
         if (cls.owner == self.ractor_id) return;
         var buf: [128]u8 = undefined;
-        return self.raisef(self.eRuntimeError, "can not set instance variables of classes/modules created by another Ractor ({s} from {s})", .{ self.shared.symbols.nameOf(name), cls.class2name(&buf) });
+        return self.raisef(self.eRactorIsolationError, "can not set instance variables of classes/modules created by another Ractor ({s} from {s})", .{ self.shared.symbols.nameOf(name), cls.class2name(&buf) });
     }
 
     /// `class` is where the variable lives, which may be above the receiver.
@@ -416,7 +420,15 @@ pub const Runtime = struct {
         const cls = class.cast(RClass);
         if (cls.owner == self.ractor_id) return;
         var buf: [128]u8 = undefined;
-        return self.raisef(self.eRuntimeError, "can not set class variable {s} of {s}, which was created by another Ractor", .{ self.shared.symbols.nameOf(name), cls.class2name(&buf) });
+        return self.raisef(self.eRactorIsolationError, "can not set class variable {s} of {s}, which was created by another Ractor", .{ self.shared.symbols.nameOf(name), cls.class2name(&buf) });
+    }
+
+    /// Another Ractor's constants are visible only when their values are shareable.
+    pub fn checkConstRead(self: *Runtime, class: Value, id: SymbolId, val: Value) Error!Value {
+        const cls = class.resolveIClass().cast(RClass);
+        if (cls.owner == self.ractor_id or @import("ractor.zig").isShareable(self, val)) return val;
+        var buf: [128]u8 = undefined;
+        return self.raisef(self.eRactorIsolationError, "can not access non-shareable objects in constant {s}::{s} of a class/module created by another Ractor.", .{ cls.class2name(&buf), self.shared.symbols.nameOf(id) });
     }
 
     /// From a collecting Ractor: park at the next safepoint.
@@ -503,6 +515,7 @@ pub const Runtime = struct {
         self.eInterrupt = try self.defineClass("Interrupt", self.eSignalException);
         self.eRuntimeError = try self.defineClass("RuntimeError", self.eStandardError);
         self.eFrozenError = try self.defineClass("FrozenError", self.eRuntimeError);
+        try @import("ractor.zig").initialize(self);
         self.eArgumentError = try self.defineClass("ArgumentError", self.eStandardError);
         self.eUncaughtThrowError = try self.defineClass("UncaughtThrowError", self.eArgumentError);
         self.eTypeError = try self.defineClass("TypeError", self.eStandardError);
@@ -542,6 +555,7 @@ pub const Runtime = struct {
         self.id_eq = try self.intern("==");
         self.id_object_id = try self.intern("object_id");
         self.id_last_status = try self.intern("$?");
+        self.id_freeze = try self.intern("freeze");
 
         // Before `RObject.initialize`, which defines methods on it. `Object` includes
         // it, so everything inherits from `Object` finds them.
@@ -715,6 +729,7 @@ pub const Runtime = struct {
         const scope = self.newScope();
         defer scope.release();
         const str = scope.holdRef(try self.newString(bytes));
+        str.get().freeze();
         try self.constSet(self.cObject, try self.intern(name), str.get());
     }
 
@@ -1157,7 +1172,7 @@ pub const Runtime = struct {
     /// For Ruby code and C extensions. Zig callers read globals without it.
     pub fn checkGlobalAccess(self: *Runtime, id: SymbolId) Error!void {
         if (self.ractor_id == 0 or self.isRactorLocalGlobal(id)) return;
-        return self.raisef(self.eRuntimeError, "can not access global variable {s} from non-main Ractor", .{self.shared.symbols.nameOf(id)});
+        return self.raisef(self.eRactorIsolationError, "can not access global variable {s} from non-main Ractor", .{self.shared.symbols.nameOf(id)});
     }
 
     pub fn rubyGlobalSet(self: *Runtime, id: SymbolId, val: Value) !void {
@@ -1373,7 +1388,7 @@ pub const Runtime = struct {
 
             const hit = found orelse return self.constMissing(owner.get(), id, Value.qnil);
             if (is_scoped and hit.private) return self.constMissing(owner.get(), id, hit.owner);
-            if (hit.value != Value.absent) return hit.value;
+            if (hit.value != Value.absent) return self.checkConstRead(hit.owner, id, hit.value);
             // A settled load bound the constant or dropped the entry, so the next pass
             // makes progress.
             if (!try self.autoloadConst(hit.owner, id)) return self.constMissing(owner.get(), id, Value.qnil);

@@ -416,7 +416,8 @@ pub const ObjectHeader = extern struct {
 
     pub const Bits = bitpack struct(u64) {
         layout: Layout,
-        /// Bit 0 `hash_from_address`, bit 1 `has_hash_field` — see `identityHash`.
+        /// Bit 0 `hash_from_address`, bit 1 `has_hash_field` (see `identityHash`), bit 2
+        /// `shareable_flag`.
         flags: u8 = 0,
         payload: Payload = .{ .raw = 0 },
         shape: ShapeWord = .{ .id = .root, .layout = .none },
@@ -626,6 +627,22 @@ fn reserveObjectIdField(rt: *Runtime, obj: handle.Local(ObjectHeader)) Error!voi
     if (index < obj.ptr().fieldsBase().len) return;
     if (index == 255) return;
     try growFields(rt, obj, index + 1);
+}
+
+/// Whether `object_id` could add its field to `v` without growing it.
+pub fn hasObjectIdRoom(rt: *Runtime, v: Value) bool {
+    const h = v.header();
+    const word = h.shape();
+    if (word.has_object_id or word.complex) return true;
+    return switch (word.layout) {
+        .side_table => true,
+        // Only blocks and methods allocate to get field storage.
+        .none => h.bits.layout != .block and h.bits.layout != .method,
+        .embedded, .spilled => blk: {
+            const n = rt.shared.shapes.at(word.id).field_count;
+            break :blk n == 255 or n < h.fieldsBase().len;
+        },
+    };
 }
 
 pub const RObject = struct {
@@ -1059,6 +1076,21 @@ pub fn kindOf(rt: *Runtime, obj: Value, mod: Value) Error!Value {
 const hash_from_address: u8 = 1 << 0;
 /// Materialized into the trailing word.
 const has_hash_field: u8 = 1 << 1;
+/// Set once a Ractor finds the object deep-frozen, and never cleared.
+const shareable_flag: u8 = 1 << 2;
+
+/// Its own byte, so setting a flag can't clobber a shape another Ractor is storing.
+fn flagsByte(v: Value) *u8 {
+    return @ptrCast(@as([*]u8, @ptrCast(&v.header().bits)) + @bitOffsetOf(ObjectHeader.Bits, "flags") / 8);
+}
+
+pub fn isMarkedShareable(v: Value) bool {
+    return @atomicLoad(u8, flagsByte(v), .acquire) & shareable_flag != 0;
+}
+
+pub fn markShareable(v: Value) void {
+    _ = @atomicRmw(u8, flagsByte(v), .Or, shareable_flag, .release);
+}
 
 pub fn mix64(word: u64) u64 {
     var h = word;
@@ -1076,9 +1108,7 @@ pub fn mix64(word: u64) u64 {
 pub fn identityHash(v: Value) u64 {
     const bits = &v.header().bits;
     if (bits.flags & has_hash_field != 0) return hashFieldPtr(v).*;
-    // A byte of its own, so this can't clobber a shape another Ractor is storing.
-    const flags: *u8 = @ptrCast(@as([*]u8, @ptrCast(bits)) + @bitOffsetOf(ObjectHeader.Bits, "flags") / 8);
-    _ = @atomicRmw(u8, flags, .Or, hash_from_address, .monotonic);
+    _ = @atomicRmw(u8, flagsByte(v), .Or, hash_from_address, .monotonic);
     return mix64(v.raw());
 }
 
