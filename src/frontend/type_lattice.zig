@@ -189,7 +189,7 @@ pub fn typeSetForRbsName(name: []const u8) ?TypeSet {
 /// lattice has no element for. Dropped here and not in the generator, so that
 /// `rbs_signatures` stays a faithful record of what was actually annotated.
 const annotated_rules = rules: {
-    @setEvalBranchQuota(100_000);
+    @setEvalBranchQuota(500_000);
     var buf: [rbs.signatures.len]ReturnRule = undefined;
     var len: usize = 0;
 
