@@ -365,24 +365,40 @@ pub const RNumeric = struct {
         return rt.raiseWith(rt.eZeroDivisionError, "divided by 0");
     }
 
+    fn bignumToLong(rt: *Runtime, v: Value) Error!i64 {
+        const big = v.cast(RBignum);
+        const ds = big.digits();
+        const limit: u64 = if (big.isNegative()) 1 << 63 else std.math.maxInt(i64);
+        if (ds.len == 1 and ds[0] <= limit) {
+            return if (big.isNegative()) @bitCast(0 -% ds[0]) else @intCast(ds[0]);
+        }
+        return rt.raiseWith(rt.eRangeError, "bignum too big to convert into 'long'");
+    }
+
     pub fn toLong(rt: *Runtime, v: Value) Error!i64 {
         if (v.isFixnum()) return v.toInt();
-        if (v.isBignum()) {
-            const big = v.cast(RBignum);
-            const ds = big.digits();
-            const limit: u64 = if (big.isNegative()) 1 << 63 else std.math.maxInt(i64);
-            if (ds.len == 1 and ds[0] <= limit) {
-                return if (big.isNegative()) @bitCast(0 -% ds[0]) else @intCast(ds[0]);
-            }
-            return rt.raiseWith(rt.eRangeError, "bignum too big to convert into 'long'");
-        }
+        if (v.isBignum()) return bignumToLong(rt, v);
         if (v.isFloat()) {
             const d = @trunc(v.floatValue());
             if (d >= -0x1p63 and d < 0x1p63) return @intFromFloat(d);
             var buf: [66]u8 = undefined;
             return rt.raisef(rt.eRangeError, "float {s} out of range of integer", .{formatFloat(&buf, v.floatValue())});
         }
-        return conversionError(rt, v);
+        const scope = rt.newScope();
+        defer scope.release();
+        const held = scope.holdRef(v);
+        const id_to_int = try rt.intern("to_int");
+        if (try @import("object.zig").RObject.respondTo(rt, held.get(), Value.fromSymbolId(id_to_int), true)) {
+            const converted = try rt.dispatch(id_to_int, held.get(), &.{});
+            if (converted.isFixnum()) return converted.toInt();
+            if (converted.isBignum()) return bignumToLong(rt, converted);
+            return rt.raisef(rt.eTypeError, "can't convert {s} into Integer ({s}#to_int gives {s})", .{
+                rt.nameOfClassOf(held.get()),
+                rt.nameOfClassOf(held.get()),
+                rt.nameOfClassOf(converted),
+            });
+        }
+        return conversionError(rt, held.get());
     }
 
     /// The `rb_to_int` failure, which names `nil`, `true` and `false` by value

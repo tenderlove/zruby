@@ -166,7 +166,7 @@ pub const REncoding = struct {
         defer scope.release();
         const held = scope.holdRef(arg);
         const id_to_str = try rt.intern("to_str");
-        if (rt.findMethod(held.get(), id_to_str) != null) {
+        if (try @import("object.zig").RObject.respondTo(rt, held.get(), Value.fromSymbolId(id_to_str), true)) {
             const converted = try rt.dispatch(id_to_str, held.get(), &.{});
             if (!converted.isString()) {
                 return rt.raisef(rt.eTypeError, "can't convert {s} into String ({s}#to_str gives {s})", .{

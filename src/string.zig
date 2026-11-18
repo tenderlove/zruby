@@ -135,13 +135,14 @@ pub const RString = struct {
         return std.mem.eql(u8, l, r);
     }
 
-    /// `String#+` — a new string with `other`'s bytes appended. The operand must
-    /// be a String.
+    /// `String#+` — a new string with `other`'s bytes appended.
     fn strPlus(rt: *Runtime, recv: Value, other: Value) Error!Value {
-        if (!other.isString()) {
-            return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(other)});
-        }
-        return concat(rt, recv, other);
+        if (other.isString()) return concat(rt, recv, other);
+        const scope = rt.newScope();
+        defer scope.release();
+        const lhs = scope.holdRef(recv);
+        const rhs = try encoding.REncoding.coerceToStr(rt, other);
+        return concat(rt, lhs.get(), rhs);
     }
 
     pub fn concat(rt: *Runtime, recv: Value, other: Value) Error!Value {

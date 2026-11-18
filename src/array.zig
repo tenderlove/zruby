@@ -38,16 +38,28 @@ pub const RArray = struct {
 
     /// `Array#[]`
     pub fn arrayAref(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
-        return switch (args.len) {
-            1 => arrayGet(rt, recv, args[0]),
-            2 => subseq(rt, recv, try indexArg(rt, args[0]), try indexArg(rt, args[1])),
-            else => rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 1..2)", .{args.len}),
-        };
+        switch (args.len) {
+            1 => return arrayGet(rt, recv, args[0]),
+            2 => {
+                const scope = rt.newScope();
+                defer scope.release();
+                const ary = scope.holdRef(recv);
+                const len_arg = scope.holdRef(args[1]);
+                const start = try indexArg(rt, args[0]);
+                const count = try indexArg(rt, len_arg.get());
+                return subseq(rt, ary.get(), start, count);
+            },
+            else => return rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 1..2)", .{args.len}),
+        }
     }
 
     pub fn arrayGet(rt: *Runtime, recv: Value, index: Value) Error!Value {
         if (index.isLayout(.range)) return sliceRange(rt, recv, index.cast(RRange));
-        return recv.cast(Self).get(try indexArg(rt, index));
+        const scope = rt.newScope();
+        defer scope.release();
+        const ary = scope.hold(Self, recv);
+        const idx = try indexArg(rt, index);
+        return ary.ptr().get(idx);
     }
 
     /// `a[b..e]`: a new Array of the elements the range covers, or nil when it starts

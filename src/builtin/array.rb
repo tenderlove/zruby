@@ -25,11 +25,33 @@ class Array
   #
   # @frozen
   # @rbs self: Array
-  #: (?Integer, ?untyped) ?{ (Integer) -> untyped } -> Array
-  def initialize size = 0, default = nil
-    n = Primitive.coerce_to(size, :int)
+  #: (*untyped) ?{ (Integer) -> untyped } -> Array
+  def initialize *args
+    if args.empty?
+      clear
+      return self
+    end
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..2)" if args.size > 2
+
+    if args.size == 1
+      arg = args[0]
+      return replace(arg) if Primitive.rb_builtin_is_array(arg)
+      if arg.respond_to?(:to_ary, true)
+        converted = arg.__send__(:to_ary)
+        unless nil.equal?(converted)
+          unless Primitive.rb_builtin_is_array(converted)
+            raise TypeError, "can't convert #{arg.class} to Array (#{arg.class}#to_ary gives #{converted.class})"
+          end
+          return replace(converted)
+        end
+      end
+    end
+
+    n = Primitive.coerce_to(args[0], :long)
     raise ArgumentError, "negative array size" if n < 0
 
+    default = args.size == 2 ? args[1] : nil
+    clear
     i = 0
     if block_given?
       while i < n
@@ -689,7 +711,9 @@ class Array
               out = out + "[...]"
             end
           else
-            out = out + item.inspect
+            s = item.inspect
+            s = s.to_s unless Primitive.rb_builtin_is_string(s)
+            out = out + s
           end
         else
           out = out + "]"

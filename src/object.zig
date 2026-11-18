@@ -770,26 +770,35 @@ pub const RObject = struct {
 
     /// `respond_to?(name)` and `Primitive.rb_respond_to(obj, name)`.
     pub fn objRespondTo(rt: *Runtime, recv: Value, name: Value) Error!Value {
-        return respondToImpl(rt, recv, name, false);
+        return Value.fromBool(try respondTo(rt, recv, name, false));
     }
 
     /// `Kernel#respond_to?(name, include_all = false)`.
     fn objRespondToRuby(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
         if (args.len < 1 or args.len > 2) return rt.raiseArityRange(args.len, 1, 2);
         const include_all = args.len == 2 and args[1].isTruthy();
-        return respondToImpl(rt, recv, args[0], include_all);
+        return Value.fromBool(try respondTo(rt, recv, args[0], include_all));
     }
 
-    fn respondToImpl(rt: *Runtime, recv: Value, name: Value, include_all: bool) Error!Value {
+    pub fn respondTo(rt: *Runtime, recv: Value, name: Value, include_all: bool) Error!bool {
+        const scope = rt.newScope();
+        defer scope.release();
+        const obj = scope.holdRef(recv);
         const id = try rt.nameArgToId(name);
-        const found = rt.findMethodWithCref(recv, id, rt.currentCref()) orelse return Value.qfalse;
-        var zsuper_visi: ?RMethod.Visibility = null;
-        const resolved = rt.resolveZSuperVisi(rt.classOf(recv), found, &zsuper_visi) orelse return Value.qfalse;
-        if (!include_all) {
-            const visi = zsuper_visi orelse resolved.cast(RMethod).visibility;
-            if (visi != .public) return Value.qfalse;
+        if (rt.findMethodWithCref(obj.get(), id, rt.currentCref())) |found| {
+            var zsuper_visi: ?RMethod.Visibility = null;
+            if (rt.resolveZSuperVisi(rt.classOf(obj.get()), found, &zsuper_visi)) |resolved| {
+                if (include_all) return true;
+                const visi = zsuper_visi orelse resolved.cast(RMethod).visibility;
+                return visi == .public;
+            }
         }
-        return Value.qtrue;
+        const id_rtm = try rt.intern("respond_to_missing?");
+        if (rt.findMethod(obj.get(), id_rtm) != null) {
+            const res = try rt.dispatch(id_rtm, obj.get(), &.{ Value.fromSymbolId(id), Value.fromBool(include_all) });
+            return res.isTruthy();
+        }
+        return false;
     }
 
     /// `instance_variable_set(name, value)`, and `Primitive.rb_setiv(obj, name, value)`.

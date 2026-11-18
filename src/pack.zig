@@ -133,7 +133,25 @@ fn intBits(rt: *Runtime, v: Value) Error!u64 {
         if (@abs(t) < 0x1p63) return @bitCast(@as(i64, @intFromFloat(t)));
         return intBits(rt, try bignum.fromF64(rt, t));
     }
-    return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{convName(rt, v)});
+    const scope = rt.newScope();
+    defer scope.release();
+    const held = scope.holdRef(v);
+    const id_to_int = try rt.intern("to_int");
+    if (try @import("object.zig").RObject.respondTo(rt, held.get(), Value.fromSymbolId(id_to_int), true)) {
+        const converted = try rt.dispatch(id_to_int, held.get(), &.{});
+        if (converted.isFixnum()) return @bitCast(converted.toInt());
+        if (converted.isBignum()) {
+            const big = converted.cast(RBignum);
+            const low: u64 = if (big.digits().len > 0) big.digits()[0] else 0;
+            return if (big.isNegative()) 0 -% low else low;
+        }
+        return rt.raisef(rt.eTypeError, "can't convert {s} into Integer ({s}#to_int gives {s})", .{
+            convName(rt, held.get()),
+            convName(rt, held.get()),
+            convName(rt, converted),
+        });
+    }
+    return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{convName(rt, held.get())});
 }
 
 fn floatOf(rt: *Runtime, v: Value) Error!f64 {
@@ -194,10 +212,8 @@ pub fn builtinAryPack(rt: *Runtime, ary: Value, fmt: Value, buffer: Value) Error
                 if (!from.isNil() and from == buf.get()) {
                     return rt.raiseWith(rt.eArgumentError, "cannot pack buffer object into itself");
                 }
-                if (!from.isNil() and !from.isString()) {
-                    return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{convName(rt, from)});
-                }
-                const bytes: []const u8 = if (from.isNil()) "" else from.cast(RString).slice();
+                const s_val = if (from.isNil()) Value.qnil else if (from.isString()) from else try @import("encoding.zig").REncoding.coerceToStr(rt, from);
+                const bytes: []const u8 = if (s_val.isNil()) "" else s_val.cast(RString).slice();
                 switch (dir.count) {
                     .star => {
                         try out.appendSlice(rt.mem, bytes);
@@ -288,14 +304,11 @@ fn readBits(bytes: []const u8, size: u8, endian: std.builtin.Endian) u64 {
 }
 
 pub fn strUnpack(rt: *Runtime, recv: Value, fmt: Value) Error!Value {
-    if (!fmt.isString()) {
-        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(fmt)});
-    }
-
     const scope = rt.newScope();
     defer scope.release();
     const src = scope.hold(RString, recv);
-    const tmpl = scope.hold(RString, fmt);
+    const fmt_str = if (fmt.isString()) fmt else try @import("encoding.zig").REncoding.coerceToStr(rt, fmt);
+    const tmpl = scope.hold(RString, fmt_str);
 
     const total = try unpackLength(rt, src.ptr().byteLen(), tmpl.ptr().slice());
     const arr = scope.hold(RArray, try RArray.init(rt, total, rt.cArray));
