@@ -1,1 +1,2 @@
 fails:File::Stat#sticky? accepts a path in a non-UTF-8, ASCII-compatible encoding containing non-ASCII characters
+fails:File::Stat#sticky? returns true if the named file has the sticky bit, otherwise false

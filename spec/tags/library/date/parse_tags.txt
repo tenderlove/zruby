@@ -1,0 +1,9 @@
+fails:Date#parse parses a day name into a Date object
+fails:Date#parse parses a month name into a Date object
+fails:Date#parse parses a month day into a Date object
+fails:Date#parse parses DD as month day number
+fails:Date#parse parses DDD as year day number
+fails:Date#parse parses MMDD as month and day
+fails:Date#parse parses YYDDD as year and day number in 1969--2068
+fails:Date#parse parses YYMMDD as year, month and day in 1969--2068
+fails:Date#parse parses YYYYDDD as year and day number

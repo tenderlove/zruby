@@ -470,6 +470,13 @@ class Numeric
     self
   end
 
+  # @frozen
+  #: (untyped) -> [Numeric, Numeric]
+  def coerce other
+    return [other, self] if instance_of?(other.class)
+    [Float(other), Float(self)]
+  end
+
   private
 
   # 0, 1 or 2 for half up, even or down, from `round`'s `half:`.

@@ -1,0 +1,4 @@
+fails:Date#strftime should be able to show the week number with the week starting on Sunday (%U) and Monday (%W)
+fails:Date#strftime supports GNU modificators
+fails:Date#strftime shows the number of milliseconds since epoch
+fails:Date#strftime should be able to show a full notation

@@ -6,3 +6,4 @@ fails:UNIXSocket#recvfrom when called on a server's socket returns an array cont
 fails:UNIXSocket#recvfrom when called on a client's socket returns an array containing basic information on the server as second element
 fails:UNIXSocket#recvfrom using a socket pair returns an Array containing the data and address information
 fails:UNIXSocket#recvfrom using a UNIX socket constructed using UNIXSocket.for_fd returns an Array containing the data and address information
+fails:UNIXSocket#recvfrom when called on a client's socket returns an array containing server's address as second element

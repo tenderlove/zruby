@@ -1,0 +1,2 @@
+fails:Date::Infinity should be able to check whether Infinity is infinite
+fails:Date::Infinity should be able to use -@ and +@ for Date::Infinity

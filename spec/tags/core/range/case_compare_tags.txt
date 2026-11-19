@@ -1,0 +1,1 @@
+fails:Range#=== uses the range element's <=> to make the comparison

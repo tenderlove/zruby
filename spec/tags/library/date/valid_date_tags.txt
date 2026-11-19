@@ -1,0 +1,1 @@
+fails:Date.valid_date? handles negative months and days

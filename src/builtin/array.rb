@@ -875,4 +875,22 @@ class Array
     end
     out
   end
+
+  # @frozen
+  #: (Integer) -> Array[untyped]
+  #: (String) -> String
+  public def * arg
+    if Primitive.rb_respond_to(arg, :to_str)
+      return join(Primitive.coerce_to(arg, :str))
+    end
+    n = Primitive.coerce_to(arg, :long)
+    raise ArgumentError, "negative argument" if n < 0
+    res = []
+    i = 0
+    while i < n
+      res.concat(self)
+      i += 1
+    end
+    res
+  end
 end

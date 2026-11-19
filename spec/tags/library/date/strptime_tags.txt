@@ -1,0 +1,20 @@
+fails:Date#strptime parses a full day name
+fails:Date#strptime parses a short day name
+fails:Date#strptime parses a full month name
+fails:Date#strptime parses a short month name
+fails:Date#strptime parses a century
+fails:Date#strptime parses a month day with leading zeroes
+fails:Date#strptime parses a month day with leading spaces
+fails:Date#strptime parses a commercial year with leading zeroes
+fails:Date#strptime parses a commercial year with only two digits
+fails:Date#strptime parses a year day with leading zeroes
+fails:Date#strptime parses a month with leading zeroes
+fails:Date#strptime parses a week number for a week starting on Sunday
+fails:Date#strptime parses a week number for a week starting on Monday
+fails:Date#strptime parses a commercial week day
+fails:Date#strptime parses a commercial week
+fails:Date#strptime parses a week day
+fails:Date#strptime parses a full date
+fails:Date#strptime parses a date with slashes
+fails:Date#strptime parses a date given MM/DD/YY
+fails:Date#strptime parses a date given in full notation

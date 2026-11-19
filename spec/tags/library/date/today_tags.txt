@@ -1,0 +1,1 @@
+fails:Date.today sets Date object to the current date

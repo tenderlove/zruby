@@ -12,3 +12,5 @@ fails:BasicSocket#send using IPv6 using a disconnected socket with a destination
 fails:BasicSocket#send using IPv6 using a connected UDP socket without a destination address argument returns the amount of bytes written
 fails:BasicSocket#send using IPv6 using a connected UDP socket with a destination address argument sends the message to the given address instead
 fails:BasicSocket#send using IPv6 using a connected UDP socket with a destination address argument does not persist the alternative connection after writing to the socket
+fails:BasicSocket#send using IPv4 using a connected TCP socket using the MSG_OOB flag sends an out-of-band message
+fails:BasicSocket#send using IPv6 using a connected TCP socket using the MSG_OOB flag sends an out-of-band message

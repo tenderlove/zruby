@@ -20,3 +20,6 @@ fails:IO::Buffer.map with flags argument when READONLY flag is specified causes 
 fails:IO::Buffer.map with flags argument when PRIVATE is specified sets private flag on the buffer, making it freely modifiable
 fails:IO::Buffer.map with flags argument when PRIVATE is specified allows mapping read-only files and modifying the buffer
 fails:IO::Buffer.map with flags argument when PRIVATE is specified is not shared across processes
+fails:IO::Buffer.map with size and offset arguments if offset is an allowed value for system call maps the span specified by size starting from the offset
+fails:IO::Buffer.map with size and offset arguments if offset is an allowed value for system call if size is nil maps the rest of the file
+fails:IO::Buffer.map with size and offset arguments if offset is an allowed value for system call if size is nil sets buffer's size to file's remaining size

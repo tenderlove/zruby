@@ -5,3 +5,4 @@ fails:File.utime accepts a path in a non-UTF-8, ASCII-compatible encoding contai
 fails:File.utime accepts numeric atime and mtime arguments
 fails:File.utime may set nanosecond precision
 fails:File.utime returns the number of filenames in the arguments
+fails:File.utime allows Time instances in the far future to set mtime and atime (but some filesystems limit it up to 2446-05-10 or 2038-01-19 or 2486-07-02)

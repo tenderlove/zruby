@@ -775,6 +775,11 @@ pub fn build(b: *std.Build) void {
         .install_subdir = "",
     });
     b.installDirectory(.{
+        .source_dir = b.path("lib"),
+        .install_dir = .{ .custom = ruby_lib_dir },
+        .install_subdir = "",
+    });
+    b.installDirectory(.{
         .source_dir = b.path("src/capi/include"),
         .install_dir = .{ .custom = "include/zruby-" ++ ruby_version },
         .install_subdir = "",

@@ -5,3 +5,4 @@ fails:The --enable and --disable flags can be used with rubyopt
 fails:The --enable and --disable flags can be used with frozen-string-literal
 fails:The --enable and --disable flags can be used with all for disable
 fails:The --enable and --disable flags prints a warning for unknown features
+fails:The --enable and --disable flags can be used with all for enable
