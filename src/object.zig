@@ -783,7 +783,19 @@ pub const RObject = struct {
 
     /// `respond_to?(name)` and `Primitive.rb_respond_to(obj, name)`.
     pub fn objRespondTo(rt: *Runtime, recv: Value, name: Value) Error!Value {
-        return Value.fromBool(try respondTo(rt, recv, name, false));
+        const scope = rt.newScope();
+        defer scope.release();
+        const obj = scope.holdRef(recv);
+        const nm = scope.holdRef(name);
+        const id_rt = try rt.intern("respond_to?");
+        if (rt.findMethod(obj.get(), id_rt)) |mv| {
+            const m = mv.cast(RMethod);
+            if (m.iseq != Value.absent or m.owner != rt.mKernel) {
+                const res = try rt.dispatch(id_rt, obj.get(), &.{nm.get()});
+                return Value.fromBool(res.isTruthy());
+            }
+        }
+        return Value.fromBool(try respondTo(rt, obj.get(), nm.get(), false));
     }
 
     /// `Kernel#respond_to?(name, include_all = false)`.

@@ -85,6 +85,30 @@ class Integer
   end
 
   # @frozen
+  #: (Integer) ?{ (Integer) -> void } -> (Integer | Enumerator)
+  def upto limit
+    return to_enum(:upto, limit) { self > limit ? 0 : limit - self + 1 } unless block_given?
+    i = self
+    while i <= limit
+      yield i
+      i += 1
+    end
+    self
+  end
+
+  # @frozen
+  #: (Integer) ?{ (Integer) -> void } -> (Integer | Enumerator)
+  def downto limit
+    return to_enum(:downto, limit) { self < limit ? 0 : self - limit + 1 } unless block_given?
+    i = self
+    while i >= limit
+      yield i
+      i -= 1
+    end
+    self
+  end
+
+  # @frozen
   #: () -> Integer
   def succ
     self + 1

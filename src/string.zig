@@ -612,18 +612,49 @@ pub const RString = extern struct {
         return .qnil;
     }
 
+    pub fn builtinStrCheckByteBoundary(rt: *Runtime, str: Value, pos_val: Value) Error!Value {
+        const s = str.cast(RString).slice();
+        const pos: usize = @intCast(pos_val.toInt());
+        if (pos == 0 or pos == s.len) return .qnil;
+        const w = encoding.chars.Walker.init(str.encodingIndex(), str.coderange());
+        if (w.single) return .qnil;
+        const head = encoding.onig.c.onigenc_get_left_adjust_char_head(w.enc, s.ptr, s.ptr + pos, s.ptr + s.len);
+        if (@intFromPtr(head) != @intFromPtr(s.ptr + pos)) {
+            return rt.raisef(rt.eIndexError, "offset {d} does not land on character boundary", .{pos});
+        }
+        return .qnil;
+    }
+
     /// `Primitive.rb_str_rindex(str, sub, max_char)`: character offset of the last `sub`
     /// starting at or before character `max_char`.
     pub fn builtinStrRindex(rt: *Runtime, str: Value, sub: Value, max_char: Value) Error!Value {
-        _ = try encoding.check(rt, str, sub);
         const s = str.cast(RString).slice();
-        const n = sub.cast(RString).slice();
         const w = encoding.chars.Walker.init(str.encodingIndex(), str.coderange());
         const pos_char: usize = @intCast(max_char.toInt());
         const max_byte = w.offsetOf(s, pos_char);
-        if (n.len == 0) return Value.fromInt(@intCast(pos_char));
+        return strRindexAtByte(rt, str, sub, max_byte, pos_char, false);
+    }
+
+    pub fn builtinStrByterindex(rt: *Runtime, str: Value, sub: Value, max_byte_val: Value) Error!Value {
+        const max_byte: usize = @intCast(max_byte_val.toInt());
+        return strRindexAtByte(rt, str, sub, max_byte, 0, true);
+    }
+
+    fn strRindexAtByte(
+        rt: *Runtime,
+        str: Value,
+        sub: Value,
+        max_byte: usize,
+        pos_char: usize,
+        return_bytes: bool,
+    ) Error!Value {
+        _ = try encoding.check(rt, str, sub);
+        const s = str.cast(RString).slice();
+        const n = sub.cast(RString).slice();
+        if (n.len == 0) return Value.fromInt(@intCast(if (return_bytes) max_byte else pos_char));
         if (n.len > s.len) return .qnil;
 
+        const w = encoding.chars.Walker.init(str.encodingIndex(), str.coderange());
         var i = max_byte;
         const limit = s.len - n.len;
         if (i > limit) {
@@ -635,8 +666,8 @@ pub const RString = extern struct {
         }
         while (true) {
             if (std.mem.eql(u8, s[i .. i + n.len], n)) {
-                const char_idx = if (w.single) i else w.count(s[0..i]);
-                return Value.fromInt(@intCast(char_idx));
+                const out = if (return_bytes or w.single) i else w.count(s[0..i]);
+                return Value.fromInt(@intCast(out));
             }
             if (i == 0) break;
             i = if (w.single) i - 1 else (prevCharHead(w.enc, s, i) orelse break);

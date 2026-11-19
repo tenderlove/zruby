@@ -102,12 +102,16 @@ pub const RRegexp = struct {
         const enc = encodingFor(idx) orelse {
             return rt.raisef(rt.eRegexpError, "regexp encoding {s} is not supported yet", .{encoding.name(idx)});
         };
+        var effective_opts = opts;
+        if (src.coderange() != .seven_bit and !effective_opts.encoding_none) {
+            effective_opts.fixed_encoding = true;
+        }
 
         // Compiled before the cell is allocated: `compile` holds a pointer into
         // `src`'s inline bytes, and `allocCell` can move it.
         var buf: [c.ONIG_MAX_ERROR_MESSAGE_LEN]u8 = undefined;
-        const msg = compile(src.cast(RString).slice(), enc, opts, &buf) catch |err| return err;
-        if (msg.len != 0) return raiseBadPattern(rt, msg, src, opts);
+        const msg = compile(src.cast(RString).slice(), enc, effective_opts, &buf) catch |err| return err;
+        if (msg.len != 0) return raiseBadPattern(rt, msg, src, effective_opts);
         const reg = compiled;
 
         const scope = rt.newScope();
@@ -123,7 +127,7 @@ pub const RRegexp = struct {
             .header = .{
                 .bits = .{
                     .layout = .regexp,
-                    .payload = .{ .regexp = .{ .options = @bitCast(opts), .enc = @backingInt(idx) } },
+                    .payload = .{ .regexp = .{ .options = @bitCast(effective_opts), .enc = @backingInt(idx) } },
                 },
                 .class = rt.cRegexp,
             },
@@ -248,9 +252,10 @@ pub const RRegexp = struct {
         return Value.fromBool(!(try matchAgainst(rt, re, str, 0, true)).isNil());
     }
 
-    pub fn builtinRegRindex(rt: *Runtime, re_val: Value, subject: Value, pos_char: Value) Error!Value {
-        const pos_i = pos_char.toInt();
-        if (pos_i < 0) {
+    pub fn builtinRegByteindex(rt: *Runtime, re_val: Value, subject: Value, pos_byte_val: Value) Error!Value {
+        const pos_i = pos_byte_val.toInt();
+        const bytes = subject.cast(RString).slice();
+        if (pos_i < 0 or pos_i > bytes.len) {
             _ = try rt.setBackref(Value.qnil);
             return Value.qnil;
         }
@@ -261,9 +266,48 @@ pub const RRegexp = struct {
         c.onig_region_init(&region);
         defer c.onig_region_free(&region, 0);
 
+        const end = bytes.ptr + bytes.len;
+        const start = bytes.ptr + @as(usize, @intCast(pos_i));
+        const pos = c.onig_search(re.ptr, bytes.ptr, end, start, end, &region, c.ONIG_OPTION_NONE);
+        if (pos >= 0) {
+            _ = try rt.setBackref(try RMatchData.init(rt, re_val, subject, &region));
+            return Value.fromInt(region.beg[0]);
+        }
+        _ = try rt.setBackref(Value.qnil);
+        return Value.qnil;
+    }
+
+    pub fn builtinRegRindex(rt: *Runtime, re_val: Value, subject: Value, pos_char: Value) Error!Value {
+        const pos_i = pos_char.toInt();
+        if (pos_i < 0) {
+            _ = try rt.setBackref(Value.qnil);
+            return Value.qnil;
+        }
         const bytes = subject.cast(RString).slice();
         const w = encoding.chars.Walker.init(subject.encodingIndex(), subject.coderange());
         const from = w.offsetOf(bytes, @intCast(pos_i));
+        return regRindexAtByte(rt, re_val, subject, from, false);
+    }
+
+    pub fn builtinRegByterindex(rt: *Runtime, re_val: Value, subject: Value, pos_byte: Value) Error!Value {
+        const pos_i = pos_byte.toInt();
+        if (pos_i < 0) {
+            _ = try rt.setBackref(Value.qnil);
+            return Value.qnil;
+        }
+        return regRindexAtByte(rt, re_val, subject, @intCast(pos_i), true);
+    }
+
+    fn regRindexAtByte(rt: *Runtime, re_val: Value, subject: Value, from: usize, return_bytes: bool) Error!Value {
+        const re = try castRegexp(rt, re_val);
+        try re.prepare(rt, subject);
+
+        var region: c.OnigRegion = undefined;
+        c.onig_region_init(&region);
+        defer c.onig_region_free(&region, 0);
+
+        const bytes = subject.cast(RString).slice();
+        const w = encoding.chars.Walker.init(subject.encodingIndex(), subject.coderange());
         var off = @min(from, bytes.len);
         const gpos = bytes.ptr + off;
         const end = bytes.ptr + bytes.len;
@@ -271,8 +315,8 @@ pub const RRegexp = struct {
             const pos = c.onig_search_gpos(re.ptr, bytes.ptr, end, gpos, bytes.ptr + off, end, &region, c.ONIG_OPTION_NONE);
             if (pos == @as(c.OnigPosition, @intCast(off))) {
                 _ = try rt.setBackref(try RMatchData.init(rt, re_val, subject, &region));
-                const char_idx = if (w.single) off else w.count(bytes[0..off]);
-                return Value.fromInt(@intCast(char_idx));
+                const out = if (return_bytes or w.single) off else w.count(bytes[0..off]);
+                return Value.fromInt(@intCast(out));
             }
             if (off == 0) break;
             if (w.single) {

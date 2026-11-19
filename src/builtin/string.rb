@@ -387,6 +387,39 @@ class String
   end
 
   # @frozen
+  #: (String | Regexp, ?untyped) -> Integer?
+  def byteindex substr, offset = 0
+    sub = substr.is_a?(Regexp) ? substr : Primitive.coerce_to(substr, :str)
+    bs = bytesize
+    pos = Primitive.coerce_to(offset, :long)
+    pos += bs if pos < 0
+    return nil if pos < 0 || pos > bs
+    Primitive.rb_str_check_byte_boundary(self, pos)
+    if sub.is_a?(Regexp)
+      Primitive.rb_reg_byteindex(sub, self, pos)
+    else
+      Primitive.rb_str_index(self, sub, pos)
+    end
+  end
+
+  # @frozen
+  #: (String | Regexp, ?untyped) -> Integer?
+  def byterindex substr, offset = bytesize
+    sub = substr.is_a?(Regexp) ? substr : Primitive.coerce_to(substr, :str)
+    bs = bytesize
+    pos = Primitive.coerce_to(offset, :long)
+    pos += bs if pos < 0
+    return nil if pos < 0
+    pos = bs if pos > bs
+    Primitive.rb_str_check_byte_boundary(self, pos)
+    if sub.is_a?(Regexp)
+      Primitive.rb_reg_byterindex(sub, self, pos)
+    else
+      Primitive.rb_str_byterindex(self, sub, pos)
+    end
+  end
+
+  # @frozen
   #: (String) -> bool
   def include? other
     !Primitive.rb_str_index(self, Primitive.coerce_to(other, :str), 0).nil?
