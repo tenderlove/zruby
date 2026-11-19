@@ -751,6 +751,7 @@ pub const RString = extern struct {
         try rt.defineFrozenMethod(rt.cString, "tr", strTr);
         try rt.defineFrozenMethod(rt.cString, "delete", strDelete);
         try rt.defineFrozenMethod(rt.cString, "delete!", strDeleteBang);
+        try rt.defineFrozenMethod(rt.cString, "ord", strOrd);
     }
 
     fn strTr(rt: *Runtime, recv: Value, from_val: Value, to_val: Value) Error!Value {
@@ -1113,6 +1114,31 @@ pub const RString = extern struct {
 
     fn strSwapcaseBang(rt: *Runtime, recv: Value) Error!Value {
         return caseMap(rt, recv, .swapcase, true);
+    }
+
+    fn strOrd(rt: *Runtime, recv: Value) Error!Value {
+        const bytes = recv.cast(RString).slice();
+        if (bytes.len == 0) return rt.raiseWith(rt.eArgumentError, "empty string");
+        const idx = recv.encodingIndex();
+        const cp = encoding.onig.mbcToCode(bytes, idx) catch |err| switch (err) {
+            error.InvalidByteSequence => return rt.raisef(rt.eArgumentError, "invalid byte sequence in {s}", .{encoding.name(idx)}),
+            error.UnknownEncoding => return rt.raisef(rt.eArgumentError, "unknown encoding", .{}),
+            else => |e| return e,
+        };
+        return Value.fromInt(@intCast(cp));
+    }
+
+    pub fn builtinStrDowncaseFold(rt: *Runtime, s: Value) Error!Value {
+        if (!s.isString()) return rt.raiseWith(rt.eTypeError, "expected String");
+        const idx = s.encodingIndex();
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(rt.mem);
+        const changed = encoding.onig.caseMap(rt.mem, &out, s.cast(RString).slice(), idx, .downcase_fold) catch |err| switch (err) {
+            error.InvalidByteSequence, error.UnknownEncoding => return s,
+            else => |e| return e,
+        };
+        if (!changed) return s;
+        return rt.newStringIn(out.items, idx);
     }
 
     fn caseMap(rt: *Runtime, recv: Value, op: encoding.onig.Op, bang: bool) Error!Value {

@@ -144,8 +144,8 @@ pub fn init() void {
     if (c.onig_initialize(&encs, encs.len) != 0) @panic("onig_initialize failed");
 }
 
-/// `String#upcase`, `#downcase`, `#capitalize` and `#swapcase`.
-pub const Op = enum { upcase, downcase, capitalize, swapcase };
+/// `String#upcase`, `#downcase`, `#capitalize`, `#swapcase`, and case folding.
+pub const Op = enum { upcase, downcase, capitalize, swapcase, downcase_fold };
 
 pub const Error = error{
     /// The string is not valid in its encoding. Ruby raises
@@ -160,6 +160,7 @@ pub const Error = error{
 const case_upcase: c.OnigCaseFoldType = 1 << 13;
 const case_downcase: c.OnigCaseFoldType = 1 << 14;
 const case_titlecase: c.OnigCaseFoldType = 1 << 15;
+const case_fold: c.OnigCaseFoldType = 1 << 19;
 
 /// Extra room per pass, so a one-character tail that expands still fits.
 /// CRuby's `CASE_MAPPING_ADDITIONAL_LENGTH` (`string.c:8389`).
@@ -187,6 +188,7 @@ pub fn caseMap(
         .downcase => case_downcase,
         .capitalize => case_upcase | case_titlecase,
         .swapcase => case_upcase | case_downcase,
+        .downcase_fold => case_downcase | case_fold,
     };
 
     const start = out.items.len;
@@ -235,6 +237,18 @@ pub fn preciseLen(enc: *const c.OnigEncodingType, bytes: []const u8) MbcLen {
     if (r > 0) return .{ .char = @intCast(r) };
     if (r == -1) return .invalid;
     return .{ .needmore = @intCast(-1 - r) };
+}
+
+pub fn mbcToCode(bytes: []const u8, idx: Index) Error!u32 {
+    std.debug.assert(bytes.len > 0);
+    if (table.entries[@intFromEnum(idx)].kind == .dummy) return bytes[0];
+    const enc = encodingFor(idx) orelse return error.UnknownEncoding;
+    switch (preciseLen(enc, bytes)) {
+        .char => {},
+        .needmore, .invalid => return error.InvalidByteSequence,
+    }
+    const fn_ptr = enc.mbc_to_code orelse return bytes[0];
+    return fn_ptr(bytes.ptr, bytes.ptr + bytes.len, enc);
 }
 
 const testing = std.testing;

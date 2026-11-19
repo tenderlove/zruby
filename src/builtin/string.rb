@@ -32,6 +32,7 @@ class String
   #   def getbyte: (Integer) -> Integer?
   #   def to_sym: () -> Symbol
   #   def intern: () -> Symbol
+  #   def ord: () -> fix
 
   # @frozen
   #: (untyped) -> String?
@@ -797,5 +798,68 @@ class String
       end
     end
     [neg, set]
+  end
+
+  public
+
+  # @frozen
+  #: () -> Integer
+  def hex
+    to_i(16)
+  end
+
+  # @frozen
+  #: (untyped) -> Integer?
+  def casecmp other
+    other = String.try_convert(other)
+    return nil unless other
+    return 0 if empty? && other.empty?
+    return nil unless Encoding.compatible?(self, other)
+    a = bytes
+    b = other.bytes
+    n = a.length < b.length ? a.length : b.length
+    i = 0
+    while i < n
+      ca = a[i]
+      cb = b[i]
+      ca += 32 if ca >= 65 && ca <= 90
+      cb += 32 if cb >= 65 && cb <= 90
+      return ca < cb ? -1 : 1 if ca != cb
+      i += 1
+    end
+    a.length <=> b.length
+  end
+
+  # @frozen
+  #: (untyped) -> bool?
+  def casecmp? other
+    other = String.try_convert(other)
+    return nil unless other
+    return true if empty? && other.empty?
+    return nil unless Encoding.compatible?(self, other)
+    Primitive.rb_str_downcase_fold(self) == Primitive.rb_str_downcase_fold(other)
+  end
+
+  # @frozen
+  #: () { (Integer) -> void } -> self
+  #: () -> Enumerator[Integer, self]
+  def each_codepoint
+    return enum_for(:each_codepoint) { size } unless block_given?
+    raise ArgumentError, "invalid byte sequence in #{encoding}" unless valid_encoding?
+    each_char { |c| yield c.ord }
+    self
+  end
+
+  # @frozen
+  #: () { (Integer) -> void } -> self
+  #: () -> Array[Integer]
+  def codepoints &block
+    if block
+      each_codepoint(&block)
+    else
+      out = []
+      each_codepoint { |cp| out << cp }
+      out
+    end
   end
 end
