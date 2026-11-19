@@ -494,18 +494,17 @@ pub const ObjectHeader = extern struct {
         if (self.shape().layout != .none) return;
 
         switch (self.bits.layout) {
-            .string => try @as(*RString, @ptrCast(self)).prepareFields(rt),
             .block => try @as(*RBlock, @ptrCast(self)).prepareFields(rt),
             .method => try @as(*RMethod, @ptrCast(self)).prepareFields(rt),
             .array => @as(*RArray, @ptrCast(self)).prepareFields(),
-            .hash, .set, .io, .regexp, .match_data, .exception, .struct_, .range, .data => self.prepareEmbeddedField(),
+            .string, .hash, .set, .io, .regexp, .match_data, .exception, .struct_, .range, .data => self.prepareEmbeddedField(),
             else => return rt.raisef(rt.eNotImplementedError, "instance variables on {s} are not supported yet", .{rt.nameOfClassOf(Value.fromHeapPtr(self))}),
         }
     }
 
     comptime {
         // `fieldSlots` finds an embedded ivar at the first word past the header.
-        for (.{ hash.RHash, hash.RSet, RIO, RRegexp, RMatchData, RException, RStruct, RRange, RData }) |T| {
+        for (.{ RString, hash.RHash, hash.RSet, RIO, RRegexp, RMatchData, RException, RStruct, RRange, RData }) |T| {
             std.debug.assert(@offsetOf(T, "fields") == @sizeOf(ObjectHeader));
         }
     }
@@ -1178,10 +1177,8 @@ pub fn forEachReference(
     switch (header.bits.layout) {
         .string => {
             const s = v.cast(RString);
-            if (s.isEvacuated()) {
-                visit(ctx, @ptrCast(&s.len));
-                if (header.bits.shape.layout == .spilled) visit(ctx, @ptrCast(&s.capa));
-            }
+            if (s.fields.isHeapObject()) visit(ctx, &s.fields);
+            if (s.isEvacuated()) visit(ctx, @ptrCast(&s.len));
         },
         .io => {
             const f = v.cast(RIO);

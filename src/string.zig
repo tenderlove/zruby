@@ -14,20 +14,12 @@ const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const Error = runtime.Error;
 
-pub const RString = struct {
+pub const RString = extern struct {
     header: ObjectHeader,
-    // While embedded (the common case): `capa`/`len` describe the inline bytes at
-    // offset 32. After evacuation the words are repurposed — `capa` (offset 16)
-    // becomes the ivar `RFields` pointer once spilled, matching a generic object's
-    // `fieldSlots()[0]`; `len` (offset 24) becomes the byte-buffer pointer. The
-    // original embedded length moves to the first (now dead) byte word so the
-    // collector can still size the cell.
+    /// The first ivar, or an `RFields` once there are more.
+    fields: Value = Value.qundef,
     capa: usize,
     len: usize,
-
-    /// Floor for every string cell, so the first byte word survives evacuation to
-    /// hold the original length. Below this a tiny string would have no room for it.
-    const min_cell = @sizeOf(RString) + @sizeOf(usize);
 
     pub fn isEvacuated(self: *const RString) bool {
         return self.header.bits.payload.string.evacuated == 1;
@@ -45,15 +37,10 @@ pub const RString = struct {
         return if (self.isEvacuated()) self.ext().len else self.len;
     }
 
-    /// The byte count the cell was *allocated* for — what sizes it for the
-    /// collector. While embedded that is `capa` (== `len` for a literal, but larger
-    /// for an over-allocated backing buffer); after evacuation the handle's `capa`
-    /// word is repurposed, so the original length is read from the first dead byte
-    /// word instead.
+    /// The byte count the cell was *allocated* for, which sizes it for the
+    /// collector: `len` for a literal, more for an over-allocated backing buffer.
     pub fn allocLen(self: *const RString) usize {
-        if (!self.isEvacuated()) return self.capa;
-        const base: [*]const u8 = @ptrCast(self);
-        return @as(*const usize, @ptrCast(@alignCast(base + @sizeOf(RString)))).*;
+        return self.capa;
     }
 
     /// Doubling growth, matching `ArrayBuffer`: the smallest capacity that holds
@@ -86,11 +73,6 @@ pub const RString = struct {
         @memcpy(dst[0..len], from.ptr().slice());
         obj.header.bits.payload.string.coderange = cr;
         return Value.fromHeapPtr(obj);
-    }
-
-    fn setOrigLen(self: *RString, n: usize) void {
-        const base: [*]u8 = @ptrCast(self);
-        @as(*usize, @ptrCast(@alignCast(base + @sizeOf(RString)))).* = n;
     }
 
     fn stringAlloc(rt: *Runtime, class: Value) Error!Value {
@@ -187,17 +169,6 @@ pub const RString = struct {
         return w.count(v.cast(RString).slice());
     }
 
-    /// Ready a string to hold ivars: evacuate its bytes off the cell, which frees the
-    /// `capa` word for the `RFields` pointer.
-    pub fn prepareFields(self: *RString, rt: *Runtime) Error!void {
-        const scope = rt.newScope();
-        defer scope.release();
-        // Held before `evacuate`, which allocates and so may relocate the string.
-        const obj = scope.hold(ObjectHeader, Value.fromHeapPtr(self));
-        try RString.evacuate(rt, obj.get());
-        try obj.ptr().prepareSpilledFields(rt);
-    }
-
     /// `String#bytesize`
     fn strBytesize(_: *Runtime, recv: Value) Error!Value {
         return Value.fromInt(@intCast(recv.cast(RString).byteLen()));
@@ -268,10 +239,8 @@ pub const RString = struct {
         const need = used + expand;
         if (!held.ptr().isEvacuated()) {
             if (held.ptr().capa < need) {
-                const orig_len = held.ptr().len;
                 const buf = scope.holdRef(try RString.initBuffer(rt, held.get(), grownCapacity(held.ptr().capa, need)));
                 const obj = held.ptr();
-                obj.setOrigLen(orig_len);
                 rt.heap.writeRef(held.get(), @ptrCast(&obj.len), buf.get());
                 obj.header.bits.payload.string.evacuated = 1;
             }
@@ -1451,7 +1420,7 @@ pub const RString = struct {
     /// Total heap-cell size for a string of `len` bytes, rounded up so the
     /// next object stays aligned.
     pub fn cellSize(len: usize) usize {
-        return std.mem.alignForward(usize, @max(@sizeOf(RString) + len, min_cell), @alignOf(RString));
+        return std.mem.alignForward(usize, @sizeOf(RString) + len, @alignOf(RString));
     }
 
     pub fn slice(self: *const RString) []const u8 {
@@ -1473,9 +1442,6 @@ pub const RString = struct {
         const buf = scope.holdRef(try RString.initBuffer(rt, held.get(), grownCapacity(1, orig_len)));
 
         const obj = held.ptr();
-        // The bytes are dead now, so the first byte word can hold the original
-        // length; then `len` becomes the buffer pointer and the flag flips.
-        obj.setOrigLen(orig_len);
         rt.heap.writeRef(held.get(), @ptrCast(&obj.len), buf.get());
         obj.header.bits.payload.string.evacuated = 1;
     }
@@ -2173,4 +2139,26 @@ test "String#delete and delete! remove matching characters" {
     try testing.expectEqualStrings(
         \\["heo", "hell", "ho", "ell", "ab", "heo", "heo", nil, ArgumentError, ArgumentError, FrozenError]
     , out.cast(RString).slice());
+}
+
+test "a string keeps its first ivar in its fields word and spills the second" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+    const out = try vm.evalString(mem,
+        \\s = "hello"
+        \\s.instance_variable_set(:@a, [1])
+        \\one = RubyVM::Shape.of(s)
+        \\s.instance_variable_set(:@b, "two")
+        \\two = RubyVM::Shape.of(s)
+        \\s << " world"
+        \\f = "frozen".freeze
+        \\f.object_id
+        \\[one.storage, one.capacity, two.storage, s, s.instance_variable_get(:@a), s.instance_variable_get(:@b),
+        \\ RubyVM::Shape.of(f).storage, f.object_id == f.object_id].inspect
+    );
+    try testing.expectEqualStrings(
+        "[:embedded, 1, :spilled, \"hello world\", [1], \"two\", :embedded, true]",
+        out.cast(RString).slice(),
+    );
 }
