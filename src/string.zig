@@ -690,6 +690,16 @@ pub const RString = extern struct {
         return recv;
     }
 
+    pub fn builtinStrAppendRaw(rt: *Runtime, dst: Value, src: Value) Error!Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const held_dst = scope.holdRef(dst);
+        const held_src = scope.holdRef(src);
+        try RString.appendRaw(rt, held_dst.get(), held_src.get().cast(RString).slice());
+        if (held_dst.get().cachedCoderange() != .unknown) held_dst.get().setCoderange(.unknown);
+        return held_dst.get();
+    }
+
     /// A new String over `src`'s bytes `[off, off + len)`, which must be
     /// character boundaries.
     pub fn substr(rt: *Runtime, src: Value, off: usize, len: usize) Error!Value {

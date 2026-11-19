@@ -164,6 +164,7 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_str_to_inum_strict", RString.builtinStrToInumStrict, .initMany(&.{ .fixnum, .bignum, .nil })),
     Builtin.of("rb_str_to_f_strict", RString.builtinStrToFStrict, .initMany(&.{ .flonum, .heap_float, .nil })),
     Builtin.of("rb_str_set_len", RString.builtinStrSetLen, .initOne(.string)),
+    Builtin.of("rb_str_append_raw", RString.builtinStrAppendRaw, .initOne(.string)),
     Builtin.of("rb_str_affix_p", RString.builtinStrAffixP, .initMany(&.{ .true_, .false_ })),
     Builtin.of("rb_ary_pack", @import("pack.zig").builtinAryPack, .initOne(.string)),
     Builtin.of("rb_str_index", RString.builtinStrIndex, .initMany(&.{ .fixnum, .nil })).leaf(),

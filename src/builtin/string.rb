@@ -833,6 +833,101 @@ class String
     [neg, set]
   end
 
+  # @frozen
+  #: (*(String | Integer)) -> self
+  public def append_as_bytes *args
+    raise FrozenError, "can't modify frozen String: #{inspect}" if frozen?
+    buf = "".b
+    args.each do |arg|
+      if arg.is_a?(String)
+        Primitive.rb_str_append_raw(buf, arg)
+      elsif arg.is_a?(Integer)
+        Primitive.rb_str_append_raw(buf, (arg & 0xFF).chr(Encoding::BINARY))
+      else
+        raise TypeError, "wrong argument type #{arg.class} (expected String or Integer)"
+      end
+    end
+    Primitive.rb_str_append_raw(self, buf)
+    self
+  end
+
+  # @frozen
+  #: (*untyped) -> self
+  public def bytesplice *args
+    raise FrozenError, "can't modify frozen String: #{inspect}" if frozen?
+    n = args.length
+    raise ArgumentError, "wrong number of arguments (given #{n}, expected 2, 3, or 5)" unless n == 2 || n == 3 || n == 5
+
+    if args[0].is_a?(Range)
+      raise ArgumentError, "wrong number of arguments (given #{n}, expected 2 or 3)" if n == 5
+      dst_beg, dst_len = resolve_byte_range(self, args[0], nil, false)
+      sub = Primitive.coerce_to(args[1], :str)
+      if n == 2
+        rep = sub
+      else
+        unless args[2].is_a?(Range)
+          raise TypeError, "wrong argument type #{args[2].class} (expected Range)"
+        end
+        src_beg, src_len = resolve_byte_range(sub, args[2], nil, false)
+        rep = sub.byteslice(src_beg, src_len)
+      end
+    elsif n == 2
+      raise TypeError, "wrong argument type #{args[0].class} (expected Range)"
+    else
+      dst_beg, dst_len = resolve_byte_range(self, args[0], args[1], true)
+      sub = Primitive.coerce_to(args[2], :str)
+      if n == 3
+        rep = sub
+      else
+        src_beg, src_len = resolve_byte_range(sub, args[3], args[4], true)
+        rep = sub.byteslice(src_beg, src_len)
+      end
+    end
+
+    enc = Encoding.compatible?(self, rep)
+    raise Encoding::CompatibilityError, "incompatible character encodings: #{encoding} and #{rep.encoding}" unless enc
+
+    head = byteslice(0, dst_beg)
+    tail = byteslice(dst_beg + dst_len, bytesize - dst_beg - dst_len)
+    out = "".b
+    Primitive.rb_str_append_raw(out, head)
+    Primitive.rb_str_append_raw(out, rep)
+    Primitive.rb_str_append_raw(out, tail)
+    out.force_encoding(enc)
+    replace(out)
+  end
+
+  private
+
+  def resolve_byte_range str, idx_or_range, len_arg, has_len
+    bs = str.bytesize
+    if has_len
+      orig_i = Primitive.coerce_to(idx_or_range, :long)
+      l = Primitive.coerce_to(len_arg, :long)
+      i = orig_i < 0 ? orig_i + bs : orig_i
+      raise IndexError, "index #{orig_i} out of string" if i < 0 || i > bs
+      raise IndexError, "negative length #{l}" if l < 0
+      e = i + l
+      e = bs if e > bs
+      Primitive.rb_str_check_byte_boundary(str, i)
+      Primitive.rb_str_check_byte_boundary(str, e)
+      [i, e - i]
+    else
+      raise TypeError, "wrong argument type #{idx_or_range.class} (expected Range)" unless idx_or_range.is_a?(Range)
+      beg = idx_or_range.begin.nil? ? 0 : Primitive.coerce_to(idx_or_range.begin, :long)
+      beg += bs if beg < 0
+      raise RangeError, "#{idx_or_range} out of range" if beg < 0 || beg > bs
+      fin = idx_or_range.end.nil? ? bs : Primitive.coerce_to(idx_or_range.end, :long)
+      fin += bs if fin < 0 && !idx_or_range.end.nil?
+      fin += 1 unless idx_or_range.exclude_end? || idx_or_range.end.nil?
+      fin = bs if fin > bs
+      len = fin > beg ? fin - beg : 0
+      Primitive.rb_str_check_byte_boundary(str, beg)
+      Primitive.rb_str_check_byte_boundary(str, beg + len)
+      [beg, len]
+    end
+  end
+
   public
 
   # @frozen
