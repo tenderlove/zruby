@@ -1021,9 +1021,11 @@ pub const RString = extern struct {
     /// also deduplicates it through the fstring table, which ZRuby doesn't have.
     fn strUminus(rt: *Runtime, recv: Value) Error!Value {
         if (recv.isFrozen()) return recv;
-        const copy = try strDup(rt, recv);
-        copy.freeze();
-        return copy;
+        const scope = rt.newScope();
+        defer scope.release();
+        const copy = scope.holdRef(try strDup(rt, recv));
+        try object.freeze(rt, copy.get());
+        return copy.get();
     }
 
     /// `String#succ`, CRuby's `str_succ`.

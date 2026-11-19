@@ -12,19 +12,14 @@ const RRange = @import("range.zig").RRange;
 
 pub const RArray = struct {
     header: ObjectHeader,
+    /// The first ivar, or an `RFields` once there are more.
+    fields: Value = Value.qundef,
     /// Heap reference to this array's `ArrayBuffer`.
     buf: Value,
 
     const initial_cap: usize = 4;
 
     const Self = @This();
-
-    // Called when the first IV is set to ensure the array is spilled
-    pub fn prepareFields(self: *RArray) void {
-        var word = self.header.shape();
-        word.layout = .spilled;
-        self.header.setShape(word);
-    }
 
     /// `Array.allocate`: an empty array belonging to the class it was handed.
     fn arrayAlloc(rt: *Runtime, class: Value) Error!Value {
@@ -345,6 +340,7 @@ pub const RArray = struct {
         const arr_words = try rt.heap.allocCell(@sizeOf(RArray));
         const arr: *RArray = @ptrCast(arr_words.ptr);
         arr.header = .{ .bits = .{ .layout = .array }, .class = cls.get() };
+        arr.fields = Value.qundef;
         rt.heap.writeRef(Value.fromHeapPtr(arr), &arr.buf, buf_ref.get());
         return Value.fromHeapPtr(arr);
     }
@@ -588,8 +584,6 @@ pub const RArray = struct {
         }
         dst.start = new_start;
         dst.len = src.len;
-        // The ivars ride along: they belong to the array, not this particular buffer.
-        if (src.fields.isHeapObject()) rt.heap.writeRef(fresh.get(), &dst.fields, src.fields);
 
         rt.heap.writeRef(arr.get(), &arr.ptr().buf, fresh.get());
     }
@@ -599,10 +593,6 @@ pub const ArrayBuffer = struct {
     header: ObjectHeader,
     len: usize,
     cap: usize,
-    /// The array's instance variables: nil until the first ivar is set, then an
-    /// `RFields`. It lives here rather than on the `RArray` handle, whose one
-    /// non-header word is already the buffer pointer. Reallocated with the buffer.
-    fields: Value,
     start: usize,
 
     const behead_move_max: usize = 16;
@@ -612,7 +602,7 @@ pub const ArrayBuffer = struct {
     pub fn init(rt: *Runtime, cap: usize) !Value {
         const words = try rt.heap.allocCell(ArrayBuffer.cellSize(cap));
         const buf: *ArrayBuffer = @ptrCast(words.ptr);
-        buf.* = .{ .header = .{ .bits = .{ .layout = .array_buffer } }, .len = 0, .cap = cap, .fields = Value.qnil, .start = 0 };
+        buf.* = .{ .header = .{ .bits = .{ .layout = .array_buffer } }, .len = 0, .cap = cap, .start = 0 };
         return Value.fromHeapPtr(buf);
     }
 
@@ -1721,4 +1711,27 @@ test "Array#reverse, reverse!, reverse_each and Enumerable#min_by/max_by, with a
     try testing.expectEqualStrings(
         \\[[3, 2, 1], [3, 2, 1], true, [], [3, 2, 1], [3, 2, 1], :frozen, 3, 1, ["a", "bb"], ["ccc", "bb"], nil, Enumerator]
     , out.cast(RString).slice());
+}
+
+test "an array keeps its first ivar in its fields word and spills the second" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+    const out = try vm.evalString(mem,
+        \\a = [1]
+        \\a.instance_variable_set(:@a, "one")
+        \\one = RubyVM::Shape.of(a)
+        \\a.instance_variable_set(:@b, :two)
+        \\two = RubyVM::Shape.of(a)
+        \\20.times { |i| a << i }
+        \\b = [9]
+        \\b.instance_variable_set(:@c, 3)
+        \\b.replace(a)
+        \\[one.storage, one.capacity, two.storage, a.size, a.instance_variable_get(:@a), a.instance_variable_get(:@b),
+        \\ b.instance_variable_get(:@a), b.instance_variable_get(:@c)].inspect
+    );
+    try testing.expectEqualStrings(
+        "[:embedded, 1, :spilled, 21, \"one\", :two, nil, 3]",
+        out.cast(RString).slice(),
+    );
 }

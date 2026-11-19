@@ -456,17 +456,8 @@ pub const ObjectHeader = extern struct {
         return items[0..self.shape().capacity];
     }
 
-    /// The `ArrayBuffer` an array's ivars hang off. The handle's only non-header
-    /// word is the buffer pointer, so the `RFields` lives one hop further out.
-    fn arrayBuffer(self: *ObjectHeader) *ArrayBuffer {
-        return @as(*RArray, @ptrCast(self)).buf.cast(ArrayBuffer);
-    }
-
     /// The cell this receiver's fields live in: itself, or its `RFields`.
     pub fn fieldsOwner(self: *ObjectHeader) Value {
-        // Arrays keep the `RFields` in their buffer, not at `fieldSlots()[0]`
-        // (which is the buffer pointer). Called only once the cell exists.
-        if (self.bits.layout == .array) return arrayBuffer(self).fields;
         return switch (self.shape().layout) {
             .embedded => Value.fromHeapPtr(self),
             .spilled => self.fieldSlots()[0],
@@ -476,12 +467,6 @@ pub const ObjectHeader = extern struct {
     }
 
     pub fn fieldsBase(self: *ObjectHeader) []Value {
-        if (self.bits.layout == .array) {
-            const f = arrayBuffer(self).fields;
-            // Nil before the first ivar: an empty base, so `ensureFields` grows it.
-            if (!f.isHeapObject()) return @constCast(&[_]Value{});
-            return f.cast(RFields).slots();
-        }
         return switch (self.shape().layout) {
             .embedded => self.fieldSlots(),
             .spilled => self.fieldSlots()[0].cast(RFields).slots(),
@@ -496,15 +481,21 @@ pub const ObjectHeader = extern struct {
         switch (self.bits.layout) {
             .block => try @as(*RBlock, @ptrCast(self)).prepareFields(rt),
             .method => try @as(*RMethod, @ptrCast(self)).prepareFields(rt),
-            .array => @as(*RArray, @ptrCast(self)).prepareFields(),
-            .string, .hash, .set, .io, .regexp, .match_data, .exception, .struct_, .range, .data => self.prepareEmbeddedField(),
+            .array, .string, .hash, .set, .io, .regexp, .match_data, .exception, .struct_, .range, .data => self.prepareEmbeddedField(),
             else => return rt.raisef(rt.eNotImplementedError, "instance variables on {s} are not supported yet", .{rt.nameOfClassOf(Value.fromHeapPtr(self))}),
         }
     }
 
+    fn canPrepareFields(self: *const ObjectHeader) bool {
+        return switch (self.bits.layout) {
+            .block, .method, .array, .string, .hash, .set, .io, .regexp, .match_data, .exception, .struct_, .range, .data => true,
+            else => false,
+        };
+    }
+
     comptime {
         // `fieldSlots` finds an embedded ivar at the first word past the header.
-        for (.{ RString, hash.RHash, hash.RSet, RIO, RRegexp, RMatchData, RException, RStruct, RRange, RData }) |T| {
+        for (.{ RArray, RString, hash.RHash, hash.RSet, RIO, RRegexp, RMatchData, RException, RStruct, RRange, RData }) |T| {
             std.debug.assert(@offsetOf(T, "fields") == @sizeOf(ObjectHeader));
         }
     }
@@ -565,12 +556,14 @@ pub const RFields = struct {
 pub fn ensureFields(rt: *Runtime, obj: handle.Local(ObjectHeader), index: u8) !void {
     const have = obj.ptr().fieldsBase().len;
     if (index < have) return;
-
-    const scope = rt.newScope();
-    defer scope.release();
     // Doubling, floored at 4: a constructor setting three ivars should allocate
     // once. Capped at 255 because a shape's `field_count` is a u8.
-    const want: u8 = @intCast(@min(255, @max(4, @as(u16, index) + 1, have * 2)));
+    try growFields(rt, obj, @intCast(@min(255, @max(4, @as(u16, index) + 1, have * 2))));
+}
+
+fn growFields(rt: *Runtime, obj: handle.Local(ObjectHeader), want: u8) !void {
+    const scope = rt.newScope();
+    defer scope.release();
     const fresh = scope.holdRef(try RFields.init(rt, want));
 
     {
@@ -581,20 +574,36 @@ pub fn ensureFields(rt: *Runtime, obj: handle.Local(ObjectHeader), index: u8) !v
         for (src, dst[0..src.len]) |v, *slot| rt.heap.writeRef(fresh.get(), slot, v);
     }
 
-    // An array keeps its `RFields` in the buffer (its handle has no slot for it),
-    // so there is nothing to clear on the handle and the shape is already spilled.
-    if (obj.get().isArray()) {
-        const buf = @as(*RArray, @ptrCast(obj.ptr())).buf;
-        rt.heap.writeRef(buf, &buf.cast(ArrayBuffer).fields, fresh.get());
-        return;
-    }
-
     @memset(obj.ptr().fieldSlots(), Value.qundef);
     rt.heap.writeRef(obj.get(), &obj.ptr().fieldSlots()[0], fresh.get());
 
     var word = obj.ptr().shape();
     word.layout = .spilled;
     obj.ptr().setShape(word);
+}
+
+/// Freezes `v` after making room for the field `object_id` adds, so a frozen
+/// object never changes layout. `Value.freeze` only sets the bit.
+pub fn freeze(rt: *Runtime, v: Value) Error!void {
+    if (!v.isHeapObject() or v.isFrozen()) return;
+    const scope = rt.newScope();
+    defer scope.release();
+    const obj = scope.hold(ObjectHeader, v);
+    try reserveObjectIdField(rt, obj);
+    obj.get().freeze();
+}
+
+fn reserveObjectIdField(rt: *Runtime, obj: handle.Local(ObjectHeader)) Error!void {
+    const word = obj.ptr().shape();
+    if (word.has_object_id or word.complex or word.layout == .side_table) return;
+    if (word.layout == .none) {
+        if (!obj.ptr().canPrepareFields()) return;
+        try obj.ptr().prepareFields(rt);
+    }
+    const index = rt.shapes.at(obj.ptr().shape().id).field_count;
+    if (index < obj.ptr().fieldsBase().len) return;
+    if (index == 255) return;
+    try growFields(rt, obj, index + 1);
 }
 
 pub const RObject = struct {
@@ -747,6 +756,8 @@ pub const RObject = struct {
             return error.NotImplemented;
         const index = rt.shapes.at(next_shape).field_count - 1;
 
+        // `freeze` reserved this slot.
+        std.debug.assert(!obj.ptr().shape().frozen or index < obj.ptr().fieldsBase().len);
         try ensureFields(rt, obj, index);
         rt.heap.writeRef(obj.ptr().fieldsOwner(), &obj.ptr().fieldsBase()[index], id_val.get());
 
@@ -762,9 +773,12 @@ pub const RObject = struct {
         return if (recv.isFrozen()) Value.qtrue else Value.qfalse;
     }
 
-    fn objFreeze(_: *Runtime, recv: Value) Error!Value {
-        recv.freeze();
-        return recv;
+    fn objFreeze(rt: *Runtime, recv: Value) Error!Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const obj = scope.holdRef(recv);
+        try freeze(rt, obj.get());
+        return obj.get();
     }
 
     /// `respond_to?(name)` and `Primitive.rb_respond_to(obj, name)`.
@@ -1261,11 +1275,10 @@ pub fn forEachReference(
         // Only through `forEachWeakReference`.
         .weak_list => {},
         .array => {
-            // The single reference an array holds is its buffer. The elements
-            // live in — and are scanned by — that buffer, reached when the
-            // collector traces it. Handed out as a `*Value` slot so a moving
-            // collector can repoint it after relocating the buffer.
-            visit(ctx, &v.cast(RArray).buf);
+            // The elements live in, and are scanned by, the buffer.
+            const a = v.cast(RArray);
+            if (a.fields.isHeapObject()) visit(ctx, &a.fields);
+            visit(ctx, &a.buf);
         },
         .range => {
             const r = v.cast(RRange);
@@ -1275,8 +1288,6 @@ pub fn forEachReference(
         },
         .array_buffer => {
             const buf = v.cast(ArrayBuffer);
-            // The array's ivars hang off the buffer, so they are reached here.
-            if (buf.fields.isHeapObject()) visit(ctx, &buf.fields);
             for (buf.slice()) |*slot| {
                 if (slot.isHeapObject()) visit(ctx, slot);
             }
@@ -1730,6 +1741,35 @@ test "object_id is thread-safe across concurrent threads" {
         \\[ids.size, h.size].inspect
     );
     try testing.expectEqualStrings("[200, 200]", v.cast(RString).slice());
+}
+
+test "freeze makes room for object_id, so a frozen object keeps its layout" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\class Two
+        \\  def initialize
+        \\    @a = 1
+        \\    @b = 2
+        \\  end
+        \\end
+        \\Two.new
+        \\h = {}
+        \\h.instance_variable_set(:@a, 1)
+        \\s = "x"
+        \\s.instance_variable_set(:@a, 1)
+        \\objs = [Two.new, h, [1], s, Object.new, Rational(1, 2)].map(&:freeze)
+        \\before = objs.map { |o| RubyVM::Shape.of(o).storage }
+        \\ids = objs.map(&:object_id)
+        \\[before, objs.map { |o| RubyVM::Shape.of(o).storage } == before, objs.map(&:object_id) == ids,
+        \\ h.instance_variable_get(:@a), s.instance_variable_get(:@a)].inspect
+    );
+    try testing.expectEqualStrings(
+        "[[:spilled, :spilled, :embedded, :spilled, :embedded, :spilled], true, true, 1, 1]",
+        v.cast(RString).slice(),
+    );
 }
 
 test "Object#dup returns a copy with ivars and runs initialize_dup, leaving frozen behind" {

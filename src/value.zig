@@ -592,6 +592,7 @@ pub const Value = enum(u64) {
         return !v.isHeapObject() or v.header().shape().frozen;
     }
 
+    /// Sets the bit only; `object.freeze` also reserves `object_id`'s field.
     pub fn freeze(v: Value) void {
         if (!v.isHeapObject()) return;
         var word = v.header().shape();

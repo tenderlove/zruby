@@ -831,7 +831,7 @@ const Loader = struct {
         var v = scope.holdRef(v_arg);
         if (self.freeze and !partial) {
             if (!v.get().isClass() and !v.get().isModule()) {
-                v.get().freeze();
+                try object.freeze(self.rt, v.get());
             }
         }
         if (!self.proc.get().isNil() and !partial) {
@@ -1122,7 +1122,7 @@ const Loader = struct {
                 try self.readIvars(v.get(), &has_enc);
                 if (!extmod.get().isNil()) try self.extendWithModules(v.get(), extmod);
                 if (klass.get() == self.rt.cRational or klass.get() == self.rt.cComplex) {
-                    v.get().freeze();
+                    try object.freeze(self.rt, v.get());
                 }
                 return self.leave(v.get(), false);
             },
@@ -1139,7 +1139,7 @@ const Loader = struct {
                 const dump_data = scope.holdRef(try self.readObject());
                 _ = try self.rt.dispatch(id_marshal_load, v.get(), &.{dump_data.get()});
                 if (klass.get() == self.rt.cRational or klass.get() == self.rt.cComplex) {
-                    v.get().freeze();
+                    try object.freeze(self.rt, v.get());
                 }
                 return self.leave(v.get(), false);
             },

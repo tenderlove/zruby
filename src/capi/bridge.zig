@@ -539,8 +539,7 @@ pub export fn rb_obj_frozen_p(c_obj: usize) callconv(.c) c_int {
 
 pub export fn rb_obj_freeze(c_obj: usize) callconv(.c) usize {
     const rt = getActiveRuntime();
-    const v = toVal(rt, c_obj);
-    v.freeze();
+    unwrapVoid(rt, object.freeze(rt, toVal(rt, c_obj)));
     return c_obj;
 }
 
@@ -3540,9 +3539,11 @@ pub export fn rb_str_new4(c_str: usize) callconv(.c) usize {
     const rt = getActiveRuntime();
     const v = toVal(rt, c_str);
     if (v.isString() and v.isFrozen()) return c_str;
-    const dup = unwrap(rt, RString.initFrom(rt, v, rt.cString));
-    dup.freeze();
-    return toC(rt, dup);
+    const scope = rt.newScope();
+    defer scope.release();
+    const dup = scope.holdRef(unwrap(rt, RString.initFrom(rt, v, rt.cString)));
+    unwrapVoid(rt, object.freeze(rt, dup.get()));
+    return toC(rt, dup.get());
 }
 
 pub export fn rb_str_drop_bytes(c_str: usize, len: c_long) callconv(.c) usize {
