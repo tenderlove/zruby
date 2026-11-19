@@ -270,6 +270,18 @@ class IO
   end
 
   # @frozen
+  #: (?String?, ?Integer?) { (String) -> void } -> self
+  #: (?String?, ?Integer?) -> Enumerator[String, self]
+  def each_line sep = $/, limit = nil
+    return enum_for(:each_line, sep, limit) unless block_given?
+    while line = gets(sep, limit)
+      yield line
+    end
+    self
+  end
+  alias each each_line
+
+  # @frozen
   #: (Integer, ?String?, ?exception: bool) -> (String | Symbol | nil)
   def read_nonblock maxlen, outbuf = nil, exception: true
     Primitive.rb_builtin_io_read_nonblock(self, maxlen, outbuf, exception, false)

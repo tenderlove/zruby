@@ -860,4 +860,19 @@ class Array
       Primitive.rb_recursion_pop(:flatten, ary, nil)
     end
   end
+
+  # @frozen
+  #: (*(Integer | Range[Integer])) -> Array[untyped]
+  public def values_at *selectors
+    out = []
+    selectors.each do |sel|
+      if sel.is_a?(Range)
+        slice = self[sel]
+        out.concat(slice) if slice
+      else
+        out << self[Primitive.coerce_to(sel, :long)]
+      end
+    end
+    out
+  end
 end

@@ -433,6 +433,7 @@ pub const RMatchData = struct {
         try rt.defineFrozenMethod(rt.cMatchData, "size", mdSize);
         try rt.defineFrozenMethod(rt.cMatchData, "length", mdSize);
         try rt.defineFrozenMethod(rt.cMatchData, "to_a", mdToA);
+        try rt.defineFrozenMethod(rt.cMatchData, "values_at", mdValuesAt);
         try rt.defineFrozenMethod(rt.cMatchData, "captures", mdCaptures);
         try rt.defineFrozenMethod(rt.cMatchData, "to_s", mdToS);
         try rt.defineFrozenMethod(rt.cMatchData, "pre_match", mdPreMatch);
@@ -1216,6 +1217,13 @@ fn mdSize(rt: *Runtime, recv: Value) Error!Value {
 
 fn mdToA(rt: *Runtime, recv: Value) Error!Value {
     return groupArray(rt, try castMatchData(rt, recv), 0);
+}
+
+fn mdValuesAt(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const ary = scope.holdRef(try groupArray(rt, try castMatchData(rt, recv), 0));
+    return rt.callRuby(ary.get(), "values_at", args);
 }
 
 fn mdCaptures(rt: *Runtime, recv: Value) Error!Value {

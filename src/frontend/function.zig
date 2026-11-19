@@ -587,13 +587,15 @@ pub const Function = struct {
         const narrowed = if (bind.trusted or bind.sealed) try type_lattice.narrowBranches(arena, rpo, types, dom) else 0;
         if (folded + narrowed > 0) {
             insn_count.* = try numberInsns(rpo);
-        } else if (try type_lattice.checkTypes(mem, rpo, types, type_lattice.builtin_return_types, bind)) |terr| {
-            if (err_out) |out| {
-                out.* = terr;
-            } else {
-                mem.free(terr.message);
+        } else if (bind.trusted or bind.sealed) {
+            if (try type_lattice.checkTypes(mem, rpo, types, type_lattice.builtin_return_types, bind)) |terr| {
+                if (err_out) |out| {
+                    out.* = terr;
+                } else {
+                    mem.free(terr.message);
+                }
+                return error.TypeError;
             }
-            return error.TypeError;
         }
         return folded + narrowed;
     }
