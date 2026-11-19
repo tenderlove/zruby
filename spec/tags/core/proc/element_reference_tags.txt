@@ -1,0 +1,1 @@
+fails:Proc#[] is an alias of Proc#call

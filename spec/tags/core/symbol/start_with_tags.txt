@@ -1,0 +1,11 @@
+fails:Symbol#start_with? returns true only if beginning match
+fails:Symbol#start_with? returns true only if any beginning match
+fails:Symbol#start_with? returns true if the search string is empty
+fails:Symbol#start_with? converts its argument using :to_str
+fails:Symbol#start_with? ignores arguments not convertible to string
+fails:Symbol#start_with? uses only the needed arguments
+fails:Symbol#start_with? works for multibyte strings
+fails:Symbol#start_with? supports regexps
+fails:Symbol#start_with? supports regexps with ^ and $ modifiers
+fails:Symbol#start_with? sets Regexp.last_match if it returns true
+fails:Symbol#start_with? checks that we are not matching part of a character

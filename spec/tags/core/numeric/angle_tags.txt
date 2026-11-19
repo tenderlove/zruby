@@ -1,0 +1,1 @@
+fails:Numeric#angle is an alias of Numeric#arg

@@ -1,0 +1,2 @@
+fails:Process::Tms#utime returns utime attribute
+fails:Process::Tms#utime= assigns a value to the ctime attribute

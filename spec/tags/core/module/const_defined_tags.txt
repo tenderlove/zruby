@@ -1,0 +1,5 @@
+fails:Module#const_defined? returns true when passed a constant name with unicode characters
+fails:Module#const_defined? returns true when passed a constant name with EUC-JP characters
+fails:Module#const_defined? raises a TypeError if conversion to a String by calling #to_str fails
+fails:Module#const_defined? converts the given name to a String using #to_str calls #to_str to convert the given name to a String
+fails:Module#const_defined? converts the given name to a String using #to_str raises a NoMethodError if the given argument raises a NoMethodError during type coercion to a String

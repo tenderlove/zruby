@@ -1,0 +1,2 @@
+fails:Enumerator::ArithmeticSequence#begin returns the begin of the sequence
+fails:Enumerator::ArithmeticSequence#begin with beginless returns nil as begin of the sequence

@@ -1,0 +1,3 @@
+fails:Module#prepend updates the optimized method when a prepended module is updated
+fails:Module#prepend supports super when the module is prepended into a singleton class
+fails:Module#prepend supports super when the module is prepended into a singleton class with a class super

@@ -1,0 +1,9 @@
+fails:Pathname#relative_path_from returns a path relative from root
+fails:Pathname#relative_path_from returns 1 level up when both paths are relative
+fails:Pathname#relative_path_from returns a relative path when both are absolute
+fails:Pathname#relative_path_from returns a path relative to the current directory
+fails:Pathname#relative_path_from returns a . when base and dest are the same
+fails:Pathname#relative_path_from returns the same directory with a non clean base that matches the current dir
+fails:Pathname#relative_path_from returns a relative path with a non clean base that matches a different dir
+fails:Pathname#relative_path_from returns current and pattern when only those patterns are used
+fails:Pathname#relative_path_from converts string argument to Pathname

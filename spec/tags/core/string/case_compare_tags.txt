@@ -1,0 +1,1 @@
+fails:String#=== is an alias of String#==

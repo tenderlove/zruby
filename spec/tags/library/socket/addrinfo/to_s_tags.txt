@@ -1,0 +1,1 @@
+fails:Addrinfo#to_s is an alias of Addrinfo#to_sockaddr

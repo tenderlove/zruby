@@ -1,0 +1,1 @@
+fails:Time#isdst is an alias of Time#dst?

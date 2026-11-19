@@ -1,0 +1,1 @@
+fails:URI#select returns nil for any valid component that isn't set and doesn't have a default

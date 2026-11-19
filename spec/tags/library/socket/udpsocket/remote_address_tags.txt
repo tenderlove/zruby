@@ -1,0 +1,16 @@
+fails:UDPSocket#remote_address using IPv4 using an explicit hostname returns an Addrinfo
+fails:UDPSocket#remote_address using IPv4 using an explicit hostname the returned Addrinfo uses the correct address family
+fails:UDPSocket#remote_address using IPv4 using an explicit hostname the returned Addrinfo uses the correct protocol family
+fails:UDPSocket#remote_address using IPv4 using an explicit hostname the returned Addrinfo uses SOCK_DGRAM as the socket type
+fails:UDPSocket#remote_address using IPv4 using an explicit hostname the returned Addrinfo uses the correct IP address
+fails:UDPSocket#remote_address using IPv4 using an explicit hostname the returned Addrinfo uses the correct port
+fails:UDPSocket#remote_address using IPv4 using an explicit hostname the returned Addrinfo uses 0 as the protocol
+fails:UDPSocket#remote_address using IPv4 using an implicit hostname the returned Addrinfo uses the correct IP address
+fails:UDPSocket#remote_address using IPv6 using an explicit hostname returns an Addrinfo
+fails:UDPSocket#remote_address using IPv6 using an explicit hostname the returned Addrinfo uses the correct address family
+fails:UDPSocket#remote_address using IPv6 using an explicit hostname the returned Addrinfo uses the correct protocol family
+fails:UDPSocket#remote_address using IPv6 using an explicit hostname the returned Addrinfo uses SOCK_DGRAM as the socket type
+fails:UDPSocket#remote_address using IPv6 using an explicit hostname the returned Addrinfo uses the correct IP address
+fails:UDPSocket#remote_address using IPv6 using an explicit hostname the returned Addrinfo uses the correct port
+fails:UDPSocket#remote_address using IPv6 using an explicit hostname the returned Addrinfo uses 0 as the protocol
+fails:UDPSocket#remote_address using IPv6 using an implicit hostname the returned Addrinfo uses the correct IP address

@@ -1,0 +1,1 @@
+fails:UnboundMethod#inspect is an alias of UnboundMethod#to_s

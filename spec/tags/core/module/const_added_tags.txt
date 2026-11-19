@@ -1,0 +1,14 @@
+fails:Module#const_added is a private instance method
+fails:Module#const_added returns nil in the default implementation
+fails:Module#const_added for a class defined with the `class` keyword, const_added runs before inherited
+fails:Module#const_added the superclass of a class assigned to a constant is set before const_added is called
+fails:Module#const_added is called when a new constant is assigned on self
+fails:Module#const_added is called when a new constant is assigned on self through const_set
+fails:Module#const_added is called when a new module is defined under self
+fails:Module#const_added is called when a new module is defined under a named module (assigned to a constant)
+fails:Module#const_added is called when a new class is defined under self
+fails:Module#const_added is called when a new class is defined under a named module (assigned to a constant)
+fails:Module#const_added is called when an autoload is defined
+fails:Module#const_added is called with a precise caller location with the line of definition
+fails:Module#const_added is called when the constant is already assigned a value
+fails:Module#const_added records re-definition of existing constants

@@ -1,0 +1,14 @@
+fails:Module#set_temporary_name can assign a temporary name
+fails:Module#set_temporary_name returns self
+fails:Module#set_temporary_name can assign a temporary name which is not a valid constant path
+fails:Module#set_temporary_name can't assign empty string as name
+fails:Module#set_temporary_name can't assign a constant name as a temporary name
+fails:Module#set_temporary_name can't assign a constant path as a temporary name
+fails:Module#set_temporary_name can't assign name to permanent module
+fails:Module#set_temporary_name can assign a temporary name to a module nested into an anonymous module
+fails:Module#set_temporary_name discards a temporary name when an outer anonymous module gets a permanent name
+fails:Module#set_temporary_name can update the name when assigned to a constant
+fails:Module#set_temporary_name can reassign a temporary name repeatedly
+fails:Module#set_temporary_name also updates a name of a nested module
+fails:Module#set_temporary_name keeps temporary name when assigned in an anonymous module
+fails:Module#set_temporary_name keeps temporary name when assigned in an anonymous module and nested before

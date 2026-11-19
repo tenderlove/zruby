@@ -1,0 +1,1 @@
+fails:URI.join accepts string-like arguments with to_str

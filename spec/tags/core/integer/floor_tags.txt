@@ -1,0 +1,7 @@
+fails:Integer#floor returns self if passed a precision of zero
+fails:Integer#floor returns itself if passed a positive precision
+fails:Integer#floor with precision precision is zero returns integer self
+fails:Integer#floor with precision precision is positive returns self
+fails:Integer#floor with precision precision is negative always returns 0 when self is 0
+fails:Integer#floor with precision precision is negative returns largest integer less than self with at least precision.abs trailing zeros
+fails:Integer#floor with precision precision is negative returns -(10**precision.abs) when self is negative and precision.abs is larger than the number digits of self

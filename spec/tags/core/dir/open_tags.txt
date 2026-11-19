@@ -1,0 +1,3 @@
+fails:Dir.open closes the Dir instance when the block exits the block even due to an exception
+fails:Dir.open calls #to_hash to convert the options object
+fails:Dir.open sets the close-on-exec flag for the directory file descriptor

@@ -1,0 +1,3 @@
+fails:Module#undef_method raises a NameError when passed a missing name for a metaclass
+fails:Module#undef_method on frozen instance raises a TypeError when passed a not name
+fails:Module#undef_method on frozen instance does not raise exceptions when no arguments given

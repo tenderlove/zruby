@@ -1,0 +1,2 @@
+fails:Numeric#negative? returns true if self is less than 0
+fails:Numeric#negative? returns false if self is greater than 0

@@ -1,0 +1,1 @@
+fails:Addrinfo.getaddrinfo sets the canonical name when AI_CANONNAME is given as a flag

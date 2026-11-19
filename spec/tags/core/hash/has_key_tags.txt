@@ -1,0 +1,1 @@
+fails:Hash#has_key? is an alias of Hash#include?

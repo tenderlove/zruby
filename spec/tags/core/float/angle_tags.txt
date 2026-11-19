@@ -1,0 +1,1 @@
+fails:Float#angle is an alias of Float#arg

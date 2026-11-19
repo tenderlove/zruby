@@ -1,0 +1,45 @@
+fails:IO#write on a file does not check if the file is writable if writing zero bytes
+fails:IO#write on a file returns a length of 0 when writing blank strings
+fails:IO#write on a file returns a length of 0 when passed no arguments
+fails:IO#write on a file does not modify the passed argument
+fails:IO#write on a file does not modify arguments when passed multiple arguments and external encoding not set
+fails:IO#write on a file uses the encoding from the given option for non-ascii encoding
+fails:IO#write on a file uses the encoding from the given option for non-ascii encoding even if in binary mode
+fails:IO#write on a file uses the encoding from the given option for non-ascii encoding when multiple arguments passes
+fails:IO#write on a file ignores the 'bom|' prefix
+fails:IO#write on a file raises a invalid byte sequence error if invalid bytes are being written
+fails:IO#write on a file writes binary data if no encoding is given
+fails:IO#write on a file writes binary data if no encoding is given and multiple arguments passed
+fails:IO#write on a file writes binary data if encoding is ASCII-8BIT
+fails:IO#write on a file writes binary data with newline conversion if no encoding is given
+fails:IO#write on a file writes binary data with newline conversion if encoding is ASCII-8BIT
+fails:IO.write coerces the argument to a string using to_s
+fails:IO.write returns the number of bytes written
+fails:IO.write accepts options as a keyword argument
+fails:IO.write creates a file if missing
+fails:IO.write creates file if missing even if offset given
+fails:IO.write truncates the file and writes the given string
+fails:IO.write doesn't truncate the file and writes the given string if an offset is given
+fails:IO.write doesn't truncate and writes at the given offset after passing empty opts
+fails:IO.write accepts a :mode option
+fails:IO.write accepts a :flags option without :mode one
+fails:IO.write raises an error if readonly mode is specified
+fails:IO.write truncates if empty :opts provided and offset skipped
+fails:IO.write writes to a file when given a path in a non-UTF-8, ASCII-compatible encoding containing non-ASCII characters
+fails:IO.write uses an :open_args option
+fails:IO.write disregards other options if :open_args is given
+fails:IO.write requires mode to be specified in :open_args
+fails:IO.write requires mode to be specified in :open_args even if flags option passed
+fails:IO.write uses the given encoding and returns the number of bytes written
+fails:IO.write raises ArgumentError if encoding is specified in mode parameter and is given as :encoding option
+fails:IO.write writes the file with the permissions in the :perm parameter
+fails:IO.write writes binary data if no encoding is given
+fails:IO.write writes to that literal file when path starts with a pipe
+fails:IO#write coerces the argument to a string using to_s
+fails:IO#write invokes to_s on non-String argument
+fails:IO#write writes to the current position after IO#read
+fails:IO#write transcodes the given string when the external encoding is set and neither is BINARY
+fails:IO#write transcodes the given string when the external encoding is set and the string encoding is BINARY
+fails:IO#write accepts multiple arguments
+fails:IO#write on a pipe raises Errno::EPIPE if the read end is closed and does not die from SIGPIPE
+fails:IO#write on STDOUT raises SignalException SIGPIPE if the stream is closed instead of Errno::EPIPE like other IOs

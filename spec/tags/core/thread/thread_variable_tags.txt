@@ -1,0 +1,3 @@
+fails:Thread#thread_variable? converts a key that is neither String nor Symbol with #to_str
+fails:Thread#thread_variable? raises a TypeError if the key is neither Symbol nor String when no thread variables are set
+fails:Thread#thread_variable? raises a TypeError if the key is neither Symbol nor String without calling #to_sym

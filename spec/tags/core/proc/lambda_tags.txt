@@ -1,0 +1,2 @@
+fails:Proc#lambda? is preserved when a Proc is curried
+fails:Proc#lambda? is preserved when a curried Proc is called without enough arguments

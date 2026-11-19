@@ -1,0 +1,4 @@
+fails:ENV.value? returns true if ENV has the value
+fails:ENV.value? returns false if ENV doesn't have the value
+fails:ENV.value? coerces the value element with #to_str
+fails:ENV.value? returns nil if the argument is not a String and does not respond to #to_str

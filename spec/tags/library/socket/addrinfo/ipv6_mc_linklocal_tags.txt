@@ -1,0 +1,3 @@
+fails:Addrinfo#ipv6_mc_linklocal? returns true for a multi-cast link-local address
+fails:Addrinfo#ipv6_mc_linklocal? returns false for a regular IPv6 address
+fails:Addrinfo#ipv6_mc_linklocal? returns false for an IPv4 address

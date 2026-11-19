@@ -1,0 +1,2 @@
+fails:Thread#thread_variable_set converts a key that is neither String nor Symbol with #to_str
+fails:Thread#thread_variable_set raises a FrozenError if the thread is frozen

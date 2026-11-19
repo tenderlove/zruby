@@ -1,0 +1,2 @@
+fails:ObjectSpace::WeakKeyMap#getkey returns the existing equal key
+fails:ObjectSpace::WeakKeyMap#getkey returns nil when a key cannot be garbage collected

@@ -1,0 +1,8 @@
+fails:Enumerator::Lazy#chunk returns a new instance of Enumerator::Lazy
+fails:Enumerator::Lazy#chunk sets #size to nil
+fails:Enumerator::Lazy#chunk returns an Enumerator if called without a block
+fails:Enumerator::Lazy#chunk calls the block with gathered values when yield with multiple arguments
+fails:Enumerator::Lazy#chunk works with an infinite enumerable
+fails:Enumerator::Lazy#chunk when the returned lazy enumerator is evaluated by Enumerable#first stops after specified times
+fails:Enumerator::Lazy#chunk on a nested Lazy sets #size to nil
+fails:Enumerator::Lazy#chunk on a nested Lazy when the returned lazy enumerator is evaluated by Enumerable#first stops after specified times

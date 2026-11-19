@@ -1,0 +1,14 @@
+fails:Time.now :in keyword argument could be UTC offset as a String in '+HH:MM or '-HH:MM' format
+fails:Time.now :in keyword argument could be UTC offset as a number of seconds
+fails:Time.now :in keyword argument returns a Time with UTC offset specified as a single letter military timezone
+fails:Time.now :in keyword argument could be a timezone object
+fails:Time.now :in keyword argument raises ArgumentError if String argument and hours greater than 23
+fails:Time.now :in keyword argument raises ArgumentError if String argument and minutes greater than 59
+fails:Time.now :in keyword argument raises ArgumentError if String argument and seconds greater than 59
+fails:Time.now Timezone object raises TypeError if timezone does not implement #utc_to_local method
+fails:Time.now Timezone object does not raise exception if timezone does not implement #local_to_utc method
+fails:Time.now Timezone object returned value by #utc_to_local and #local_to_utc methods could be Time instance
+fails:Time.now Timezone object returned value by #utc_to_local and #local_to_utc methods could be Time subclass instance
+fails:Time.now Timezone object returned value by #utc_to_local and #local_to_utc methods could be Integer
+fails:Time.now Timezone object returned value by #utc_to_local and #local_to_utc methods could have any #zone and #utc_offset because they are ignored
+fails:Time.now Timezone object returned value by #utc_to_local and #local_to_utc methods raises ArgumentError if difference between argument and result is too large

@@ -1,0 +1,1 @@
+fails:File.zero? is an alias of File.empty?

@@ -1,0 +1,5 @@
+fails:Enumerable#grep can use $~ in the block when used with a Regexp
+fails:Enumerable#grep sets $~ in the block
+fails:Enumerable#grep does not set $~ when given no block
+fails:Enumerable#grep does not modify Regexp.last_match without block
+fails:Enumerable#grep correctly handles non-string elements

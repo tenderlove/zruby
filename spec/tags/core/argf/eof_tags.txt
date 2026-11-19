@@ -1,0 +1,3 @@
+fails:ARGF.eof is an alias of ARGF.eof?
+fails:ARGF.eof? returns true when reaching the end of a file
+fails:ARGF.eof? raises IOError when called on a closed stream

@@ -1,0 +1,2 @@
+fails:Enumerator::Lazy#slice_after works with an infinite enumerable
+fails:Enumerator::Lazy#slice_after should return a lazy enumerator

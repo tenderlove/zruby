@@ -1,0 +1,14 @@
+fails:Module#autoload_relative is a public method
+fails:Module#autoload_relative registers a file to load relative to the current file the first time the named constant is accessed
+fails:Module#autoload_relative loads the registered file when the constant is accessed
+fails:Module#autoload_relative returns nil
+fails:Module#autoload_relative registers a file to load the first time the named constant is accessed
+fails:Module#autoload_relative sets the autoload constant in the constants table
+fails:Module#autoload_relative calls #to_path on non-String filenames
+fails:Module#autoload_relative calls #to_str on non-String filenames
+fails:Module#autoload_relative raises a TypeError if the filename argument is not a String or pathname
+fails:Module#autoload_relative raises LoadError if called from eval without file context
+fails:Module#autoload_relative can autoload in instance_eval with a file context
+fails:Module#autoload_relative resolves paths relative to the file where it's called
+fails:Module#autoload_relative can load nested directory paths
+fails:Module#autoload_relative interoperability with autoload? returns the absolute path with autoload?

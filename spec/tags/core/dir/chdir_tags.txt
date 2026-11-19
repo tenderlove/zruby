@@ -1,0 +1,5 @@
+fails:Dir#chdir changes the current working directory to self
+fails:Dir#chdir changes the current working directory to self for duration of the block when a block is given
+fails:Dir#chdir returns 0 when successfully changing directory
+fails:Dir#chdir returns the value of the block when a block is given
+fails:Dir#chdir does not raise an Errno::ENOENT if the original directory no longer exists

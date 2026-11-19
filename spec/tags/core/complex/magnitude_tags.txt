@@ -1,0 +1,1 @@
+fails:Complex#magnitude is an alias of Complex#abs

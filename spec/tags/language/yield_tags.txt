@@ -1,0 +1,1 @@
+fails:The yield call taking a splat and a keyword argument passes it as an array of the values and a hash

@@ -1,0 +1,10 @@
+fails:SystemCallError.new requires at least one argument
+fails:SystemCallError.new accepts single Integer argument as errno
+fails:SystemCallError.new constructs a SystemCallError for an unknown error number
+fails:SystemCallError.new constructs the appropriate Errno class
+fails:SystemCallError.new sets an error message corresponding to an appropriate Errno class
+fails:SystemCallError.new converts to Integer if errno is a Float
+fails:SystemCallError.new sets an 'unknown error' message when an unknown error number
+fails:SystemCallError.new converts to Integer if errno is a Complex convertible to Integer
+fails:SystemCallError.new raises RangeError if errno is a Complex not convertible to Integer
+fails:SystemCallError#message returns the default message when no message is given

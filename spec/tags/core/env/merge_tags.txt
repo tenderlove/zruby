@@ -1,0 +1,2 @@
+fails:ENV.merge! does not evaluate the block when the name is new
+fails:ENV.merge! does not use the block's return value as the value when the name is new

@@ -1,0 +1,10 @@
+fails:ObjectSpace::WeakKeyMap#[]= is correct
+fails:ObjectSpace::WeakKeyMap#[]= requires the keys to implement #hash
+fails:ObjectSpace::WeakKeyMap#[]= accepts frozen keys or values
+fails:ObjectSpace::WeakKeyMap#[]= does not duplicate and freeze String keys (like Hash#[]= does)
+fails:ObjectSpace::WeakKeyMap#[]= a key cannot be garbage collected raises ArgumentError when Integer is used as a key
+fails:ObjectSpace::WeakKeyMap#[]= a key cannot be garbage collected raises ArgumentError when Float is used as a key
+fails:ObjectSpace::WeakKeyMap#[]= a key cannot be garbage collected raises ArgumentError when Symbol is used as a key
+fails:ObjectSpace::WeakKeyMap#[]= a key cannot be garbage collected raises ArgumentError when true is used as a key
+fails:ObjectSpace::WeakKeyMap#[]= a key cannot be garbage collected raises ArgumentError when false is used as a key
+fails:ObjectSpace::WeakKeyMap#[]= a key cannot be garbage collected raises ArgumentError when nil is used as a key

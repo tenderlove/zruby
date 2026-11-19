@@ -1,0 +1,2 @@
+fails:Symbol includes Comparable
+fails:Symbol .new is undefined

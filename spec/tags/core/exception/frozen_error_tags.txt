@@ -1,0 +1,4 @@
+fails:FrozenError.new should take optional receiver argument
+fails:FrozenError#receiver should return frozen object that modification was attempted on
+fails:FrozenError#message includes a receiver
+fails:Modifying a frozen object #inspect is redefined and modifies the object returns ... instead of String representation of object

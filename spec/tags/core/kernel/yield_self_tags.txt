@@ -1,0 +1,3 @@
+fails:Kernel#yield_self yields self
+fails:Kernel#yield_self returns the block return value
+fails:Kernel#yield_self returns a sized Enumerator when no block given

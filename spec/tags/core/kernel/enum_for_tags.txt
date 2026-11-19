@@ -1,0 +1,1 @@
+fails:Kernel#enum_for is an alias of Kernel#to_enum

@@ -1,0 +1,1 @@
+fails:Thread#exit is an alias of Thread#kill

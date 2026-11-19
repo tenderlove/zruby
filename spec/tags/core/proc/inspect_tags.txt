@@ -1,0 +1,1 @@
+fails:Proc#inspect is an alias of Proc#to_s

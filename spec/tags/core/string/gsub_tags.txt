@@ -1,0 +1,32 @@
+fails:String#gsub with pattern and replacement ignores a block if supplied
+fails:String#gsub with pattern and replacement tries to convert pattern to a string using to_str
+fails:String#gsub with pattern and replacement tries to convert replacement to a string using to_str
+fails:String#gsub with pattern and replacement raises a TypeError when replacement can't be converted to a string
+fails:String#gsub with pattern and replacement sets $~ to MatchData of last match and nil when there's none
+fails:String#gsub with pattern and Hash returns a copy of self with all occurrences of pattern replaced with the value of the corresponding hash key
+fails:String#gsub with pattern and Hash ignores keys that don't correspond to matches
+fails:String#gsub with pattern and Hash returns an empty string if the pattern matches but the hash specifies no replacements
+fails:String#gsub with pattern and Hash ignores non-String keys
+fails:String#gsub with pattern and Hash uses a key's value as many times as needed
+fails:String#gsub with pattern and Hash uses the hash's default value for missing keys
+fails:String#gsub with pattern and Hash coerces the hash values with #to_s
+fails:String#gsub with pattern and Hash uses the hash's value set from default_proc for missing keys
+fails:String#gsub with pattern and Hash sets $~ to MatchData of last match and nil when there's none for access from outside
+fails:String#gsub with pattern and Hash doesn't interpolate special sequences like \1 for the block's return value
+fails:String#gsub! with pattern and Hash returns self with all occurrences of pattern replaced with the value of the corresponding hash key
+fails:String#gsub! with pattern and Hash ignores keys that don't correspond to matches
+fails:String#gsub! with pattern and Hash replaces self with an empty string if the pattern matches but the hash specifies no replacements
+fails:String#gsub! with pattern and Hash ignores non-String keys
+fails:String#gsub! with pattern and Hash uses a key's value as many times as needed
+fails:String#gsub! with pattern and Hash uses the hash's default value for missing keys
+fails:String#gsub! with pattern and Hash coerces the hash values with #to_s
+fails:String#gsub! with pattern and Hash uses the hash's value set from default_proc for missing keys
+fails:String#gsub! with pattern and Hash sets $~ to MatchData of last match and nil when there's none for access from outside
+fails:String#gsub! with pattern and Hash doesn't interpolate special sequences like \1 for the block's return value
+fails:String#gsub with pattern and block sets $~ for access from the block
+fails:String#gsub with pattern and block restores $~ after leaving the block
+fails:String#gsub with pattern and block sets $~ to MatchData of last match and nil when there's none for access from outside
+fails:String#gsub with pattern and without replacement and block returns an enumerator
+fails:String#gsub with pattern and without replacement and block returned Enumerator size should return nil
+fails:String#gsub! with pattern and without replacement and block returns an enumerator
+fails:String#gsub! with pattern and without replacement and block returned Enumerator size should return nil

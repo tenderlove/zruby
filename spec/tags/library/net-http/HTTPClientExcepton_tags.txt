@@ -1,0 +1,2 @@
+fails:Net::HTTPClientException is a subclass of Net::ProtoServerError
+fails:Net::HTTPClientException includes the Net::HTTPExceptions module

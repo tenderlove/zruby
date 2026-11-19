@@ -1,0 +1,2 @@
+fails:Process::Tms#cstime returns cstime attribute
+fails:Process::Tms#cstime= assigns a value to the cstime attribute

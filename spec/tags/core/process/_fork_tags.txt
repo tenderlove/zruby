@@ -1,0 +1,2 @@
+fails:Process._fork for #respond_to? returns the same as Process.respond_to?(:fork)
+fails:Process._fork is called by Process#fork

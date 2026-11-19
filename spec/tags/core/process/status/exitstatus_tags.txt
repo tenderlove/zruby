@@ -1,0 +1,2 @@
+fails:Process::Status#exitstatus returns the process exit code
+fails:Process::Status#exitstatus for a child that raised SignalException returns nil

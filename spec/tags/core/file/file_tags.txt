@@ -1,0 +1,2 @@
+fails:File includes Enumerable
+fails:File includes File::Constants

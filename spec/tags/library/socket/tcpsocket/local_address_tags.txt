@@ -1,0 +1,16 @@
+fails:TCPSocket#local_address using IPv4 using an explicit hostname returns an Addrinfo
+fails:TCPSocket#local_address using IPv4 using an explicit hostname the returned Addrinfo uses AF_INET as the address family
+fails:TCPSocket#local_address using IPv4 using an explicit hostname the returned Addrinfo uses PF_INET as the protocol family
+fails:TCPSocket#local_address using IPv4 using an explicit hostname the returned Addrinfo uses SOCK_STREAM as the socket type
+fails:TCPSocket#local_address using IPv4 using an explicit hostname the returned Addrinfo uses the correct IP address
+fails:TCPSocket#local_address using IPv4 using an explicit hostname the returned Addrinfo uses a randomly assigned local port
+fails:TCPSocket#local_address using IPv4 using an explicit hostname the returned Addrinfo uses 0 as the protocol
+fails:TCPSocket#local_address using IPv4 using an implicit hostname the returned Addrinfo uses the correct IP address
+fails:TCPSocket#local_address using IPv6 using an explicit hostname returns an Addrinfo
+fails:TCPSocket#local_address using IPv6 using an explicit hostname the returned Addrinfo uses AF_INET as the address family
+fails:TCPSocket#local_address using IPv6 using an explicit hostname the returned Addrinfo uses PF_INET as the protocol family
+fails:TCPSocket#local_address using IPv6 using an explicit hostname the returned Addrinfo uses SOCK_STREAM as the socket type
+fails:TCPSocket#local_address using IPv6 using an explicit hostname the returned Addrinfo uses the correct IP address
+fails:TCPSocket#local_address using IPv6 using an explicit hostname the returned Addrinfo uses a randomly assigned local port
+fails:TCPSocket#local_address using IPv6 using an explicit hostname the returned Addrinfo uses 0 as the protocol
+fails:TCPSocket#local_address using IPv6 using an implicit hostname the returned Addrinfo uses the correct IP address

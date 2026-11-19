@@ -1,0 +1,1 @@
+fails:Module#extend_object when given a frozen object raises a RuntimeError before extending the object

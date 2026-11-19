@@ -1,0 +1,13 @@
+fails:Socket.getifaddrs returns an Array
+fails:Socket.getifaddrs the returned Array should not be empty
+fails:Socket.getifaddrs the returned Array contains instances of Socket::Ifaddr
+fails:Socket.getifaddrs each returned Socket::Ifaddr has an interface index
+fails:Socket.getifaddrs each returned Socket::Ifaddr has an interface name
+fails:Socket.getifaddrs each returned Socket::Ifaddr has a set of flags
+fails:Socket.getifaddrs the Socket::Ifaddr address is an Addrinfo
+fails:Socket.getifaddrs the Socket::Ifaddr address has an address family
+fails:Socket.getifaddrs the Socket::Ifaddr broadcast address is an Addrinfo
+fails:Socket.getifaddrs the Socket::Ifaddr broadcast address has an address family
+fails:Socket.getifaddrs the Socket::Ifaddr netmask address is an Addrinfo
+fails:Socket.getifaddrs the Socket::Ifaddr netmask address has an address family
+fails:Socket.getifaddrs the Socket::Ifaddr netmask address has an IP address

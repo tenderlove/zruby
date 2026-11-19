@@ -1,0 +1,1 @@
+fails:Integer#& fixnum coerces the rhs and calls #coerce

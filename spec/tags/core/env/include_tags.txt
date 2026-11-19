@@ -1,0 +1,2 @@
+fails:ENV.include? returns false if ENV doesn't include the key
+fails:ENV.include? coerces the key with #to_str

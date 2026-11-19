@@ -1,0 +1,1 @@
+fails:ObjectSpace::WeakMap#each_pair is an alias of ObjectSpace::WeakMap#each

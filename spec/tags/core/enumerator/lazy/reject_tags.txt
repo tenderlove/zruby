@@ -1,0 +1,12 @@
+fails:Enumerator::Lazy#reject returns a new instance of Enumerator::Lazy
+fails:Enumerator::Lazy#reject sets #size to nil
+fails:Enumerator::Lazy#reject lets exceptions raised in the block go through
+fails:Enumerator::Lazy#reject calls the block with a gathered array when yield with multiple arguments
+fails:Enumerator::Lazy#reject raises an ArgumentError when not given a block
+fails:Enumerator::Lazy#reject works with an infinite enumerable
+fails:Enumerator::Lazy#reject value packing of source yields (matches Enumerable#reject) yields a single nil for a zero-argument source yield
+fails:Enumerator::Lazy#reject value packing of source yields (matches Enumerable#reject) yields the value for a single-argument source yield
+fails:Enumerator::Lazy#reject value packing of source yields (matches Enumerable#reject) yields a packed Array for a multi-argument source yield
+fails:Enumerator::Lazy#reject when the returned lazy enumerator is evaluated by Enumerable#first stops after specified times
+fails:Enumerator::Lazy#reject on a nested Lazy sets #size to nil
+fails:Enumerator::Lazy#reject on a nested Lazy when the returned lazy enumerator is evaluated by Enumerable#first stops after specified times

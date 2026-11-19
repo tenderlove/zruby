@@ -1,0 +1,3 @@
+fails:Float#truncate returns self truncated to an Integer
+fails:Float#truncate raises a FloatDomainError for NaN
+fails:Float#truncate returns self truncated to an optionally given precision

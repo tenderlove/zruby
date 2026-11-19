@@ -1,0 +1,2 @@
+fails:TracePoint#self return the trace object from event
+fails:TracePoint#self return the class object from a class event

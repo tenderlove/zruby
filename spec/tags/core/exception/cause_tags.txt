@@ -1,0 +1,4 @@
+fails:Exception#cause returns the active exception when an exception is raised
+fails:Exception#cause is set for user errors caused by internal errors
+fails:Exception#cause is set for internal errors caused by user errors
+fails:Exception#cause is not set to the exception itself when it is re-raised

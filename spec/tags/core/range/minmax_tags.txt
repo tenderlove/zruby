@@ -1,0 +1,17 @@
+fails:Range#minmax on an inclusive range should raise RangeError on an endless range without iterating the range
+fails:Range#minmax on an inclusive range raises RangeError or ArgumentError on a beginless range
+fails:Range#minmax on an inclusive range should return beginning of range if beginning and end are equal without iterating the range
+fails:Range#minmax on an inclusive range should return nil pair if beginning is greater than end without iterating the range
+fails:Range#minmax on an inclusive range should return the minimum and maximum values for a non-numeric range without iterating the range
+fails:Range#minmax on an inclusive range should return the minimum and maximum values for a numeric range
+fails:Range#minmax on an inclusive range should return the minimum and maximum values for a numeric range without iterating the range
+fails:Range#minmax on an inclusive range should return the minimum and maximum values according to the provided block by iterating the range
+fails:Range#minmax on an exclusive range should raise RangeError on an endless range
+fails:Range#minmax on an exclusive range should raise RangeError on a beginless range
+fails:Range#minmax on an exclusive range should return nil pair if beginning and end are equal without iterating the range
+fails:Range#minmax on an exclusive range should return nil pair if beginning is greater than end without iterating the range
+fails:Range#minmax on an exclusive range should return the minimum and maximum values for a non-numeric range by iterating the range
+fails:Range#minmax on an exclusive range should return the minimum and maximum values for a numeric range
+fails:Range#minmax on an exclusive range should return the minimum and maximum values for a numeric range without iterating the range
+fails:Range#minmax on an exclusive range raises TypeError if the end value is not an integer
+fails:Range#minmax on an exclusive range should return the minimum and maximum values according to the provided block by iterating the range

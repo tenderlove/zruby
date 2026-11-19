@@ -1,0 +1,4 @@
+fails:File.new bitwise-ORs mode and flags option
+fails:File.new does not use the given block and warns to use File::open
+fails:File.new raises an Errno::EBADF if the first parameter is an invalid file descriptor
+fails:File.new can't alter mode or permissions when opening a file

@@ -1,0 +1,3 @@
+fails:Kernel#public_methods returns a list of names without protected accessible methods in the object
+fails:Kernel#public_methods when passed false returns a list of public methods in without its ancestors
+fails:Kernel#public_methods when passed nil returns a list of public methods in without its ancestors

@@ -1,0 +1,8 @@
+fails:URI::Parser#extract behaves according to its documentation
+fails:URI::Parser#extract treats contiguous URIs as a single URI
+fails:URI::Parser#extract treats pretty much anything with a colon as a URI
+fails:URI::Parser#extract wraps a URI string in an array
+fails:URI::Parser#extract pulls a variety of protocol URIs from a string
+fails:URI::Parser#extract pulls all URIs within a string in order into an array when a block is not given
+fails:URI::Parser#extract yields each URI in the given string in order to a block, if given, and returns nil
+fails:URI::Parser#extract allows the user to specify a list of acceptable protocols of URIs to scan for

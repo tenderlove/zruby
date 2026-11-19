@@ -1,0 +1,3 @@
+fails:Kernel#exec is a private method
+fails:Kernel#exec runs the specified command, replacing current process
+fails:Kernel.exec is a public method

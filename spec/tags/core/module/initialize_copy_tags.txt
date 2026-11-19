@@ -1,0 +1,1 @@
+fails:Module#initialize_copy should produce a duped module with inspectable class methods

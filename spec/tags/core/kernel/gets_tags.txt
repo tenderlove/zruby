@@ -1,0 +1,3 @@
+fails:Kernel#gets is a private method
+fails:Kernel#gets calls ARGF.gets
+fails:Kernel.gets is a public method

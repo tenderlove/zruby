@@ -1,0 +1,6 @@
+fails:String#<< converts the given argument to a String using to_str
+fails:String#<< raises a NoMethodError if the given argument raises a NoMethodError during type coercion to a String
+fails:String#<< with Integer concatenates the argument interpreted as a codepoint
+fails:String#<< with Integer returns a BINARY string if self is US-ASCII and the argument is between 128-255 (inclusive)
+fails:String#<< with Integer raises RangeError if the argument is an invalid codepoint for self's encoding
+fails:String#<< with Integer raises RangeError if the argument is negative

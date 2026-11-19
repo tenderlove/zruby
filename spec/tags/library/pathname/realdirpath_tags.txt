@@ -1,0 +1,1 @@
+fails:Pathname#realdirpath returns a Pathname

@@ -1,0 +1,5 @@
+fails:Warning.[]= emits and suppresses warnings for :deprecated
+fails:Warning.[]= enables or disables performance warnings
+fails:Warning.[]= raises for unknown category
+fails:Warning.[]= raises for non-Symbol category
+fails:Warning.[]= :experimental emits and suppresses warnings for :experimental

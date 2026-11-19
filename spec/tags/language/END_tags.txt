@@ -1,0 +1,14 @@
+fails:The END keyword runs after all other code
+fails:The END keyword runs in reverse order of registration
+fails:The END keyword allows calling exit inside a handler
+fails:The END keyword gives access to the last raised exception - global variables $! and $@
+fails:The END keyword gives access to an exception raised in a previous handler
+fails:The END keyword both exceptions in a handler and in the main script are printed
+fails:The END keyword decides the exit status if both at_exit and the main script raise SystemExit
+fails:The END keyword runs all handlers even if some raise exceptions
+fails:The END keyword runs handlers even if the main script fails to parse
+fails:The END keyword calls the nested handler right after the outer one if a handler is nested into another handler
+fails:The END keyword runs only once for multiple calls
+fails:The END keyword is affected by the toplevel assignment
+fails:The END keyword warns when END is used in a method
+fails:The END keyword END blocks and at_exit callbacks are mixed runs them all in reverse order of registration

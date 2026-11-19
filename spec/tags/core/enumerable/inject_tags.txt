@@ -1,0 +1,4 @@
+fails:Enumerable#inject converts non-Symbol method name argument to String with #to_str if two arguments
+fails:Enumerable#inject ignores the block if two arguments
+fails:Enumerable#inject converts non-Symbol method name argument to String with #to_str
+fails:Enumerable#inject raises an ArgumentError when no parameters or block is given

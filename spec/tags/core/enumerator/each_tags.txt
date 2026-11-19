@@ -1,0 +1,5 @@
+fails:Enumerator#each passing source-yielded arguments to the block (lazy) with a source that yields multiple values yields the first value to a single-argument block
+fails:Enumerator#each passing source-yielded arguments to the block (lazy) with a source that yields multiple values yields each value to a multi-argument block
+fails:Enumerator#each passing source-yielded arguments to the block (lazy) with a source that yields multiple values gathers the values for a splat block
+fails:Enumerator#each passing source-yielded arguments to the block (lazy) with a source that yields a single value yields the value to a single-argument block
+fails:Enumerator#each passing source-yielded arguments to the block (lazy) with a source that yields no value yields nil to a single-argument block

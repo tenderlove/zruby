@@ -1,0 +1,30 @@
+fails:Kernel#raise is a private method
+fails:Kernel#raise raises a TypeError when passed a non-Exception object
+fails:Kernel#raise raises result from #exception with given arguments when passed a non-Exception object
+fails:Kernel#raise raises TypeError when passed a non-Exception object but it responds to #exception method that doesn't return an instance of Exception class
+fails:Kernel#raise re-raises a previously rescued exception with cleaned backtrace and sets a new backtrace
+fails:Kernel#raise allows Exception, message, and backtrace parameters
+fails:Kernel#raise allows Exception, message, and backtrace_locations parameters
+fails:Kernel#raise without cause keyword argument sets cause to nil when there is no previous exception
+fails:Kernel#raise without cause keyword argument supports automatic cause chaining from a previous exception
+fails:Kernel#raise with cause keyword argument allows setting exception's cause
+fails:Kernel#raise with cause keyword argument allows setting cause to nil
+fails:Kernel#raise with cause keyword argument raises an ArgumentError when only cause is given
+fails:Kernel#raise with cause keyword argument raises an ArgumentError when only cause is given and is nil
+fails:Kernel#raise with cause keyword argument raises a TypeError when given cause is not an instance of Exception or nil
+fails:Kernel#raise with cause keyword argument doesn't set given cause when it equals the raised exception
+fails:Kernel#raise with cause keyword argument raises ArgumentError when cause creates a circular reference
+fails:Kernel#raise with cause keyword argument supports exception class with message and cause
+fails:Kernel#raise with cause keyword argument supports exception class with message, backtrace and cause
+fails:Kernel#raise with cause keyword argument supports cause: exception, overriding previous exception
+fails:Kernel#raise with cause keyword argument supports cause: nil, discarding previous exception
+fails:Kernel#raise with previously rescued exception re-raises a previously rescued exception without overwriting the cause
+fails:Kernel#raise with previously rescued exception re-raises a previously rescued exception with overwriting the cause when it's explicitly specified with :cause option
+fails:Kernel#raise with previously rescued exception re-raises a previously rescued exception without overwriting the cause when it's explicitly specified with a :cause option that has nil value
+fails:Kernel#raise with previously rescued exception re-raises a previously rescued exception without setting a cause implicitly
+fails:Kernel#raise with previously rescued exception re-raises a previously rescued exception that has a cause without setting a cause implicitly
+fails:Kernel#raise with previously rescued exception raises a new exception with two outer rescues while setting the cause implicitly to the innermost rescued exception
+fails:Kernel#raise with previously rescued exception re-raises a previously rescued exception that doesn't have a cause and is a cause of other exception without setting a cause implicitly
+fails:Kernel#raise with previously rescued exception re-raises a previously rescued exception that doesn't have a cause and is a cause of other exception (that wasn't raised explicitly) without setting a cause implicitly
+fails:Kernel#raise with previously rescued exception re-raises a previously rescued exception that has a cause but isn't a cause of any other exception without setting a cause implicitly
+fails:Kernel.raise is a public method

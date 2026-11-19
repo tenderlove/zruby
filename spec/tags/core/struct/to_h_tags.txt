@@ -1,0 +1,2 @@
+fails:Struct#to_h with block passes to a block each pair's key and value as separate arguments
+fails:Struct#to_h with block coerces returned pair to Array with #to_ary

@@ -1,0 +1,8 @@
+fails:Math.cos returns a float
+fails:Math.cos returns the cosine of the argument expressed in radians
+fails:Math.cos raises a TypeError unless the argument is Numeric and has #to_f
+fails:Math.cos returns NaN given NaN
+fails:Math.cos coerces its argument with #to_f coerces its argument with #to_f
+fails:Math.cos coerces its argument with #to_f raises a TypeError if the given argument can't be converted to a Float
+fails:Math.cos coerces its argument with #to_f raises a NoMethodError if the given argument raises a NoMethodError during type coercion to a Float
+fails:Math#cos is accessible as a private instance method

@@ -1,0 +1,4 @@
+fails:Module#const_get raises a NameError with the not found constant symbol
+fails:Module#const_get calls #to_str to convert the given name to a String
+fails:Module#const_get raises a TypeError if conversion to a String by calling #to_str fails
+fails:Module#const_get with dynamically assigned constants returns the updated value of a constant

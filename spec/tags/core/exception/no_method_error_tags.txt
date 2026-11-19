@@ -1,0 +1,11 @@
+fails:NoMethodError.new allows passing method args
+fails:NoMethodError.new accepts a :receiver keyword argument
+fails:NoMethodError#args returns an empty array if the caller method had no arguments
+fails:NoMethodError#args returns an array with the same elements as passed to the method
+fails:NoMethodError#message uses #name when receiver is a class
+fails:NoMethodError#message uses #name when receiver is a module
+fails:NoMethodError#message uses class #name when receiver is an ordinary object
+fails:NoMethodError#message uses class string representation when receiver is an instance of anonymous class
+fails:NoMethodError#message uses class name when receiver has a singleton class
+fails:NoMethodError#message does not call #inspect when calling Exception#message
+fails:NoMethodError#dup copies the name, arguments and receiver

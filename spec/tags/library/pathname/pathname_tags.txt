@@ -1,0 +1,3 @@
+fails:Kernel#Pathname is a private method
+fails:Kernel#Pathname returns same argument when called with a pathname argument
+fails:Kernel.Pathname is a public method

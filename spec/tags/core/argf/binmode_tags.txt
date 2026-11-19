@@ -1,0 +1,2 @@
+fails:ARGF.binmode returns self
+fails:ARGF.binmode sets the file's encoding to BINARY

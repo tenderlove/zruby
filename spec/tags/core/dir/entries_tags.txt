@@ -1,0 +1,3 @@
+fails:Dir.entries accepts an encoding keyword for the encoding of the entries
+fails:Dir.entries returns entries encoded with the specified encoding
+fails:Dir.entries returns entries transcoded to the default internal encoding

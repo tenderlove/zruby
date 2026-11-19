@@ -1,0 +1,2 @@
+fails:Hash#initialize can be used to reset the default value
+fails:Hash#initialize raises a FrozenError if called on a frozen instance

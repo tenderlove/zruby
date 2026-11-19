@@ -1,0 +1,7 @@
+fails:Method#unbind returns an UnboundMethod
+fails:Method#unbind keeps the origin singleton class if there is one
+fails:Method#unbind rebinding UnboundMethod to Method's obj produces exactly equivalent Methods
+fails:Method#unbind #inspect returns a String containing 'UnboundMethod'
+fails:Method#unbind #inspect returns a String containing the method name
+fails:Method#unbind #inspect returns a String containing the Module the method is defined in
+fails:Method#unbind #inspect returns a String containing the Module the method is referenced from

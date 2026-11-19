@@ -1,0 +1,1 @@
+fails:Module#inspect is an alias of Module#to_s

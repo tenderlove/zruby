@@ -1,0 +1,6 @@
+fails:String#bitwise_or returns a new string containing the byte-wise OR with another string
+fails:String#bitwise_or converts the argument with to_str
+fails:String#bitwise_or raises an ArgumentError if byte sizes differ
+fails:String#bitwise_or returns a BINARY string
+fails:String#bitwise_or! replaces self with the byte-wise OR and returns self
+fails:String#bitwise_or! raises a FrozenError if self is frozen

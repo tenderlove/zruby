@@ -1,0 +1,8 @@
+fails:Defining an 'initialize_copy' method sets the method's visibility to private
+fails:Defining an 'initialize_dup' method sets the method's visibility to private
+fails:Defining an 'initialize_clone' method sets the method's visibility to private
+fails:Defining a 'respond_to_missing?' method sets the method's visibility to private
+fails:An instance method raises FrozenError with the correct class name
+fails:A singleton method definition raises FrozenError with the correct class name
+fails:A method definition always resets the visibility to public for nested definitions in Class.new
+fails:A method definition always resets the visibility to public for nested definitions at the toplevel

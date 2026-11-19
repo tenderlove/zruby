@@ -1,0 +1,9 @@
+fails:Proc#source_location returns an Array
+fails:Proc#source_location sets the first value to the path of the file in which the proc was defined
+fails:Proc#source_location sets the last value to an Integer representing the line on which the proc was defined
+fails:Proc#source_location works even if the proc was created on the same line
+fails:Proc#source_location returns the first line of a multi-line proc (i.e. the line containing 'proc do')
+fails:Proc#source_location returns the location of the proc's body; not necessarily the proc itself
+fails:Proc#source_location returns the same value for a proc-ified method as the method reports
+fails:Proc#source_location returns nil for a core method that has been proc-ified
+fails:Proc#source_location works for eval with a given line

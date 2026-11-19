@@ -1,0 +1,4 @@
+fails:Dir.home when called without arguments works even if HOME is unset
+fails:Dir.home when called with the current user name returns the named user's home directory, from the user database
+fails:Dir.home when called with the current user name returns a non-frozen string
+fails:Dir.home when called with the current user name returns a string with the filesystem encoding

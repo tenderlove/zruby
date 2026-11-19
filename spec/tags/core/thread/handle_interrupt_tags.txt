@@ -1,0 +1,2 @@
+fails:Thread.handle_interrupt defers the default SIGINT Interrupt until exiting the handle_interrupt block
+fails:Thread.handle_interrupt defers the default SIGTERM SignalException until exiting the handle_interrupt block

@@ -1,0 +1,5 @@
+fails:Socket::BasicSocket#close_read closes the reading end of the socket
+fails:Socket::BasicSocket#close_read does not raise when called on a socket already closed for reading
+fails:Socket::BasicSocket#close_read does not fully close the socket
+fails:Socket::BasicSocket#close_read fully closes the socket if it was already closed for writing
+fails:Socket::BasicSocket#close_read returns nil

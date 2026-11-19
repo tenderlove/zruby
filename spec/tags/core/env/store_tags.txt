@@ -1,0 +1,1 @@
+fails:ENV.store is an alias of ENV.[]=

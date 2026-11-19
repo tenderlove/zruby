@@ -1,0 +1,9 @@
+fails:Module.constants returns an array of the names of all toplevel constants
+fails:Module.constants returns an array of Symbol names
+fails:Module.constants returns Module's constants when given a parameter
+fails:Module#constants returns an array of Symbol names of all constants defined in the module and all included modules
+fails:Module#constants returns all constants including inherited when passed true
+fails:Module#constants returns all constants including inherited when passed some object
+fails:Module#constants doesn't returns inherited constants when passed false
+fails:Module#constants doesn't returns inherited constants when passed nil
+fails:Module#constants returns only constants starting with an uppercase letter

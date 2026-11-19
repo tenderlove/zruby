@@ -1,0 +1,5 @@
+fails:File.ctime returns the change time for the named file (the time at which directory information about the file was changed, not the file itself).
+fails:File.ctime accepts an object that has a #to_path method
+fails:File.ctime raises an Errno::ENOENT exception if the file is not found
+fails:File.ctime accepts a path in a non-UTF-8, ASCII-compatible encoding containing non-ASCII characters
+fails:File#ctime returns the change time for the named file (the time at which directory information about the file was changed, not the file itself).

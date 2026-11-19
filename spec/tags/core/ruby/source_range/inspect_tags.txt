@@ -1,0 +1,2 @@
+fails:Ruby::SourceRange#inspect includes the absolute path and coordinates
+fails:Ruby::SourceRange#inspect uses path when absolute_path is nil

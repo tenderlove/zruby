@@ -1,0 +1,2 @@
+fails:Regexp#=== returns true if it matches a Symbol
+fails:Regexp#=== uses #to_str on string-like objects

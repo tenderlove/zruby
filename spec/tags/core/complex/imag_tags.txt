@@ -1,0 +1,1 @@
+fails:Complex#imag is an alias of Complex#imaginary

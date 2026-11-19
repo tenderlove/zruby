@@ -1,0 +1,3 @@
+fails:Kernel#spawn is a private method
+fails:Kernel#spawn executes the given command
+fails:Kernel.spawn is a public method

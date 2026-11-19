@@ -1,0 +1,8 @@
+fails:ObjectSpace::WeakKeyMap#[] is faithful to the map's content
+fails:ObjectSpace::WeakKeyMap#[] compares keys with #eql? semantics
+fails:ObjectSpace::WeakKeyMap#[] compares key via #hash first
+fails:ObjectSpace::WeakKeyMap#[] does not compare keys with different #hash values via #eql?
+fails:ObjectSpace::WeakKeyMap#[] compares keys with the same #hash value via #eql?
+fails:ObjectSpace::WeakKeyMap#[] finds a value via an identical key even when its #eql? isn't reflexive
+fails:ObjectSpace::WeakKeyMap#[] supports keys with private #hash method
+fails:ObjectSpace::WeakKeyMap#[] returns nil and does not raise error when a key cannot be garbage collected

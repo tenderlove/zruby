@@ -1,0 +1,1 @@
+fails:TrueClass#inspect is an alias of TrueClass#to_s

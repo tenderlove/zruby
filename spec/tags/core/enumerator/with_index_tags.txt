@@ -1,0 +1,2 @@
+fails:Enumerator#with_index converts non-numeric arguments to Integer via #to_int
+fails:Enumerator#with_index coerces the given numeric argument to an Integer

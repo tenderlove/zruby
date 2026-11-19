@@ -1,0 +1,4 @@
+fails:The -l command line option chomps lines with default separator
+fails:The -l command line option chomps last line based on $/
+fails:The -l command line option sets $\ to the value of $/
+fails:The -l command line option sets $-l

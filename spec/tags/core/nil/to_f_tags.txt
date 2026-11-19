@@ -1,0 +1,1 @@
+fails:NilClass#to_f returns 0.0

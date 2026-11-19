@@ -1,0 +1,5 @@
+fails:ENV.values_at returns an array of the values corresponding to the given keys
+fails:ENV.values_at returns an empty array if no keys specified
+fails:ENV.values_at returns nil for each key that is not a name
+fails:ENV.values_at uses the locale encoding
+fails:ENV.values_at raises TypeError when a key is not coercible to String

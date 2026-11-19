@@ -1,0 +1,1 @@
+fails:Regexps with grouping does not consider # inside a character class as a comment

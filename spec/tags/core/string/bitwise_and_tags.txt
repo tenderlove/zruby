@@ -1,0 +1,6 @@
+fails:String#bitwise_and returns a new string containing the byte-wise AND with another string
+fails:String#bitwise_and converts the argument with to_str
+fails:String#bitwise_and raises an ArgumentError if byte sizes differ
+fails:String#bitwise_and returns a BINARY string
+fails:String#bitwise_and! replaces self with the byte-wise AND and returns self
+fails:String#bitwise_and! raises a FrozenError if self is frozen

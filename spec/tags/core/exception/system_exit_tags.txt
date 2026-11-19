@@ -1,0 +1,2 @@
+fails:SystemExit sets the exit status and exits silently when raised
+fails:SystemExit sets the exit status and exits silently when raised when subclassed

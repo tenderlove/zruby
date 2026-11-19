@@ -1,0 +1,2 @@
+fails:Integer#bit_count returns the number of set bits in the binary representation
+fails:Integer#bit_count raises an ArgumentError for a negative number

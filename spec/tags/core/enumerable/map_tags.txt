@@ -1,0 +1,2 @@
+fails:Enumerable#map reports the same arity as the given block
+fails:Enumerable#map yields 2 arguments for a Hash when block arity is 2

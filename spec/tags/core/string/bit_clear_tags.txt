@@ -1,0 +1,5 @@
+fails:String#bit_clear clears a bit in LSB-first order by default and returns self
+fails:String#bit_clear clears a bit in MSB-first order
+fails:String#bit_clear preserves byte order when using MSB-first order
+fails:String#bit_clear raises an IndexError for an out of range bit offset
+fails:String#bit_clear raises a FrozenError if self is frozen

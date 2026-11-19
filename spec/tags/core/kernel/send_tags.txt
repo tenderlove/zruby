@@ -1,0 +1,1 @@
+fails:Kernel#send can be called reflectively

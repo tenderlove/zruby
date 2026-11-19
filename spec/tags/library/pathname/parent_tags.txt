@@ -1,0 +1,3 @@
+fails:Pathname#parent has parent of root as root
+fails:Pathname#parent has parent of /usr/ as root
+fails:Pathname#parent has parent of /usr/local as root

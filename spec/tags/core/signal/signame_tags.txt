@@ -1,0 +1,1 @@
+fails:Signal.signame the original should take precedence over alias when looked up by number

@@ -830,6 +830,16 @@ pub fn build(b: *std.Build) void {
     const spec_step = b.step("spec", "Run ruby/spec with mspec against zruby");
     spec_step.dependOn(&spec_cmd.step);
 
+    const spec_ci_cmd = b.addRunArtifact(exe);
+    spec_ci_cmd.addArgs(&.{ "run", "-Ispec/mspec/lib", "spec/mspec/bin/mspec-ci", "-B", "spec/zruby.mspec" });
+    spec_ci_cmd.addPassthruArgs();
+    spec_ci_cmd.setEnvironmentVariable("ZRUBY_ALLOW_REDEF", "1");
+    spec_ci_cmd.setEnvironmentVariable("RUBY_FLAGS", "run");
+    spec_ci_cmd.stdio = .inherit;
+    spec_ci_cmd.step.dependOn(b.getInstallStep());
+    const spec_ci_step = b.step("spec-ci", "Run tagged ruby/spec CI suite against zruby");
+    spec_ci_step.dependOn(&spec_ci_cmd.step);
+
     // Creates a step for unit testing. This only builds the test executable
     // but does not run it.
     const test_filter = b.option([]const u8, "test-filter", "Only run tests whose name contains this substring");

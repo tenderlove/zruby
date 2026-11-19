@@ -1,0 +1,22 @@
+fails:Socket#connect_address using an unbound socket raises SocketError
+fails:Socket#connect_address using a socket bound to 0.0.0.0 returns an Addrinfo
+fails:Socket#connect_address using a socket bound to 0.0.0.0 uses 127.0.0.1 as the IP address
+fails:Socket#connect_address using a socket bound to 0.0.0.0 uses the correct port number
+fails:Socket#connect_address using a socket bound to 0.0.0.0 uses AF_INET as the address family
+fails:Socket#connect_address using a socket bound to 0.0.0.0 uses PF_INET as the address family
+fails:Socket#connect_address using a socket bound to 0.0.0.0 uses SOCK_STREAM as the socket type
+fails:Socket#connect_address using a socket bound to 0.0.0.0 uses 0 as the protocol
+fails:Socket#connect_address using a socket bound to :: returns an Addrinfo
+fails:Socket#connect_address using a socket bound to :: uses ::1 as the IP address
+fails:Socket#connect_address using a socket bound to :: uses the correct port number
+fails:Socket#connect_address using a socket bound to :: uses AF_INET6 as the address family
+fails:Socket#connect_address using a socket bound to :: uses PF_INET6 as the address family
+fails:Socket#connect_address using a socket bound to :: uses SOCK_STREAM as the socket type
+fails:Socket#connect_address using a socket bound to :: uses 0 as the protocol
+fails:Socket#connect_address using an unbound UNIX socket raises SocketError
+fails:Socket#connect_address using a bound UNIX socket returns an Addrinfo
+fails:Socket#connect_address using a bound UNIX socket uses the correct socket path
+fails:Socket#connect_address using a bound UNIX socket uses AF_UNIX as the address family
+fails:Socket#connect_address using a bound UNIX socket uses PF_UNIX as the protocol family
+fails:Socket#connect_address using a bound UNIX socket uses SOCK_STREAM as the socket type
+fails:Socket#connect_address using a bound UNIX socket uses 0 as the protocol

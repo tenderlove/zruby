@@ -1,0 +1,2 @@
+fails:String#bit_count returns the number of set bits in the string
+fails:String#bit_count raises an ArgumentError when given an argument

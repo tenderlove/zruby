@@ -1,0 +1,2 @@
+fails:Module#public is a private method
+fails:Module#public without arguments does not affect method definitions when itself is inside an eval and method definitions are outside

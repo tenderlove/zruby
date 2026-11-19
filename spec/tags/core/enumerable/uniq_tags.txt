@@ -1,0 +1,9 @@
+fails:Enumerable#uniq returns an array that contains only unique elements
+fails:Enumerable#uniq uses eql? semantics
+fails:Enumerable#uniq compares elements first with hash
+fails:Enumerable#uniq does not compare elements with different hash codes via eql?
+fails:Enumerable#uniq compares elements with matching hash codes with #eql?
+fails:Enumerable#uniq value packing of source yields yields a single nil for a zero-argument source yield
+fails:Enumerable#uniq value packing of source yields yields the value for a single-argument source yield
+fails:Enumerable#uniq value packing of source yields yields a packed Array for a multi-argument source yield
+fails:Enumerable#uniq when yielded with multiple arguments returns all yield arguments as an array

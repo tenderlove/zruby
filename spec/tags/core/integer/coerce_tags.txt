@@ -1,0 +1,12 @@
+fails:Integer#coerce fixnum raises a TypeError when trying to coerce with nil
+fails:Integer#coerce fixnum tries to convert the given Object into a Float by using #to_f
+fails:Integer#coerce fixnum raises a TypeError when given an Object that does not respond to #to_f
+fails:Integer#coerce fixnum when given a Fixnum returns an array containing two Fixnums
+fails:Integer#coerce fixnum when given a String raises an ArgumentError when trying to coerce with a non-number String
+fails:Integer#coerce fixnum when given a String returns  an array containing two Floats
+fails:Integer#coerce bignum coerces other to a Bignum and returns [other, self] when passed a Fixnum
+fails:Integer#coerce bignum returns [other, self] when passed a Bignum
+fails:Integer#coerce bignum raises a TypeError when not passed a Fixnum or Bignum
+fails:Integer#coerce bignum coerces both values to Floats and returns [other, self] when passed a Float
+fails:Integer#coerce bignum coerces both values to Floats and returns [other, self] when passed a String
+fails:Integer#coerce bignum calls #to_f to coerce other to a Float

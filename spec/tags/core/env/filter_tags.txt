@@ -1,0 +1,2 @@
+fails:ENV.filter! is an alias of ENV.select!
+fails:ENV.filter is an alias of ENV.select

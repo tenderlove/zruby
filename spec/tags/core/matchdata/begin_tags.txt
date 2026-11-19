@@ -1,0 +1,1 @@
+fails:MatchData#begin when passed an integer argument tries to convert the passed argument to an Integer using #to_int

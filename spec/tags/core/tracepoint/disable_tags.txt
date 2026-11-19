@@ -1,0 +1,5 @@
+fails:TracePoint#disable returns true if trace was enabled
+fails:TracePoint#disable returns false if trace was disabled
+fails:TracePoint#disable is disabled within a block & is enabled outside the block
+fails:TracePoint#disable returns the return value of the block
+fails:TracePoint#disable can accept param within a block but it should not yield arguments

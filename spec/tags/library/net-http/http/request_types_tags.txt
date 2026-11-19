@@ -1,0 +1,14 @@
+fails:Net::HTTP::Get is a subclass of Net::HTTPRequest
+fails:Net::HTTP::Head is a subclass of Net::HTTPRequest
+fails:Net::HTTP::Post is a subclass of Net::HTTPRequest
+fails:Net::HTTP::Put is a subclass of Net::HTTPRequest
+fails:Net::HTTP::Delete is a subclass of Net::HTTPRequest
+fails:Net::HTTP::Options is a subclass of Net::HTTPRequest
+fails:Net::HTTP::Trace is a subclass of Net::HTTPRequest
+fails:Net::HTTP::Propfind is a subclass of Net::HTTPRequest
+fails:Net::HTTP::Proppatch is a subclass of Net::HTTPRequest
+fails:Net::HTTP::Mkcol is a subclass of Net::HTTPRequest
+fails:Net::HTTP::Copy is a subclass of Net::HTTPRequest
+fails:Net::HTTP::Move is a subclass of Net::HTTPRequest
+fails:Net::HTTP::Lock is a subclass of Net::HTTPRequest
+fails:Net::HTTP::Unlock is a subclass of Net::HTTPRequest

@@ -1,0 +1,8 @@
+fails:UNIXSocket#recvfrom receives len bytes from sock, returning an array containing sent data as first element
+fails:UNIXSocket#recvfrom allows an output buffer as third argument
+fails:UNIXSocket#recvfrom preserves the encoding of the given buffer
+fails:UNIXSocket#recvfrom uses different message options
+fails:UNIXSocket#recvfrom when called on a server's socket returns an array containing basic information on the client as second element
+fails:UNIXSocket#recvfrom when called on a client's socket returns an array containing basic information on the server as second element
+fails:UNIXSocket#recvfrom using a socket pair returns an Array containing the data and address information
+fails:UNIXSocket#recvfrom using a UNIX socket constructed using UNIXSocket.for_fd returns an Array containing the data and address information

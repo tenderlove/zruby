@@ -1,0 +1,10 @@
+fails:Thread#backtrace can be called with a number of locations to omit
+fails:Thread#backtrace can be called with a maximum number of locations to return as second parameter
+fails:Thread#backtrace raises for negative start
+fails:Thread#backtrace raises for negative length
+fails:Thread#backtrace can be called with `nil` length
+fails:Thread#backtrace can be called with a range
+fails:Thread#backtrace can be called with a range whose end is negative
+fails:Thread#backtrace returns nil if omitting more locations than available
+fails:Thread#backtrace returns [] if omitting exactly the number of locations available
+fails:Thread#backtrace coerces the arguments to integers

@@ -1,0 +1,4 @@
+fails:String#bitwise_not returns a new string with every bit inverted
+fails:String#bitwise_not returns a BINARY string
+fails:String#bitwise_not! inverts every bit in self and returns self
+fails:String#bitwise_not! raises a FrozenError if self is frozen

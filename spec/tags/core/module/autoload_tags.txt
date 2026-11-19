@@ -1,0 +1,20 @@
+fails:Module#autoload calls main.require(path) to load the file
+fails:Module#autoload considers an autoload constant as loaded when autoload is called for/from the current file
+fails:Module#autoload loads the file that defines subclass XX::CS_CONST_AUTOLOAD < CS_CONST_AUTOLOAD and CS_CONST_AUTOLOAD is a top level constant
+fails:Module#autoload does not call #require a second time and does not warn if already loading the same feature with #require
+fails:Module#autoload does not call #require a second time and does not warn if feature sets and trigger autoload on itself
+fails:Module#autoload calls #to_path on non-string filenames
+fails:Module#autoload shares the autoload request across dup'ed copies of modules
+fails:Module#autoload calls #to_path on non-String filename arguments
+fails:Module#autoload interacting with defined? returns nil when it fails to load an autoloaded parent when referencing a nested constant
+fails:Module#autoload the autoload is triggered when the same file is required directly with a full path
+fails:Module#autoload the autoload is triggered when the same file is required directly with a relative path
+fails:Module#autoload the autoload is triggered when the same file is required directly in a nested require
+fails:Module#autoload the autoload is triggered when the same file is required directly does not raise an error if the autoload constant was not defined
+fails:Module#autoload during the autoload before the constant is assigned returns nil in autoload thread and 'constant' otherwise for defined?
+fails:Module#autoload during the autoload before the constant is assigned returns false in autoload thread and true otherwise for Module#const_defined?
+fails:Module#autoload during the autoload before the constant is assigned returns nil in autoload thread and returns the path in other threads for Module#autoload?
+fails:Module#autoload during the autoload after the constant is assigned returns nil in autoload thread and returns the path in other threads for Module#autoload?
+fails:Module#autoload during the autoload after the constant is assigned returns the real constant location in autoload thread and returns the autoload location in other threads for Module#const_source_location
+fails:Module#autoload after autoloading searches for the constant like the original lookup warns once in verbose mode if the constant was defined in a parent scope
+fails:Module#autoload (concurrently) blocks others threads while doing an autoload

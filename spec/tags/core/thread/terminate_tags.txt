@@ -1,0 +1,1 @@
+fails:Thread#terminate is an alias of Thread#kill

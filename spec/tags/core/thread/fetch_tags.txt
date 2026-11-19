@@ -1,0 +1,1 @@
+fails:Thread#fetch with a block uses the block if a default is given and warns about it

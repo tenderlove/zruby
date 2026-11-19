@@ -1,0 +1,2 @@
+fails:Thread#name= raises an ArgumentError if the name includes a null byte
+fails:Thread#name= calls #to_str to convert name to String

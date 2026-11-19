@@ -1,0 +1,2 @@
+fails:Regexps with escape characters does not change semantics of escaped non-meta-character when used as a terminator
+fails:Regexps with escape characters does not change semantics of escaped meta-character when used as a terminator

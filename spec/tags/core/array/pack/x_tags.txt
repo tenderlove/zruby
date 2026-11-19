@@ -1,0 +1,12 @@
+fails:Array#pack with format 'x' aligns to the given byte boundary with the '!' modifier
+fails:Array#pack with format 'x' aligns from the beginning of the output with '@!'
+fails:Array#pack with format 'x' aligns to a directive's alignment with the '!' modifier
+fails:Array#pack with format 'X' ignores whitespace in the format string
+fails:Array#pack with format 'X' ignores comments in the format string
+fails:Array#pack with format 'X' calls #to_str to coerce the directives string
+fails:Array#pack with format 'X' reduces the output string by one byte at the point it is encountered
+fails:Array#pack with format 'X' does not consume any elements
+fails:Array#pack with format 'X' reduces the output string by multiple bytes when passed a count modifier
+fails:Array#pack with format 'X' has no affect when passed the '*' modifier
+fails:Array#pack with format 'X' raises an ArgumentError if the output string is empty
+fails:Array#pack with format 'X' raises an ArgumentError if the count modifier is greater than the bytes in the string

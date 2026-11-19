@@ -1,0 +1,2 @@
+fails:Integer#bit_length fixnum returns the position of the leftmost bit of a positive number
+fails:Integer#bit_length fixnum returns the position of the leftmost 0 bit of a negative number

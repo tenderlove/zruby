@@ -1,0 +1,1 @@
+fails:Net::HTTPHeader#range returns a Range object that represents the 'Range' header entry

@@ -1,0 +1,4 @@
+fails:String#partition with String returns String instances when called on a subclass
+fails:String#partition with String returns the matching part in the separator's encoding
+fails:String#partition with String handles a pattern in a superset encoding
+fails:String#partition with String handles a pattern in a subset encoding

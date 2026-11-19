@@ -1,0 +1,4 @@
+fails:Enumerable#first raises a RangeError when passed a Bignum
+fails:Enumerable#first when passed an argument raises an ArgumentError when count is negative
+fails:Enumerable#first when passed an argument tries to convert the passed argument to an Integer using #to_int
+fails:Enumerable#first when passed an argument raises a TypeError if the passed argument is not numeric

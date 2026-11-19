@@ -1,0 +1,5 @@
+fails:MatchData#integer_at converts the corresponding match to an Integer and returns it when given an Integer
+fails:MatchData#integer_at returns nil on non-matching index matches
+fails:MatchData#integer_at returns nil on non-integer matches
+fails:MatchData#integer_at converts the match to an Integer in the given base
+fails:MatchData#integer_at converts the match to an Integer in the prefix when given base is zero

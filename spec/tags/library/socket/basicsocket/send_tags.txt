@@ -1,0 +1,14 @@
+fails:BasicSocket#send using IPv4 using a disconnected socket with an object implementing #to_str returns the amount of sent bytes
+fails:BasicSocket#send using IPv4 using a disconnected socket with a destination address as a String returns the amount of sent bytes
+fails:BasicSocket#send using IPv4 using a disconnected socket with a destination address as a String does not persist the connection after writing to the socket
+fails:BasicSocket#send using IPv4 using a disconnected socket with a destination address as an Addrinfo returns the amount of sent bytes
+fails:BasicSocket#send using IPv4 using a connected UDP socket without a destination address argument returns the amount of bytes written
+fails:BasicSocket#send using IPv4 using a connected UDP socket with a destination address argument sends the message to the given address instead
+fails:BasicSocket#send using IPv4 using a connected UDP socket with a destination address argument does not persist the alternative connection after writing to the socket
+fails:BasicSocket#send using IPv6 using a disconnected socket with an object implementing #to_str returns the amount of sent bytes
+fails:BasicSocket#send using IPv6 using a disconnected socket with a destination address as a String returns the amount of sent bytes
+fails:BasicSocket#send using IPv6 using a disconnected socket with a destination address as a String does not persist the connection after writing to the socket
+fails:BasicSocket#send using IPv6 using a disconnected socket with a destination address as an Addrinfo returns the amount of sent bytes
+fails:BasicSocket#send using IPv6 using a connected UDP socket without a destination address argument returns the amount of bytes written
+fails:BasicSocket#send using IPv6 using a connected UDP socket with a destination address argument sends the message to the given address instead
+fails:BasicSocket#send using IPv6 using a connected UDP socket with a destination address argument does not persist the alternative connection after writing to the socket

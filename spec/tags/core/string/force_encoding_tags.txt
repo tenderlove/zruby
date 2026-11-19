@@ -1,0 +1,2 @@
+fails:String#force_encoding with a special encoding name accepts valid special encoding names
+fails:String#force_encoding with a special encoding name defaults to BINARY if special encoding name is not set

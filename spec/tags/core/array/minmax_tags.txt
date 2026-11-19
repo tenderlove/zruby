@@ -1,0 +1,4 @@
+fails:Array#minmax min should return the minimum element
+fails:Array#minmax returns the minimum when using a block rule
+fails:Array#minmax returns [nil, nil] for an empty Enumerable
+fails:Array#minmax raises an ArgumentError when elements are incompatible

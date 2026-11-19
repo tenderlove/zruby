@@ -1,0 +1,4 @@
+fails:Module#module_function on Class is undefined
+fails:Module#module_function with specific method names tries to convert the given names to strings using to_str
+fails:Module#module_function with specific method names raises a TypeError when the given names can't be converted to string using to_str
+fails:Module#module_function as a toggle (no arguments) in a Module body doesn't affect definitions when inside an eval even if the definitions are outside of it

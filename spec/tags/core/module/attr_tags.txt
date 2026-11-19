@@ -1,0 +1,6 @@
+fails:Module#attr applies current visibility to methods created
+fails:Module#attr converts non string/symbol names to strings using to_str
+fails:Module#attr raises a TypeError when the given names can't be converted to strings using to_str
+fails:Module#attr with a boolean argument emits a warning when $VERBOSE is true
+fails:Module#attr calls method_added for normal classes
+fails:Module#attr calls singleton_method_added for singleton classes

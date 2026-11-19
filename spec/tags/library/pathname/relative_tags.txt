@@ -1,0 +1,3 @@
+fails:Pathname#relative? returns false for the root directory
+fails:Pathname#relative? returns false for a dir starting with a slash
+fails:Pathname#relative? returns true for a dir not starting with a slash

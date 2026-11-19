@@ -1,0 +1,7 @@
+fails:Integer#remainder fixnum returns the remainder of dividing self by other
+fails:Integer#remainder fixnum means x-y*(x/y).truncate
+fails:Integer#remainder fixnum keeps sign of self
+fails:Integer#remainder fixnum raises TypeError if passed non-numeric argument
+fails:Integer#remainder bignum returns the remainder of dividing self by other
+fails:Integer#remainder bignum raises a ZeroDivisionError if other is zero and not a Float
+fails:Integer#remainder bignum does raises ZeroDivisionError if other is zero and a Float

@@ -1,0 +1,5 @@
+fails:Literal Ranges creates range object
+fails:Literal Ranges creates range with excluded right boundary
+fails:Literal Ranges creates a simple range as an object literal
+fails:Literal Ranges creates endless ranges
+fails:Literal Ranges creates beginless ranges

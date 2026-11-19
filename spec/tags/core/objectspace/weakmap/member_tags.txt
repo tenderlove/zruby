@@ -1,0 +1,1 @@
+fails:ObjectSpace::WeakMap#member? is an alias of ObjectSpace::WeakMap#include?

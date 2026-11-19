@@ -1,0 +1,16 @@
+fails:Process::Constants on BSD-like systems defines PRIO_PROCESS
+fails:Process::Constants on BSD-like systems defines PRIO_PGRP
+fails:Process::Constants on BSD-like systems defines PRIO_USER
+fails:Process::Constants on BSD-like systems defines RLIM_INFINITY
+fails:Process::Constants on BSD-like systems defines RLIMIT_CPU
+fails:Process::Constants on BSD-like systems defines RLIMIT_FSIZE
+fails:Process::Constants on BSD-like systems defines RLIMIT_DATA
+fails:Process::Constants on BSD-like systems defines RLIMIT_STACK
+fails:Process::Constants on BSD-like systems defines RLIMIT_CORE
+fails:Process::Constants on BSD-like systems defines RLIMIT_RSS
+fails:Process::Constants on BSD-like systems defines RLIMIT_MEMLOCK
+fails:Process::Constants on BSD-like systems defines RLIMIT_NPROC
+fails:Process::Constants on BSD-like systems defines RLIMIT_NOFILE
+fails:Process::Constants on Darwin defines RLIM_SAVED_MAX
+fails:Process::Constants on Darwin defines RLIM_SAVED_CUR
+fails:Process::Constants on Darwin defines RLIMIT_AS

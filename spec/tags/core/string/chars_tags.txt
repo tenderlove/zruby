@@ -1,0 +1,2 @@
+fails:String#chars passes each char in self to the given block
+fails:String#chars returns self

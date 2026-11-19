@@ -1,0 +1,2 @@
+fails:Process::Status#to_i returns an integer when the child exits
+fails:Process::Status#to_i returns an integer when the child is signaled

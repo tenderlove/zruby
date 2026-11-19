@@ -1,0 +1,28 @@
+fails:Time.at passed Numeric returns a Time object representing the given number of Integer seconds since 1970-01-01 00:00:00 UTC
+fails:Time.at passed Numeric roundtrips a Rational produced by #to_r
+fails:Time.at passed Numeric passed Rational returns Time with correct microseconds
+fails:Time.at passed Numeric passed Rational returns Time with correct nanoseconds
+fails:Time.at passed Time returns a subclass instance
+fails:Time.at passed non-Time, non-Numeric with an argument that responds to #to_int coerces using #to_int
+fails:Time.at passed non-Time, non-Numeric with an argument that responds to #to_r coerces using #to_r
+fails:Time.at passed [Integer, Numeric] returns a Time object representing the given number of seconds and Integer microseconds since 1970-01-01 00:00:00 UTC
+fails:Time.at passed [Integer, Numeric] returns a Time object representing the given number of seconds and Float microseconds since 1970-01-01 00:00:00 UTC
+fails:Time.at with a second argument that responds to #to_int coerces using #to_int
+fails:Time.at with a second argument that responds to #to_r coerces using #to_r
+fails:Time.at passed [Integer, nil] raises a TypeError
+fails:Time.at passed [Integer, String] raises a TypeError
+fails:Time.at passed [Time, Integer] raises a TypeError
+fails:Time.at passed [Time, Numeric, format] supports Float second argument
+fails:Time.at passed [Time, Numeric, format] :nanosecond format treats second argument as nanoseconds
+fails:Time.at passed [Time, Numeric, format] :nsec format treats second argument as nanoseconds
+fails:Time.at passed [Time, Numeric, format] :microsecond format treats second argument as microseconds
+fails:Time.at passed [Time, Numeric, format] :usec format treats second argument as microseconds
+fails:Time.at passed [Time, Numeric, format] :millisecond format treats second argument as milliseconds
+fails:Time.at :in keyword argument could be UTC offset as a String in '+HH:MM or '-HH:MM' format
+fails:Time.at :in keyword argument could be UTC offset as a number of seconds
+fails:Time.at :in keyword argument could be UTC offset as a 'UTC' String
+fails:Time.at :in keyword argument could be UTC offset as a military zone A-Z
+fails:Time.at :in keyword argument could be a timezone object
+fails:Time.at :in keyword argument raises ArgumentError if hours greater than 23
+fails:Time.at :in keyword argument raises ArgumentError if minutes greater than 59
+fails:Time.at :in keyword argument raises ArgumentError if seconds greater than 59

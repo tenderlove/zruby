@@ -1,0 +1,25 @@
+fails:Socket#recvfrom using IPv4 using an unbound socket blocks the caller
+fails:Socket#recvfrom using IPv4 using a bound socket without any data available blocks the caller
+fails:Socket#recvfrom using IPv4 using a bound socket with data available returns an Array containing the data and an Addrinfo
+fails:Socket#recvfrom using IPv4 using a bound socket with data available the returned Array contains the data at index 0
+fails:Socket#recvfrom using IPv4 using a bound socket with data available the returned Array contains an Addrinfo at index 1
+fails:Socket#recvfrom using IPv4 using a bound socket with data available the returned Addrinfo uses AF_INET as the address family
+fails:Socket#recvfrom using IPv4 using a bound socket with data available the returned Addrinfo uses SOCK_DGRAM as the socket type
+fails:Socket#recvfrom using IPv4 using a bound socket with data available the returned Addrinfo uses PF_INET as the protocol family
+fails:Socket#recvfrom using IPv4 using a bound socket with data available the returned Addrinfo uses 0 as the protocol
+fails:Socket#recvfrom using IPv4 using a bound socket with data available the returned Addrinfo uses the IP address of the client
+fails:Socket#recvfrom using IPv4 using a bound socket with data available the returned Addrinfo uses the port of the client
+fails:Socket#recvfrom using IPv6 using an unbound socket blocks the caller
+fails:Socket#recvfrom using IPv6 using a bound socket without any data available blocks the caller
+fails:Socket#recvfrom using IPv6 using a bound socket with data available returns an Array containing the data and an Addrinfo
+fails:Socket#recvfrom using IPv6 using a bound socket with data available the returned Array contains the data at index 0
+fails:Socket#recvfrom using IPv6 using a bound socket with data available the returned Array contains an Addrinfo at index 1
+fails:Socket#recvfrom using IPv6 using a bound socket with data available the returned Addrinfo uses AF_INET as the address family
+fails:Socket#recvfrom using IPv6 using a bound socket with data available the returned Addrinfo uses SOCK_DGRAM as the socket type
+fails:Socket#recvfrom using IPv6 using a bound socket with data available the returned Addrinfo uses PF_INET as the protocol family
+fails:Socket#recvfrom using IPv6 using a bound socket with data available the returned Addrinfo uses 0 as the protocol
+fails:Socket#recvfrom using IPv6 using a bound socket with data available the returned Addrinfo uses the IP address of the client
+fails:Socket#recvfrom using IPv6 using a bound socket with data available the returned Addrinfo uses the port of the client
+fails:Socket#recvfrom when recvfrom(2) returns 0 (if no messages are available to be received and the peer has performed an orderly shutdown) stream socket returns nil on a closed stream socket
+fails:Socket#recvfrom when recvfrom(2) returns 0 (if no messages are available to be received and the peer has performed an orderly shutdown) datagram socket using IPv4 returns an empty String as received data
+fails:Socket#recvfrom when recvfrom(2) returns 0 (if no messages are available to be received and the peer has performed an orderly shutdown) datagram socket using IPv6 returns an empty String as received data

@@ -1,0 +1,1 @@
+fails:Integer#inspect is an alias of Integer#to_s

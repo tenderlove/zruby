@@ -1,0 +1,2 @@
+fails:File::Stat#pipe? accepts a path in a non-UTF-8, ASCII-compatible encoding containing non-ASCII characters
+fails:File::Stat#pipe? returns true if the file is a pipe

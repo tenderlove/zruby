@@ -1,0 +1,3 @@
+fails:Enumerator::Lazy is a subclass of Enumerator
+fails:Enumerator::Lazy defines lazy versions of a whitelist of Enumerator methods
+fails:Enumerator::Lazy#lazy returns self

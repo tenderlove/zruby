@@ -1,0 +1,6 @@
+fails:Thread.each_caller_location iterates through the current execution stack and matches caller_locations content and type
+fails:Thread.each_caller_location returns subset of 'Thread.to_enum(:each_caller_location)' locations
+fails:Thread.each_caller_location stops the backtrace iteration if 'break' occurs
+fails:Thread.each_caller_location returns nil
+fails:Thread.each_caller_location raises LocalJumpError when called without a block
+fails:Thread.each_caller_location doesn't accept keyword arguments

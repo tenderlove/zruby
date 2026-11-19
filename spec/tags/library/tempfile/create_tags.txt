@@ -1,0 +1,6 @@
+fails:Tempfile.create returns file in w+ mode
+fails:Tempfile.create returns a private, readable and writable file
+fails:Tempfile.create when called with a mode option ORs it with the default mode, forcing it to be readable and writable
+fails:Tempfile.create when called with anonymous: true returns an already unlinked File without a proper path
+fails:Tempfile.create when called with anonymous: true unlinks file before calling the block
+fails:Tempfile.create when called with other options passes them along to File.open

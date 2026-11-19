@@ -1,0 +1,10 @@
+fails:Array#[] returns the same elements as [m..n] and [m...n] with Range subclasses
+fails:Array#[] can be sliced with Enumerator::ArithmeticSequence has endless range and positive steps
+fails:Array#[] can be sliced with Enumerator::ArithmeticSequence has beginless range and positive steps
+fails:Array#[] can be sliced with Enumerator::ArithmeticSequence has endless range and negative steps
+fails:Array#[] can be sliced with Enumerator::ArithmeticSequence has closed range and positive steps
+fails:Array#[] can be sliced with Enumerator::ArithmeticSequence has closed range and negative steps
+fails:Array#[] can be sliced with Enumerator::ArithmeticSequence has inverted closed range and positive steps
+fails:Array#[] can be sliced with Enumerator::ArithmeticSequence has range with bounds outside of array
+fails:Array#[] can be sliced with Enumerator::ArithmeticSequence has endless range with start outside of array's bounds
+fails:Array#[] can be sliced with Enumerator::ArithmeticSequence with infinite/inverted ranges and negative steps

@@ -1,0 +1,1 @@
+fails:Array#pack with format 'g' converts a Rational to a Float

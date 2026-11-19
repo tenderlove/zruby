@@ -1,0 +1,1 @@
+fails:Proc#refined applies the refinements to operators and element access

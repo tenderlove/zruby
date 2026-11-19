@@ -1,0 +1,3 @@
+fails:SyntaxError#path returns the file path provided to eval
+fails:SyntaxError#path returns the file path that raised an exception
+fails:SyntaxError#path returns nil when constructed directly

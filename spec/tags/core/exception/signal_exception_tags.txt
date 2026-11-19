@@ -1,0 +1,4 @@
+fails:SignalException can be rescued
+fails:SignalException runs after at_exit
+fails:SignalException cannot be trapped with Signal.trap
+fails:SignalException self-signals for USR1

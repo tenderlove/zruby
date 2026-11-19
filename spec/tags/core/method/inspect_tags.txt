@@ -1,0 +1,1 @@
+fails:Method#inspect is an alias of Method#to_s

@@ -1,0 +1,9 @@
+fails:Range#overlap? returns true if other Range overlaps self
+fails:Range#overlap? returns false if other Range does not overlap self
+fails:Range#overlap? raises TypeError when called with non-Range argument
+fails:Range#overlap? returns true when beginningless and endless Ranges overlap
+fails:Range#overlap? returns false when beginningless and endless Ranges do not overlap
+fails:Range#overlap? returns false when Ranges are not compatible
+fails:Range#overlap? return false when self is empty
+fails:Range#overlap? return false when other Range is empty
+fails:Range#overlap? takes into account exclusive end

@@ -1,0 +1,8 @@
+fails:Keyword arguments extra keywords are not allowed without **kwrest
+fails:Keyword arguments raises ArgumentError for missing keyword arguments even if there are extra ones
+fails:Keyword arguments marked as ruby2_keywords_hash is not copied when passed as a positional argument
+fails:Keyword arguments delegation works with call(*ruby2_keyword_args)
+fails:Keyword arguments delegation works with super(*ruby2_keyword_args)
+fails:Keyword arguments delegation works with zsuper
+fails:Keyword arguments delegation works with yield(*ruby2_keyword_args)
+fails:Keyword arguments in define_method(name, &proc) works with ruby2_keywords

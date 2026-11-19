@@ -1,0 +1,13 @@
+fails:BasicObject#instance_eval raises TypeError for frozen objects when tries to set receiver's instance variables
+fails:BasicObject#instance_eval raises a TypeError when defining methods on numerics
+fails:BasicObject#instance_eval evaluates string with given filename and negative linenumber
+fails:BasicObject#instance_eval converts string argument with #to_str method
+fails:BasicObject#instance_eval raises ArgumentError if returned value is not String
+fails:BasicObject#instance_eval converts filename argument with #to_str method
+fails:BasicObject#instance_eval converts lineno argument with #to_int method
+fails:BasicObject#instance_eval raises ArgumentError if returned value is not Integer
+fails:BasicObject#instance_eval constants lookup when a String given looks in the receiver class next
+fails:BasicObject#instance_eval class variables lookup gets class variables in the caller class when called with a String
+fails:BasicObject#instance_eval class variables lookup sets class variables in the caller class when called with a String
+fails:BasicObject#instance_eval class variables lookup does not have access to class variables in the receiver class when called with a String
+fails:BasicObject#instance_eval class variables lookup does not have access to class variables in the receiver's singleton class when called with a String

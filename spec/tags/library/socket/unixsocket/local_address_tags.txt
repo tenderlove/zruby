@@ -1,0 +1,13 @@
+fails:UNIXSocket#local_address returns an Addrinfo
+fails:UNIXSocket#local_address the returned Addrinfo uses AF_UNIX as the address family
+fails:UNIXSocket#local_address the returned Addrinfo uses PF_UNIX as the protocol family
+fails:UNIXSocket#local_address the returned Addrinfo uses SOCK_STREAM as the socket type
+fails:UNIXSocket#local_address the returned Addrinfo uses an empty socket path
+fails:UNIXSocket#local_address the returned Addrinfo uses 0 as the protocol
+fails:UNIXSocket#local_address with a UNIX socket pair returns an Addrinfo
+fails:UNIXSocket#local_address with a UNIX socket pair the returned Addrinfo uses AF_UNIX as the address family
+fails:UNIXSocket#local_address with a UNIX socket pair the returned Addrinfo uses PF_UNIX as the protocol family
+fails:UNIXSocket#local_address with a UNIX socket pair the returned Addrinfo uses SOCK_STREAM as the socket type
+fails:UNIXSocket#local_address with a UNIX socket pair the returned Addrinfo raises SocketError for #ip_address
+fails:UNIXSocket#local_address with a UNIX socket pair the returned Addrinfo raises SocketError for #ip_port
+fails:UNIXSocket#local_address with a UNIX socket pair the returned Addrinfo uses 0 as the protocol

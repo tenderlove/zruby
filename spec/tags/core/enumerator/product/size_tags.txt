@@ -1,0 +1,8 @@
+fails:Enumerator::Product#size returns the total size of the enumerator product calculated by multiplying the sizes of enumerables in the product
+fails:Enumerator::Product#size returns nil if any enumerable reports its size as nil
+fails:Enumerator::Product#size returns Float::INFINITY if any enumerable reports its size as Float::INFINITY
+fails:Enumerator::Product#size returns nil if any enumerable reports its size as Float::NAN
+fails:Enumerator::Product#size returns nil if any enumerable doesn't respond to #size
+fails:Enumerator::Product#size returns nil if any enumerable reports a not-convertible to Integer
+fails:Enumerator::Product#size returns nil if any enumerable reports a non-Integer but convertible to Integer size
+fails:Enumerator::Product#size returns zero when any enumerable reports zero

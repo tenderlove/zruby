@@ -1,0 +1,1 @@
+fails:Numeric#imag is an alias of Numeric#imaginary

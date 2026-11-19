@@ -1,0 +1,14 @@
+fails:Enumerator::Lazy#select returns a new instance of Enumerator::Lazy
+fails:Enumerator::Lazy#select sets #size to nil
+fails:Enumerator::Lazy#select calls the block with a gathered array when yield with multiple arguments
+fails:Enumerator::Lazy#select raises an ArgumentError when not given a block
+fails:Enumerator::Lazy#select works with an infinite enumerable
+fails:Enumerator::Lazy#select doesn't pre-evaluate the next element
+fails:Enumerator::Lazy#select doesn't over-evaluate when peeked
+fails:Enumerator::Lazy#select doesn't re-evaluate after peek
+fails:Enumerator::Lazy#select value packing of source yields (matches Enumerable#select) yields a single nil for a zero-argument source yield
+fails:Enumerator::Lazy#select value packing of source yields (matches Enumerable#select) yields the value for a single-argument source yield
+fails:Enumerator::Lazy#select value packing of source yields (matches Enumerable#select) yields a packed Array for a multi-argument source yield
+fails:Enumerator::Lazy#select when the returned lazy enumerator is evaluated by Enumerable#first stops after specified times
+fails:Enumerator::Lazy#select on a nested Lazy sets #size to nil
+fails:Enumerator::Lazy#select on a nested Lazy when the returned lazy enumerator is evaluated by Enumerable#first stops after specified times

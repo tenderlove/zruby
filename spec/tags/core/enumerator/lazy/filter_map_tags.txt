@@ -1,0 +1,2 @@
+fails:Enumerator::Lazy#filter_map maps only truthy results
+fails:Enumerator::Lazy#filter_map does not map false results

@@ -1,0 +1,1 @@
+fails:FileTest.zero? is an alias of FileTest.empty?

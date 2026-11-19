@@ -1,0 +1,17 @@
+fails:Kernel#warn writes each array element on a line when passes an array
+fails:Kernel#warn calls Warning.warn without keyword arguments if Warning.warn does not accept keyword arguments
+fails:Kernel#warn calls Warning.warn with given category keyword converted to a symbol
+fails:Kernel#warn does not call Warning.warn if self is the Warning module
+fails:Kernel#warn avoids recursion if Warning#warn is redefined and calls super
+fails:Kernel#warn :uplevel keyword argument prepends a message with specified line from the backtrace
+fails:Kernel#warn :uplevel keyword argument shows the caller of #require and not #require itself without RubyGems
+fails:Kernel#warn :uplevel keyword argument shows the caller of #require and not #require itself with RubyGems loaded
+fails:Kernel#warn :uplevel keyword argument skips <internal: core library methods defined in Ruby
+fails:Kernel#warn :uplevel keyword argument raises if :category keyword is not nil and not convertible to symbol
+fails:Kernel#warn :uplevel keyword argument converts first arg using to_s
+fails:Kernel#warn :uplevel keyword argument does not prepend caller information if the uplevel argument is too large
+fails:Kernel#warn :uplevel keyword argument prepends even if a message is empty or nil
+fails:Kernel#warn :uplevel keyword argument converts value to Integer
+fails:Kernel#warn :uplevel keyword argument raises ArgumentError if passed negative value
+fails:Kernel#warn :uplevel keyword argument raises ArgumentError if passed -1
+fails:Kernel#warn :uplevel keyword argument raises TypeError if passed not Integer

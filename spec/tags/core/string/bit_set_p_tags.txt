@@ -1,0 +1,6 @@
+fails:String#bit_set? returns true or false for a bit offset in LSB-first order by default
+fails:String#bit_set? returns true or false for a bit offset in MSB-first order
+fails:String#bit_set? preserves byte order when using MSB-first order
+fails:String#bit_set? returns nil for a bit offset beyond the string
+fails:String#bit_set? raises an IndexError for a negative bit offset
+fails:String#bit_set? raises an ArgumentError for an invalid lsb_first value

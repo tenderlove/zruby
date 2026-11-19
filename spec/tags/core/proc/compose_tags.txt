@@ -1,0 +1,19 @@
+fails:Proc#<< returns a Proc that is the composition of self and the passed Proc
+fails:Proc#<< calls passed Proc with arguments and then calls self with result
+fails:Proc#<< accepts any callable object
+fails:Proc#<< raises TypeError if passed not callable object
+fails:Proc#<< does not try to coerce argument with #to_proc
+fails:Proc#<< composition is a Proc
+fails:Proc#<< composition is a lambda when parameter is lambda
+fails:Proc#<< composition may accept multiple arguments
+fails:Proc#<< composition passes blocks to the second proc
+fails:Proc#>> returns a Proc that is the composition of self and the passed Proc
+fails:Proc#>> calls passed Proc with arguments and then calls self with result
+fails:Proc#>> accepts any callable object
+fails:Proc#>> raises TypeError if passed not callable object
+fails:Proc#>> does not try to coerce argument with #to_proc
+fails:Proc#>> composition is a Proc
+fails:Proc#>> composition is a Proc when other is lambda
+fails:Proc#>> composition is a lambda when self is lambda
+fails:Proc#>> composition may accept multiple arguments
+fails:Proc#>> composition passes blocks to the first proc

@@ -1,0 +1,2 @@
+fails:Pathname#hash is equal to the hash of the pathname
+fails:Pathname#hash is not equal the hash of a different pathname

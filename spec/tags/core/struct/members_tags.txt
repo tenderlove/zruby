@@ -1,0 +1,1 @@
+fails:StructClass#members class inheriting Struct isn't available in a subclass

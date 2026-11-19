@@ -1,0 +1,4 @@
+fails:Optional variable assignments using ||= using a #[] ignores method visibility when receiver is self
+fails:Optional variable assignments using &&= using a #[] ignores method visibility when receiver is self
+fails:Optional variable assignments using compounded constants with &&= assignments
+fails:Optional variable assignments using compounded constants with operator assignments

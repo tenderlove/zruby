@@ -1,0 +1,79 @@
+fails:Range#step returns self
+fails:Range#step calls #coerce to coerce step to an Integer
+fails:Range#step raises a TypeError if step does not respond to #coerce
+fails:Range#step raises an ArgumentError if step is 0
+fails:Range#step raises an ArgumentError if step is 0.0
+fails:Range#step does not iterate if step is 0 for bounded non-numeric ranges
+fails:Range#step raises an ArgumentError when iterating a beginless range
+fails:Range#step with inclusive end and Integer values yields Integer values incremented by 1 and less than or equal to end when not passed a step
+fails:Range#step with inclusive end and Integer values yields Integer values incremented by an Integer step
+fails:Range#step with inclusive end and Integer values yields Float values incremented by a Float step
+fails:Range#step with inclusive end and Integer values does not iterate if step is negative for forward range
+fails:Range#step with inclusive end and Integer values iterates backward if step is negative for backward range
+fails:Range#step with inclusive end and Float values yields Float values incremented by 1 and less than or equal to end when not passed a step
+fails:Range#step with inclusive end and Float values yields Float values incremented by an Integer step
+fails:Range#step with inclusive end and Float values yields Float values incremented by a Float step
+fails:Range#step with inclusive end and Float values returns Float values of 'step * n + begin <= end'
+fails:Range#step with inclusive end and Float values handles infinite values at either end
+fails:Range#step with inclusive end and Float values does not iterate if step is negative for forward range
+fails:Range#step with inclusive end and Float values iterates backward if step is negative for backward range
+fails:Range#step with inclusive end and Integer, Float values yields Float values incremented by 1 and less than or equal to end when not passed a step
+fails:Range#step with inclusive end and Integer, Float values yields Float values incremented by an Integer step
+fails:Range#step with inclusive end and Integer, Float values yields Float values incremented by a Float step
+fails:Range#step with inclusive end and Float, Integer values yields Float values incremented by 1 and less than or equal to end when not passed a step
+fails:Range#step with inclusive end and Float, Integer values yields Float values incremented by an Integer step
+fails:Range#step with inclusive end and Float, Integer values yields Float values incremented by a Float step
+fails:Range#step with inclusive end and String values yields String values incremented by #succ and less than or equal to end when not passed a step
+fails:Range#step with inclusive end and String values yields String values incremented by #succ called Integer step times
+fails:Range#step with inclusive end and String values raises a TypeError when passed a Float step
+fails:Range#step with inclusive end and String values yields String values adjusted by step and less than or equal to end
+fails:Range#step with inclusive end and String values raises a TypeError when passed an incompatible type step
+fails:Range#step with inclusive end and String values calls #+ on begin and each element returned by #+
+fails:Range#step with inclusive end and String values iterates backward if the step is decreasing values, and the range is backward
+fails:Range#step with inclusive end and String values does no iteration of the direction of the range and of the step don't match
+fails:Range#step with exclusive end and Integer values yields Integer values incremented by 1 and less than end when not passed a step
+fails:Range#step with exclusive end and Integer values yields Integer values incremented by an Integer step
+fails:Range#step with exclusive end and Integer values yields Float values incremented by a Float step
+fails:Range#step with exclusive end and Float values yields Float values incremented by 1 and less than end when not passed a step
+fails:Range#step with exclusive end and Float values yields Float values incremented by an Integer step
+fails:Range#step with exclusive end and Float values yields Float values incremented by a Float step
+fails:Range#step with exclusive end and Float values returns Float values of 'step * n + begin < end'
+fails:Range#step with exclusive end and Float values correctly handles values near the upper limit
+fails:Range#step with exclusive end and Float values handles infinite values at either end
+fails:Range#step with exclusive end and Float values iterates backward with exclusive end if step is negative
+fails:Range#step with exclusive end and Integer, Float values yields Float values incremented by 1 and less than end when not passed a step
+fails:Range#step with exclusive end and Integer, Float values yields Float values incremented by an Integer step
+fails:Range#step with exclusive end and Integer, Float values yields an Float and then Float values incremented by a Float step
+fails:Range#step with exclusive end and Float, Integer values yields Float values incremented by 1 and less than end when not passed a step
+fails:Range#step with exclusive end and Float, Integer values yields Float values incremented by an Integer step
+fails:Range#step with exclusive end and Float, Integer values yields Float values incremented by a Float step
+fails:Range#step with exclusive end and String values yields String values adjusted by step and less than or equal to end
+fails:Range#step with exclusive end and String values raises a TypeError when passed an incompatible type step
+fails:Range#step with an endless range and Integer values yield Integer values incremented by 1 when not passed a step
+fails:Range#step with an endless range and Integer values yields Integer values incremented by an Integer step
+fails:Range#step with an endless range and Integer values yields Float values incremented by a Float step
+fails:Range#step with an endless range and Float values yields Float values incremented by 1 and less than end when not passed a step
+fails:Range#step with an endless range and Float values yields Float values incremented by an Integer step
+fails:Range#step with an endless range and Float values yields Float values incremented by a Float step
+fails:Range#step with an endless range and Float values computes each value independently to avoid accumulating floating-point errors
+fails:Range#step with an endless range and Float values handles infinite values at the start
+fails:Range#step with an endless range and String values yields String values incremented by #succ and less than or equal to end when not passed a step
+fails:Range#step with an endless range and String values yields String values incremented by #succ called Integer step times
+fails:Range#step with an endless range and String values raises a TypeError when passed a Float step
+fails:Range#step with an endless range and String values yields String values adjusted by step
+fails:Range#step with an endless range and String values raises a TypeError when passed an incompatible type step
+fails:Range#step when no block is given raises an ArgumentError if step is 0
+fails:Range#step when no block is given returned Enumerator size does not raise if step is incompatible
+fails:Range#step when no block is given returned Enumerator size returns the ceil of range size divided by the number of steps
+fails:Range#step when no block is given returned Enumerator size returns the ceil of range size divided by the number of steps even if step is negative
+fails:Range#step when no block is given returned Enumerator size returns the correct number of steps when one of the arguments is a float
+fails:Range#step when no block is given returned Enumerator size returns the range size when there's no step_size
+fails:Range#step when no block is given returned Enumerator size returns nil with begin and end are String
+fails:Range#step when no block is given returned Enumerator size return nil and not raises a TypeError if the first element is not of compatible type
+fails:Range#step when no block is given returned Enumerator type when both begin and end are numerics returns an instance of Enumerator::ArithmeticSequence
+fails:Range#step when no block is given returned Enumerator type when begin is not defined and end is numeric returns an instance of Enumerator::ArithmeticSequence
+fails:Range#step when no block is given returned Enumerator type when range is endless returns an instance of Enumerator::ArithmeticSequence when begin is numeric
+fails:Range#step when no block is given returned Enumerator type when range is endless returns an instance of Enumerator when begin is not numeric
+fails:Range#step when no block is given returned Enumerator type when range is beginless and endless raises an ArgumentError
+fails:Range#step when no block is given returned Enumerator type when range is beginless and finite raises an ArgumentError if step is non-numeric
+fails:Range#step when no block is given returned Enumerator type when begin and end are not numerics returns an instance of Enumerator

@@ -1,0 +1,2 @@
+fails:Complex#* with a Numeric which responds to #real? with true multiples both parts of self by other
+fails:Complex#* with a Numeric which responds to #real? with true with a Numeric which responds to #real? with false coerces the passed argument to Complex and multiplies the resulting elements

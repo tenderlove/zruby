@@ -1,0 +1,3 @@
+fails:Enumerator::Lazy#force passes given arguments to receiver.each
+fails:Enumerator::Lazy#force works with an infinite enumerable
+fails:Enumerator::Lazy#force on a nested Lazy calls all block and returns an Array

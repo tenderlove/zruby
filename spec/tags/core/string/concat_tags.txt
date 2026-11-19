@@ -1,0 +1,9 @@
+fails:String#concat converts the given argument to a String using to_str
+fails:String#concat raises a NoMethodError if the given argument raises a NoMethodError during type coercion to a String
+fails:String#concat takes multiple arguments
+fails:String#concat concatenates the initial value when given arguments contain 2 self
+fails:String#concat returns self when given no arguments
+fails:String#concat with Integer concatenates the argument interpreted as a codepoint
+fails:String#concat with Integer returns a BINARY string if self is US-ASCII and the argument is between 128-255 (inclusive)
+fails:String#concat with Integer raises RangeError if the argument is an invalid codepoint for self's encoding
+fails:String#concat with Integer raises RangeError if the argument is negative

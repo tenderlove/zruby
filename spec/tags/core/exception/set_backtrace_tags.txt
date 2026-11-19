@@ -1,0 +1,2 @@
+fails:Exception#set_backtrace allows the user to set the backtrace from a rescued exception
+fails:Exception#set_backtrace allows the user to set backtrace locations from a rescued exception

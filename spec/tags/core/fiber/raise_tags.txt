@@ -1,0 +1,21 @@
+fails:Fiber#raise re-raises a previously rescued exception with cleaned backtrace and sets a new backtrace
+fails:Fiber#raise allows Exception, message, and backtrace_locations parameters
+fails:Fiber#raise with cause keyword argument uses the cause from the calling context
+fails:Fiber#raise with cause keyword argument accepts a cause keyword argument that overrides the last exception
+fails:Fiber#raise with cause keyword argument supports automatic cause chaining from calling context
+fails:Fiber#raise with cause keyword argument supports explicit cause: nil to prevent cause chaining
+fails:Fiber#raise with cause keyword argument raises TypeError when cause is not an Exception
+fails:Fiber#raise with cause keyword argument raises ArgumentError when only cause is given with no arguments
+fails:Fiber#raise without cause keyword argument sets cause to nil when there is no previous exception
+fails:Fiber#raise without cause keyword argument supports automatic cause chaining from a previous exception
+fails:Fiber#raise with cause keyword argument allows setting exception's cause
+fails:Fiber#raise with cause keyword argument allows setting cause to nil
+fails:Fiber#raise with cause keyword argument raises an ArgumentError when only cause is given
+fails:Fiber#raise with cause keyword argument raises an ArgumentError when only cause is given and is nil
+fails:Fiber#raise with cause keyword argument raises a TypeError when given cause is not an instance of Exception or nil
+fails:Fiber#raise with cause keyword argument doesn't set given cause when it equals the raised exception
+fails:Fiber#raise with cause keyword argument raises ArgumentError when cause creates a circular reference
+fails:Fiber#raise with cause keyword argument supports exception class with message and cause
+fails:Fiber#raise with cause keyword argument supports exception class with message, backtrace and cause
+fails:Fiber#raise with cause keyword argument supports cause: exception, overriding previous exception
+fails:Fiber#raise with cause keyword argument supports cause: nil, discarding previous exception

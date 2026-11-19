@@ -1,0 +1,1 @@
+fails:Kernel#to_enum sets regexp matches in the caller

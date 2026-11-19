@@ -1,0 +1,12 @@
+fails:Literal (A::X) constant resolution uses the module or class #name to craft the error message
+fails:Literal (A::X) constant resolution uses the module or class #inspect to craft the error message if they are anonymous
+fails:Literal (A::X) constant resolution with statically assigned constants searches Object after searching other scopes
+fails:Literal (A::X) constant resolution with dynamically assigned constants returns the updated value when a constant is reassigned
+fails:Constant resolution within methods with dynamically assigned constants searches Object as a lexical scope only if Object is explicitly opened
+fails:Constant resolution within methods with dynamically assigned constants returns the updated value when a constant is reassigned
+fails:top-level constant lookup on a class does not search Object after searching other scopes
+fails:Module#private_constant marked constants remain private even when updated
+fails:Module#private_constant marked constants NameError by #private_constant has :receiver and :name attributes
+fails:Module#private_constant marked constants NameError by #private_constant has the defined class as the :name attribute
+fails:Allowed characters allows not ASCII characters in the middle of a name
+fails:Allowed characters allows not ASCII upcased characters at the beginning

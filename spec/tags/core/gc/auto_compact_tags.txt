@@ -1,0 +1,1 @@
+fails:GC.auto_compact can set and get a boolean value

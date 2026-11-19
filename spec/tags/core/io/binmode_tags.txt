@@ -1,0 +1,17 @@
+fails:IO#binmode returns self
+fails:IO#binmode raises an IOError on closed stream
+fails:IO#binmode sets external encoding to binary
+fails:IO#binmode sets internal encoding to nil
+fails:IO#binmode disables newline conversion for #read
+fails:IO#binmode disables newline conversion for #gets
+fails:IO#binmode disables newline conversion for #readline
+fails:IO#binmode disables newline conversion for #readlines
+fails:IO#binmode disables newline conversion for #each
+fails:IO#binmode disables newline conversion for #each_line
+fails:IO#binmode disables newline conversion for #getc
+fails:IO#binmode disables newline conversion for #readchar
+fails:IO#binmode disables newline conversion for #each_char
+fails:IO#binmode disables newline conversion for #each_codepoint
+fails:IO#binmode? is true after a call to IO#binmode
+fails:IO#binmode? propagates to dup'ed IO objects
+fails:IO#binmode? raises an IOError on closed stream

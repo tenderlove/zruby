@@ -1,0 +1,7 @@
+fails:ruby -E sets the external encoding with '-E external'
+fails:ruby -E also sets the filesystem encoding with '-E external'
+fails:ruby -E sets the external encoding with '-E external:'
+fails:ruby -E sets the internal encoding with '-E :internal'
+fails:ruby -E sets the external and internal encodings with '-E external:internal'
+fails:ruby -E raises a RuntimeError if used with -U
+fails:ruby -E doesn't raise a RuntimeError if used with -U in RUBYOPT

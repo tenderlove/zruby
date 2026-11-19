@@ -1,0 +1,2 @@
+fails:ObjectSpace::WeakMap#[] is faithful to the map's content
+fails:ObjectSpace::WeakMap#[] matches using identity semantics

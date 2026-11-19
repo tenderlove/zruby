@@ -1,0 +1,9 @@
+fails:Integer#digits returns an array of place values in base-10 by default
+fails:Integer#digits returns digits by place value of a given radix
+fails:Integer#digits converts the radix with #to_int
+fails:Integer#digits returns [0] when called on 0, regardless of base
+fails:Integer#digits raises ArgumentError when calling with a radix less than 2
+fails:Integer#digits raises ArgumentError when calling with a negative radix
+fails:Integer#digits raises Math::DomainError when calling digits on a negative number
+fails:Integer#digits returns integer values > 9 when base is above 10
+fails:Integer#digits can be used with base > 37

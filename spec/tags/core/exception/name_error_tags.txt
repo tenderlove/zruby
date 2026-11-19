@@ -1,0 +1,3 @@
+fails:NameError.new should take optional name argument
+fails:NameError.new accepts a :receiver keyword argument
+fails:NameError#dup copies the name and receiver

@@ -1,0 +1,2 @@
+fails:CGI.escapeHTML escapes special HTML characters (&"<>') in the passed argument
+fails:CGI.escapeHTML escapes invalid encoding

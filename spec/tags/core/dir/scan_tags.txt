@@ -1,0 +1,19 @@
+fails:Dir.scan returns an Array of filename and type pairs in an existing directory including dotfiles
+fails:Dir.scan yields filename and type in an existing directory including dotfiles
+fails:Dir.scan calls #to_path on non-String arguments
+fails:Dir.scan accepts an options Hash
+fails:Dir.scan returns children names encoded with the filesystem encoding by default
+fails:Dir.scan returns children names encoded with the specified encoding
+fails:Dir.scan returns children names transcoded to the default internal encoding
+fails:Dir.scan raises a SystemCallError if called with a nonexistent directory
+fails:Dir.scan handles symlink
+fails:Dir.scan handles socket
+fails:Dir.scan handles FIFO
+fails:Dir.scan handles character devices
+fails:Dir.scan handles block devices
+fails:Dir#scan returns an Array of filenames in an existing directory including dotfiles
+fails:Dir#scan yields filename and type in an existing directory including dotfiles
+fails:Dir#scan returns children names encoded with the filesystem encoding by default
+fails:Dir#scan returns children names encoded with the specified encoding
+fails:Dir#scan returns children names transcoded to the default internal encoding
+fails:Dir#scan returns the same result when called repeatedly

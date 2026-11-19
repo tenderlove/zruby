@@ -1,0 +1,2 @@
+fails:Exception#inspect includes #to_s when the result is non-empty
+fails:Exception#inspect returns the class name when #to_s returns an empty string

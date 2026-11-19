@@ -1,0 +1,2 @@
+fails:Module#remove_method is a public method
+fails:Module#remove_method updates the method implementation

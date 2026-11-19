@@ -1,0 +1,2 @@
+fails:Kernel#format is an alias of Kernel#sprintf
+fails:Kernel.format is an alias of Kernel.sprintf

@@ -1,0 +1,8 @@
+fails:Ruby String literals with a magic frozen comment produce the same object each time
+fails:Ruby String literals with a magic frozen comment produce the same object for literals with the same content
+fails:Ruby String literals with a magic frozen comment produce the same object for literals with the same content in different files
+fails:Ruby String literals with a magic frozen comment produces different objects for literals with the same content in different files if the other file doesn't have the comment and String literals aren't frozen by default
+fails:Ruby String literals with a magic frozen comment produce different objects for literals with the same content in different files if they have different encodings
+fails:Ruby String interpolation returns a string with the source encoding by default
+fails:Ruby String interpolation returns a string with the source encoding, even if the components have another encoding
+fails:Ruby String interpolation raises an Encoding::CompatibilityError if the Encodings are not compatible

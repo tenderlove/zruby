@@ -1,0 +1,6 @@
+fails:Module#method_added is a private instance method
+fails:Module#method_added returns nil in the default implementation
+fails:Module#method_added is called when a new instance method is defined in self
+fails:Module#method_added is called when using #private in a subclass
+fails:Module#method_added is not called when a method is copied via module_function, rather #singleton_method_added is called
+fails:Module#method_added is called with a precise caller location with the line of the 'def'

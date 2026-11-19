@@ -1,0 +1,2 @@
+fails:ENV.[]= coerces the key argument with #to_str
+fails:ENV.[]= coerces the value argument with #to_str

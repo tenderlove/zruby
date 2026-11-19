@@ -1,0 +1,1 @@
+fails:File.directory? calls #to_io to convert a non-IO object

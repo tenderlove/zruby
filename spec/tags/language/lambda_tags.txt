@@ -1,0 +1,5 @@
+fails:A lambda literal -> () { } for definition '@a = -> (**nil) { :ok }'
+fails:A lambda literal -> () { } for definition '@a = -> (a, **nil) { a }'
+fails:A lambda expression 'lambda { ... }' assigns variables from parameters for definition '@a = lambda { |a, | a }'
+fails:A lambda expression 'lambda { ... }' assigns variables from parameters for definition '@a = lambda { |**nil| :ok }'
+fails:A lambda expression 'lambda { ... }' assigns variables from parameters for definition '@a = lambda { |a, **nil| a }'

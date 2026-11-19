@@ -1,0 +1,12 @@
+fails:String#[] with index, length returns nil if the offset falls outside of self
+fails:String#[] with Range calls to_int on range arguments
+fails:String#[] with Range works with Range subclasses
+fails:String#[] with Regexp, index returns nil if the index is larger than the number of captures
+fails:String#[] with Regexp, group returns the capture for the given name
+fails:String#[] with Regexp, group returns the last capture for duplicate names
+fails:String#[] with Regexp, group returns the innermost capture for nested duplicate names
+fails:String#[] with Regexp, group returns nil if there is no match
+fails:String#[] with Regexp, group raises an IndexError if there is no capture for the given name
+fails:String#[] with Regexp, group raises an IndexError when given the empty String as a group name
+fails:String#[] with Regexp, group returns String instances
+fails:String#[] with Regexp, group sets $~ to MatchData when there is a match and nil when there's none

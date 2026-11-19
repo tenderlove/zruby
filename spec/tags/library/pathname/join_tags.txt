@@ -1,0 +1,9 @@
+fails:Pathname#join without separators
+fails:Pathname#join with separators
+fails:Pathname#join with a string
+fails:Pathname#join with root
+fails:Pathname#join with a relative path
+fails:Pathname#join a relative path with current
+fails:Pathname#join an absolute path with current
+fails:Pathname#join a prefixed relative path with current
+fails:Pathname#join multiple paths

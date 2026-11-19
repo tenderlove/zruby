@@ -1,0 +1,2 @@
+fails:Complex#to_s returns 1-0.0i for Complex(1, -0.0)
+fails:Complex#to_s treats real and imaginary parts as strings

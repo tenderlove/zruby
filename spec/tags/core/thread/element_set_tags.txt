@@ -1,0 +1,2 @@
+fails:Thread#[]= raises a FrozenError if the thread is frozen
+fails:Thread#[]= converts a key that is neither String nor Symbol with #to_str

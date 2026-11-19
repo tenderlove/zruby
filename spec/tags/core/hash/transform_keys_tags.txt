@@ -1,0 +1,25 @@
+fails:Hash#transform_keys returns new hash
+fails:Hash#transform_keys sets the result as transformed keys with the given block
+fails:Hash#transform_keys keeps last pair if new keys conflict
+fails:Hash#transform_keys makes both hashes to share values
+fails:Hash#transform_keys returns a Hash instance, even on subclasses
+fails:Hash#transform_keys allows a hash argument
+fails:Hash#transform_keys allows a partial transformation of keys when using a hash argument
+fails:Hash#transform_keys allows a combination of hash and block argument
+fails:Hash#transform_keys raises TypeError when the given mapping is nil
+fails:Hash#transform_keys does not retain the default value
+fails:Hash#transform_keys does not retain the default_proc
+fails:Hash#transform_keys does not retain compare_by_identity flag
+fails:Hash#transform_keys when no block is given returns a sized Enumerator
+fails:Hash#transform_keys! returns self
+fails:Hash#transform_keys! updates self as transformed values with the given block
+fails:Hash#transform_keys! prevents conflicts between new keys and old ones
+fails:Hash#transform_keys! returns the processed keys and non evaluated keys if we break from the block
+fails:Hash#transform_keys! keeps later pair if new keys conflict
+fails:Hash#transform_keys! allows a hash argument
+fails:Hash#transform_keys! raises TypeError when the given mapping is nil
+fails:Hash#transform_keys! when no block is given returns a sized Enumerator
+fails:Hash#transform_keys! on frozen instance raises a FrozenError on an empty hash
+fails:Hash#transform_keys! on frozen instance keeps pairs and raises a FrozenError
+fails:Hash#transform_keys! on frozen instance raises a FrozenError on hash argument
+fails:Hash#transform_keys! on frozen instance when no block is given does not raise an exception

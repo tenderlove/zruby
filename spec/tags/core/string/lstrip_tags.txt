@@ -1,0 +1,2 @@
+fails:String#lstrip returns String instances when called on a subclass
+fails:String#lstrip! raises an ArgumentError if the first non-space codepoint is invalid

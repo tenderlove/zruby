@@ -1,0 +1,9 @@
+fails:Enumerable#one? when given a pattern argument calls `===` on the pattern the return value
+fails:Enumerable#one? when given a pattern argument always returns false on empty enumeration
+fails:Enumerable#one? when given a pattern argument does not hide exceptions out of #each
+fails:Enumerable#one? when given a pattern argument returns true if the pattern returns a truthy value only once
+fails:Enumerable#one? when given a pattern argument returns false if the pattern returns a truthy value more than once
+fails:Enumerable#one? when given a pattern argument returns false if the pattern never returns a truthy value
+fails:Enumerable#one? when given a pattern argument does not hide exceptions out of pattern#===
+fails:Enumerable#one? when given a pattern argument calls the pattern with gathered array when yielded with multiple arguments
+fails:Enumerable#one? when given a pattern argument ignores the block if there is an argument

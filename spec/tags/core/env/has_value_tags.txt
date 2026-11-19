@@ -1,0 +1,1 @@
+fails:ENV.has_value? is an alias of ENV.value?

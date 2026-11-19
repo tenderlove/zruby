@@ -1,0 +1,8 @@
+fails:Regexp.last_match returns MatchData instance when not passed arguments
+fails:Regexp.last_match returns the nth field in this MatchData when passed an Integer
+fails:Regexp.last_match returns nil when there is no match
+fails:Regexp.last_match when given a Symbol returns a named capture
+fails:Regexp.last_match when given a Symbol raises an IndexError when given a missing name
+fails:Regexp.last_match when given a String returns a named capture
+fails:Regexp.last_match when given an Object coerces argument to an index using #to_int
+fails:Regexp.last_match when given an Object raises a TypeError when unable to coerce

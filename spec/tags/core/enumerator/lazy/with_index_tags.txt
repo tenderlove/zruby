@@ -1,0 +1,9 @@
+fails:Enumerator::Lazy#with_index enumerates with an index
+fails:Enumerator::Lazy#with_index enumerates with an index starting at a given offset
+fails:Enumerator::Lazy#with_index enumerates with an index starting at 0 when offset is nil
+fails:Enumerator::Lazy#with_index raises TypeError when offset does not convert to Integer
+fails:Enumerator::Lazy#with_index enumerates with a given block
+fails:Enumerator::Lazy#with_index resets after a new call to each
+fails:Enumerator::Lazy#with_index value packing of source yields pairs a packed Array with the index for a multi-argument source yield
+fails:Enumerator::Lazy#with_index value packing of source yields pairs nil with the index for a zero-argument source yield
+fails:Enumerator::Lazy#with_index value packing of source yields calls the block with the packed value and the index

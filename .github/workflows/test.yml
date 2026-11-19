@@ -17,6 +17,7 @@ jobs:
           - name: ReleaseSafe
             flags: -Doptimize=ReleaseSafe
             btest: true
+            spec: true
           - name: Debug
             flags: -Doptimize=Debug
           - name: gc-stress
@@ -48,3 +49,5 @@ jobs:
       - run: zig build test ${{ matrix.flags }}
       - if: matrix.btest
         run: zig build btest ${{ matrix.flags }}
+      - if: matrix.spec
+        run: zig build spec-ci ${{ matrix.flags }}

@@ -1,0 +1,2 @@
+fails:Addrinfo#ip_address for a unix socket raises an exception
+fails:Addrinfo#ip_address with an Array as the socket address returns the IP as a String

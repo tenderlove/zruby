@@ -1,0 +1,2 @@
+fails:Process::Tms#cutime returns cutime attribute
+fails:Process::Tms#cutime= assigns a value to the cutime attribute

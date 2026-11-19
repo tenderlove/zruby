@@ -1,0 +1,22 @@
+fails:UDPSocket#recvfrom_nonblock using IPv4 using a bound socket without any data available raises IO::WaitReadable
+fails:UDPSocket#recvfrom_nonblock using IPv4 using a bound socket without any data available returns :wait_readable with exception: false
+fails:UDPSocket#recvfrom_nonblock using IPv4 using a bound socket with data available returns an Array containing the data and an Array
+fails:UDPSocket#recvfrom_nonblock using IPv4 using a bound socket with data available writes the data to the buffer when one is present
+fails:UDPSocket#recvfrom_nonblock using IPv4 using a bound socket with data available preserves the encoding of the given buffer
+fails:UDPSocket#recvfrom_nonblock using IPv4 using a bound socket with data available the returned Array contains the data at index 0
+fails:UDPSocket#recvfrom_nonblock using IPv4 using a bound socket with data available the returned Array contains an Array at index 1
+fails:UDPSocket#recvfrom_nonblock using IPv4 using a bound socket with data available the returned address Array uses the correct address family
+fails:UDPSocket#recvfrom_nonblock using IPv4 using a bound socket with data available the returned address Array uses the port of the client
+fails:UDPSocket#recvfrom_nonblock using IPv4 using a bound socket with data available the returned address Array uses the hostname of the client
+fails:UDPSocket#recvfrom_nonblock using IPv4 using a bound socket with data available the returned address Array uses the IP address of the client
+fails:UDPSocket#recvfrom_nonblock using IPv6 using a bound socket without any data available raises IO::WaitReadable
+fails:UDPSocket#recvfrom_nonblock using IPv6 using a bound socket without any data available returns :wait_readable with exception: false
+fails:UDPSocket#recvfrom_nonblock using IPv6 using a bound socket with data available returns an Array containing the data and an Array
+fails:UDPSocket#recvfrom_nonblock using IPv6 using a bound socket with data available writes the data to the buffer when one is present
+fails:UDPSocket#recvfrom_nonblock using IPv6 using a bound socket with data available preserves the encoding of the given buffer
+fails:UDPSocket#recvfrom_nonblock using IPv6 using a bound socket with data available the returned Array contains the data at index 0
+fails:UDPSocket#recvfrom_nonblock using IPv6 using a bound socket with data available the returned Array contains an Array at index 1
+fails:UDPSocket#recvfrom_nonblock using IPv6 using a bound socket with data available the returned address Array uses the correct address family
+fails:UDPSocket#recvfrom_nonblock using IPv6 using a bound socket with data available the returned address Array uses the port of the client
+fails:UDPSocket#recvfrom_nonblock using IPv6 using a bound socket with data available the returned address Array uses the hostname of the client
+fails:UDPSocket#recvfrom_nonblock using IPv6 using a bound socket with data available the returned address Array uses the IP address of the client

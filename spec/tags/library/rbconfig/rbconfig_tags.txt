@@ -1,0 +1,6 @@
+fails:RbConfig::CONFIG has MAJOR, MINOR, TEENY, and PATCHLEVEL matching RUBY_VERSION and RUBY_PATCHLEVEL
+fails:RbConfig::CONFIG ['archdir'] returns the directory containing standard libraries C extensions
+fails:RbConfig::CONFIG ['sitelibdir'] is set and is part of $LOAD_PATH
+fails:RbConfig::CONFIG contains no frozen strings even with --enable-frozen-string-literal
+fails:RbConfig::CONFIG libdir/LIBRUBY_SO is the path to libruby and it exists if and only if ENABLE_SHARED
+fails:RUBY_DESCRIPTION contains version

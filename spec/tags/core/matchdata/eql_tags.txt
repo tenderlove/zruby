@@ -1,0 +1,1 @@
+fails:MatchData#eql? is an alias of MatchData#==

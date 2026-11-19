@@ -1,0 +1,5 @@
+fails:Enumerator::Product#initialize is a private method
+fails:Enumerator::Product#initialize returns self
+fails:Enumerator::Product#initialize accepts many arguments
+fails:Enumerator::Product#initialize accepts arguments that are not Enumerable nor responding to :each_entry
+fails:Enumerator::Product#initialize on frozen instance raises a FrozenError

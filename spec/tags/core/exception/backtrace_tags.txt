@@ -1,0 +1,2 @@
+fails:Exception#backtrace contains lines of the same format for each prior position in the stack
+fails:Exception#backtrace captures the backtrace for an exception into $@

@@ -1,0 +1,2 @@
+fails:Find.find should recursively yield every file in the directory
+fails:Find.find when called without a block returns an Enumerator

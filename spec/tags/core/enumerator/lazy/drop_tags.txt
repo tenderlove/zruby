@@ -1,0 +1,10 @@
+fails:Enumerator::Lazy#drop returns a new instance of Enumerator::Lazy
+fails:Enumerator::Lazy#drop sets difference of given count with old size to new size
+fails:Enumerator::Lazy#drop works with an infinite enumerable
+fails:Enumerator::Lazy#drop value packing of source yields (matches Enumerable#drop) yields a single nil for a zero-argument source yield
+fails:Enumerator::Lazy#drop value packing of source yields (matches Enumerable#drop) yields the value for a single-argument source yield
+fails:Enumerator::Lazy#drop value packing of source yields (matches Enumerable#drop) yields a packed Array for a multi-argument source yield
+fails:Enumerator::Lazy#drop when the returned lazy enumerator is evaluated by Enumerable#first stops after specified times
+fails:Enumerator::Lazy#drop when the returned lazy enumerator is evaluated by .force return same value when called twice
+fails:Enumerator::Lazy#drop on a nested Lazy sets difference of given count with old size to new size
+fails:Enumerator::Lazy#drop on a nested Lazy when the returned lazy enumerator is evaluated by Enumerable#first stops after specified times

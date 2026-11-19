@@ -1,0 +1,11 @@
+fails:GC.stat returns hash of values
+fails:GC.stat updates the given hash values
+fails:GC.stat the values are all Integer since rb_gc_stat() returns size_t
+fails:GC.stat can return a single value
+fails:GC.stat increases count after GC is run
+fails:GC.stat increases major_gc_count after GC is run
+fails:GC.stat provides some number for count
+fails:GC.stat provides some number for heap_free_slots
+fails:GC.stat provides some number for total_allocated_objects
+fails:GC.stat raises an error if argument is not nil, a symbol, or a hash
+fails:GC.stat raises an error if an unknown key is given

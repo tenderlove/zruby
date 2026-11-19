@@ -1,0 +1,6 @@
+fails:Dir.children accepts an options Hash
+fails:Dir.children returns children encoded with the specified encoding
+fails:Dir.children returns children transcoded to the default internal encoding
+fails:Dir#children returns children encoded with the specified encoding
+fails:Dir#children returns children transcoded to the default internal encoding
+fails:Dir#children returns the same result when called repeatedly

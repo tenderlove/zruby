@@ -1,0 +1,3 @@
+fails:File.chardev? returns true/false depending if the named file is a char device
+fails:File.chardev? accepts an object that has a #to_path method
+fails:File.chardev? accepts a path in a non-UTF-8, ASCII-compatible encoding containing non-ASCII characters

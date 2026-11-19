@@ -1,0 +1,10 @@
+fails:TCPSocket.open refuses the connection when there is no server to connect to
+fails:TCPSocket.open raises IO::TimeoutError with :connect_timeout when no server is listening on the given address
+fails:TCPSocket.open raises IO::TimeoutError with :open_timeout when no server is listening on the given address
+fails:TCPSocket.open with a running server silently ignores 'nil' as the third parameter
+fails:TCPSocket.open with a running server connects to a listening server with host and port
+fails:TCPSocket.open with a running server connects to a server when passed local_host argument
+fails:TCPSocket.open with a running server connects to a server when passed local_host and local_port arguments
+fails:TCPSocket.open with a running server has an address once it has connected to a listening server
+fails:TCPSocket.open with a running server connects to a server when passed connect_timeout argument
+fails:TCPSocket.open with a running server connects to a server when passed open_timeout argument

@@ -1,0 +1,1 @@
+fails:ENV.each is an alias of ENV.each_pair

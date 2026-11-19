@@ -1,0 +1,2 @@
+fails:UDPSocket#initialize sets the socket to binmode
+fails:UDPSocket#initialize sets the socket to close on exec

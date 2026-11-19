@@ -1,0 +1,1 @@
+fails:Pathname#inspect returns a consistent String

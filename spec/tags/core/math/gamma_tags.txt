@@ -1,0 +1,13 @@
+fails:Math.gamma returns +infinity given 0
+fails:Math.gamma returns -infinity given -0.0
+fails:Math.gamma returns Math.sqrt(Math::PI) given 0.5
+fails:Math.gamma returns exactly (n-1)! given n for n between 2 and 23
+fails:Math.gamma returns approximately (n-1)! given n for n between 24 and 30
+fails:Math.gamma returns good numerical approximation for gamma(3.2)
+fails:Math.gamma returns good numerical approximation for gamma(-2.15)
+fails:Math.gamma returns good numerical approximation for gamma(0.00001)
+fails:Math.gamma returns good numerical approximation for gamma(-0.00001)
+fails:Math.gamma raises Math::DomainError given -1
+fails:Math.gamma returns +infinity given +infinity
+fails:Math.gamma raises Math::DomainError given negative infinity
+fails:Math.gamma returns NaN given NaN

@@ -1,0 +1,3 @@
+fails:Thread.stop causes the current thread to sleep indefinitely
+fails:Thread#stop? describes a dying sleeping thread
+fails:Thread#stop? describes a dying thread after sleep

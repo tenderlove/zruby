@@ -1,0 +1,3 @@
+fails:UNIXServer#sysaccept without a client blocks the calling thread
+fails:UNIXServer#sysaccept with a client without any data returns an Integer
+fails:UNIXServer#sysaccept with a client with data available returns an Integer

@@ -1,0 +1,9 @@
+fails:CGI.escapeURIComponent percent-encodes characters reserved according to RFC 3986
+fails:CGI.escapeURIComponent encodes % character as %25
+fails:CGI.escapeURIComponent percent-encodes single whitespace
+fails:CGI.escapeURIComponent percent-encodes all non-reserved and non-unreserved ASCII characters
+fails:CGI.escapeURIComponent percent-encodes non-ASCII bytes
+fails:CGI.escapeURIComponent processes multi-byte characters as separate bytes, percent-encoding each one
+fails:CGI.escapeURIComponent processes even strings with invalid encoding, percent-encoding octets as-is
+fails:CGI.escapeURIComponent raises a TypeError with nil
+fails:CGI.escapeURIComponent uses implicit type conversion to String

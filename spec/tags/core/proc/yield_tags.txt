@@ -1,0 +1,1 @@
+fails:Proc#yield is an alias of Proc#call

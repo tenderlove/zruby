@@ -1,0 +1,6 @@
+fails:ENV.fetch_values returns an array of the values corresponding to the given keys
+fails:ENV.fetch_values returns the default value from block
+fails:ENV.fetch_values returns an empty array if no keys specified
+fails:ENV.fetch_values raises KeyError when there is no matching key
+fails:ENV.fetch_values uses the locale encoding
+fails:ENV.fetch_values raises TypeError when a key is not coercible to String

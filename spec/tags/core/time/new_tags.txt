@@ -1,0 +1,120 @@
+fails:Time.new creates a subclass instance if called on a subclass
+fails:Time.new sets the current time
+fails:Time.new uses the local timezone
+fails:Time.new creates a time based on given values, interpreted in the local time zone
+fails:Time.new uses the 'CET' timezone with TZ=Europe/Amsterdam in 1970
+fails:Time.new accepts 1 argument (year)
+fails:Time.new accepts 2 arguments (year, month)
+fails:Time.new accepts 3 arguments (year, month, day)
+fails:Time.new accepts 4 arguments (year, month, day, hour)
+fails:Time.new accepts 5 arguments (year, month, day, hour, minute)
+fails:Time.new accepts a too big day of the month by going to the next month
+fails:Time.new raises a TypeError if the year is nil
+fails:Time.new accepts nil month, day, hour, minute, and second
+fails:Time.new handles a String year
+fails:Time.new coerces the year with #to_int
+fails:Time.new handles a String month given as a numeral
+fails:Time.new handles a String month given as a short month name
+fails:Time.new coerces the month with #to_str
+fails:Time.new coerces the month with #to_int
+fails:Time.new handles a String day
+fails:Time.new coerces the day with #to_int
+fails:Time.new handles a String hour
+fails:Time.new coerces the hour with #to_int
+fails:Time.new handles a String minute
+fails:Time.new coerces the minute with #to_int
+fails:Time.new handles a String second
+fails:Time.new coerces the second with #to_int
+fails:Time.new interprets all numerals as base 10
+fails:Time.new handles fractional seconds as a Float
+fails:Time.new handles fractional seconds as a Rational
+fails:Time.new handles years from 0 as such
+fails:Time.new accepts various year ranges
+fails:Time.new raises an ArgumentError for out of range month
+fails:Time.new raises an ArgumentError for out of range day
+fails:Time.new raises an ArgumentError for out of range hour
+fails:Time.new raises an ArgumentError for out of range minute
+fails:Time.new raises an ArgumentError for out of range second
+fails:Time.new raises ArgumentError when given 8 arguments
+fails:Time.new raises ArgumentError when given 9 arguments
+fails:Time.new raises ArgumentError when given 11 arguments
+fails:Time.new returns subclass instances
+fails:Time.new with a utc_offset argument returns a non-UTC time
+fails:Time.new with a utc_offset argument returns a Time with a UTC offset of the specified number of Integer seconds
+fails:Time.new with a utc_offset argument returns a Time with a UTC offset of the specified number of Rational seconds
+fails:Time.new with a utc_offset argument returns a Time with a UTC offset specified as +HH:MM
+fails:Time.new with a utc_offset argument returns a Time with a UTC offset specified as -HH:MM
+fails:Time.new with a utc_offset argument returns a Time with a UTC offset specified as +HH:MM:SS
+fails:Time.new with a utc_offset argument returns a Time with a UTC offset specified as +HH
+fails:Time.new with a utc_offset argument returns a Time with a UTC offset specified as -HH
+fails:Time.new with a utc_offset argument returns a Time with a UTC offset specified as +HHMM
+fails:Time.new with a utc_offset argument returns a Time with a UTC offset specified as -HHMM
+fails:Time.new with a utc_offset argument returns a Time with a UTC offset specified as +HHMMSS
+fails:Time.new with a utc_offset argument returns a Time with a UTC offset specified as -HHMMSS
+fails:Time.new with a utc_offset argument returns a Time with UTC offset specified as UTC
+fails:Time.new with a utc_offset argument returns a Time with UTC offset specified as a single letter military timezone
+fails:Time.new with a utc_offset argument raises ArgumentError if the string argument is J
+fails:Time.new with a utc_offset argument returns a local Time if the argument is nil
+fails:Time.new with a utc_offset argument disallows a value for minutes greater than 59
+fails:Time.new with a utc_offset argument raises ArgumentError if the String argument is not of the form (+|-)HH:MM
+fails:Time.new with a utc_offset argument raises ArgumentError if the hour value is greater than 23
+fails:Time.new with a utc_offset argument raises ArgumentError if the String argument is not in an ASCII-compatible encoding
+fails:Time.new with a utc_offset argument raises ArgumentError if the argument represents a value less than or equal to -86400 seconds
+fails:Time.new with a utc_offset argument raises ArgumentError if the argument represents a value greater than or equal to 86400 seconds
+fails:Time.new with a utc_offset argument raises ArgumentError if the utc_offset argument is greater than or equal to 10e9
+fails:Time.new with a utc_offset argument with an argument that responds to #to_int coerces using #to_int
+fails:Time.new with a utc_offset argument with an argument that responds to #to_r coerces using #to_r
+fails:Time.new with a utc_offset argument with an argument that responds to #to_str coerces using #to_str
+fails:Time.new with a timezone argument returns a Time in the timezone
+fails:Time.new with a timezone argument accepts timezone argument that must have #local_to_utc and #utc_to_local methods
+fails:Time.new with a timezone argument raises TypeError if timezone does not implement #local_to_utc method
+fails:Time.new with a timezone argument does not raise exception if timezone does not implement #utc_to_local method
+fails:Time.new with a timezone argument the #abbr method is used by '%Z' in #strftime
+fails:Time.new with a timezone argument returned value by #utc_to_local and #local_to_utc methods could be Time instance
+fails:Time.new with a timezone argument returned value by #utc_to_local and #local_to_utc methods could be Time subclass instance
+fails:Time.new with a timezone argument returned value by #utc_to_local and #local_to_utc methods could be any object with #to_i method
+fails:Time.new with a timezone argument returned value by #utc_to_local and #local_to_utc methods could have any #zone and #utc_offset because they are ignored if it isn't an instance of Time
+fails:Time.new with a timezone argument returned value by #utc_to_local and #local_to_utc methods cannot have arbitrary #utc_offset if it is an instance of Time
+fails:Time.new with a timezone argument returned value by #utc_to_local and #local_to_utc methods raises ArgumentError if difference between argument and result is too large
+fails:Time.new with a timezone argument Time-like argument of #utc_to_local and #local_to_utc methods implements subset of Time methods
+fails:Time.new with a timezone argument Time-like argument of #utc_to_local and #local_to_utc methods has attribute values the same as a Time object in UTC
+fails:Time.new with a timezone argument #name method uses the optional #name method for marshaling
+fails:Time.new with a timezone argument #name method cannot marshal Time if #name method isn't implemented
+fails:Time.new with a timezone argument subject's class implements .find_timezone method calls .find_timezone to build a time object at loading marshaled data
+fails:Time.new with a timezone argument subject's class implements .find_timezone method calls .find_timezone to build a time object if passed zone name as a timezone argument
+fails:Time.new with a timezone argument subject's class implements .find_timezone method does not call .find_timezone if passed any not string/numeric/timezone timezone argument
+fails:Time.new with a timezone argument :in keyword argument could be UTC offset as a String in '+HH:MM or '-HH:MM' format
+fails:Time.new with a timezone argument :in keyword argument could be UTC offset as a number of seconds
+fails:Time.new with a timezone argument :in keyword argument returns a Time with UTC offset specified as a single letter military timezone
+fails:Time.new with a timezone argument :in keyword argument could be a timezone object
+fails:Time.new with a timezone argument :in keyword argument allows omitting minor arguments
+fails:Time.new with a timezone argument :in keyword argument converts to a provided timezone if all the positional arguments are omitted
+fails:Time.new with a timezone argument :in keyword argument raises ArgumentError if format is invalid
+fails:Time.new with a timezone argument :in keyword argument raises ArgumentError if two offset arguments are given
+fails:Time.new with a timezone argument Time.new with a String argument parses an ISO-8601 like format
+fails:Time.new with a timezone argument Time.new with a String argument accepts precision keyword argument and truncates specified digits of sub-second part
+fails:Time.new with a timezone argument Time.new with a String argument returns Time in local timezone if not provided in the String argument
+fails:Time.new with a timezone argument Time.new with a String argument returns Time in timezone specified in the String argument
+fails:Time.new with a timezone argument Time.new with a String argument returns Time in timezone specified in the String argument even if the in keyword argument provided
+fails:Time.new with a timezone argument Time.new with a String argument returns Time in timezone specified with in keyword argument if timezone isn't provided in the String argument
+fails:Time.new with a timezone argument Time.new with a String argument returns Time of Jan 1 for string with just year
+fails:Time.new with a timezone argument Time.new with a String argument returns Time of Jan 1 for string with just year in timezone specified with in keyword argument
+fails:Time.new with a timezone argument Time.new with a String argument converts precision keyword argument into Integer if is not nil
+fails:Time.new with a timezone argument Time.new with a String argument returns Time with correct subseconds when given seconds fraction is shorted than 6 digits
+fails:Time.new with a timezone argument Time.new with a String argument returns Time with correct subseconds when given seconds fraction is milliseconds
+fails:Time.new with a timezone argument Time.new with a String argument returns Time with correct subseconds when given seconds fraction is longer that 6 digits but shorted than 9 digits
+fails:Time.new with a timezone argument Time.new with a String argument returns Time with correct subseconds when given seconds fraction is nanoseconds
+fails:Time.new with a timezone argument Time.new with a String argument returns Time with correct subseconds when given seconds fraction is longer than 9 digits
+fails:Time.new with a timezone argument Time.new with a String argument raise TypeError is can't convert precision keyword argument into Integer
+fails:Time.new with a timezone argument Time.new with a String argument raises ArgumentError if part of time string is missing
+fails:Time.new with a timezone argument Time.new with a String argument raises ArgumentError if the time part is missing
+fails:Time.new with a timezone argument Time.new with a String argument raises ArgumentError if day is missing
+fails:Time.new with a timezone argument Time.new with a String argument raises ArgumentError if subsecond is missing after dot
+fails:Time.new with a timezone argument Time.new with a String argument raises ArgumentError if String argument is not in the supported format
+fails:Time.new with a timezone argument Time.new with a String argument raises ArgumentError if date/time parts values are not valid
+fails:Time.new with a timezone argument Time.new with a String argument raises ArgumentError if utc offset parts are not valid
+fails:Time.new with a timezone argument Time.new with a String argument raises ArgumentError if string has not ascii-compatible encoding
+fails:Time.new with a timezone argument Time.new with a String argument raises ArgumentError if string doesn't start with year
+fails:Time.new with a timezone argument Time.new with a String argument raises ArgumentError if string has extra characters after offset
+fails:Time.new with a timezone argument Time.new with a String argument raises ArgumentError when there are leading space characters
+fails:Time.new with a timezone argument Time.new with a String argument raises ArgumentError when there are trailing whitespaces

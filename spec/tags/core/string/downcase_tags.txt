@@ -1,0 +1,14 @@
+fails:String#downcase ASCII-only case mapping does not downcase non-ASCII characters
+fails:String#downcase ASCII-only case mapping works with substrings
+fails:String#downcase full Unicode case mapping adapted for Turkic languages downcases characters according to Turkic semantics
+fails:String#downcase full Unicode case mapping adapted for Turkic languages allows Lithuanian as an extra option
+fails:String#downcase full Unicode case mapping adapted for Lithuanian currently works the same as full Unicode case mapping
+fails:String#downcase full Unicode case mapping adapted for Lithuanian allows Turkic as an extra option (and applies Turkic semantics)
+fails:String#downcase case folding case folds special characters
+fails:String#downcase! ASCII-only case mapping does not downcase non-ASCII characters
+fails:String#downcase! ASCII-only case mapping works for non-ascii-compatible encodings
+fails:String#downcase! full Unicode case mapping adapted for Turkic languages downcases characters according to Turkic semantics
+fails:String#downcase! full Unicode case mapping adapted for Turkic languages allows Lithuanian as an extra option
+fails:String#downcase! full Unicode case mapping adapted for Lithuanian currently works the same as full Unicode case mapping
+fails:String#downcase! full Unicode case mapping adapted for Lithuanian allows Turkic as an extra option (and applies Turkic semantics)
+fails:String#downcase! case folding case folds special characters

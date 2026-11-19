@@ -1,0 +1,2 @@
+fails:Exception#to_s calls #to_s on the message
+fails:NameError#to_s raises its own message for an undefined variable

@@ -1,0 +1,3 @@
+fails:Kernel#print is a private method
+fails:Kernel#print prints $_ when no arguments are given
+fails:Kernel.print is a public method

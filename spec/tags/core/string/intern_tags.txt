@@ -1,0 +1,1 @@
+fails:String#intern is an alias of String#to_sym

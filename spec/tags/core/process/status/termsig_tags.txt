@@ -1,0 +1,3 @@
+fails:Process::Status#termsig for a child that exited normally returns nil
+fails:Process::Status#termsig for a child that raised SignalException returns the signal
+fails:Process::Status#termsig for a child that was sent a signal returns the signal

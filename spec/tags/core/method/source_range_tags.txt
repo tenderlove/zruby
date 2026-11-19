@@ -1,0 +1,14 @@
+fails:Method#source_range sets absolute_path to the real path of the source file
+fails:Method#source_range sets path to the source location path
+fails:Method#source_range works for singleton methods
+fails:Method#source_range works for multi-line methods
+fails:Method#source_range works for UTF-8 method names and returns byte columns
+fails:Method#source_range works for inline methods
+fails:Method#source_range does not cover a heredoc spanning beyond an inline method
+fails:Method#source_range does not cover a heredoc spanning beyond a regular method
+fails:Method#source_range works for methods defined with define_method
+fails:Method#source_range returns the same range for an unbound method as the method reports
+fails:Method#source_range returns nil for core methods
+fails:Method#source_range sets path when absolute_path is nil
+fails:Method#source_range sets #absolute_path to nil even if an absolute path is given to eval
+fails:Method#source_range considers eval's start line

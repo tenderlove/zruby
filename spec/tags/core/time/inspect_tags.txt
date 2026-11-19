@@ -1,0 +1,5 @@
+fails:Time#inspect formats the local time following the pattern 'yyyy-MM-dd HH:mm:ss Z'
+fails:Time#inspect formats the fixed offset time following the pattern 'yyyy-MM-dd HH:mm:ss +/-HHMM'
+fails:Time#inspect returns a US-ASCII encoded string
+fails:Time#inspect uses the correct time zone without microseconds
+fails:Time#inspect uses the correct time zone with microseconds

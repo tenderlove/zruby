@@ -1,0 +1,4 @@
+fails:Dir.glob accepts the flags keyword argument as an alternative to the positional argument
+fails:Dir.glob prefers the keyword argument over the positional flag argument
+fails:Dir.glob preserves multiple /s before a **
+fails:Dir.glob handles **/ with base keyword argument

@@ -1,0 +1,27 @@
+fails:TCPSocket#initialize refuses the connection when there is no server to connect to
+fails:TCPSocket#initialize raises IO::TimeoutError with :connect_timeout when no server is listening on the given address
+fails:TCPSocket#initialize raises IO::TimeoutError with :open_timeout when no server is listening on the given address
+fails:TCPSocket#initialize with a running server silently ignores 'nil' as the third parameter
+fails:TCPSocket#initialize with a running server connects to a listening server with host and port
+fails:TCPSocket#initialize with a running server connects to a server when passed local_host argument
+fails:TCPSocket#initialize with a running server connects to a server when passed local_host and local_port arguments
+fails:TCPSocket#initialize with a running server has an address once it has connected to a listening server
+fails:TCPSocket#initialize with a running server connects to a server when passed connect_timeout argument
+fails:TCPSocket#initialize with a running server connects to a server when passed open_timeout argument
+fails:TCPSocket#initialize with a running server does not use the given block and warns to use TCPSocket::open
+fails:TCPSocket#initialize using IPv4 when a server is listening on the given address returns a TCPSocket when using an Integer as the port
+fails:TCPSocket#initialize using IPv4 when a server is listening on the given address returns a TCPSocket when using a String as the port
+fails:TCPSocket#initialize using IPv4 when a server is listening on the given address raises SocketError when the port number is a non numeric String
+fails:TCPSocket#initialize using IPv4 when a server is listening on the given address set the socket to binmode
+fails:TCPSocket#initialize using IPv4 when a server is listening on the given address connects to the right address
+fails:TCPSocket#initialize using IPv4 when a server is listening on the given address creates a socket which is set to nonblocking
+fails:TCPSocket#initialize using IPv4 when a server is listening on the given address creates a socket which is set to close on exec
+fails:TCPSocket#initialize using IPv4 when a server is listening on the given address using a local address and service binds the client socket to the local address and service
+fails:TCPSocket#initialize using IPv6 when a server is listening on the given address returns a TCPSocket when using an Integer as the port
+fails:TCPSocket#initialize using IPv6 when a server is listening on the given address returns a TCPSocket when using a String as the port
+fails:TCPSocket#initialize using IPv6 when a server is listening on the given address raises SocketError when the port number is a non numeric String
+fails:TCPSocket#initialize using IPv6 when a server is listening on the given address set the socket to binmode
+fails:TCPSocket#initialize using IPv6 when a server is listening on the given address connects to the right address
+fails:TCPSocket#initialize using IPv6 when a server is listening on the given address creates a socket which is set to nonblocking
+fails:TCPSocket#initialize using IPv6 when a server is listening on the given address creates a socket which is set to close on exec
+fails:TCPSocket#initialize using IPv6 when a server is listening on the given address using a local address and service binds the client socket to the local address and service

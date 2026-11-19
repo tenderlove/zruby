@@ -1,0 +1,4 @@
+fails:Addrinfo#ipv6_v4compat? returns true for an IPv4 compatible address
+fails:Addrinfo#ipv6_v4compat? returns false for an IPv4 mapped address
+fails:Addrinfo#ipv6_v4compat? returns false for a regular IPv6 address
+fails:Addrinfo#ipv6_v4compat? returns false for an IPv4 address

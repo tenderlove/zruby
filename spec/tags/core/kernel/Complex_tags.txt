@@ -1,0 +1,59 @@
+fails:Kernel#Complex is a private method
+fails:Kernel#Complex raises an ArgumentError if exception: is not true or false
+fails:Kernel#Complex when passed [String] returns a Complex object
+fails:Kernel#Complex when passed [String] understands integers
+fails:Kernel#Complex when passed [String] understands negative integers
+fails:Kernel#Complex when passed [String] understands fractions (numerator/denominator) for the real part
+fails:Kernel#Complex when passed [String] understands fractions (numerator/denominator) for the imaginary part
+fails:Kernel#Complex when passed [String] understands negative fractions (-numerator/denominator) for the real part
+fails:Kernel#Complex when passed [String] understands negative fractions (-numerator/denominator) for the imaginary part
+fails:Kernel#Complex when passed [String] understands floats (a.b) for the real part
+fails:Kernel#Complex when passed [String] understands floats (a.b) for the imaginary part
+fails:Kernel#Complex when passed [String] understands negative floats (-a.b) for the real part
+fails:Kernel#Complex when passed [String] understands negative floats (-a.b) for the imaginary part
+fails:Kernel#Complex when passed [String] understands an integer followed by 'i' to mean that integer is the imaginary part
+fails:Kernel#Complex when passed [String] understands a negative integer followed by 'i' to mean that negative integer is the imaginary part
+fails:Kernel#Complex when passed [String] understands an 'i' by itself as denoting a complex number with an imaginary part of 1
+fails:Kernel#Complex when passed [String] understands a '-i' by itself as denoting a complex number with an imaginary part of -1
+fails:Kernel#Complex when passed [String] understands 'a+bi' to mean a complex number with 'a' as the real part, 'b' as the imaginary
+fails:Kernel#Complex when passed [String] understands 'a-bi' to mean a complex number with 'a' as the real part, '-b' as the imaginary
+fails:Kernel#Complex when passed [String] understands 'a+i' to mean a complex number with 'a' as the real part, 1i as the imaginary
+fails:Kernel#Complex when passed [String] understands 'a-i' to mean a complex number with 'a' as the real part, -1i as the imaginary
+fails:Kernel#Complex when passed [String] understands i, I, j, and J imaginary units
+fails:Kernel#Complex when passed [String] understands scientific notation for the real part
+fails:Kernel#Complex when passed [String] understands negative scientific notation for the real part
+fails:Kernel#Complex when passed [String] understands scientific notation for the imaginary part
+fails:Kernel#Complex when passed [String] understands negative scientific notation for the imaginary part
+fails:Kernel#Complex when passed [String] understands scientific notation for the real and imaginary part in the same String
+fails:Kernel#Complex when passed [String] understands negative scientific notation for the real and imaginary part in the same String
+fails:Kernel#Complex when passed [String] understands scientific notation with e and E
+fails:Kernel#Complex when passed [String] understands 'm@a' to mean a complex number in polar form with 'm' as the modulus, 'a' as the argument
+fails:Kernel#Complex when passed [String] ignores leading whitespaces
+fails:Kernel#Complex when passed [String] ignores trailing whitespaces
+fails:Kernel#Complex when passed [String] understands _
+fails:Kernel#Complex when passed [String] invalid argument raises Encoding::CompatibilityError if String is in not ASCII-compatible encoding
+fails:Kernel#Complex when passed [String] invalid argument raises ArgumentError for unrecognised Strings
+fails:Kernel#Complex when passed [String] invalid argument raises ArgumentError for trailing garbage
+fails:Kernel#Complex when passed [String] invalid argument does not understand Float::INFINITY
+fails:Kernel#Complex when passed [String] invalid argument does not understand Float::NAN
+fails:Kernel#Complex when passed [String] invalid argument does not understand a sequence of _
+fails:Kernel#Complex when passed [String] invalid argument does not allow null-byte
+fails:Kernel#Complex when passed [String] invalid argument and exception: false passed raises Encoding::CompatibilityError if String is in not ASCII-compatible encoding
+fails:Kernel#Complex when passed [String] invalid argument and exception: false passed returns nil for unrecognised Strings
+fails:Kernel#Complex when passed [String] invalid argument and exception: false passed returns nil when trailing garbage
+fails:Kernel#Complex when passed [String] invalid argument and exception: false passed returns nil for Float::INFINITY
+fails:Kernel#Complex when passed [String] invalid argument and exception: false passed returns nil for Float::NAN
+fails:Kernel#Complex when passed [String] invalid argument and exception: false passed returns nil when there is a sequence of _
+fails:Kernel#Complex when passed [String] invalid argument and exception: false passed returns nil when String contains null-byte
+fails:Kernel#Complex when passed an Object which responds to #to_c returns the passed argument
+fails:Kernel#Complex when passed a Numeric which responds to #real? with false returns the passed argument
+fails:Kernel#Complex when passed Numerics n1 and n2 and at least one responds to #real? with false returns n1 + n2 * Complex(0, 1)
+fails:Kernel#Complex when passed a single non-Numeric coerces the passed argument using #to_c
+fails:Kernel#Complex when passed nil raises TypeError
+fails:Kernel#Complex when passed exception: false and [Numeric] returns a complex number
+fails:Kernel#Complex when passed exception: false and [non-Numeric] swallows an error
+fails:Kernel#Complex when passed exception: false and [non-Numeric, Numeric] argument throws a TypeError
+fails:Kernel#Complex when passed exception: false and [anything, non-Numeric] argument swallows an error
+fails:Kernel#Complex when passed exception: false and non-numeric String arguments swallows an error
+fails:Kernel#Complex when passed exception: false and nil arguments swallows an error
+fails:Kernel.Complex is a public method

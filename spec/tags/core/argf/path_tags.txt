@@ -1,0 +1,1 @@
+fails:ARGF.path is an alias of ARGF.filename

@@ -1,0 +1,1 @@
+fails:delegation with def(...) parses as open endless Range when brackets are omitted

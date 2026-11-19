@@ -1,0 +1,8 @@
+fails:Class#subclasses returns a list of classes directly inheriting from self
+fails:Class#subclasses does not return included modules from the parent
+fails:Class#subclasses does not return included modules from the child
+fails:Class#subclasses does not return prepended modules from the parent
+fails:Class#subclasses does not return prepended modules from the child
+fails:Class#subclasses does not return singleton classes
+fails:Class#subclasses has 1 entry per module or class
+fails:Class#subclasses works when creating subclasses concurrently

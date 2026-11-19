@@ -1,0 +1,4 @@
+fails:File.setuid? accepts a path in a non-UTF-8, ASCII-compatible encoding containing non-ASCII characters
+fails:File.setuid? returns false if the file was just made
+fails:File.setuid? returns false if the file does not exist
+fails:File.setuid? returns true when the gid bit is set

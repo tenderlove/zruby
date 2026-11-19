@@ -1,0 +1,13 @@
+fails:Kernel#autoload_relative is a private method
+fails:Kernel#autoload_relative registers a file to load relative to the current file
+fails:Kernel#autoload_relative loads the file when the constant is accessed
+fails:Kernel#autoload_relative sets the autoload constant in the constant table
+fails:Kernel#autoload_relative can autoload in instance_eval with a file context
+fails:Kernel#autoload_relative raises LoadError if called from eval without file context
+fails:Kernel#autoload_relative accepts both string and symbol for constant name
+fails:Kernel#autoload_relative returns nil
+fails:Kernel#autoload_relative resolves nested directory paths correctly
+fails:Kernel#autoload_relative resolves paths starting with ./
+fails:Kernel#autoload_relative ignores $LOAD_PATH and uses only relative path resolution
+fails:Kernel#autoload_relative when Object is frozen raises a FrozenError before defining the constant
+fails:Kernel.autoload_relative is a public method

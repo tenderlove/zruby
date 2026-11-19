@@ -1,0 +1,4 @@
+fails:Method#== returns true if the two core methods are aliases
+fails:Method#== returns false if the argument is an unbound version of self
+fails:Method#== missing methods returns true for the same method missing
+fails:Method#== missing methods calls respond_to_missing? with true to include private methods

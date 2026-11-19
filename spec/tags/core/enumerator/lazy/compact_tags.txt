@@ -1,0 +1,4 @@
+fails:Enumerator::Lazy#compact returns array without nil elements
+fails:Enumerator::Lazy#compact sets #size to nil
+fails:Enumerator::Lazy#compact value packing of source yields packs a multi-argument source yield into an Array
+fails:Enumerator::Lazy#compact value packing of source yields removes a zero-argument source yield like nil

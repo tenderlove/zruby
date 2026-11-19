@@ -1,0 +1,3 @@
+fails:Enumerator::Chain#inspect shows a representation of the Enumerator
+fails:Enumerator::Chain#inspect calls inspect on its chain elements
+fails:Enumerator::Chain#inspect returns a not initialized representation if #initialized is not called yet

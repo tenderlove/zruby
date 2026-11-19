@@ -1,0 +1,4 @@
+fails:String#initialize with no arguments does not raise an exception when frozen
+fails:String#initialize with an argument returns self
+fails:String#initialize with an argument carries over the encoding invalidity
+fails:String#initialize with an argument tries to convert other to string using to_str

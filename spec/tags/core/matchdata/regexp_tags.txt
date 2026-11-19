@@ -1,0 +1,1 @@
+fails:MatchData#regexp returns a Regexp for the result of gsub(String)

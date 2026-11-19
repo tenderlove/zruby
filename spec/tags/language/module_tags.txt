@@ -1,0 +1,4 @@
+fails:The module keyword does not reopen a module included in Object
+fails:The module keyword does not reopen a module included in non-Object modules
+fails:The module keyword raises a TypeError if the constant is a Class
+fails:Assigning an anonymous module to a constant sets the name of contained modules when assigning a toplevel anonymous module

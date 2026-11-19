@@ -1,0 +1,7 @@
+fails:Enumerator::Product#initialize_copy replaces content of the receiver with content of the other object
+fails:Enumerator::Product#initialize_copy returns self
+fails:Enumerator::Product#initialize_copy is a private method
+fails:Enumerator::Product#initialize_copy does nothing if the argument is the same as the receiver
+fails:Enumerator::Product#initialize_copy raises FrozenError if the receiver is frozen
+fails:Enumerator::Product#initialize_copy raises TypeError if the objects are of different class
+fails:Enumerator::Product#initialize_copy raises ArgumentError if the argument is not initialized yet

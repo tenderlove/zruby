@@ -1,0 +1,3 @@
+fails:BasicSocket.do_not_reverse_lookup looks for hostnames when set to false
+fails:BasicSocket#do_not_reverse_lookup for an TCPSocket.new socket inherits from BasicSocket.do_not_reverse_lookup when the socket is created
+fails:BasicSocket#do_not_reverse_lookup for an TCPServer#accept socket inherits from BasicSocket.do_not_reverse_lookup when the socket is created

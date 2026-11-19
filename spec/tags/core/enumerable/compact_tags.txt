@@ -1,0 +1,3 @@
+fails:Enumerable#compact returns array without nil elements
+fails:Enumerable#compact value packing of source yields packs a multi-argument source yield into an Array
+fails:Enumerable#compact value packing of source yields removes a zero-argument source yield like nil

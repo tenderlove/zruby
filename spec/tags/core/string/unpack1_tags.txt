@@ -1,0 +1,9 @@
+fails:String#unpack1 returns the first value of #unpack
+fails:String#unpack1 starts unpacking from the given offset
+fails:String#unpack1 traits offset as a bytes offset
+fails:String#unpack1 returns nil if the offset is at the end of the string
+fails:String#unpack1 raises an ArgumentError when the offset is larger than the string bytesize
+fails:String#unpack1 when the offset is negative starts unpacking from the end
+fails:String#unpack1 when the offset is negative raises an ArgumentError if it is less than -length
+fails:String#unpack1 with format 'm0' decodes base64
+fails:String#unpack1 with format 'm0' raises an ArgumentError for an invalid base64 character

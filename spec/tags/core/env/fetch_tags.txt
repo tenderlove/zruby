@@ -1,0 +1,13 @@
+fails:ENV.fetch returns a value
+fails:ENV.fetch raises a TypeError if the key is not a String
+fails:ENV.fetch provides the given default parameter
+fails:ENV.fetch does not insist that the default be a String
+fails:ENV.fetch provides a default value from a block
+fails:ENV.fetch does not insist that the block return a String
+fails:ENV.fetch warns on block and default parameter given
+fails:ENV.fetch does not evaluate the block when key found
+fails:ENV.fetch uses the locale encoding
+fails:ENV.fetch when the key is not found raises a KeyError
+fails:ENV.fetch when the key is not found sets the Hash as the receiver of KeyError
+fails:ENV.fetch when the key is not found sets the unmatched key as the key of KeyError
+fails:ENV.fetch when the key is not found formats the object with #inspect in the KeyError message

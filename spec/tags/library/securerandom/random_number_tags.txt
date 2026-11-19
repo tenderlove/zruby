@@ -1,0 +1,12 @@
+fails:SecureRandom.random_number returns a Float if no max argument is passed
+fails:SecureRandom.random_number returns an Integer if an Integer argument is passed
+fails:SecureRandom.random_number generates a random positive number smaller then the positive integer argument
+fails:SecureRandom.random_number generates a random (potentially bignum) integer value for bignum argument
+fails:SecureRandom.random_number generates a random float number between 0.0 and 1.0 if no argument provided
+fails:SecureRandom.random_number generates a random value in given (integer) range limits
+fails:SecureRandom.random_number generates a random value in given big (integer) range limits
+fails:SecureRandom.random_number generates a random value in given (float) range limits
+fails:SecureRandom.random_number generates a random float number between 0.0 and 1.0 if argument is negative
+fails:SecureRandom.random_number generates a random float number between 0.0 and 1.0 if argument is negative float
+fails:SecureRandom.random_number generates different float numbers with subsequent invocations
+fails:SecureRandom.random_number raises ArgumentError if the argument is non-numeric

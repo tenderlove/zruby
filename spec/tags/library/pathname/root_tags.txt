@@ -1,0 +1,5 @@
+fails:Pathname#root? returns true for root directories
+fails:Pathname#root? returns false for empty string
+fails:Pathname#root? returns false for a top level directory
+fails:Pathname#root? returns false for a top level with .. appended directory
+fails:Pathname#root? returns false for a directory below top level

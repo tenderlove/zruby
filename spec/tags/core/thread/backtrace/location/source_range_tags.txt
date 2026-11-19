@@ -1,0 +1,60 @@
+fails:Thread::Backtrace::Location#source_range returns a Ruby::SourceRange with the location paths
+fails:Thread::Backtrace::Location#source_range returns the precise range for receiver calls with arguments
+fails:Thread::Backtrace::Location#source_range returns the precise range for receiver calls split across lines
+fails:Thread::Backtrace::Location#source_range returns the precise range for safe navigation calls
+fails:Thread::Backtrace::Location#source_range returns the precise range for .() call syntax
+fails:Thread::Backtrace::Location#source_range returns the precise range for calls to send
+fails:Thread::Backtrace::Location#source_range returns the precise range for index reads
+fails:Thread::Backtrace::Location#source_range returns the precise range for index writes
+fails:Thread::Backtrace::Location#source_range returns the precise range for explicit index write calls
+fails:Thread::Backtrace::Location#source_range returns the precise range for attribute writes
+fails:Thread::Backtrace::Location#source_range returns the precise range for binary operator calls split by a comment
+fails:Thread::Backtrace::Location#source_range returns the precise range for unary operator calls
+fails:Thread::Backtrace::Location#source_range returns the precise range for function calls
+fails:Thread::Backtrace::Location#source_range returns the precise range for function calls without ()
+fails:Thread::Backtrace::Location#source_range returns the precise range for variable calls
+fails:Thread::Backtrace::Location#source_range returns the precise range for local variable operator assignments
+fails:Thread::Backtrace::Location#source_range returns the precise range for index operator assignments failing while reading
+fails:Thread::Backtrace::Location#source_range returns the precise range for index operator assignments failing in the operator
+fails:Thread::Backtrace::Location#source_range returns the precise range for index operator assignments failing while writing
+fails:Thread::Backtrace::Location#source_range returns the precise range for index operator assignments failing on an argument
+fails:Thread::Backtrace::Location#source_range returns the precise range for attribute operator assignments failing while reading
+fails:Thread::Backtrace::Location#source_range returns the precise range for attribute operator assignments failing in the operator
+fails:Thread::Backtrace::Location#source_range returns the precise range for attribute operator assignments failing while writing
+fails:Thread::Backtrace::Location#source_range returns the precise range for attribute operator assignments failing on the value
+fails:Thread::Backtrace::Location#source_range returns the precise range for bare constants
+fails:Thread::Backtrace::Location#source_range returns the precise range for qualified constants
+fails:Thread::Backtrace::Location#source_range returns the precise range for qualified constants split across lines
+fails:Thread::Backtrace::Location#source_range returns the precise range for top-level constants
+fails:Thread::Backtrace::Location#source_range returns the precise range for constant operator assignments
+fails:Thread::Backtrace::Location#source_range returns the precise range for constant operator assignments failing while reading
+fails:Thread::Backtrace::Location#source_range returns the precise range for top-level constant operator assignments
+fails:Thread::Backtrace::Location#source_range returns the precise range for explicit raises
+fails:Thread::Backtrace::Location#source_range returns the precise range for calls failing while converting arguments
+fails:Thread::Backtrace::Location#source_range returns the precise range for calls with brace blocks
+fails:Thread::Backtrace::Location#source_range returns the precise range for calls with do-end blocks
+fails:Thread::Backtrace::Location#source_range returns the precise range for calls with heredoc arguments
+fails:Thread::Backtrace::Location#source_range returns the precise range for source with a data section
+fails:Thread::Backtrace::Location#source_range returns the precise range for __END__ inside a heredoc
+fails:Thread::Backtrace::Location#source_range returns the precise range for multibyte identifiers with byte columns
+fails:Thread::Backtrace::Location#source_range returns the precise range for hard tabs
+fails:Thread::Backtrace::Location#source_range returns the precise range for a missing final newline
+fails:Thread::Backtrace::Location#source_range returns the precise range for very long source lines
+fails:Thread::Backtrace::Location#source_range returns the method definition for a method arity error
+fails:Thread::Backtrace::Location#source_range returns the call for the caller frame of a method arity error
+fails:Thread::Backtrace::Location#source_range returns a multiline method definition for a method arity error
+fails:Thread::Backtrace::Location#source_range returns a singleton method definition with spacing for a keyword arity error
+fails:Thread::Backtrace::Location#source_range returns a stabby lambda for an arity error
+fails:Thread::Backtrace::Location#source_range returns only the block for an arity error in a Kernel#lambda
+fails:Thread::Backtrace::Location#source_range returns only the block for an arity error in a define_method
+fails:Thread::Backtrace::Location#source_range raises for a location without Ruby bytecode
+fails:Thread::Backtrace::Location#source_range propagates an error when the absolute source file no longer exists
+fails:Thread::Backtrace::Location#source_range raises when changed source has invalid syntax
+fails:Thread::Backtrace::Location#source_range validates changed source before looking up the node ID
+fails:Thread::Backtrace::Location#source_range raises when changed source has the same node ID layout
+fails:Thread::Backtrace::Location#source_range uses retained eval source and preserves its starting line
+fails:Thread::Backtrace::Location#source_range preserves the starting line for blocks in retained eval source
+fails:Thread::Backtrace::Location#source_range does not open an eval path even when it names an existing absolute file
+fails:Thread::Backtrace::Location#source_range does not treat an eval path named -e as command-line source
+fails:Thread::Backtrace::Location#source_range does not treat a method from eval named -e as command-line source
+fails:Thread::Backtrace::Location#source_range works for -e source

@@ -1,0 +1,8 @@
+fails:File.readlink accepts a path in a non-UTF-8, ASCII-compatible encoding containing non-ASCII characters
+fails:File.readlink with absolute paths returns the name of the file referenced by the given link
+fails:File.readlink with absolute paths returns the name of the file referenced by the given link when the file does not exist
+fails:File.readlink with absolute paths raises an Errno::ENOENT if there is no such file
+fails:File.readlink with absolute paths raises an Errno::EINVAL if called with a normal file
+fails:File.readlink with paths containing unicode characters returns the name of the file referenced by the given link
+fails:File.readlink when changing the working directory returns the name of the file referenced by the given link
+fails:File.readlink when changing the working directory returns the name of the file referenced by the given link when the file does not exist

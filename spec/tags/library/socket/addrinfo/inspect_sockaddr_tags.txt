@@ -1,0 +1,6 @@
+fails:Addrinfo#inspect_sockaddr using an IPv4 address returns a String containing the IP address and port number
+fails:Addrinfo#inspect_sockaddr using an IPv4 address returns a String containing just the IP address when no port is given
+fails:Addrinfo#inspect_sockaddr using an IPv6 address returns a String containing the IP address and port number
+fails:Addrinfo#inspect_sockaddr using an IPv6 address returns a String containing just the IP address when no port is given
+fails:Addrinfo#inspect_sockaddr using a UNIX path returns a String containing the UNIX path
+fails:Addrinfo#inspect_sockaddr using a UNIX path returns a String containing the UNIX path when using a relative path

@@ -1,0 +1,1 @@
+fails:Float#modulo is an alias of Float#%

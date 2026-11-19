@@ -1,0 +1,6 @@
+fails:String#unpack starts unpacking from the given offset
+fails:String#unpack traits offset as a bytes offset
+fails:String#unpack returns nil if the offset is at the end of the string
+fails:String#unpack raises an ArgumentError when the offset is larger than the string
+fails:String#unpack when the offset is negative starts unpacking from the end
+fails:String#unpack when the offset is negative raises an ArgumentError if it is less than -length

@@ -1,0 +1,9 @@
+fails:UnboundMethod#to_s shows the original name in parentheses for an aliased method
+fails:UnboundMethod#to_s shows the source UnboundMethod's name in parentheses for a define_method'd method
+fails:UnboundMethod#to_s does not annotate a directly looked-up Kernel method with a shared internal name
+fails:UnboundMethod#to_s shows the source name when aliasing a define_method'd Kernel method
+fails:UnboundMethod#to_s returns a String
+fails:UnboundMethod#to_s the String reflects that this is an UnboundMethod object
+fails:UnboundMethod#to_s the String shows the method name, Module defined in and Module extracted from
+fails:UnboundMethod#to_s returns a String including all details
+fails:UnboundMethod#to_s does not show the defining module if it is the same as the origin

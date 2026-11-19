@@ -1,0 +1,2 @@
+fails:Kernel#caller returns an Array with the block given to #at_exit at the base of the stack
+fails:Kernel#caller does not include core library methods defined in Ruby

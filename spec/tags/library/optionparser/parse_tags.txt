@@ -1,0 +1,2 @@
+fails:OptionParser#parse accepts `into` keyword argument and stores result in it
+fails:OptionParser#parse! accepts `into` keyword argument and stores result in it

@@ -1,0 +1,1 @@
+fails:Module#ancestors returns a module that is included later into a nested module as well

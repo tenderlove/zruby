@@ -1,0 +1,1 @@
+fails:Proc#eql? is an alias of Proc#==

@@ -1,0 +1,1 @@
+fails:Array#each does not yield elements deleted from the end of the array

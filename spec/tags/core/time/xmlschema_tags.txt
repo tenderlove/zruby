@@ -1,0 +1,1 @@
+fails:Time#xmlschema is an alias of Time#iso8601

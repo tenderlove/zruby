@@ -1,0 +1,1 @@
+fails:GC.disable returns true if and only if the garbage collection was previously disabled

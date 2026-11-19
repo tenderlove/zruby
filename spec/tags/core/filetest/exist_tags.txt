@@ -1,0 +1,1 @@
+fails:FileTest.exists? has been removed

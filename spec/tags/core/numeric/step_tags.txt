@@ -1,0 +1,143 @@
+fails:Numeric#step with positional args raises an ArgumentError when step is 0
+fails:Numeric#step with positional args raises an ArgumentError when step is 0.0
+fails:Numeric#step with positional args defaults to step = 1
+fails:Numeric#step with positional args defaults to an infinite limit with a step size of 1 for Integers
+fails:Numeric#step with positional args defaults to an infinite limit with a step size of 1.0 for Floats
+fails:Numeric#step with positional args does not rescue ArgumentError exceptions
+fails:Numeric#step with positional args does not rescue TypeError exceptions
+fails:Numeric#step with positional args when self, stop and step are Integers yields only Integers
+fails:Numeric#step with positional args when self, stop and step are Integers with a positive step yields while increasing self by step until stop is reached
+fails:Numeric#step with positional args when self, stop and step are Integers with a positive step yields once when self equals stop
+fails:Numeric#step with positional args when self, stop and step are Integers with a positive step does not yield when self is greater than stop
+fails:Numeric#step with positional args when self, stop and step are Integers with a negative step yields while decreasing self by step until stop is reached
+fails:Numeric#step with positional args when self, stop and step are Integers with a negative step yields once when self equals stop
+fails:Numeric#step with positional args when self, stop and step are Integers with a negative step does not yield when self is less than stop
+fails:Numeric#step with positional args when at least one of self, stop or step is a Float yields Floats even if only self is a Float
+fails:Numeric#step with positional args when at least one of self, stop or step is a Float yields Floats even if only stop is a Float
+fails:Numeric#step with positional args when at least one of self, stop or step is a Float yields Floats even if only step is a Float
+fails:Numeric#step with positional args when at least one of self, stop or step is a Float with a positive step yields while increasing self by step while < stop
+fails:Numeric#step with positional args when at least one of self, stop or step is a Float with a positive step yields once when self equals stop
+fails:Numeric#step with positional args when at least one of self, stop or step is a Float with a positive step does not yield when self is greater than stop
+fails:Numeric#step with positional args when at least one of self, stop or step is a Float with a positive step is careful about not yielding a value greater than limit
+fails:Numeric#step with positional args when at least one of self, stop or step is a Float with a negative step yields while decreasing self by step while self > stop
+fails:Numeric#step with positional args when at least one of self, stop or step is a Float with a negative step yields once when self equals stop
+fails:Numeric#step with positional args when at least one of self, stop or step is a Float with a negative step does not yield when self is less than stop
+fails:Numeric#step with positional args when at least one of self, stop or step is a Float with a negative step is careful about not yielding a value smaller than limit
+fails:Numeric#step with positional args when at least one of self, stop or step is a Float with a positive Infinity step yields once if self < stop
+fails:Numeric#step with positional args when at least one of self, stop or step is a Float with a positive Infinity step yields once when stop is Infinity
+fails:Numeric#step with positional args when at least one of self, stop or step is a Float with a positive Infinity step yields once when self equals stop
+fails:Numeric#step with positional args when at least one of self, stop or step is a Float with a positive Infinity step yields once when self and stop are Infinity
+fails:Numeric#step with positional args when at least one of self, stop or step is a Float with a positive Infinity step does not yield when self > stop
+fails:Numeric#step with positional args when at least one of self, stop or step is a Float with a positive Infinity step does not yield when stop is -Infinity
+fails:Numeric#step with positional args when at least one of self, stop or step is a Float with a negative Infinity step yields once if self > stop
+fails:Numeric#step with positional args when at least one of self, stop or step is a Float with a negative Infinity step yields once if stop is -Infinity
+fails:Numeric#step with positional args when at least one of self, stop or step is a Float with a negative Infinity step yields once when self equals stop
+fails:Numeric#step with positional args when at least one of self, stop or step is a Float with a negative Infinity step yields once when self and stop are Infinity
+fails:Numeric#step with positional args when at least one of self, stop or step is a Float with a negative Infinity step does not yield when self > stop
+fails:Numeric#step with positional args when at least one of self, stop or step is a Float with a negative Infinity step does not yield when stop is Infinity
+fails:Numeric#step with positional args when at least one of self, stop or step is a Float with a Infinity stop and a positive step does not yield when self is infinity
+fails:Numeric#step with positional args when at least one of self, stop or step is a Float with a Infinity stop and a negative step does not yield when self is negative infinity
+fails:Numeric#step with positional args when at least one of self, stop or step is a Float with a Infinity stop and a negative step does not yield when self is positive infinity
+fails:Numeric#step with positional args when at least one of self, stop or step is a Float with a negative Infinity stop and a positive step does not yield when self is negative infinity
+fails:Numeric#step with positional args when at least one of self, stop or step is a Float with a negative Infinity stop and a negative step does not yield when self is negative infinity
+fails:Numeric#step with positional args when step is a String with self and stop as Integers raises an ArgumentError when step is a numeric representation
+fails:Numeric#step with positional args when step is a String with self and stop as Integers raises an ArgumentError with step as an alphanumeric string
+fails:Numeric#step with positional args when step is a String with self and stop as Floats raises an ArgumentError when step is a numeric representation
+fails:Numeric#step with positional args when step is a String with self and stop as Floats raises an ArgumentError with step as an alphanumeric string
+fails:Numeric#step with keyword arguments defaults to step = 1
+fails:Numeric#step with keyword arguments defaults to an infinite limit with a step size of 1 for Integers
+fails:Numeric#step with keyword arguments defaults to an infinite limit with a step size of 1.0 for Floats
+fails:Numeric#step with keyword arguments does not rescue ArgumentError exceptions
+fails:Numeric#step with keyword arguments does not rescue TypeError exceptions
+fails:Numeric#step with keyword arguments when no block is given returned Enumerator size should return infinity_value when limit is nil
+fails:Numeric#step with keyword arguments when no block is given returned Enumerator size should return infinity_value when ascending towards a limit of Float::INFINITY
+fails:Numeric#step with keyword arguments when no block is given returned Enumerator size should return infinity_value when descending towards a limit of -Float::INFINITY
+fails:Numeric#step with keyword arguments when no block is given returned Enumerator size should return 1 when the both limit and step are Float::INFINITY
+fails:Numeric#step with keyword arguments when no block is given returned Enumerator size should return 1 when the both limit and step are -Float::INFINITY
+fails:Numeric#step with keyword arguments when self, stop and step are Integers yields only Integers
+fails:Numeric#step with keyword arguments when self, stop and step are Integers with a positive step yields while increasing self by step until stop is reached
+fails:Numeric#step with keyword arguments when self, stop and step are Integers with a positive step yields once when self equals stop
+fails:Numeric#step with keyword arguments when self, stop and step are Integers with a positive step does not yield when self is greater than stop
+fails:Numeric#step with keyword arguments when self, stop and step are Integers with a negative step yields while decreasing self by step until stop is reached
+fails:Numeric#step with keyword arguments when self, stop and step are Integers with a negative step yields once when self equals stop
+fails:Numeric#step with keyword arguments when self, stop and step are Integers with a negative step does not yield when self is less than stop
+fails:Numeric#step with keyword arguments when at least one of self, stop or step is a Float yields Floats even if only self is a Float
+fails:Numeric#step with keyword arguments when at least one of self, stop or step is a Float yields Floats even if only stop is a Float
+fails:Numeric#step with keyword arguments when at least one of self, stop or step is a Float yields Floats even if only step is a Float
+fails:Numeric#step with keyword arguments when at least one of self, stop or step is a Float with a positive step yields while increasing self by step while < stop
+fails:Numeric#step with keyword arguments when at least one of self, stop or step is a Float with a positive step yields once when self equals stop
+fails:Numeric#step with keyword arguments when at least one of self, stop or step is a Float with a positive step does not yield when self is greater than stop
+fails:Numeric#step with keyword arguments when at least one of self, stop or step is a Float with a positive step is careful about not yielding a value greater than limit
+fails:Numeric#step with keyword arguments when at least one of self, stop or step is a Float with a negative step yields while decreasing self by step while self > stop
+fails:Numeric#step with keyword arguments when at least one of self, stop or step is a Float with a negative step yields once when self equals stop
+fails:Numeric#step with keyword arguments when at least one of self, stop or step is a Float with a negative step does not yield when self is less than stop
+fails:Numeric#step with keyword arguments when at least one of self, stop or step is a Float with a negative step is careful about not yielding a value smaller than limit
+fails:Numeric#step with keyword arguments when at least one of self, stop or step is a Float with a positive Infinity step yields once if self < stop
+fails:Numeric#step with keyword arguments when at least one of self, stop or step is a Float with a positive Infinity step yields once when stop is Infinity
+fails:Numeric#step with keyword arguments when at least one of self, stop or step is a Float with a positive Infinity step yields once when self equals stop
+fails:Numeric#step with keyword arguments when at least one of self, stop or step is a Float with a positive Infinity step yields once when self and stop are Infinity
+fails:Numeric#step with keyword arguments when at least one of self, stop or step is a Float with a positive Infinity step does not yield when self > stop
+fails:Numeric#step with keyword arguments when at least one of self, stop or step is a Float with a positive Infinity step does not yield when stop is -Infinity
+fails:Numeric#step with keyword arguments when at least one of self, stop or step is a Float with a negative Infinity step yields once if self > stop
+fails:Numeric#step with keyword arguments when at least one of self, stop or step is a Float with a negative Infinity step yields once if stop is -Infinity
+fails:Numeric#step with keyword arguments when at least one of self, stop or step is a Float with a negative Infinity step yields once when self equals stop
+fails:Numeric#step with keyword arguments when at least one of self, stop or step is a Float with a negative Infinity step yields once when self and stop are Infinity
+fails:Numeric#step with keyword arguments when at least one of self, stop or step is a Float with a negative Infinity step does not yield when self > stop
+fails:Numeric#step with keyword arguments when at least one of self, stop or step is a Float with a negative Infinity step does not yield when stop is Infinity
+fails:Numeric#step with keyword arguments when at least one of self, stop or step is a Float with a Infinity stop and a positive step does not yield when self is infinity
+fails:Numeric#step with keyword arguments when at least one of self, stop or step is a Float with a Infinity stop and a negative step does not yield when self is negative infinity
+fails:Numeric#step with keyword arguments when at least one of self, stop or step is a Float with a Infinity stop and a negative step does not yield when self is positive infinity
+fails:Numeric#step with keyword arguments when at least one of self, stop or step is a Float with a negative Infinity stop and a positive step does not yield when self is negative infinity
+fails:Numeric#step with keyword arguments when at least one of self, stop or step is a Float with a negative Infinity stop and a negative step does not yield when self is negative infinity
+fails:Numeric#step with keyword arguments when step is a String with self and stop as Integers raises an ArgumentError when step is a numeric representation
+fails:Numeric#step with keyword arguments when step is a String with self and stop as Integers raises an ArgumentError with step as an alphanumeric string
+fails:Numeric#step with keyword arguments when step is a String with self and stop as Floats raises an ArgumentError when step is a numeric representation
+fails:Numeric#step with keyword arguments when step is a String with self and stop as Floats raises an ArgumentError with step as an alphanumeric string
+fails:Numeric#step with mixed arguments  raises an ArgumentError when step is 0
+fails:Numeric#step with mixed arguments raises an ArgumentError when step is 0.0
+fails:Numeric#step with mixed arguments raises a ArgumentError when limit and to are defined
+fails:Numeric#step with mixed arguments raises a ArgumentError when step and by are defined
+fails:Numeric#step with mixed arguments defaults to step = 1
+fails:Numeric#step with mixed arguments defaults to an infinite limit with a step size of 1 for Integers
+fails:Numeric#step with mixed arguments defaults to an infinite limit with a step size of 1.0 for Floats
+fails:Numeric#step with mixed arguments does not rescue ArgumentError exceptions
+fails:Numeric#step with mixed arguments does not rescue TypeError exceptions
+fails:Numeric#step with mixed arguments when self, stop and step are Integers yields only Integers
+fails:Numeric#step with mixed arguments when self, stop and step are Integers with a positive step yields while increasing self by step until stop is reached
+fails:Numeric#step with mixed arguments when self, stop and step are Integers with a positive step yields once when self equals stop
+fails:Numeric#step with mixed arguments when self, stop and step are Integers with a positive step does not yield when self is greater than stop
+fails:Numeric#step with mixed arguments when self, stop and step are Integers with a negative step yields while decreasing self by step until stop is reached
+fails:Numeric#step with mixed arguments when self, stop and step are Integers with a negative step yields once when self equals stop
+fails:Numeric#step with mixed arguments when self, stop and step are Integers with a negative step does not yield when self is less than stop
+fails:Numeric#step with mixed arguments when at least one of self, stop or step is a Float yields Floats even if only self is a Float
+fails:Numeric#step with mixed arguments when at least one of self, stop or step is a Float yields Floats even if only stop is a Float
+fails:Numeric#step with mixed arguments when at least one of self, stop or step is a Float yields Floats even if only step is a Float
+fails:Numeric#step with mixed arguments when at least one of self, stop or step is a Float with a positive step yields while increasing self by step while < stop
+fails:Numeric#step with mixed arguments when at least one of self, stop or step is a Float with a positive step yields once when self equals stop
+fails:Numeric#step with mixed arguments when at least one of self, stop or step is a Float with a positive step does not yield when self is greater than stop
+fails:Numeric#step with mixed arguments when at least one of self, stop or step is a Float with a positive step is careful about not yielding a value greater than limit
+fails:Numeric#step with mixed arguments when at least one of self, stop or step is a Float with a negative step yields while decreasing self by step while self > stop
+fails:Numeric#step with mixed arguments when at least one of self, stop or step is a Float with a negative step yields once when self equals stop
+fails:Numeric#step with mixed arguments when at least one of self, stop or step is a Float with a negative step does not yield when self is less than stop
+fails:Numeric#step with mixed arguments when at least one of self, stop or step is a Float with a negative step is careful about not yielding a value smaller than limit
+fails:Numeric#step with mixed arguments when at least one of self, stop or step is a Float with a positive Infinity step yields once if self < stop
+fails:Numeric#step with mixed arguments when at least one of self, stop or step is a Float with a positive Infinity step yields once when stop is Infinity
+fails:Numeric#step with mixed arguments when at least one of self, stop or step is a Float with a positive Infinity step yields once when self equals stop
+fails:Numeric#step with mixed arguments when at least one of self, stop or step is a Float with a positive Infinity step yields once when self and stop are Infinity
+fails:Numeric#step with mixed arguments when at least one of self, stop or step is a Float with a positive Infinity step does not yield when self > stop
+fails:Numeric#step with mixed arguments when at least one of self, stop or step is a Float with a positive Infinity step does not yield when stop is -Infinity
+fails:Numeric#step with mixed arguments when at least one of self, stop or step is a Float with a negative Infinity step yields once if self > stop
+fails:Numeric#step with mixed arguments when at least one of self, stop or step is a Float with a negative Infinity step yields once if stop is -Infinity
+fails:Numeric#step with mixed arguments when at least one of self, stop or step is a Float with a negative Infinity step yields once when self equals stop
+fails:Numeric#step with mixed arguments when at least one of self, stop or step is a Float with a negative Infinity step yields once when self and stop are Infinity
+fails:Numeric#step with mixed arguments when at least one of self, stop or step is a Float with a negative Infinity step does not yield when self > stop
+fails:Numeric#step with mixed arguments when at least one of self, stop or step is a Float with a negative Infinity step does not yield when stop is Infinity
+fails:Numeric#step with mixed arguments when at least one of self, stop or step is a Float with a Infinity stop and a positive step does not yield when self is infinity
+fails:Numeric#step with mixed arguments when at least one of self, stop or step is a Float with a Infinity stop and a negative step does not yield when self is negative infinity
+fails:Numeric#step with mixed arguments when at least one of self, stop or step is a Float with a Infinity stop and a negative step does not yield when self is positive infinity
+fails:Numeric#step with mixed arguments when at least one of self, stop or step is a Float with a negative Infinity stop and a positive step does not yield when self is negative infinity
+fails:Numeric#step with mixed arguments when at least one of self, stop or step is a Float with a negative Infinity stop and a negative step does not yield when self is negative infinity
+fails:Numeric#step with mixed arguments when step is a String with self and stop as Integers raises an ArgumentError when step is a numeric representation
+fails:Numeric#step with mixed arguments when step is a String with self and stop as Integers raises an ArgumentError with step as an alphanumeric string
+fails:Numeric#step with mixed arguments when step is a String with self and stop as Floats raises an ArgumentError when step is a numeric representation
+fails:Numeric#step with mixed arguments when step is a String with self and stop as Floats raises an ArgumentError with step as an alphanumeric string

@@ -1,0 +1,2 @@
+fails:Addrinfo#to_sockaddr using a Addrinfo with just an IP address returns a String
+fails:Addrinfo#to_sockaddr using a Addrinfo without an IP and port returns a String

@@ -1,0 +1,1 @@
+fails:Hash#reject with extra state returns Hash instance for subclasses

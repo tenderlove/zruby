@@ -1,0 +1,1 @@
+fails:Regexp.escape is an alias of Regexp.quote

@@ -1,0 +1,1 @@
+fails:Thread#alive? describes a dying sleeping thread

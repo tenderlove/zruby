@@ -1,0 +1,12 @@
+fails:Enumerable#drop_while returns an Enumerator if no block given
+fails:Enumerable#drop_while returns no/all elements for {true/false} block
+fails:Enumerable#drop_while accepts returns other than true/false
+fails:Enumerable#drop_while passes elements to the block until the first false
+fails:Enumerable#drop_while will only go through what's needed
+fails:Enumerable#drop_while doesn't return self when it could
+fails:Enumerable#drop_while gathers whole arrays as elements when each yields multiple
+fails:Enumerable#drop_while value packing of source yields yields a single nil for a zero-argument source yield
+fails:Enumerable#drop_while value packing of source yields yields the value for a single-argument source yield
+fails:Enumerable#drop_while value packing of source yields yields a packed Array for a multi-argument source yield
+fails:Enumerable#drop_while Enumerable with size when no block is given returned Enumerator size returns nil
+fails:Enumerable#drop_while Enumerable with no size when no block is given returned Enumerator size returns nil

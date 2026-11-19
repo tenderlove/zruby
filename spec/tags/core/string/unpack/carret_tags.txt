@@ -1,0 +1,9 @@
+fails:String#unpack with format '^' ignores whitespace in the format string
+fails:String#unpack with format '^' calls #to_str to coerce the directives string
+fails:String#unpack with format '^' returns the current offset that start from 0
+fails:String#unpack with format '^' returns the current offset after the last decode ended
+fails:String#unpack with format '^' returns the current offset that start from the given offset
+fails:String#unpack with format '^' returns the offset moved by 'X'
+fails:String#unpack with format '^' returns the offset moved by 'x'
+fails:String#unpack with format '^' returns the offset to the position the previous decode ended
+fails:String#unpack with format '^' returns the offset including truncated part

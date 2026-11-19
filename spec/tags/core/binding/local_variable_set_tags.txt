@@ -1,0 +1,3 @@
+fails:Binding#local_variable_set adds nonexistent variables to the binding's eval scope
+fails:Binding#local_variable_set sets a local variable using an object responding to #to_str as the variable name
+fails:Binding#local_variable_set raises a TypeError when given non-String/Symbol as the variable name

@@ -1,0 +1,2 @@
+fails:Range#clone duplicates the range
+fails:Range#clone maintains the frozen state

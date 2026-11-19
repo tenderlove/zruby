@@ -1,0 +1,2 @@
+fails:Addrinfo#canonname returns the canonical name for a host
+fails:Addrinfo#canonname when the canonical name is not available returns nil

@@ -1,0 +1,4 @@
+fails:Method#clone returns a copy of self
+fails:Method#clone copies instance variables
+fails:Method#clone copies the finalizer
+fails:Method#clone preserves frozen status

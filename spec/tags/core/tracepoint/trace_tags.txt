@@ -1,0 +1,2 @@
+fails:TracePoint.trace activates the trace automatically
+fails:TracePoint.trace clears $! when invoking the trace block

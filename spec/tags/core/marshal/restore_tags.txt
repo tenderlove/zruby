@@ -1,0 +1,1 @@
+fails:Marshal.restore is an alias of Marshal.load

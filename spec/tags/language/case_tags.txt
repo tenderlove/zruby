@@ -1,0 +1,2 @@
+fails:The 'case'-construct supports declaring variables in the case target expression
+fails:The 'case'-construct warns if there are identical when clauses

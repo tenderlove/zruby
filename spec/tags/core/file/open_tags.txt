@@ -1,0 +1,1 @@
+fails:File.open with a block does not propagate IOError with 'closed stream' message produced by close

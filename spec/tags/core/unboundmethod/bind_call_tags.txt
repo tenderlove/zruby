@@ -1,0 +1,8 @@
+fails:UnboundMethod#bind_call raises TypeError if object is not kind_of? the Module the method defined in
+fails:UnboundMethod#bind_call binds and calls the method if object is kind_of the Module the method defined in
+fails:UnboundMethod#bind_call binds and calls the method on any object when UnboundMethod is unbound from a module
+fails:UnboundMethod#bind_call binds and calls the method for any object kind_of? the Module the method is defined in
+fails:UnboundMethod#bind_call binds and calls a Kernel method retrieved from Object on BasicObject
+fails:UnboundMethod#bind_call binds and calls a Parent's class method to any Child's class methods
+fails:UnboundMethod#bind_call will raise when binding a an object singleton's method to another object
+fails:UnboundMethod#bind_call allows calling super for module methods bound to hierarchies that do not already have that module

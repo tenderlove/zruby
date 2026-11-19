@@ -1,0 +1,4 @@
+fails:ENV.each_key returns each key
+fails:ENV.each_key returns an Enumerator if called without a block
+fails:ENV.each_key returns keys in the locale encoding
+fails:ENV.each_key when no block is given returned Enumerator size returns the enumerable size

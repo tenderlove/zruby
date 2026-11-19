@@ -1,0 +1,4 @@
+fails:Socket#bind using IPv4 using an Addrinfo binds to an Addrinfo
+fails:Socket#bind using IPv4 using an Addrinfo uses a new Addrinfo for the local address
+fails:Socket#bind using IPv6 using an Addrinfo binds to an Addrinfo
+fails:Socket#bind using IPv6 using an Addrinfo uses a new Addrinfo for the local address

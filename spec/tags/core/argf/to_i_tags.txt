@@ -1,0 +1,1 @@
+fails:ARGF.to_i is an alias of ARGF.fileno

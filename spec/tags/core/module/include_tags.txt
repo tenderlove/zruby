@@ -1,0 +1,7 @@
+fails:Module#include preserves ancestor order
+fails:Module#include detects cyclic includes
+fails:Module#include doesn't accept no-arguments
+fails:Module#include update a module when a nested module is updated and includes a module on its own
+fails:Module#include? returns true if the given module is included by self or one of it's ancestors
+fails:Module#include? returns false if given module is equal to self
+fails:Module#include? raises a TypeError when no module was given

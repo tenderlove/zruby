@@ -1,0 +1,6 @@
+fails:Random::Formatter#alphanumeric generates a random alphanumeric string
+fails:Random::Formatter#alphanumeric has a default size of 16 characters
+fails:Random::Formatter#alphanumeric accepts a 'size' argument
+fails:Random::Formatter#alphanumeric uses the default size if 'nil' is given as size argument
+fails:Random::Formatter#alphanumeric accepts a 'chars' argument with the output alphabet
+fails:Random::Formatter#alphanumeric converts the elements of chars using #to_s

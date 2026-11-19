@@ -1,0 +1,24 @@
+fails:String#split with String throws an ArgumentError if the string  is not a valid
+fails:String#split with String throws an ArgumentError if the pattern is not a valid string
+fails:String#split with String does not suppress trailing empty fields when a positive limit is given
+fails:String#split with String raises a RangeError when the limit is larger than int
+fails:String#split with String defaults to $; when string isn't given or nil
+fails:String#split with String ignores leading and continuous whitespace when string is a single space
+fails:String#split with String tries converting its pattern argument to a string via to_str
+fails:String#split with String when $; is not nil warns
+fails:String#split with Regexp treats negative limits as no limit
+fails:String#split with Regexp defaults to $; when regexp isn't given or nil
+fails:String#split with Regexp applies the limit to the number of split substrings, without counting captures
+fails:String#split with Regexp allows concurrent Regexp calls in a shared context
+fails:String#split with Regexp when a block is given yields each split substring with default pattern
+fails:String#split with Regexp when a block is given yields each split substring with default pattern for a lazy substring
+fails:String#split with Regexp when a block is given yields each split substring with default pattern for a non-ASCII string
+fails:String#split with Regexp when a block is given yields each split substring with default pattern for a non-ASCII lazy substring
+fails:String#split with Regexp when a block is given yields the string when limit is 1
+fails:String#split with Regexp when a block is given yields each split letter
+fails:String#split with Regexp when a block is given yields each split substring with a pattern
+fails:String#split with Regexp when a block is given yields each split substring with empty regexp pattern
+fails:String#split with Regexp when a block is given yields each split substring with empty regexp pattern and limit
+fails:String#split with Regexp when a block is given yields each split substring with a regexp pattern
+fails:String#split with Regexp when a block is given returns a string as is (and doesn't call block) if it is empty
+fails:String#split with Regexp for a String subclass yields instances of String

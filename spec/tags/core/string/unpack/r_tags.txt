@@ -1,0 +1,15 @@
+fails:String#unpack with format 'R' ignores whitespace in the format string
+fails:String#unpack with format 'R' calls #to_str to coerce the directives string
+fails:String#unpack with format 'R' decodes a ULEB128 integer
+fails:String#unpack with format 'R' decodes multiple values with '*' modifier
+fails:String#unpack with format 'R' returns nil for incomplete data
+fails:String#unpack with format 'R' returns nil for remaining incomplete values after a valid one
+fails:String#unpack with format 'R' skips incomplete values with '*' modifier
+fails:String#unpack with format 'r' ignores whitespace in the format string
+fails:String#unpack with format 'r' calls #to_str to coerce the directives string
+fails:String#unpack with format 'r' decodes a SLEB128 integer
+fails:String#unpack with format 'r' decodes larger numbers
+fails:String#unpack with format 'r' decodes multiple values with '*' modifier
+fails:String#unpack with format 'r' returns nil for incomplete data
+fails:String#unpack with format 'r' returns nil for remaining incomplete values after a valid one
+fails:String#unpack with format 'r' skips incomplete values with '*' modifier

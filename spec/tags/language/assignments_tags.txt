@@ -1,0 +1,1 @@
+fails:Assignments using += using a #[] ignores method visibility when receiver is self

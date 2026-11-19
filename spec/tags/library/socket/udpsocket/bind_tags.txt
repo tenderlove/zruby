@@ -1,0 +1,10 @@
+fails:UDPSocket#bind binds the socket to a port
+fails:UDPSocket#bind raises Errno::EINVAL when already bound
+fails:UDPSocket#bind receives a hostname and a port
+fails:UDPSocket#bind binds to INADDR_ANY if the hostname is empty
+fails:UDPSocket#bind using IPv4 binds to an address and port
+fails:UDPSocket#bind using IPv4 binds to an address and port using String arguments
+fails:UDPSocket#bind using IPv4 can receive data after being bound to an address
+fails:UDPSocket#bind using IPv6 binds to an address and port
+fails:UDPSocket#bind using IPv6 binds to an address and port using String arguments
+fails:UDPSocket#bind using IPv6 can receive data after being bound to an address

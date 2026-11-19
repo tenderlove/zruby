@@ -1,0 +1,14 @@
+fails:Module#ruby2_keywords marks the final hash argument as keyword hash
+fails:Module#ruby2_keywords makes a copy of the hash and only marks the copy as keyword hash
+fails:Module#ruby2_keywords makes a copy and unmark the Hash when calling a method taking (arg)
+fails:Module#ruby2_keywords makes a copy and unmark the Hash when calling a method taking (**kw)
+fails:Module#ruby2_keywords makes a copy and unmark the Hash when calling a method taking (*args)
+fails:Module#ruby2_keywords does not copy or unmark the Hash when it is passed directly as a positional argument
+fails:Module#ruby2_keywords applies to the underlying method and applies across aliasing
+fails:Module#ruby2_keywords raises NameError when passed not existing method name
+fails:Module#ruby2_keywords accepts String as well
+fails:Module#ruby2_keywords raises TypeError when passed not Symbol or String
+fails:Module#ruby2_keywords prints warning when a method does not accept argument splat
+fails:Module#ruby2_keywords prints warning when a method accepts keywords
+fails:Module#ruby2_keywords prints warning when a method accepts keyword splat
+fails:Module#ruby2_keywords prints warning when a method accepts post arguments

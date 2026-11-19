@@ -1,0 +1,16 @@
+fails:Addrinfo#connect_from using IPv4 using separate arguments returns a Socket when no block is given
+fails:Addrinfo#connect_from using IPv4 using separate arguments yields the Socket when a block is given
+fails:Addrinfo#connect_from using IPv4 using separate arguments treats the last argument as a set of options if it is a Hash
+fails:Addrinfo#connect_from using IPv4 using separate arguments binds the socket to the local address
+fails:Addrinfo#connect_from using IPv4 using an Addrinfo as the 1st argument returns a Socket when no block is given
+fails:Addrinfo#connect_from using IPv4 using an Addrinfo as the 1st argument yields the Socket when a block is given
+fails:Addrinfo#connect_from using IPv4 using an Addrinfo as the 1st argument treats the last argument as a set of options if it is a Hash
+fails:Addrinfo#connect_from using IPv4 using an Addrinfo as the 1st argument binds the socket to the local address
+fails:Addrinfo#connect_from using IPv6 using separate arguments returns a Socket when no block is given
+fails:Addrinfo#connect_from using IPv6 using separate arguments yields the Socket when a block is given
+fails:Addrinfo#connect_from using IPv6 using separate arguments treats the last argument as a set of options if it is a Hash
+fails:Addrinfo#connect_from using IPv6 using separate arguments binds the socket to the local address
+fails:Addrinfo#connect_from using IPv6 using an Addrinfo as the 1st argument returns a Socket when no block is given
+fails:Addrinfo#connect_from using IPv6 using an Addrinfo as the 1st argument yields the Socket when a block is given
+fails:Addrinfo#connect_from using IPv6 using an Addrinfo as the 1st argument treats the last argument as a set of options if it is a Hash
+fails:Addrinfo#connect_from using IPv6 using an Addrinfo as the 1st argument binds the socket to the local address

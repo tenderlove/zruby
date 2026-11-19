@@ -1,0 +1,4 @@
+fails:File.realpath converts the argument with #to_path
+fails:File.realpath accepts a path in a non-UTF-8, ASCII-compatible encoding containing non-ASCII characters
+fails:File.realpath preserves the encoding of the path
+fails:File.realpath forces the encoding of the path when encoding conversion fails

@@ -1,0 +1,10 @@
+fails:Symbol#end_with? returns true only if ends match
+fails:Symbol#end_with? returns false if the end does not match
+fails:Symbol#end_with? returns true if the search string is empty
+fails:Symbol#end_with? returns true only if any ending match
+fails:Symbol#end_with? converts its argument using :to_str
+fails:Symbol#end_with? ignores arguments not convertible to string
+fails:Symbol#end_with? uses only the needed arguments
+fails:Symbol#end_with? works for multibyte strings
+fails:Symbol#end_with? raises an Encoding::CompatibilityError if the encodings are incompatible
+fails:Symbol#end_with? checks that we are starting to match at the head of a character

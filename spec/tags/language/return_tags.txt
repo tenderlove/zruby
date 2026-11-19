@@ -1,0 +1,5 @@
+fails:The return keyword at top level stops file execution
+fails:The return keyword at top level within a begin fires ensure block before returning
+fails:The return keyword at top level within a block within a class is not allowed
+fails:The return keyword at top level within BEGIN is allowed
+fails:The return keyword at top level return with argument warns but does not affect exit status

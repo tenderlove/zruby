@@ -1,0 +1,1 @@
+fails:Addrinfo#ip_unpack for a unix socket raises an exception

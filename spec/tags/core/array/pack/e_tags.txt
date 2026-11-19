@@ -1,0 +1,2 @@
+fails:Array#pack with format 'E' converts a Rational to a Float
+fails:Array#pack with format 'e' encodes a rational as a float

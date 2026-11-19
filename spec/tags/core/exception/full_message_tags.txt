@@ -1,0 +1,21 @@
+fails:Exception#full_message returns formatted string of exception using the same format that is used to print an uncaught exceptions to stderr
+fails:Exception#full_message supports :highlight option and adds escape sequences to highlight some strings
+fails:Exception#full_message supports :order option and places the error message and the backtrace at the top or the bottom
+fails:Exception#full_message raises an ArgumentError if exception: is not true or false
+fails:Exception#full_message shows the caller if the exception has no backtrace
+fails:Exception#full_message shows the exception class at the end of the first line of the message when the message contains multiple lines
+fails:Exception#full_message highlights the entire message when the message contains multiple lines
+fails:Exception#full_message contains cause of exception
+fails:Exception#full_message contains all the chain of exceptions
+fails:Exception#full_message relies on #detailed_message
+fails:Exception#full_message passes all its own keyword arguments (with :highlight default value and without :order default value) to #detailed_message
+fails:Exception#full_message converts #detailed_message returned value to String if it isn't a String
+fails:Exception#full_message uses class name if #detailed_message returns nil
+fails:Exception#full_message uses class name if exception object doesn't respond to #detailed_message
+fails:Exception#full_message allows cause with empty backtrace
+fails:Exception#full_message includes details about whether an exception was handled RuntimeError should report as unhandled if message is empty
+fails:Exception#full_message includes details about whether an exception was handled RuntimeError should not report as unhandled if the message is not empty
+fails:Exception#full_message includes details about whether an exception was handled RuntimeError should not report as unhandled if the message is nil
+fails:Exception#full_message includes details about whether an exception was handled RuntimeError should not report as unhandled if the message is not specified
+fails:Exception#full_message includes details about whether an exception was handled RuntimeError adds escape sequences to highlight some strings if the message is not specified and :highlight option is specified
+fails:Exception#full_message includes details about whether an exception was handled generic Error should not report as unhandled in any event

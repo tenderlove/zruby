@@ -1,0 +1,3 @@
+fails:Socket::Option.bool creates a new Socket::Option
+fails:Socket::Option#bool returns boolean value
+fails:Socket::Option#bool raises TypeError when called on a non boolean option

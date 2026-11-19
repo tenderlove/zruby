@@ -1,0 +1,3 @@
+fails:Addrinfo#ipv6_sitelocal? returns true for a site-local address
+fails:Addrinfo#ipv6_sitelocal? returns false for a regular IPv6 address
+fails:Addrinfo#ipv6_sitelocal? returns false for an IPv4 address

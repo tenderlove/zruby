@@ -1,0 +1,3 @@
+fails:File::Stat#symlink? returns true if the file is a link
+fails:File::Stat#symlink? accepts an object that has a #to_path method
+fails:File::Stat#symlink? accepts a path in a non-UTF-8, ASCII-compatible encoding containing non-ASCII characters

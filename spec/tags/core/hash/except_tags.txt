@@ -1,0 +1,6 @@
+fails:Hash#except returns a new duplicate hash without arguments
+fails:Hash#except returns a hash without the requested subset
+fails:Hash#except ignores keys not present in the original hash
+fails:Hash#except does not retain the default value
+fails:Hash#except does not retain the default_proc
+fails:Hash#except retains compare_by_identity flag

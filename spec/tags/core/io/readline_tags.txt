@@ -1,0 +1,12 @@
+fails:IO#readline returns the next line on the stream
+fails:IO#readline goes back to first position after a rewind
+fails:IO#readline returns characters after the position set by #seek
+fails:IO#readline raises EOFError on end of stream
+fails:IO#readline raises IOError on closed stream
+fails:IO#readline assigns the returned line to $_
+fails:IO#readline when passed limit reads limit bytes
+fails:IO#readline when passed limit returns an empty string when passed 0 as a limit
+fails:IO#readline when passed limit does not accept Integers that don't fit in a C off_t
+fails:IO#readline when passed separator and limit reads limit bytes till the separator
+fails:IO#readline when passed chomp returns the first line without a trailing newline character
+fails:IO#readline when passed chomp raises exception when options passed as Hash

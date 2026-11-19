@@ -1,0 +1,12 @@
+fails:MatchData#offset returns beginning and ending character offset of whole matched substring for 0 element
+fails:MatchData#offset returns beginning and ending character offset of n-th match, all the subsequent elements are capturing groups
+fails:MatchData#offset accepts String as a reference to a named capture
+fails:MatchData#offset accepts Symbol as a reference to a named capture
+fails:MatchData#offset returns [nil, nil] if a capturing group is optional and doesn't match
+fails:MatchData#offset returns correct beginning and ending character offset for multi-byte strings
+fails:MatchData#offset returns correct character offset for multi-byte strings with unicode regexp
+fails:MatchData#offset returns [nil, nil] if a capturing group is optional and doesn't match for multi-byte string
+fails:MatchData#offset converts argument into integer if is not String nor Symbol
+fails:MatchData#offset raises IndexError if there is no group with the provided name
+fails:MatchData#offset raises IndexError if index is out of bounds
+fails:MatchData#offset raises TypeError if can't convert argument into Integer

@@ -1,0 +1,3 @@
+fails:Regexp.quote escapes any characters with special meaning in a regular expression
+fails:Regexp.quote works with symbols
+fails:Regexp.quote sets the encoding of the result to US-ASCII if there are only US-ASCII characters present in the input String
