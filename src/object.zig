@@ -1210,6 +1210,7 @@ pub fn forEachReference(
             const f = v.cast(RIO);
             if (f.fields.isHeapObject()) visit(ctx, &f.fields);
             if (f.ecopts.isHeapObject()) visit(ctx, &f.ecopts);
+            if (f.pushback.isHeapObject()) visit(ctx, &f.pushback);
         },
         .bignum => {
             const b = v.cast(RBignum);

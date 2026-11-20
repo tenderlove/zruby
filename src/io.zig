@@ -37,6 +37,7 @@ pub const RIO = struct {
     int_enc: ?encoding.Index = null,
     ecflags: u32 = 0,
     ecopts: Value = Value.qnil,
+    pushback: Value = Value.qnil,
     c_fptr: ?*CRbIoT = null,
 
     pub const CRbIoT = extern struct {
@@ -173,6 +174,20 @@ pub fn builtinIoSetAutoclose(rt: *Runtime, recv: Value, val: Value) Error!Value 
     return val;
 }
 
+fn pushbackLen(rio: *const RIO) usize {
+    if (!rio.pushback.isString()) return 0;
+    return rio.pushback.cast(RString).len;
+}
+
+fn popPushbackByte(rio: *RIO) ?u8 {
+    if (!rio.pushback.isString()) return null;
+    const s = rio.pushback.cast(RString);
+    if (s.len == 0) return null;
+    const b = s.slice()[s.len - 1];
+    s.len -= 1;
+    return b;
+}
+
 pub fn builtinIoEofP(rt: *Runtime, recv: Value) Error!Value {
     const scope = rt.newScope();
     defer scope.release();
@@ -181,6 +196,7 @@ pub fn builtinIoEofP(rt: *Runtime, recv: Value) Error!Value {
         const rio = io_h.ptr();
         if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
         if (!rio.readable) return rt.raiseWith(rt.eIOError, "not opened for reading");
+        if (pushbackLen(rio) > 0) return Value.qfalse;
         if (rio.regular) {
             var st: Stat = undefined;
             if (statOf(.{ .fd = rio.fd }, &st) != .SUCCESS) return Value.qtrue;
@@ -526,6 +542,12 @@ pub fn builtinIoRead(rt: *Runtime, recv: Value, len_arg: Value) Error!Value {
         if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
         if (!rio.readable) return rt.raiseWith(rt.eIOError, "not opened for reading");
 
+        if (popPushbackByte(rio)) |b| {
+            buf[len] = b;
+            len += 1;
+            continue;
+        }
+
         if (rio.regular) {
             const n = try preadBlocking(rt, rio.fd, buf[len..cap], rio.offset);
             if (n == 0) break;
@@ -581,7 +603,10 @@ pub fn builtinIoGets(rt: *Runtime, recv: Value, sep_val: Value, limit_val: Value
         if (!rio.readable) return rt.raiseWith(rt.eIOError, "not opened for reading");
 
         var byte: [1]u8 = undefined;
-        const got: ?usize = if (rio.regular) blk: {
+        const got: ?usize = if (popPushbackByte(rio)) |b| blk: {
+            byte[0] = b;
+            break :blk 1;
+        } else if (rio.regular) blk: {
             const n = try preadBlocking(rt, rio.fd, &byte, rio.offset);
             io_h.ptr().offset += @intCast(n);
             break :blk n;
@@ -998,15 +1023,17 @@ pub fn builtinIoFileno(rt: *Runtime, recv: Value) Error!Value {
 pub fn builtinIoPos(rt: *Runtime, recv: Value) Error!Value {
     const rio = try castIO(rt, recv);
     if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
-    if (rio.regular and !rio.append) return Value.fromInt(rio.offset);
+    const pb: i64 = @intCast(pushbackLen(rio));
+    if (rio.regular and !rio.append) return Value.fromInt(rio.offset - pb);
     const rc = std.c.lseek(rio.fd, 0, std.c.SEEK.CUR);
     if (rc < 0) return errno.raise(rt, std.c.errno(rc), "rb_io_tell", null);
-    return Value.fromInt(rc);
+    return Value.fromInt(rc - pb);
 }
 
 pub fn builtinIoRewind(rt: *Runtime, recv: Value) Error!Value {
     const rio = try castIO(rt, recv);
     if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    rio.pushback = Value.qnil;
     if (rio.regular) {
         rio.offset = 0;
         _ = std.c.lseek(rio.fd, 0, std.c.SEEK.SET);
@@ -1017,9 +1044,12 @@ pub fn builtinIoRewind(rt: *Runtime, recv: Value) Error!Value {
     return Value.fromInt(0);
 }
 
-pub fn builtinIoSeek(rt: *Runtime, recv: Value, amount_arg: Value, whence_arg: Value) Error!Value {
+fn seekCommon(rt: *Runtime, recv: Value, amount_arg: Value, whence_arg: Value, is_sysseek: bool) Error!Value {
     const rio = try castIO(rt, recv);
     if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    if (is_sysseek and pushbackLen(rio) > 0) {
+        return rt.raiseWith(rt.eIOError, "sysseek for buffered IO");
+    }
     if (!amount_arg.isFixnum()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(amount_arg)});
     const amount: i64 = amount_arg.toInt();
 
@@ -1039,13 +1069,22 @@ pub fn builtinIoSeek(rt: *Runtime, recv: Value, amount_arg: Value, whence_arg: V
         return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(whence_arg)});
     };
 
+    if (!is_sysseek) rio.pushback = Value.qnil;
     const rc: i64 = if (rio.regular and whence == std.c.SEEK.CUR)
         std.c.lseek(rio.fd, rio.offset + amount, std.c.SEEK.SET)
     else
         std.c.lseek(rio.fd, amount, whence);
     if (rc < 0) return errno.raise(rt, std.c.errno(rc), "lseek", null);
     if (rio.regular) rio.offset = rc;
-    return Value.fromInt(0);
+    return Value.fromInt(if (is_sysseek) rc else 0);
+}
+
+pub fn builtinIoSeek(rt: *Runtime, recv: Value, amount_arg: Value, whence_arg: Value) Error!Value {
+    return seekCommon(rt, recv, amount_arg, whence_arg, false);
+}
+
+pub fn builtinIoSysseek(rt: *Runtime, recv: Value, amount_arg: Value, whence_arg: Value) Error!Value {
+    return seekCommon(rt, recv, amount_arg, whence_arg, true);
 }
 
 pub fn builtinIoCloseOnExecP(rt: *Runtime, recv: Value) Error!Value {
@@ -1077,7 +1116,10 @@ fn readOneByte(rt: *Runtime, io_h: anytype) Error!?u8 {
         if (!rio.readable) return rt.raiseWith(rt.eIOError, "not opened for reading");
 
         var byte: [1]u8 = undefined;
-        const got: ?usize = if (rio.regular) blk: {
+        const got: ?usize = if (popPushbackByte(rio)) |b| blk: {
+            byte[0] = b;
+            break :blk 1;
+        } else if (rio.regular) blk: {
             const n = try preadBlocking(rt, rio.fd, &byte, rio.offset);
             io_h.ptr().offset += @intCast(n);
             break :blk n;
@@ -1093,6 +1135,45 @@ fn readOneByte(rt: *Runtime, io_h: anytype) Error!?u8 {
             try rt.checkInterruptsBlocking();
         }
     }
+}
+
+pub fn builtinIoGetbyte(rt: *Runtime, recv: Value) Error!Value {
+    _ = try castIO(rt, recv);
+    const scope = rt.newScope();
+    defer scope.release();
+    const io_h = scope.hold(RIO, recv);
+    const b = (try readOneByte(rt, io_h)) orelse return Value.qnil;
+    return Value.fromInt(b);
+}
+
+pub fn builtinIoUngetbyte(rt: *Runtime, recv: Value, bytes_arg: Value) Error!Value {
+    const rio0 = try castIO(rt, recv);
+    if (rio0.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    if (!rio0.readable) return rt.raiseWith(rt.eIOError, "not opened for reading");
+    if (bytes_arg.isNil()) return Value.qnil;
+
+    const scope = rt.newScope();
+    defer scope.release();
+    const io_h = scope.hold(RIO, recv);
+    const bytes_h = scope.holdRef(bytes_arg);
+
+    const add_len = bytes_h.get().cast(RString).len;
+    if (add_len == 0) return Value.qnil;
+
+    const cur_len = pushbackLen(io_h.ptr());
+    const new_s = try RString.initSizedBuffer(rt, cur_len + add_len, rt.cString);
+    const new_rs = new_s.cast(RString);
+    new_rs.len = cur_len + add_len;
+    const dst: [*]u8 = @constCast(new_rs.slice().ptr);
+    if (cur_len > 0) {
+        @memcpy(dst[0..cur_len], io_h.ptr().pushback.cast(RString).slice());
+    }
+    const src_slice = bytes_h.get().cast(RString).slice();
+    for (0..add_len) |i| {
+        dst[cur_len + i] = src_slice[add_len - 1 - i];
+    }
+    io_h.ptr().pushback = new_s;
+    return Value.qnil;
 }
 
 pub fn builtinIoGetc(rt: *Runtime, recv: Value) Error!Value {
@@ -2454,12 +2535,16 @@ pub fn builtinIoApplyOpenOpts(rt: *Runtime, recv: Value, mode_arg: Value, opts_a
     var spec: EncSpec = .{};
     var binmode = false;
     var textmode = false;
+    var mode_has_enc = false;
+    var mode_has_bt = false;
 
     if (mode_h.get().isString()) {
         if (parseModeFull(mode_h.get().cast(RString).slice())) |pm| {
             binmode = pm.binmode;
             textmode = pm.textmode;
+            mode_has_bt = pm.binmode or pm.textmode;
             if (pm.enc_spec.len > 0) {
+                mode_has_enc = true;
                 spec = try parseEncSpecSlice(rt, pm.enc_spec);
             }
         }
@@ -2468,6 +2553,11 @@ pub fn builtinIoApplyOpenOpts(rt: *Runtime, recv: Value, mode_arg: Value, opts_a
     if (!opts_h.get().isNil() and opts_h.get().isHash()) {
         const RHash = @import("hash.zig").RHash;
         const h = opts_h.get().cast(RHash);
+        const has_bin_opt = (try h.get(rt, Value.fromSymbolId(try rt.intern("binmode")))) != null;
+        const has_txt_opt = (try h.get(rt, Value.fromSymbolId(try rt.intern("textmode")))) != null;
+        if (mode_has_bt and (has_bin_opt or has_txt_opt)) {
+            return rt.raiseWith(rt.eArgumentError, "binmode specified twice");
+        }
         if (try h.get(rt, Value.fromSymbolId(try rt.intern("binmode")))) |v| {
             if (v.isTruthy()) binmode = true;
         }
@@ -2477,8 +2567,17 @@ pub fn builtinIoApplyOpenOpts(rt: *Runtime, recv: Value, mode_arg: Value, opts_a
         if (binmode and textmode) {
             return rt.raiseWith(rt.eArgumentError, "both textmode and binmode specified");
         }
-        if (try h.get(rt, Value.fromSymbolId(try rt.intern("encoding")))) |v| {
-            if (!v.isNil() and spec.ext == null and spec.int == null) {
+        const enc_opt = try h.get(rt, Value.fromSymbolId(try rt.intern("encoding")));
+        const ext_opt = try h.get(rt, Value.fromSymbolId(try rt.intern("external_encoding")));
+        const int_opt = try h.get(rt, Value.fromSymbolId(try rt.intern("internal_encoding")));
+        if (mode_has_enc and (enc_opt != null or ext_opt != null or int_opt != null)) {
+            return rt.raiseWith(rt.eArgumentError, "encoding specified twice");
+        }
+        if (enc_opt != null and (ext_opt != null or int_opt != null)) {
+            return rt.raiseWith(rt.eArgumentError, "encoding specified twice");
+        }
+        if (enc_opt) |v| {
+            if (!v.isNil()) {
                 if (encoding.REncoding.indexOf(v)) |idx| {
                     spec.ext = idx;
                 } else {
@@ -2487,13 +2586,13 @@ pub fn builtinIoApplyOpenOpts(rt: *Runtime, recv: Value, mode_arg: Value, opts_a
                 }
             }
         }
-        if (try h.get(rt, Value.fromSymbolId(try rt.intern("external_encoding")))) |v| {
-            if (!v.isNil() and spec.ext == null) {
+        if (ext_opt) |v| {
+            if (!v.isNil()) {
                 spec.ext = try resolveEncodingArg(rt, v);
             }
         }
-        if (try h.get(rt, Value.fromSymbolId(try rt.intern("internal_encoding")))) |v| {
-            if (!v.isNil() and spec.int == null and !spec.explicit_no_int) {
+        if (int_opt) |v| {
+            if (!v.isNil()) {
                 if (encoding.REncoding.indexOf(v)) |idx| {
                     spec.int = idx;
                 } else {

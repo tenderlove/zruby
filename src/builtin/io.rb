@@ -30,8 +30,10 @@ class IO
 
   # @frozen
   #: (Integer, ?(String | Integer | nil), **untyped) -> self
-  def initialize fd, mode = "r", **opts
+  def initialize fd, mode = (mode_omitted = true; "r"), **opts
     fd = Primitive.coerce_to(fd, :long)
+    raise ArgumentError, "mode specified twice" if !mode_omitted && !mode.nil? && opts.key?(:mode)
+    mode = opts[:mode] if (mode_omitted || mode.nil?) && opts.key?(:mode)
     mode = "r" if mode.nil?
     mode = Primitive.coerce_to(mode, :str) unless Primitive.rb_builtin_is_fixnum(mode)
     autoclose = opts.fetch(:autoclose, true)
@@ -93,8 +95,10 @@ class IO
 
   # @frozen
   #: (Integer, ?(String | Integer | nil), **untyped) -> IO
-  def self.for_fd fd, mode = "r", **opts
+  def self.for_fd fd, mode = (mode_omitted = true; "r"), **opts
     fd = Primitive.coerce_to(fd, :int)
+    raise ArgumentError, "mode specified twice" if !mode_omitted && !mode.nil? && opts.key?(:mode)
+    mode = opts[:mode] if (mode_omitted || mode.nil?) && opts.key?(:mode)
     mode = "r" if mode.nil?
     mode = Primitive.coerce_to(mode, :str) unless Primitive.rb_builtin_is_fixnum(mode)
     autoclose = opts.fetch(:autoclose, true)
@@ -491,6 +495,78 @@ class IO
   end
 
   # @frozen
+  #: (Integer, ?(Integer | Symbol)) -> Integer
+  def sysseek amount, whence = SEEK_SET
+    amount = Primitive.coerce_to(amount, :long)
+    Primitive.rb_builtin_io_sysseek(self, amount, whence)
+  end
+
+  # @frozen
+  #: () -> Integer?
+  def getbyte
+    Primitive.rb_builtin_io_getbyte(self)
+  end
+
+  # @frozen
+  #: () -> Integer
+  def readbyte
+    b = getbyte
+    raise EOFError, "end of file reached" if b.nil?
+    b
+  end
+
+  # @frozen
+  #: () { (Integer) -> void } -> self
+  #: () -> Enumerator[Integer, self]
+  def each_byte
+    return enum_for(:each_byte) unless block_given?
+    while b = getbyte
+      yield b
+    end
+    self
+  end
+
+  # @frozen
+  #: (String | Integer | nil) -> nil
+  def ungetbyte arg
+    if arg.nil?
+      Primitive.rb_builtin_io_ungetbyte(self, nil)
+      return nil
+    end
+    bytes = if arg.is_a?(Integer)
+      (arg & 0xFF).chr(Encoding::BINARY)
+    else
+      Primitive.coerce_to(arg, :str)
+    end
+    Primitive.rb_builtin_io_ungetbyte(self, bytes)
+  end
+
+  # @frozen
+  #: (String | Integer) -> nil
+  def ungetc arg
+    raise TypeError, "no implicit conversion of nil into String" if arg.nil?
+    str = if arg.is_a?(Integer)
+      arg.chr(external_encoding || Encoding.default_external)
+    else
+      Primitive.coerce_to(arg, :str)
+    end
+    Primitive.rb_builtin_io_ungetbyte(self, str)
+  end
+
+  # @frozen
+  #: () -> File::Stat
+  def stat
+    File::Stat.new(self)
+  end
+
+  # @frozen
+  #: () -> String
+  def inspect
+    state = closed? ? "(closed)" : (@path || "fd #{fileno}")
+    "#<#{self.class}:#{state}>"
+  end
+
+  # @frozen
   #: () -> bool
   def close_on_exec?
     Primitive.rb_builtin_io_close_on_exec_p(self)
@@ -573,14 +649,16 @@ class IO
   end
 
   # @frozen
-  #: (bool) -> bool
+  #: (boolish) -> bool
   def sync= val
-    @sync = val
+    raise IOError, "closed stream" if closed?
+    @sync = !!val
   end
 
   # @frozen
   #: () -> bool
   def sync
+    raise IOError, "closed stream" if closed?
     @sync || false
   end
 
@@ -836,3 +914,5 @@ module Kernel
 
   private :system
 end
+
+STDERR.sync = true
