@@ -25,7 +25,8 @@ class Ractor
       next if Ractor.shareable?(a)
       ::Kernel.raise NotImplementedError, "Ractor.new with unshareable arguments is not supported yet"
     end
-    Primitive.rb_ractor_new(block, args, name)
+    native = Primitive.rb_getiv(block, :__symbol__) || Primitive.rb_getiv(block, :__method__)
+    Primitive.rb_ractor_new(block, args, name, !native)
   end
 
   # @frozen

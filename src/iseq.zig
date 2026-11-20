@@ -128,6 +128,8 @@ pub const RCallInfo = struct {
 pub const Meta = struct {
     arity: Arity = .{},
     locals: []const SymbolId = &.{},
+    /// See `Scope.outer_vars`.
+    outer_vars: []const SymbolId = &.{},
     locals_in_env: bool = false,
     /// An `eval` or `binding` call site is here
     locals_escape: bool = false,
@@ -160,6 +162,7 @@ pub const RISeq = struct {
     insn_len: usize,
     arity: Arity,
     local_len: u32,
+    outer_len: u32,
     locals_in_env: bool,
     locals_escape: bool,
     is_method: bool,
@@ -199,7 +202,7 @@ pub const RISeq = struct {
             words.len,
             catches.len,
             symbols.len,
-            meta.locals.len,
+            meta.locals.len + meta.outer_vars.len,
             origins.program.len,
             origins.node_program.len,
         ));
@@ -216,6 +219,7 @@ pub const RISeq = struct {
             .node_len = @intCast(origins.node_program.len),
             .arity = meta.arity,
             .local_len = @intCast(meta.locals.len),
+            .outer_len = @intCast(meta.outer_vars.len),
             .locals_in_env = meta.locals_in_env,
             .locals_escape = meta.locals_escape,
             .is_method = meta.is_method,
@@ -229,6 +233,7 @@ pub const RISeq = struct {
         @memcpy(obj.catchTable(), catches);
         @memcpy(obj.symbolIds(), symbols);
         @memcpy(obj.localIds(), meta.locals);
+        @memcpy(obj.outerIds(), meta.outer_vars);
         @memcpy(obj.originProgram(), origins.program);
         @memcpy(obj.nodeProgram(), origins.node_program);
         rt.heap.writeRef(Value.fromHeapPtr(obj), &obj.consts, k.get());
@@ -245,6 +250,7 @@ pub const RISeq = struct {
         insn_len: usize,
         catch_len: usize,
         sym_len: usize,
+        /// The locals and the outer variables after them.
         local_len: usize,
         origin_len: usize,
         node_len: usize,
@@ -310,6 +316,12 @@ pub const RISeq = struct {
         return items[0..self.local_len];
     }
 
+    /// Stored right after the locals, and counted with them in the cell size.
+    pub fn outerIds(self: *RISeq) []SymbolId {
+        const locals = self.localIds();
+        return locals.ptr[locals.len..][0..self.outer_len];
+    }
+
     pub fn envSize(self: *RISeq) u16 {
         return if (self.locals_in_env) @intCast(self.local_len) else 0;
     }
@@ -320,7 +332,7 @@ pub const RISeq = struct {
             self.insn_len * @sizeOf(u64) +
             self.catch_len * @sizeOf(CatchEntry) +
             self.sym_len * @sizeOf(SymbolId) +
-            self.local_len * @sizeOf(SymbolId);
+            (self.local_len + self.outer_len) * @sizeOf(SymbolId);
         return bytes[off..][0..self.origin_len];
     }
 
@@ -338,7 +350,7 @@ pub const RISeq = struct {
             self.insn_len * @sizeOf(u64) +
             self.catch_len * @sizeOf(CatchEntry) +
             self.sym_len * @sizeOf(SymbolId) +
-            self.local_len * @sizeOf(SymbolId) +
+            (self.local_len + self.outer_len) * @sizeOf(SymbolId) +
             self.origin_len;
         return bytes[off..][0..self.node_len];
     }

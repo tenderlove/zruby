@@ -2134,8 +2134,10 @@ pub const Compiler = struct {
     fn compileYieldNode(cc: *Compiler, scope: *Scope, node: *const c.pm_yield_node_t) !*Insn {
         // Prism leaves this to the compiler when parsing an `eval`.
         var owner = scope;
-        while (owner.is_block) owner = owner.parent orelse break;
+        var levels: u16 = 0;
+        while (owner.is_block) : (levels += 1) owner = owner.parent orelse break;
         if (!owner.is_method) return cc.syntaxError(@ptrCast(node), "Invalid yield");
+        try scope.noteOuter("yield", levels);
 
         var params: std.ArrayList(*Insn) = .empty;
         defer params.deinit(cc.allocator);
@@ -4659,7 +4661,9 @@ pub const Compiler = struct {
             return try scope.readVariable(v, scope.currentBlock());
         }
         // Reaching a local from a nested scope captures it in its owner.
-        scope.ancestor(depth).?.markCaptured(slot);
+        const owner = scope.ancestor(depth).?;
+        owner.markCaptured(slot);
+        try scope.noteOuter(owner.locals[slot], depth);
         return try scope.pushGetLocal(try scope.pushGetEp(depth), slot);
     }
 
@@ -4677,7 +4681,9 @@ pub const Compiler = struct {
             try cc.writeThrough(scope, v, val);
             return;
         }
-        scope.ancestor(depth).?.markCaptured(slot);
+        const owner = scope.ancestor(depth).?;
+        owner.markCaptured(slot);
+        try scope.noteOuter(owner.locals[slot], depth);
         try scope.pushSetLocal(try scope.pushGetEp(depth), slot, val);
     }
 

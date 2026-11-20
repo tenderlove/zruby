@@ -14,6 +14,7 @@ const RMatchData = @import("regexp.zig").RMatchData;
 const RMethod = @import("method.zig").RMethod;
 const RBlock = @import("method.zig").RBlock;
 const RISeq = @import("iseq.zig").RISeq;
+const SymbolId = @import("symbol.zig").SymbolId;
 const RString = @import("string.zig").RString;
 const ObjectHeader = object.ObjectHeader;
 const Scheduler = @import("scheduler.zig").Scheduler;
@@ -75,7 +76,9 @@ pub const RRactor = struct {
 
 /// `Primitive.rb_ractor_new(block, args, name)`: start `block` on a new Ractor with
 /// `args`, which are shareable.
-pub fn primitiveNew(rt: *Runtime, body: Value, args: Value, name: Value) Error!Value {
+/// `isolate` is false for a Symbol or Method proc, which runs as it is.
+pub fn primitiveNew(rt: *Runtime, body: Value, args: Value, name: Value, isolate: Value) Error!Value {
+    if (isolate.isTruthy()) try checkIsolated(rt, body.cast(RBlock).iseq.cast(RISeq));
     const scope = rt.newScope();
     defer scope.release();
     const b = scope.holdRef(body);
@@ -94,8 +97,12 @@ pub fn primitiveNew(rt: *Runtime, body: Value, args: Value, name: Value) Error!V
     rt.heap.writeRef(r.get(), &r.get().cast(RRactor).location, loc.get());
     rt.heap.writeRef(r.get(), &r.get().cast(RRactor).args, a.get());
 
+    // An isolated block keeps nothing of the frames it was made in but its
+    // lexical scope and method.
     const src = b.get().cast(RBlock);
-    const run = scope.holdRef(try RBlock.init(rt, src.header.class, src.iseq, src.cref, r.get(), src.block, src.ep));
+    const outer_block = if (isolate.isTruthy()) Value.qnil else src.block;
+    const ep = if (isolate.isTruthy()) Value.qnil else src.ep;
+    const run = scope.holdRef(try RBlock.init(rt, src.header.class, src.iseq, src.cref, r.get(), outer_block, ep));
     run.get().cast(RBlock).header.bits.payload = b.get().cast(RBlock).header.bits.payload;
     rt.heap.writeRef(run.get(), &run.get().cast(RBlock).home, b.get().cast(RBlock).home);
     rt.heap.writeRef(r.get(), &r.get().cast(RRactor).body, run.get());
@@ -111,9 +118,39 @@ pub fn primitiveNew(rt: *Runtime, body: Value, args: Value, name: Value) Error!V
     return r.get();
 }
 
+/// Raises unless the block's code reaches nothing outside itself: no outer local
+/// and no `yield` to the method's block.
+fn checkIsolated(rt: *Runtime, iseq: *RISeq) Error!void {
+    var names: std.ArrayList(SymbolId) = .empty;
+    defer names.deinit(rt.mem);
+    var yields = false;
+    for (iseq.outerIds()) |id| {
+        if (std.mem.eql(u8, rt.id2name(id), "yield")) yields = true else try names.append(rt.mem, id);
+    }
+    if (names.items.len == 0) {
+        if (yields) return rt.raiseWith(rt.eRactorIsolationError, "can not isolate a Proc because it uses 'yield'.");
+        return;
+    }
+    std.mem.sortUnstable(SymbolId, names.items, {}, struct {
+        fn lt(_: void, a: SymbolId, b: SymbolId) bool {
+            return @intFromEnum(a) < @intFromEnum(b);
+        }
+    }.lt);
+    var msg: std.Io.Writer.Allocating = .init(rt.mem);
+    defer msg.deinit();
+    const w = &msg.writer;
+    w.writeAll("can not isolate a Proc because it accesses outer variables (") catch return error.OutOfMemory;
+    for (names.items, 0..) |id, i| {
+        if (i > 0) w.writeAll(", ") catch return error.OutOfMemory;
+        w.writeAll(rt.id2name(id)) catch return error.OutOfMemory;
+    }
+    w.writeAll(if (yields) ") and uses 'yield'." else ").") catch return error.OutOfMemory;
+    return rt.raiseWith(rt.eRactorIsolationError, msg.written());
+}
+
 fn blockLocation(rt: *Runtime, blk: Value) Error!Value {
     const iseq = blk.cast(RBlock).iseq.cast(RISeq);
-    if (iseq.origin_len == 0 or iseq.origin_path == @as(@import("symbol.zig").SymbolId, @fromBackingInt(0))) return Value.qnil;
+    if (iseq.origin_len == 0 or iseq.origin_path == @as(SymbolId, @fromBackingInt(0))) return Value.qnil;
     var it: line_program.Iterator = .{ .program = iseq.originProgram() };
     const row = it.next() orelse return Value.qnil;
     const text = try std.fmt.allocPrint(rt.mem, "{s}:{d}", .{ rt.shared.symbols.nameOf(iseq.origin_path), row.line });
@@ -494,6 +531,41 @@ test "an exception in a Ractor comes back from value and join as a RemoteError" 
     try testing.expectEqualStrings(
         "[[\"thrown by remote Ractor.\", true, ArgumentError, \"bad\"], \"The value was already taken\", \"j\", " ++
             "Ractor::IsolationError, \"no implicit conversion of Integer into String\", \"must be called with a block\"]",
+        out.cast(RString).slice(),
+    );
+}
+
+test "Ractor.new rejects a block that reaches outer locals or yields" {
+    const mem = testing.allocator;
+    const proc = try @import("process.zig").Process.init(mem);
+    defer proc.deinit(mem);
+    const out = try proc.evalString(mem,
+        \\def iso = yield.message rescue $!.message
+        \\x = 1
+        \\y = 2
+        \\def y1 = Ractor.new { yield }
+        \\def y2 = (w = 1; Ractor.new { [1].each { yield; w } })
+        \\pr = proc { x }
+        \\[
+        \\  iso { Ractor.new { x } },
+        \\  iso { Ractor.new { y = 3 } },
+        \\  iso { Ractor.new { [1].map { y + x } } },
+        \\  iso { Ractor.new(&pr) },
+        \\  iso { y1 { } },
+        \\  (y2 { } rescue $!.message),
+        \\  Ractor.new { z = 1; [1].each { z += 1 }; z }.value,
+        \\  Ractor.new { |a; b| b = 4 }.value,
+        \\  Ractor.new(5, &:to_s).value,
+        \\].inspect
+    );
+    try testing.expectEqualStrings(
+        "[\"can not isolate a Proc because it accesses outer variables (x).\", " ++
+            "\"can not isolate a Proc because it accesses outer variables (y).\", " ++
+            "\"can not isolate a Proc because it accesses outer variables (x, y).\", " ++
+            "\"can not isolate a Proc because it accesses outer variables (x).\", " ++
+            "\"can not isolate a Proc because it uses 'yield'.\", " ++
+            "\"can not isolate a Proc because it accesses outer variables (w) and uses 'yield'.\", " ++
+            "2, 4, \"5\"]",
         out.cast(RString).slice(),
     );
 }

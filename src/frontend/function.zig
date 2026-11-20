@@ -251,6 +251,8 @@ pub const Function = struct {
     locals_in_env: bool = false,
     locals_escape: bool = false,
     is_method: bool = false,
+    /// See `Scope.outer_vars`.
+    outer_vars: []const []const u8 = &.{},
     arity: Arity = .{},
     trusted: bool = false,
     sealed: bool = false,

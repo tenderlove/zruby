@@ -5272,6 +5272,7 @@ pub const EncodedISeq = struct {
     kw_names: []const []const u8 = &.{},
     locals: []const []const u8 = &.{},
     locals_in_env: bool = false,
+    outer_vars: []const []const u8 = &.{},
     origins: Origins = .{},
     meta: Meta = .{},
 };
@@ -5322,6 +5323,7 @@ pub fn compileISeq(alloc: std.mem.Allocator, func: *Function, regs: usize) !Enco
         .kw_names = func.kw_names,
         .locals = func.locals,
         .locals_in_env = func.locals_in_env,
+        .outer_vars = func.outer_vars,
         .children = children,
         .meta = .{
             .arity = func.arity,
@@ -5385,6 +5387,7 @@ pub fn encodeAssembly(alloc: std.mem.Allocator, spec: Assembly) !EncodedISeq {
         .kw_names = try dupeStrings(alloc, spec.kw_names),
         .locals = try dupeStrings(alloc, spec.locals),
         .locals_in_env = spec.locals_in_env,
+        .outer_vars = try dupeStrings(alloc, spec.outer_vars),
         .origins = owned_origins,
         .meta = spec.meta,
     };
@@ -5483,6 +5486,9 @@ fn loadISeqOnce(mem: std.mem.Allocator, rt: *Runtime, encoded: EncodedISeq) !Val
     const local_ids = try mem.alloc(SymbolId, encoded.locals.len);
     defer mem.free(local_ids);
     for (encoded.locals, local_ids) |name, *slot| slot.* = try rt.intern(name);
+    const outer_ids = try mem.alloc(SymbolId, encoded.outer_vars.len);
+    defer mem.free(outer_ids);
+    for (encoded.outer_vars, outer_ids) |name, *slot| slot.* = try rt.intern(name);
 
     const name_id = try rt.intern(encoded.name);
 
@@ -5504,6 +5510,7 @@ fn loadISeqOnce(mem: std.mem.Allocator, rt: *Runtime, encoded: EncodedISeq) !Val
             .lock = encoded.meta.lock,
             .self_types = encoded.meta.self_types,
             .locals = local_ids,
+            .outer_vars = outer_ids,
             .locals_in_env = encoded.locals_in_env,
             .locals_escape = encoded.meta.locals_escape,
             .is_method = encoded.meta.is_method,
@@ -5563,6 +5570,7 @@ pub const Assembly = struct {
     /// Locals in declaration order, which is env-slot order.
     locals: []const []const u8 = &.{},
     locals_in_env: bool = false,
+    outer_vars: []const []const u8 = &.{},
     children: []const EncodedISeq = &.{},
     meta: Meta = .{},
 };

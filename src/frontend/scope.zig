@@ -107,6 +107,9 @@ pub const Scope = struct {
     /// The parse `local_ids` come from, null when nothing parsed this scope.
     parser: ?*const prism_c.pm_parser_t = null,
     any_captured: bool = false,
+    /// Locals of enclosing scopes this one or a scope inside it reaches, plus
+    /// "yield" for a `yield` to the method's block. In the scope arena.
+    outer_vars: std.ArrayList([]const u8) = .empty,
     arity: function.Arity = .{},
     /// Track locals so we can forward all to a bare super. The `_vars` run
     /// parallel to the `_names`.
@@ -429,6 +432,7 @@ pub const Scope = struct {
         cfg_ptr.lock = self.lock;
         cfg_ptr.locals_escape = self.locals_escape;
         cfg_ptr.is_method = self.is_method;
+        cfg_ptr.outer_vars = self.outer_vars.items;
 
         self.deinit();
         return cfg_ptr;
@@ -734,6 +738,21 @@ pub const Scope = struct {
     pub fn markCaptured(self: *Scope, slot: u16) void {
         self.info(self.local_vars[slot]).captured = true;
         self.any_captured = true;
+    }
+
+    /// Records `name` as an outer variable of this scope and the next `levels - 1`
+    /// out, each of which the access passes through.
+    pub fn noteOuter(self: *Scope, name: []const u8, levels: u16) !void {
+        var s = self;
+        for (0..levels) |_| {
+            for (s.outer_vars.items) |n| {
+                if (std.mem.eql(u8, n, name)) break;
+            } else {
+                const arena = s.arena.allocator();
+                try s.outer_vars.append(arena, try arena.dupe(u8, name));
+            }
+            s = s.parent orelse return;
+        }
     }
 
     pub fn markAllCaptured(self: *Scope) void {
