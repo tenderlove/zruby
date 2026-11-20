@@ -1,1 +1,0 @@
-fails:IO#printf calls #to_str to convert the format object to a String

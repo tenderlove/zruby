@@ -1094,14 +1094,33 @@ fn copyIoState(dst: *RIO, src: *const RIO) void {
 pub fn builtinIoDup(rt: *Runtime, recv: Value) Error!Value {
     const rio = try castIO(rt, recv);
     if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
-    const new_fd = std.c.dup(rio.fd);
-    if (new_fd < 0) return rt.raiseWith(rt.eIOError, "dup failed");
+    const new_fd = std.c.fcntl(rio.fd, std.c.F.DUPFD_CLOEXEC, @as(c_int, 0));
+    if (new_fd < 0) return errno.raise(rt, std.c.errno(new_fd), "fcntl", null);
     const scope = rt.newScope();
     defer scope.release();
     const orig_h = scope.hold(RIO, recv);
     const dup_v = try RIO.init(rt, rt.classOf(recv), new_fd, true);
     copyIoState(dup_v.cast(RIO), orig_h.ptr());
     return dup_v;
+}
+
+pub fn builtinIoFsync(rt: *Runtime, recv: Value) Error!Value {
+    const rio = try castIO(rt, recv);
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    const rc = std.c.fsync(rio.fd);
+    if (rc < 0) {
+        const e = std.c.errno(rc);
+        if (e != .INVAL and e != .ROFS and e != .OPNOTSUPP) {
+            return errno.raise(rt, e, "fsync", null);
+        }
+    }
+    return Value.fromInt(0);
+}
+
+pub fn builtinIoStdioName(rt: *Runtime, recv: Value) Error!Value {
+    const rio = try castIO(rt, recv);
+    if (stdioName(rio)) |name| return try rt.newString(name);
+    return Value.qnil;
 }
 
 const Access = struct {
@@ -1801,7 +1820,9 @@ pub fn builtinIoForFd(rt: *Runtime, klass: Value, fd_or_io: Value, mode_arg: Val
         src.autoclose = false;
     } else if (fd_or_io.isFixnum()) {
         fd = std.math.cast(i32, fd_or_io.toInt()) orelse return rt.raiseWith(rt.eArgumentError, "invalid file descriptor");
-        if (fd < 0) return rt.raiseWith(rt.eArgumentError, "invalid file descriptor");
+        if (fd < 0) return errno.raise(rt, .BADF, "rb_io_s_for_fd", null);
+        const rc = std.c.fcntl(fd, std.c.F.GETFD, @as(c_int, 0));
+        if (rc < 0) return errno.raise(rt, std.c.errno(rc), "rb_io_s_for_fd", null);
     } else {
         return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(fd_or_io)});
     }

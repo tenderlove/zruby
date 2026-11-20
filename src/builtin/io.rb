@@ -4,6 +4,8 @@ class EOFError < IOError
 end
 
 class IO
+  include Enumerable
+
   module WaitReadable
   end
 
@@ -31,6 +33,7 @@ class IO
     autoclose = opts.fetch(:autoclose, true)
     Primitive.rb_builtin_io_for_fd(self, fd, mode, autoclose, -1)
     Primitive.rb_builtin_io_apply_open_opts(self, mode, opts)
+    @path = File.path(opts[:path]) if opts[:path]
     self
   end
 
@@ -466,11 +469,26 @@ class IO
   def pos
     Primitive.rb_builtin_io_pos(self)
   end
+  alias tell pos
+
+  # @frozen
+  #: () -> String?
+  def path
+    @path || Primitive.rb_builtin_io_stdio_name(self)
+  end
+  alias to_path path
 
   # @frozen
   #: () -> Integer
-  def tell
-    Primitive.rb_builtin_io_pos(self)
+  def fsync
+    Primitive.rb_builtin_io_fsync(self)
+  end
+
+  # @frozen
+  #: (Integer, ?untyped) -> Integer
+  def fcntl cmd, arg = 0
+    raise IOError, "closed stream" if closed?
+    raise NotImplementedError, "IO#fcntl is not implemented"
   end
 
   # @frozen
@@ -545,6 +563,7 @@ class IO
   # @frozen
   #: (String, *untyped) -> nil
   def printf format, *args
+    format = Primitive.coerce_to(format, :str)
     Primitive.send(self, :write, sprintf(format, *args))
     nil
   end

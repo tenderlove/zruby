@@ -39,14 +39,6 @@ class File < IO
   end
 
   # @frozen
-  #: () -> String?
-  def path
-    @path
-  end
-
-  alias to_path path
-
-  # @frozen
   #: (String) -> String
   def self.read(path)
     f = File.open(path)
@@ -484,5 +476,5 @@ class File < IO
 end
 
 class IO
-  include File::Constants
+  IO.include File::Constants
 end

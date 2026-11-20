@@ -1,4 +1,0 @@
-fails:IO#path returns the path of the file associated with the IO object
-fails:IO#path is set for STDIN
-fails:IO#path is set for STDOUT
-fails:IO#path is set for STDERR
