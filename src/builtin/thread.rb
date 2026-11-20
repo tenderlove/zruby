@@ -149,7 +149,7 @@ class Thread
   # @frozen
   #: () -> ThreadGroup
   def group
-    @group || ThreadGroup::Default
+    @group || Primitive.rb_ractor_thread_group(nil) || Primitive.rb_ractor_thread_group(ThreadGroup.new)
   end
 
   # @frozen
@@ -1141,7 +1141,7 @@ class ThreadGroup
     @enclosed ? true : false
   end
 
-  Default = new
+  Default = Primitive.rb_ractor_thread_group(new)
 end
 
 module Kernel

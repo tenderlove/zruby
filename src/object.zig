@@ -30,6 +30,7 @@ const ArrayBuffer = @import("array.zig").ArrayBuffer;
 const RMethod = @import("method.zig").RMethod;
 const RMethodDef = @import("method.zig").RMethodDef;
 const RMethodType = @import("method.zig").RMethodType;
+const RRactor = @import("ractor.zig").RRactor;
 const RMethodObj = @import("method.zig").RMethodObj;
 const RCRef = @import("method.zig").RCRef;
 const RBlock = @import("method.zig").RBlock;
@@ -82,6 +83,7 @@ pub const Layout = enum(u8) {
     struct_,
     ivar_type,
     method_type,
+    ractor,
 };
 
 pub const Atom = enum {
@@ -1235,6 +1237,7 @@ fn baseSizeOf(v: Value) usize {
         .id_table => IdTable.cellSize(v.cast(IdTable).mask + 1),
         .ivar_type => @sizeOf(class.RIvarType),
         .method_type => @sizeOf(RMethodType),
+        .ractor => @sizeOf(RRactor),
         .weak_list => WeakList.cellSize(v.cast(WeakList).cap),
         .iseq => RISeq.cellSize(
             v.cast(RISeq).insn_len,
@@ -1438,6 +1441,12 @@ pub fn forEachReference(
             if (mt.param_names.isHeapObject()) visit(ctx, &mt.param_names);
             if (mt.param_types.isHeapObject()) visit(ctx, &mt.param_types);
         },
+        .ractor => {
+            const r = v.cast(RRactor);
+            inline for (.{ &r.name, &r.location, &r.body, &r.args, &r.value }) |slot| {
+                if (slot.isHeapObject()) visit(ctx, slot);
+            }
+        },
         // `entry` is the one that fails silently: unvisited, a live `Method` has its
         // def and bytecode swept from under it.
         .bound_method => {
@@ -1529,7 +1538,7 @@ pub fn forEachWeakReference(
 
 pub fn finalize(v: Value) void {
     switch (v.header().bits.layout) {
-        .string, .array, .range, .array_buffer, .class, .module, .iclass, .id_table, .hash, .set, .st_hash, .method, .method_def, .bound_method, .iseq, .call_info, .cref, .block, .object, .fields, .exception, .match_data, .thread, .bignum, .weak_list, .float, .struct_, .ivar_type, .method_type => {},
+        .string, .array, .range, .array_buffer, .class, .module, .iclass, .id_table, .hash, .set, .st_hash, .method, .method_def, .bound_method, .iseq, .call_info, .cref, .block, .object, .fields, .exception, .match_data, .thread, .bignum, .weak_list, .float, .struct_, .ivar_type, .method_type, .ractor => {},
         .fiber => RFiber.finalize(v),
         .io => io.finalizeIO(v),
         .regexp => RRegexp.finalize(v),

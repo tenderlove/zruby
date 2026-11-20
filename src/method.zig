@@ -69,7 +69,7 @@ pub const RMethodType = struct {
             for (names, types, 0..) |n, t, i| {
                 if (i > 0) w.writeAll(", ") catch {};
                 var tbuf: [256]u8 = undefined;
-                const pname = rt.symbols.nameOf(n.toSymbolId());
+                const pname = rt.shared.symbols.nameOf(n.toSymbolId());
                 const tstr = t.cast(RIvarType).format(&tbuf);
                 w.print("{s}: {s}", .{ pname, tstr }) catch {};
             }

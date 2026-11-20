@@ -9,12 +9,19 @@ const Gc = @import("gc.zig").Gc;
 const Barrier = @import("barrier.zig").Barrier;
 const Runtime = @import("runtime.zig").Runtime;
 const VM = @import("backends/vm/interpreter.zig").VM;
+const RactorState = @import("ractor.zig").State;
 
 pub const Shared = struct {
     gc: *Gc,
     barrier: Barrier = .{},
     /// Every live Ractor's `Runtime`, the main one first. Changed under `barrier.mutex`.
     ractors: std.ArrayList(*Runtime) = .empty,
+    /// Ractors that terminated, kept until teardown: finalizers can still hand their
+    /// fiber stacks back. Under `barrier.mutex`, with room for every Ractor made.
+    finished: std.ArrayList(*Runtime) = .empty,
+    /// Every Ractor ever made. Under `barrier.mutex`.
+    ractor_states: std.ArrayList(*RactorState) = .empty,
+    main_ractor: ?*RactorState = null,
 
     symbols: symbol.SymbolTable = .{ .preset = &symbol.builtin_preset },
     shapes: ShapeTree,
@@ -118,11 +125,14 @@ pub const Shared = struct {
         self.c_handles.sweep();
     }
 
-    pub fn addRactor(self: *Shared, rt: *Runtime) !void {
+    /// With `parent`, `rt` copies it first, here where no collection can be moving it.
+    pub fn addRactor(self: *Shared, rt: *Runtime, parent: ?*Runtime) !void {
         self.barrier.mutex.lockUncancelable(rt.io);
         defer self.barrier.mutex.unlock(rt.io);
         while (self.barrier.stopped) self.barrier.cond.waitUncancelable(rt.io, &self.barrier.mutex);
-        try self.ractors.append(rt.mem, rt);
+        try self.ractors.ensureUnusedCapacity(rt.mem, 1);
+        if (parent) |p| rt.inherit(p);
+        self.ractors.appendAssumeCapacity(rt);
         rt.parked = .running;
         self.barrier.running += 1;
     }
@@ -140,8 +150,54 @@ pub const Shared = struct {
         self.barrier.cond.broadcast(rt.io);
     }
 
+    pub fn addRactorState(self: *Shared, rt: *Runtime, state: *RactorState) !void {
+        self.barrier.mutex.lockUncancelable(rt.io);
+        defer self.barrier.mutex.unlock(rt.io);
+        try self.finished.ensureTotalCapacity(rt.mem, self.ractor_states.items.len + 1);
+        try self.ractor_states.append(rt.mem, state);
+    }
+
+    /// `rt`'s Ractor terminated: out of the barrier and off to `finished`. It must not
+    /// touch the heap after.
+    pub fn retireRactor(self: *Shared, rt: *Runtime) void {
+        if (rt.heap.mutator != null) self.gc.destroyMutator(rt.heap);
+        self.barrier.mutex.lockUncancelable(rt.io);
+        defer self.barrier.mutex.unlock(rt.io);
+        for (self.ractors.items, 0..) |r, i| {
+            if (r == rt) {
+                _ = self.ractors.orderedRemove(i);
+                break;
+            }
+        }
+        if (rt.parked == .running) self.barrier.running -= 1;
+        self.finished.appendAssumeCapacity(rt);
+        self.barrier.cond.broadcast(rt.io);
+    }
+
+    /// Terminate the Ractors still running and wait for them, with `main` parked so
+    /// they can collect on the way out.
+    fn joinRactors(self: *Shared, main: *Runtime) void {
+        const park = main.parked == .running;
+        if (park) self.barrier.park(main, .{ .fiber = @frameAddress() });
+        defer if (park) self.barrier.unpark(main);
+        var i: usize = 0;
+        while (true) : (i += 1) {
+            const state = blk: {
+                self.barrier.mutex.lockUncancelable(main.io);
+                defer self.barrier.mutex.unlock(main.io);
+                if (i == self.ractor_states.items.len) return;
+                break :blk self.ractor_states.items[i];
+            };
+            if (state.thread) |t| {
+                state.rt.requestTerminate();
+                t.join();
+            }
+        }
+    }
+
     /// Tears down every Ractor along with the heap.
     pub fn deinit(self: *Shared, mem: std.mem.Allocator) void {
+        if (self.ractors.items.len > 0) self.joinRactors(self.ractors.items[0]);
         if (self.profiler) |p| {
             p.stop();
             p.deinit();
@@ -153,11 +209,16 @@ pub const Shared = struct {
         // outlive this.
         self.gc.reclaimAll(if (self.ractors.items.len > 0) self.ractors.items[0].heap else null);
         for (self.ractors.items) |rt| rt.deinit();
+        for (self.finished.items) |rt| rt.deinit();
         // The Zig collector runs its remaining finalizers here, and a fiber's reaches
         // its Ractor's pool, so the `Runtime`s are freed after.
         self.gc.deinit(mem);
         for (self.ractors.items) |rt| rt.destroy();
+        for (self.finished.items) |rt| rt.destroy();
         self.ractors.deinit(mem);
+        self.finished.deinit(mem);
+        for (self.ractor_states.items) |state| state.destroy(mem);
+        self.ractor_states.deinit(mem);
         if (self.environ_initialized) self.environ_map.deinit();
         self.transcoders.deinit(mem);
         self.symbols.deinit(mem);

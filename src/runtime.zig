@@ -267,6 +267,10 @@ pub const Runtime = struct {
     in_trap: bool = false,
 
     sym_proc_cache: Value = Value.qnil,
+    /// This Ractor's `Ractor` object.
+    ractor_obj: Value = Value.absent,
+    /// The group this Ractor's threads start in.
+    thread_group: Value = Value.absent,
     /// A non-main Ractor's own values for `ractor_local_globals`, as an `IdTable`.
     /// Main keeps them in `shared.global_variables` with the rest.
     ractor_globals: Value = Value.absent,
@@ -319,7 +323,7 @@ pub const Runtime = struct {
             .vm = undefined,
         };
         object.seedHashSalt();
-        try rt.attach();
+        try rt.attach(null);
         return rt;
     }
 
@@ -337,30 +341,44 @@ pub const Runtime = struct {
         errdefer mem.destroy(rt);
         var seed: [8]u8 = undefined;
         try parent.io.randomSecure(&seed);
-        // The class fields and config never change after boot, so they are copied;
-        // everything below is this Ractor's own.
-        rt.* = parent.*;
-        rt.ractor_id = parent.shared.next_ractor_id.fetchAdd(1, .monotonic);
-        rt.scheduler = .{ .preemption = parent.scheduler.preemption };
-        rt.prng = .init(@bitCast(seed));
+        // Enough to join with; `inherit` fills in the rest.
+        rt.mem = mem;
+        rt.io = parent.io;
+        rt.shared = parent.shared;
         rt.boot_seed = @bitCast(seed);
-        rt.random_seed = .qnil;
-        rt.current_thread = .absent;
-        rt.main_thread = .absent;
-        rt.pending_fatal = .qnil;
-        rt.interrupt = .init(0);
-        rt.in_trap = false;
-        rt.sym_proc_cache = .qnil;
-        rt.top_self = .absent;
-        rt.vm = undefined;
-        rt.heap = undefined;
-        try rt.attach();
+        try rt.attach(parent);
         errdefer rt.detach();
         rt.main_thread.cast(ObjectHeader).setClass(rt.heap, rt.cThread);
         try rt.initTopSelf();
         try rt.initRactorGlobals(parent);
         barrier.park(rt, .scheduler);
         return rt;
+    }
+
+    /// The class fields and config never change after boot, so they are copied from
+    /// `parent`; the rest is this Ractor's own. Called by `Shared.addRactor` under the
+    /// barrier with nothing stopped: no collection moves `parent`'s fields during the
+    /// copy, and joining right after roots it.
+    pub fn inherit(self: *Runtime, parent: *Runtime) void {
+        const heap = self.heap;
+        const seed = self.boot_seed;
+        self.* = parent.*;
+        self.heap = heap;
+        self.vm = undefined;
+        self.ractor_id = parent.shared.next_ractor_id.fetchAdd(1, .monotonic);
+        self.scheduler = .{ .preemption = parent.scheduler.preemption };
+        self.prng = .init(seed);
+        self.boot_seed = seed;
+        self.random_seed = .qnil;
+        self.current_thread = .absent;
+        self.main_thread = .absent;
+        self.pending_fatal = .qnil;
+        self.interrupt = .init(0);
+        self.in_trap = false;
+        self.sym_proc_cache = .qnil;
+        self.ractor_obj = .absent;
+        self.thread_group = .absent;
+        self.top_self = .absent;
     }
 
     /// Its own standard IO on the same fds, and the parent's settings. `parent` is
@@ -377,12 +395,12 @@ pub const Runtime = struct {
     }
 
     /// Joins `shared`'s Ractor list, running, then makes the heap, VM and main thread.
-    /// Joining comes first: it roots the copied class fields, which every collection
-    /// from here on has to update.
-    fn attach(self: *Runtime) !void {
+    /// Joining comes first: it roots the class fields copied from `parent`, which
+    /// every collection from here on has to update.
+    fn attach(self: *Runtime, parent: ?*Runtime) !void {
         self.heap = try Heap.init(self.mem, self.shared.gc, self);
         errdefer self.heap.deinit(self.mem);
-        try self.shared.addRactor(self);
+        try self.shared.addRactor(self, parent);
         errdefer self.shared.removeRactor(self);
         self.heap.bindMutator();
         self.vm = try VM.initWithEnviron(self.mem, self);
@@ -2452,6 +2470,7 @@ pub const Runtime = struct {
         const deadlock: u32 = 4;
         const timeslice: u32 = 8;
         const safepoint: u32 = 16;
+        const terminate: u32 = 32;
     };
 
     /// Put `errinfo` back in flight as a fatal error, CRuby's `rb_exc_fatal`.
@@ -2496,6 +2515,12 @@ pub const Runtime = struct {
         _ = self.interrupt.fetchOr(Interrupt.timeslice, .release);
     }
 
+    /// From another Ractor: this one's main thread is killed at its next check.
+    pub fn requestTerminate(self: *Runtime) void {
+        _ = self.interrupt.fetchOr(Interrupt.terminate, .release);
+        self.scheduler.reactor.poke();
+    }
+
     /// Async-signal-safe: one atomic and one `write`.
     pub fn requestTrap(self: *Runtime) void {
         _ = self.interrupt.fetchOr(Interrupt.trap, .release);
@@ -2508,7 +2533,7 @@ pub const Runtime = struct {
 
     /// Work only the main thread can do: a trap handler to run, or a fatal to raise.
     pub fn trapPending(self: *const Runtime) bool {
-        return self.interrupt.load(.acquire) & (Interrupt.trap | Interrupt.fatal | Interrupt.deadlock) != 0;
+        return self.interrupt.load(.acquire) & (Interrupt.trap | Interrupt.fatal | Interrupt.deadlock | Interrupt.terminate) != 0;
     }
 
     pub fn checkInterrupts(self: *Runtime) Error!void {
@@ -2542,6 +2567,10 @@ pub const Runtime = struct {
         if (self.interrupt.load(.acquire) & Interrupt.deadlock != 0) {
             _ = self.interrupt.fetchAnd(~Interrupt.deadlock, .acq_rel);
             return self.raiseWith(self.eFatal, "No live threads left. Deadlock?");
+        }
+        if (self.interrupt.load(.acquire) & Interrupt.terminate != 0) {
+            _ = self.interrupt.fetchAnd(~Interrupt.terminate, .acq_rel);
+            return self.raiseKill();
         }
         if (self.interrupt.load(.acquire) & Interrupt.trap == 0) return;
         // A signal during a handler waits for it to finish rather than nesting, and one

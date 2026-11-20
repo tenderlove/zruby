@@ -102,6 +102,13 @@ pub const Scheduler = struct {
     fiber_stacks: FiberState.Sizes = .{},
     pool: Pool = .{},
     timeslicer: ?Timeslicer = null,
+    /// Threads parked until another Ractor wakes them.
+    remote_waits: usize = 0,
+    /// Wait keys other Ractors woke, for this scheduler's thread to take. Under
+    /// `remote_mutex`.
+    remote_keys: std.ArrayList(u64) = .empty,
+    remote_mutex: std.Io.Mutex = .init,
+    remote_posted: std.atomic.Value(bool) = .init(false),
 
     /// Register the main thread as thread 0. Called at VM init, before bootstrap, so the
     /// main EC is a root from the first allocation. Its `Thread` object is wired later.
@@ -248,6 +255,39 @@ pub const Scheduler = struct {
             self.unpark(head);
         }
         return woken;
+    }
+
+    /// Get ready for `parkRemote`: another Ractor wakes this one through its reactor.
+    pub fn enableRemoteWake(self: *Scheduler) !void {
+        try self.reactor.enableWakeup(self.main.rt.mem);
+    }
+
+    /// `parkOnKey` until another Ractor passes `key` to `postRemoteWake`. Never counted
+    /// as a deadlock: the other Ractor may still run.
+    pub fn parkRemote(self: *Scheduler, key: u64) void {
+        self.remote_waits += 1;
+        defer self.remote_waits -= 1;
+        self.parkOnKey(key, null);
+    }
+
+    /// From any OS thread: wake whatever is parked on `key` here.
+    pub fn postRemoteWake(self: *Scheduler, key: u64) void {
+        const rt = self.main.rt;
+        self.remote_mutex.lockUncancelable(rt.io);
+        self.remote_keys.append(rt.mem, key) catch @panic("green threads: out of memory waking a thread");
+        self.remote_posted.store(true, .release);
+        self.remote_mutex.unlock(rt.io);
+        self.reactor.poke();
+    }
+
+    fn wakeRemote(self: *Scheduler) void {
+        if (!self.remote_posted.load(.acquire)) return;
+        const rt = self.main.rt;
+        self.remote_mutex.lockUncancelable(rt.io);
+        defer self.remote_mutex.unlock(rt.io);
+        self.remote_posted.store(false, .monotonic);
+        for (self.remote_keys.items) |key| _ = self.wakeKey(key, std.math.maxInt(usize));
+        self.remote_keys.clearRetainingCapacity();
     }
 
     const forever = std.math.maxInt(u64);
@@ -619,6 +659,7 @@ pub const Scheduler = struct {
             }
             self.blocking.wakeFinished();
             self.dns_blocking.wakeFinished();
+            self.wakeRemote();
             self.serviceInterrupt();
             // `nearest` and `next` always come from the same pass over the threads: a
             // second `wakeExpired` here could wake a sleeper after `pickRunnable` had
@@ -633,7 +674,7 @@ pub const Scheduler = struct {
                 // `Kernel#sleep`: CRuby never counts a sleeper as deadlocked, since a
                 // signal may still come (`trap(:TERM) { exit }; sleep`), so
                 // `Thread.new { sleep }.join` waits forever there as well.
-                if (self.reactor.parked == 0 and self.blocking.pending == 0 and self.dns_blocking.pending == 0 and nearest == null and !self.anySleeping()) {
+                if (self.reactor.parked == 0 and self.blocking.pending == 0 and self.dns_blocking.pending == 0 and self.remote_waits == 0 and nearest == null and !self.anySleeping()) {
                     self.wakeForDeadlock();
                     next = self.pickRunnable() orelse self.main;
                     break;
@@ -650,6 +691,7 @@ pub const Scheduler = struct {
                 rt.shared.barrier.unpark(rt);
                 self.blocking.wakeFinished();
                 self.dns_blocking.wakeFinished();
+                self.wakeRemote();
                 self.serviceInterrupt();
                 nearest = self.wakeExpired();
                 next = self.pickRunnable();
@@ -698,6 +740,7 @@ pub const Scheduler = struct {
         self.run_tail = null;
         self.timers.deinit(mem);
         self.wait_queues.deinit(mem);
+        self.remote_keys.deinit(mem);
         if (self.sched_stack) |ss| ss.unmap();
         self.pool.deinit();
         self.reactor.deinit(mem);
