@@ -1,5 +1,0 @@
-fails:IO#eof? returns true after reading with sysread
-fails:IO#eof? returns true after reading with readlines
-fails:IO#eof? does not consume the data from the stream
-fails:IO#eof? raises IOError on stream closed for reading by close_read
-fails:IO#eof? returns false on receiving side of Pipe when writing side wrote some data

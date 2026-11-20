@@ -117,6 +117,23 @@ class IO
   end
 
   # @frozen
+  #: (String, ?Integer?, ?Integer?) -> String?
+  def self.binread name, length = nil, offset = nil
+    name = File.path(name) unless Primitive.rb_builtin_is_string(name)
+    io = if name.start_with?("|")
+      popen(name[1..], "rb")
+    else
+      File.open(name, "rb")
+    end
+    begin
+      io.seek(offset) if offset
+      io.read(length)
+    ensure
+      io.close
+    end
+  end
+
+  # @frozen
   #: (untyped, ?(String | Integer | nil), ?(Integer | nil)) -> Integer
   def self.sysopen path, mode = "r", perm = 0o666
     path = File.path(path)
@@ -366,6 +383,19 @@ class IO
     File.open(path, mode, **opts) do |f|
       f.write(data.to_s)
     end
+  end
+
+  # @frozen
+  #: () -> Integer
+  def lineno
+    Primitive.rb_builtin_io_lineno(self)
+  end
+
+  # @frozen
+  #: (Integer) -> Integer
+  def lineno= val
+    val = Primitive.coerce_to(val, :int)
+    Primitive.rb_builtin_io_set_lineno(self, val)
   end
 
   # @frozen
@@ -649,6 +679,22 @@ class IO
   end
 
   # @frozen
+  #: () -> nil
+  def close_read
+    res = Primitive.rb_builtin_io_close_read(self)
+    $? = Process::Status.new(res[0], res[1]) if res
+    nil
+  end
+
+  # @frozen
+  #: () -> nil
+  def close_write
+    res = Primitive.rb_builtin_io_close_write(self)
+    $? = Process::Status.new(res[0], res[1]) if res
+    nil
+  end
+
+  # @frozen
   #: () -> Integer?
   def pid
     Primitive.rb_builtin_io_pid(self)
@@ -748,8 +794,12 @@ class IO
     unless Primitive.rb_builtin_is_string(arg)
       ary = if Primitive.rb_builtin_is_array(arg)
         arg
-      elsif arg.respond_to?(:to_ary)
-        arg.to_ary
+      else
+        begin
+          arg.to_ary
+        rescue NoMethodError
+          nil
+        end
       end
       if ary
         if seen.any? { |s| s.equal?(ary) }
@@ -762,7 +812,16 @@ class IO
         return nil
       end
     end
-    s = if Primitive.rb_builtin_is_string(arg) then arg else arg.to_s end
+    s = if Primitive.rb_builtin_is_string(arg)
+      arg
+    else
+      res = arg.to_s
+      if Primitive.rb_builtin_is_string(res)
+        res
+      else
+        "#<#{arg.class.name}:0x#{sprintf('%016x', Primitive.address_of(arg))}>"
+      end
+    end
     Primitive.send(self, :write, s)
     unless Primitive.rb_builtin_str_ends_with_nl(s)
       Primitive.send(self, :write, "\n")

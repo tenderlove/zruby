@@ -31,6 +31,10 @@ pub const RIO = struct {
     pid: std.c.pid_t = -1,
     readable: bool = true,
     writable: bool = true,
+    duplex: bool = false,
+    closed_read: bool = false,
+    closed_write: bool = false,
+    lineno: i64 = 0,
     binmode: bool = false,
     textmode: bool = false,
     ext_enc: ?encoding.Index = null,
@@ -237,6 +241,40 @@ pub fn builtinIoWrite(rt: *Runtime, recv: Value, str: Value) Error!Value {
     if (try encodeForWrite(rt, io_h.ptr(), str)) |converted| {
         defer rt.mem.free(converted);
         str_h = scope.hold(RString, try rt.newStringIn(converted, .ascii_8bit));
+    }
+
+    const rio0 = io_h.ptr();
+    if (!rio0.binmode and (rio0.ecflags & (transcode.CRLF_NEWLINE_DECORATOR | transcode.CR_NEWLINE_DECORATOR)) != 0) {
+        const raw = str_h.ptr().slice();
+        if (std.mem.indexOfScalar(u8, raw, '\n') != null) {
+            if ((rio0.ecflags & transcode.CRLF_NEWLINE_DECORATOR) != 0) {
+                var nl_count: usize = 0;
+                for (raw) |c| {
+                    if (c == '\n') nl_count += 1;
+                }
+                const buf = try rt.mem.alloc(u8, raw.len + nl_count);
+                defer rt.mem.free(buf);
+                var j: usize = 0;
+                for (raw) |c| {
+                    if (c == '\n') {
+                        buf[j] = '\r';
+                        buf[j + 1] = '\n';
+                        j += 2;
+                    } else {
+                        buf[j] = c;
+                        j += 1;
+                    }
+                }
+                str_h.set(try rt.newStringIn(buf, .ascii_8bit));
+            } else {
+                const buf = try rt.mem.dupe(u8, raw);
+                defer rt.mem.free(buf);
+                for (buf) |*c| {
+                    if (c.* == '\n') c.* = '\r';
+                }
+                str_h.set(try rt.newStringIn(buf, .ascii_8bit));
+            }
+        }
     }
 
     var off: usize = 0;
@@ -648,6 +686,7 @@ pub fn builtinIoGets(rt: *Runtime, recv: Value, sep_val: Value, limit_val: Value
         }
     }
     if (buf.items.len == 0) return Value.qnil;
+    io_h.ptr().lineno += 1;
     return try decodeIoString(rt, io_h.ptr(), buf.items);
 }
 
@@ -708,6 +747,9 @@ pub fn builtinIoReadNonblock(rt: *Runtime, recv: Value, len_arg: Value, outbuf_a
                 const eof_cls = rt.cObject.cast(RClass).constGet(try rt.intern("EOFError")) orelse rt.eIOError;
                 return rt.raiseWith(eof_cls, "end of file reached");
             }
+            if (io_h.ptr().regular) {
+                io_h.ptr().offset += @intCast(n);
+            }
             const slice = buf[0..@intCast(n)];
             if (out_h) |oh| {
                 const s = try rt.newStringIn(slice, .ascii_8bit);
@@ -748,7 +790,41 @@ pub fn builtinIoWriteNonblock(rt: *Runtime, recv: Value, str: Value, exception_a
     const scope = rt.newScope();
     defer scope.release();
     const io_h = scope.hold(RIO, recv);
-    const str_h = scope.hold(RString, str);
+    var str_h = scope.hold(RString, str);
+
+    const rio0 = io_h.ptr();
+    if (!rio0.binmode and (rio0.ecflags & (transcode.CRLF_NEWLINE_DECORATOR | transcode.CR_NEWLINE_DECORATOR)) != 0) {
+        const raw = str_h.ptr().slice();
+        if (std.mem.indexOfScalar(u8, raw, '\n') != null) {
+            if ((rio0.ecflags & transcode.CRLF_NEWLINE_DECORATOR) != 0) {
+                var nl_count: usize = 0;
+                for (raw) |c| {
+                    if (c == '\n') nl_count += 1;
+                }
+                const buf = try rt.mem.alloc(u8, raw.len + nl_count);
+                defer rt.mem.free(buf);
+                var j: usize = 0;
+                for (raw) |c| {
+                    if (c == '\n') {
+                        buf[j] = '\r';
+                        buf[j + 1] = '\n';
+                        j += 2;
+                    } else {
+                        buf[j] = c;
+                        j += 1;
+                    }
+                }
+                str_h.set(try rt.newStringIn(buf, .ascii_8bit));
+            } else {
+                const buf = try rt.mem.dupe(u8, raw);
+                defer rt.mem.free(buf);
+                for (buf) |*c| {
+                    if (c.* == '\n') c.* = '\r';
+                }
+                str_h.set(try rt.newStringIn(buf, .ascii_8bit));
+            }
+        }
+    }
 
     while (true) {
         const cur_io = io_h.ptr();
@@ -1013,6 +1089,41 @@ pub fn builtinIoClose(rt: *Runtime, recv: Value) Error!Value {
     return ary;
 }
 
+pub fn builtinIoCloseRead(rt: *Runtime, recv: Value) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const io_h = scope.hold(RIO, recv);
+    const rio = try castIO(rt, recv);
+    if (rio.fd < 0 or rio.closed_read) return Value.qnil;
+    if (!rio.duplex) {
+        if (rio.writable) return rt.raiseWith(rt.eIOError, "closing non-duplex IO for reading");
+        return builtinIoClose(rt, io_h.get());
+    }
+    if (rio.closed_write) return builtinIoClose(rt, io_h.get());
+    io_h.ptr().closed_read = true;
+    io_h.ptr().readable = false;
+    io_h.ptr().pushback = Value.qnil;
+    _ = std.c.shutdown(io_h.ptr().fd, std.c.SHUT.RD);
+    return Value.qnil;
+}
+
+pub fn builtinIoCloseWrite(rt: *Runtime, recv: Value) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const io_h = scope.hold(RIO, recv);
+    const rio = try castIO(rt, recv);
+    if (rio.fd < 0 or rio.closed_write) return Value.qnil;
+    if (!rio.duplex) {
+        if (rio.readable) return rt.raiseWith(rt.eIOError, "closing non-duplex IO for writing");
+        return builtinIoClose(rt, io_h.get());
+    }
+    if (rio.closed_read) return builtinIoClose(rt, io_h.get());
+    io_h.ptr().closed_write = true;
+    io_h.ptr().writable = false;
+    _ = std.c.shutdown(io_h.ptr().fd, std.c.SHUT.WR);
+    return Value.qnil;
+}
+
 pub fn builtinIoPid(rt: *Runtime, recv: Value) Error!Value {
     const rio = try castIO(rt, recv);
     if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
@@ -1036,6 +1147,24 @@ pub fn builtinIoFileno(rt: *Runtime, recv: Value) Error!Value {
     return Value.fromInt(rio.fd);
 }
 
+pub fn builtinIoLineno(rt: *Runtime, recv: Value) Error!Value {
+    const rio = try castIO(rt, recv);
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    if (!rio.readable) return rt.raiseWith(rt.eIOError, "not opened for reading");
+    return Value.fromInt(rio.lineno);
+}
+
+pub fn builtinIoSetLineno(rt: *Runtime, recv: Value, val: Value) Error!Value {
+    const rio = try castIO(rt, recv);
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    if (!rio.readable) return rt.raiseWith(rt.eIOError, "not opened for reading");
+    if (!val.isFixnum()) {
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(val)});
+    }
+    rio.lineno = val.toInt();
+    return val;
+}
+
 /// Reads and writes on a regular file go through `pread`/`pwrite`, so its position is
 /// `offset`, not the kernel's. Append writes do move the kernel's.
 pub fn builtinIoPos(rt: *Runtime, recv: Value) Error!Value {
@@ -1052,6 +1181,7 @@ pub fn builtinIoRewind(rt: *Runtime, recv: Value) Error!Value {
     const rio = try castIO(rt, recv);
     if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
     rio.pushback = Value.qnil;
+    rio.lineno = 0;
     if (rio.regular) {
         rio.offset = 0;
         _ = std.c.lseek(rio.fd, 0, std.c.SEEK.SET);
@@ -1245,6 +1375,7 @@ fn copyIoState(dst: *RIO, src: *const RIO) void {
     dst.offset = src.offset;
     dst.readable = src.readable;
     dst.writable = src.writable;
+    dst.duplex = src.duplex;
     dst.binmode = src.binmode;
     dst.textmode = src.textmode;
     dst.ext_enc = src.ext_enc;
@@ -2140,6 +2271,7 @@ pub fn builtinIoPopen(
     rio.pid = @intCast(child.id.?);
     rio.readable = readable;
     rio.writable = writable;
+    rio.duplex = readable and writable;
     return io_v;
 }
 
