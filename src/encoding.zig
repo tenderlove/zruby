@@ -655,8 +655,13 @@ pub const REncoding = struct {
         return rt.dispatch(id, fallback.get(), &.{c.get()});
     }
 
-    /// Converts `src` (a copy of `source`'s bytes) and returns the result, owned.
-    fn transcodeLoop(rt: *Runtime, source: Handle, src: []const u8, sname: []const u8, dname: []const u8, ecflags: u32, opts: EcOpts) Error![]u8 {
+    /// Converts `src` and returns the result, owned.
+    pub fn convertBytes(rt: *Runtime, src: []const u8, sname: []const u8, dname: []const u8, ecflags: u32, opts: EcOpts) Error![]u8 {
+        return transcodeLoop(rt, null, src, sname, dname, ecflags, opts);
+    }
+
+    /// Converts `src` (a copy of `source`'s bytes when `source` is non-null) and returns the result, owned.
+    fn transcodeLoop(rt: *Runtime, source: ?Handle, src: []const u8, sname: []const u8, dname: []const u8, ecflags: u32, opts: EcOpts) Error![]u8 {
         const ec = try transcode.Econv.open(rt.mem, &rt.transcoders, sname, dname, ecflags) orelse
             return raiseConverterNotFound(rt, sname, dname, ecflags);
         defer ec.close();
@@ -681,8 +686,10 @@ pub const REncoding = struct {
                 const c = scope.holdRef(try RString.initIn(rt, le.error_bytes, rt.cString, fromName(le.source_encoding) orelse .ascii_8bit));
                 var rep = scope.holdRef(try fallbackCall(rt, opts.fallback.?, c));
                 if (!rep.get().isNil() and rep.get() != Value.absent) rep = scope.holdRef(try coerceToStr(rt, rep.get()));
-                if (!std.mem.eql(u8, source.get().cast(RString).slice(), src))
-                    return rt.raiseWith(rt.eRuntimeError, "string modified");
+                if (source) |src_h| {
+                    if (!std.mem.eql(u8, src_h.get().cast(RString).slice(), src))
+                        return rt.raiseWith(rt.eRuntimeError, "string modified");
+                }
                 if (!rep.get().isNil() and rep.get() != Value.absent) {
                     if (!try ec.insertOutput(rep.get().cast(RString).slice(), name(rep.get().encodingIndex())))
                         return rt.raiseWith(rt.eArgumentError, "too big fallback string");

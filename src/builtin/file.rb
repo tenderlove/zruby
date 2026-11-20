@@ -12,6 +12,7 @@ class File < IO
       mode = Primitive.coerce_to(mode, :str) unless Primitive.rb_builtin_is_fixnum(mode)
       autoclose = opts.fetch(:autoclose, true)
       Primitive.rb_builtin_io_for_fd(self, fd, mode, autoclose, -1)
+      Primitive.rb_builtin_io_apply_open_opts(self, mode, opts)
     else
       path = File.path(path)
       mode = "r" if mode.nil?
@@ -19,6 +20,7 @@ class File < IO
       mode = Primitive.coerce_to(mode, :str) unless Primitive.rb_builtin_is_fixnum(mode)
       perm = Primitive.coerce_to(perm, :long)
       Primitive.rb_builtin_file_open(path, mode, perm, self)
+      Primitive.rb_builtin_io_apply_open_opts(self, mode, opts)
       @path = path
     end
     self

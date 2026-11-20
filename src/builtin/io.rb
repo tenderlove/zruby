@@ -30,6 +30,7 @@ class IO
     mode = Primitive.coerce_to(mode, :str) unless Primitive.rb_builtin_is_fixnum(mode)
     autoclose = opts.fetch(:autoclose, true)
     Primitive.rb_builtin_io_for_fd(self, fd, mode, autoclose, -1)
+    Primitive.rb_builtin_io_apply_open_opts(self, mode, opts)
     self
   end
 
@@ -84,12 +85,51 @@ class IO
   end
 
   # @frozen
-  #: (Integer, ?(String | Integer | nil), ?autoclose: bool) -> IO
-  def self.for_fd fd, mode = "r", autoclose: true
+  #: (Integer, ?(String | Integer | nil), **untyped) -> IO
+  def self.for_fd fd, mode = "r", **opts
     fd = Primitive.coerce_to(fd, :int)
     mode = "r" if mode.nil?
     mode = Primitive.coerce_to(mode, :str) unless Primitive.rb_builtin_is_fixnum(mode)
-    Primitive.rb_builtin_io_for_fd(self, fd, mode, autoclose, -1)
+    autoclose = opts.fetch(:autoclose, true)
+    io = Primitive.rb_builtin_io_for_fd(self, fd, mode, autoclose, -1)
+    Primitive.rb_builtin_io_apply_open_opts(io, mode, opts)
+  end
+
+  # @frozen
+  #: () -> Encoding?
+  def external_encoding
+    Primitive.rb_builtin_io_external_encoding(self)
+  end
+
+  # @frozen
+  #: () -> Encoding?
+  def internal_encoding
+    Primitive.rb_builtin_io_internal_encoding(self)
+  end
+
+  # @frozen
+  #: (*untyped, **untyped) -> self
+  def set_encoding *args, **opts
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 1..2)" if args.empty? || args.size > 2
+    Primitive.rb_builtin_io_set_encoding(self, args[0], args.size == 2, args[1], opts.empty? ? nil : opts)
+  end
+
+  # @frozen
+  #: () -> Encoding?
+  def set_encoding_by_bom
+    Primitive.rb_builtin_io_set_encoding_by_bom(self)
+  end
+
+  # @frozen
+  #: () -> self
+  def binmode
+    Primitive.rb_builtin_io_binmode(self)
+  end
+
+  # @frozen
+  #: () -> bool
+  def binmode?
+    Primitive.rb_builtin_io_binmode_p(self)
   end
 
   # @frozen
@@ -270,6 +310,58 @@ class IO
   end
 
   # @frozen
+  #: (String, untyped, ?Integer?, **untyped) -> Integer
+  def self.binwrite path, data, offset = nil, **opts
+    mode = opts.fetch(:mode, offset ? "r+b" : "wb")
+    mode = "wb" if mode == "w"
+    File.open(path, mode, **opts) do |f|
+      f.write(data.to_s)
+    end
+  end
+
+  # @frozen
+  #: () -> Integer
+  def rewind
+    Primitive.rb_builtin_io_rewind(self)
+  end
+
+  # @frozen
+  #: () -> String?
+  def getc
+    Primitive.rb_builtin_io_getc(self)
+  end
+
+  # @frozen
+  #: () -> String
+  def readchar
+    c = getc
+    raise EOFError, "end of file reached" if c.nil?
+    c
+  end
+
+  # @frozen
+  #: () { (String) -> void } -> self
+  #: () -> Enumerator[String, self]
+  def each_char
+    return enum_for(:each_char) unless block_given?
+    while c = getc
+      yield c
+    end
+    self
+  end
+
+  # @frozen
+  #: () { (Integer) -> void } -> self
+  #: () -> Enumerator[Integer, self]
+  def each_codepoint
+    return enum_for(:each_codepoint) unless block_given?
+    while c = getc
+      yield c.ord
+    end
+    self
+  end
+
+  # @frozen
   #: (?String?, ?Integer?) { (String) -> void } -> self
   #: (?String?, ?Integer?) -> Enumerator[String, self]
   def each_line sep = $/, limit = nil
@@ -280,6 +372,22 @@ class IO
     self
   end
   alias each each_line
+
+  # @frozen
+  #: (?String?, ?Integer?) -> String
+  def readline sep = $/, limit = nil
+    res = gets(sep, limit)
+    raise EOFError, "end of file reached" if res.nil?
+    res
+  end
+
+  # @frozen
+  #: (?String?, ?Integer?) -> Array[String]
+  def readlines sep = $/, limit = nil
+    lines = []
+    each_line(sep, limit) { |line| lines << line }
+    lines
+  end
 
   # @frozen
   #: (Integer, ?String?, ?exception: bool) -> (String | Symbol | nil)

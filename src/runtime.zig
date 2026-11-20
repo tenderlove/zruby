@@ -509,6 +509,9 @@ pub const Runtime = struct {
 
         inline for (.{ .{ "STDIN", "$stdin", 0 }, .{ "STDOUT", "$stdout", 1 }, .{ "STDERR", "$stderr", 2 } }) |std_io| {
             const io_obj = try self.defineConst(std_io[0], try IO.RIO.init(self, self.cIO, std_io[2], false));
+            const rio = io_obj.cast(IO.RIO);
+            rio.readable = std_io[2] == 0;
+            rio.writable = std_io[2] != 0;
             try self.globalSet(try self.intern(std_io[1]), io_obj);
         }
         try self.globalSet(try self.intern("$VERBOSE"), Value.qfalse);

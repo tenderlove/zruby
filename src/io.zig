@@ -31,6 +31,12 @@ pub const RIO = struct {
     pid: std.c.pid_t = -1,
     readable: bool = true,
     writable: bool = true,
+    binmode: bool = false,
+    textmode: bool = false,
+    ext_enc: ?encoding.Index = null,
+    int_enc: ?encoding.Index = null,
+    ecflags: u32 = 0,
+    ecopts: Value = Value.qnil,
     c_fptr: ?*CRbIoT = null,
 
     pub const CRbIoT = extern struct {
@@ -459,6 +465,34 @@ pub fn builtinIoCopyStream(rt: *Runtime, _: Value, src_val: Value, dst_val: Valu
     return Value.fromInt(@intCast(total));
 }
 
+fn decodeIoString(rt: *Runtime, rio: *const RIO, bytes: []const u8) Error!Value {
+    const ext = rio.ext_enc orelse encoding.REncoding.indexOf(rt.default_external_encoding) orelse .ascii_8bit;
+    const int = rio.int_enc;
+    const ecflags: u32 = if (rio.binmode) (rio.ecflags & ~transcode.NEWLINE_DECORATOR_MASK) else rio.ecflags;
+    const has_newline = (ecflags & transcode.NEWLINE_DECORATOR_MASK) != 0;
+    if (int != null or has_newline) {
+        const dest_enc = int orelse ext;
+        const ecopts_v = rio.ecopts;
+        const scope = rt.newScope();
+        defer scope.release();
+        const ec_opts: encoding.REncoding.EcOpts = if (!ecopts_v.isNil())
+            try encoding.REncoding.prepareOptions(rt, scope, scope.holdRef(ecopts_v), ecflags)
+        else
+            .{ .flags = ecflags };
+        const converted = try encoding.REncoding.convertBytes(
+            rt,
+            bytes,
+            encoding.name(ext),
+            encoding.name(dest_enc),
+            ec_opts.flags,
+            ec_opts,
+        );
+        defer rt.mem.free(converted);
+        return try rt.newStringIn(converted, dest_enc);
+    }
+    return try rt.newStringIn(bytes, ext);
+}
+
 /// `read` with no length takes everything to EOF as text. With one it takes up to
 /// that many bytes as binary, and is nil at EOF.
 pub fn builtinIoRead(rt: *Runtime, recv: Value, len_arg: Value) Error!Value {
@@ -512,7 +546,7 @@ pub fn builtinIoRead(rt: *Runtime, recv: Value, len_arg: Value) Error!Value {
             try rt.checkInterruptsBlocking();
         }
     }
-    if (want == null) return try rt.newString(buf[0..len]);
+    if (want == null) return try decodeIoString(rt, io_h.ptr(), buf[0..len]);
     if (len == 0) return Value.qnil;
     return try rt.newStringIn(buf[0..len], .ascii_8bit);
 }
@@ -571,7 +605,7 @@ pub fn builtinIoGets(rt: *Runtime, recv: Value, sep_val: Value, limit_val: Value
         }
     }
     if (buf.items.len == 0) return Value.qnil;
-    return try rt.newString(buf.items);
+    return try decodeIoString(rt, io_h.ptr(), buf.items);
 }
 
 pub fn raiseIoConstError(rt: *Runtime, name: []const u8, msg: []const u8) Error {
@@ -970,12 +1004,104 @@ pub fn builtinIoPos(rt: *Runtime, recv: Value) Error!Value {
     return Value.fromInt(rc);
 }
 
+pub fn builtinIoRewind(rt: *Runtime, recv: Value) Error!Value {
+    const rio = try castIO(rt, recv);
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    if (rio.regular) {
+        rio.offset = 0;
+        _ = std.c.lseek(rio.fd, 0, std.c.SEEK.SET);
+        return Value.fromInt(0);
+    }
+    const rc = std.c.lseek(rio.fd, 0, std.c.SEEK.SET);
+    if (rc < 0) return errno.raise(rt, std.c.errno(rc), "lseek", null);
+    return Value.fromInt(0);
+}
+
+fn readOneByte(rt: *Runtime, io_h: anytype) Error!?u8 {
+    while (true) {
+        const rio = io_h.ptr();
+        if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+        if (!rio.readable) return rt.raiseWith(rt.eIOError, "not opened for reading");
+
+        var byte: [1]u8 = undefined;
+        const got: ?usize = if (rio.regular) blk: {
+            const n = try preadBlocking(rt, rio.fd, &byte, rio.offset);
+            io_h.ptr().offset += @intCast(n);
+            break :blk n;
+        } else readOnce(rio.fd, &byte) catch
+            return rt.raiseWith(rt.eIOError, "IO read failed");
+        if (got) |n| {
+            if (n == 0) return null;
+            return byte[0];
+        } else {
+            try rt.checkThreadInterrupt(true);
+            rt.scheduler.parkOnFd(rio.fd, .read, rio.fifo) catch
+                return rt.raiseWith(rt.eIOError, "IO read failed");
+            try rt.checkInterruptsBlocking();
+        }
+    }
+}
+
+pub fn builtinIoGetc(rt: *Runtime, recv: Value) Error!Value {
+    _ = try castIO(rt, recv);
+    const scope = rt.newScope();
+    defer scope.release();
+    const io_h = scope.hold(RIO, recv);
+
+    const first = (try readOneByte(rt, io_h)) orelse return Value.qnil;
+    var buf: [8]u8 = undefined;
+    buf[0] = first;
+    var len: usize = 1;
+
+    const rio = io_h.ptr();
+    const ext = rio.ext_enc orelse encoding.REncoding.indexOf(rt.default_external_encoding) orelse .ascii_8bit;
+    if (!rio.binmode and (rio.ecflags & transcode.NEWLINE_DECORATOR_MASK) != 0 and first == '\r') {
+        if (rio.regular) {
+            var next_b: [1]u8 = undefined;
+            const got = try preadBlocking(rt, rio.fd, &next_b, rio.offset);
+            if (got == 1 and next_b[0] == '\n') {
+                io_h.ptr().offset += 1;
+                buf[1] = '\n';
+                len = 2;
+            }
+        }
+    } else if (ext == .utf_8 and first >= 0xC0) {
+        const expected: usize = if (first < 0xE0) 2 else if (first < 0xF0) 3 else if (first < 0xF8) 4 else 1;
+        while (len < expected) {
+            const b = (try readOneByte(rt, io_h)) orelse break;
+            buf[len] = b;
+            len += 1;
+        }
+    }
+    return try decodeIoString(rt, io_h.ptr(), buf[0..len]);
+}
+
+fn copyIoState(dst: *RIO, src: *const RIO) void {
+    dst.fifo = src.fifo;
+    dst.regular = src.regular;
+    dst.append = src.append;
+    dst.offset = src.offset;
+    dst.readable = src.readable;
+    dst.writable = src.writable;
+    dst.binmode = src.binmode;
+    dst.textmode = src.textmode;
+    dst.ext_enc = src.ext_enc;
+    dst.int_enc = src.int_enc;
+    dst.ecflags = src.ecflags;
+    dst.ecopts = src.ecopts;
+}
+
 pub fn builtinIoDup(rt: *Runtime, recv: Value) Error!Value {
     const rio = try castIO(rt, recv);
     if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
     const new_fd = std.c.dup(rio.fd);
     if (new_fd < 0) return rt.raiseWith(rt.eIOError, "dup failed");
-    return try RIO.init(rt, rt.classOf(recv), new_fd, true);
+    const scope = rt.newScope();
+    defer scope.release();
+    const orig_h = scope.hold(RIO, recv);
+    const dup_v = try RIO.init(rt, rt.classOf(recv), new_fd, true);
+    copyIoState(dup_v.cast(RIO), orig_h.ptr());
+    return dup_v;
 }
 
 const Access = struct {
@@ -1017,6 +1143,7 @@ pub fn builtinIoReopen(rt: *Runtime, recv: Value, other: Value, adopt_class: Val
     if (rio.fd < 0) {
         rio.fd = std.c.dup(orig.fd);
         if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "dup failed");
+        copyIoState(rio, orig);
         return recv;
     }
     if (stdioName(rio)) |name| {
@@ -1026,6 +1153,7 @@ pub fn builtinIoReopen(rt: *Runtime, recv: Value, other: Value, adopt_class: Val
             return rt.raisef(rt.eArgumentError, "{s} can't change access mode from \"{s}\" to \"{s}\"", .{ name, want.modeString(), have.modeString() });
     }
     if (rio.fd != orig.fd and std.c.dup2(orig.fd, rio.fd) < 0) return rt.raiseWith(rt.eIOError, "dup2 failed");
+    copyIoState(rio, orig);
     if (adopt_class.isTruthy()) rio.header.class = rt.realClassOf(other);
     return recv;
 }
@@ -1920,18 +2048,401 @@ pub fn builtinFileUmask(rt: *Runtime, mask_arg: Value) Error!Value {
     return Value.fromInt(@intCast(prev));
 }
 
-fn parseMode(mode: []const u8) ?std.c.O {
+const ParsedMode = struct {
+    oflag: std.c.O,
+    binmode: bool = false,
+    textmode: bool = false,
+    enc_spec: []const u8 = "",
+};
+
+fn parseModeFull(mode: []const u8) ?ParsedMode {
     const colon = std.mem.indexOfScalar(u8, mode, ':') orelse mode.len;
     const base = mode[0..colon];
-    const m = if (base.len > 0 and (base[base.len - 1] == 'b' or base[base.len - 1] == 't')) base[0 .. base.len - 1] else base;
+    const enc_spec = if (colon < mode.len) mode[colon + 1 ..] else "";
+    var is_bin = false;
+    var is_text = false;
+    var clean_buf: [3]u8 = undefined;
+    var clean_len: usize = 0;
+    for (base) |ch| {
+        if (ch == 'b') {
+            if (clean_len == 0 or is_bin or is_text) return null;
+            is_bin = true;
+        } else if (ch == 't') {
+            if (clean_len == 0 or is_bin or is_text) return null;
+            is_text = true;
+        } else {
+            if (clean_len >= clean_buf.len) return null;
+            clean_buf[clean_len] = ch;
+            clean_len += 1;
+        }
+    }
+    const m = clean_buf[0..clean_len];
     const eql = std.mem.eql;
-    if (eql(u8, m, "r")) return .{ .ACCMODE = .RDONLY };
-    if (eql(u8, m, "r+")) return .{ .ACCMODE = .RDWR };
-    if (eql(u8, m, "w")) return .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true };
-    if (eql(u8, m, "w+")) return .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true };
-    if (eql(u8, m, "a")) return .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true };
-    if (eql(u8, m, "a+")) return .{ .ACCMODE = .RDWR, .CREAT = true, .APPEND = true };
-    return null;
+    const oflag: std.c.O = if (eql(u8, m, "r"))
+        .{ .ACCMODE = .RDONLY }
+    else if (eql(u8, m, "r+"))
+        .{ .ACCMODE = .RDWR }
+    else if (eql(u8, m, "w"))
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }
+    else if (eql(u8, m, "w+"))
+        .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }
+    else if (eql(u8, m, "a"))
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }
+    else if (eql(u8, m, "a+"))
+        .{ .ACCMODE = .RDWR, .CREAT = true, .APPEND = true }
+    else
+        return null;
+    return .{ .oflag = oflag, .binmode = is_bin, .textmode = is_text, .enc_spec = enc_spec };
+}
+
+fn parseMode(mode: []const u8) ?std.c.O {
+    return if (parseModeFull(mode)) |p| p.oflag else null;
+}
+
+fn resolveEncodingName(rt: *Runtime, n: []const u8) Error!?encoding.Index {
+    if (std.mem.indexOfScalar(u8, n, 0) != null) {
+        return rt.raisef(rt.eArgumentError, "unknown encoding name - {s}", .{n});
+    }
+    if (std.ascii.eqlIgnoreCase(n, "locale")) {
+        const charmap = rt.locale_charmap_str.cast(RString).slice();
+        return encoding.fromName(charmap) orelse .us_ascii;
+    }
+    if (std.ascii.eqlIgnoreCase(n, "external") or std.ascii.eqlIgnoreCase(n, "filesystem")) {
+        return encoding.REncoding.indexOf(rt.default_external_encoding);
+    }
+    if (std.ascii.eqlIgnoreCase(n, "internal")) {
+        return encoding.REncoding.indexOf(rt.default_internal_encoding);
+    }
+    return encoding.fromName(n) orelse
+        rt.raisef(rt.eArgumentError, "unknown encoding name - {s}", .{n});
+}
+
+fn resolveEncodingArg(rt: *Runtime, v: Value) Error!?encoding.Index {
+    if (encoding.REncoding.indexOf(v)) |idx| return idx;
+    const s = try encoding.REncoding.coerceToStr(rt, v);
+    if (!encoding.get(s.encodingIndex()).asciiCompatible()) {
+        return rt.raiseWith(rt.eArgumentError, "ASCII incompatible encoding");
+    }
+    return try resolveEncodingName(rt, s.cast(RString).slice());
+}
+
+const EncSpec = struct {
+    ext: ?encoding.Index = null,
+    int: ?encoding.Index = null,
+    explicit_no_int: bool = false,
+    has_bom: bool = false,
+};
+
+fn parseEncSpecSlice(rt: *Runtime, spec: []const u8) Error!EncSpec {
+    var out: EncSpec = .{};
+    const colon = std.mem.indexOfScalar(u8, spec, ':');
+    var ext_part = if (colon) |c| spec[0..c] else spec;
+    const int_part = if (colon) |c| spec[c + 1 ..] else null;
+
+    if (ext_part.len >= 4 and std.ascii.eqlIgnoreCase(ext_part[0..4], "bom|")) {
+        out.has_bom = true;
+        ext_part = ext_part[4..];
+    }
+    if (ext_part.len > 0) {
+        out.ext = try resolveEncodingName(rt, ext_part);
+    }
+    if (int_part) |ip| {
+        if (std.mem.eql(u8, ip, "-")) {
+            out.explicit_no_int = true;
+        } else if (ip.len > 0) {
+            out.int = try resolveEncodingName(rt, ip);
+        }
+    }
+    return out;
+}
+
+fn applyIoEncodingSpec(
+    rt: *Runtime,
+    io_v: Value,
+    spec: EncSpec,
+    use_default_int_when_nil: bool,
+    binmode_default: bool,
+    opts_v: Value,
+) Error!void {
+    const scope = rt.newScope();
+    defer scope.release();
+    const io_h = scope.hold(RIO, io_v);
+    const opts_h = scope.holdRef(opts_v);
+
+    var final_ext: ?encoding.Index = null;
+    var final_int: ?encoding.Index = null;
+
+    if (spec.ext) |ext| {
+        final_ext = ext;
+        if (ext == .ascii_8bit) {
+            final_int = null;
+        } else if (spec.explicit_no_int) {
+            final_int = null;
+        } else if (spec.int) |int| {
+            final_int = if (int == ext) null else int;
+        } else if (use_default_int_when_nil) {
+            const def_int = encoding.REncoding.indexOf(rt.default_internal_encoding);
+            final_int = if (def_int != null and def_int.? != ext) def_int.? else null;
+        } else {
+            final_int = null;
+        }
+    } else if (binmode_default) {
+        final_ext = .ascii_8bit;
+        final_int = null;
+    } else {
+        const def_ext = encoding.REncoding.indexOf(rt.default_external_encoding) orelse .ascii_8bit;
+        const def_int = encoding.REncoding.indexOf(rt.default_internal_encoding);
+        if (def_ext != .ascii_8bit and def_int != null) {
+            final_ext = def_ext;
+            final_int = if (def_int.? == def_ext) null else def_int.?;
+        } else {
+            final_ext = null;
+            final_int = null;
+        }
+    }
+
+    var ecflags: u32 = io_h.ptr().ecflags;
+    if (final_int != null and !io_h.ptr().binmode) {
+        ecflags |= transcode.UNIVERSAL_NEWLINE_DECORATOR;
+    }
+    if (!opts_h.get().isNil()) {
+        const ec = try encoding.REncoding.prepareOptions(rt, scope, opts_h, ecflags);
+        ecflags = ec.flags;
+    }
+
+    const rio = io_h.ptr();
+    if (rio.binmode and (ecflags & transcode.NEWLINE_DECORATOR_MASK) != 0) {
+        return rt.raiseWith(rt.eArgumentError, "newline decorator with binary mode");
+    }
+    const check_ext = final_ext orelse encoding.REncoding.indexOf(rt.default_external_encoding) orelse .ascii_8bit;
+    if (rio.readable and !rio.binmode and final_int == null and !encoding.get(check_ext).asciiCompatible()) {
+        return rt.raiseWith(rt.eArgumentError, "ASCII incompatible encoding needs binmode");
+    }
+
+    rio.ext_enc = final_ext;
+    rio.int_enc = final_int;
+    rio.ecflags = ecflags;
+    rio.ecopts = opts_h.get();
+}
+
+pub fn builtinIoExternalEncoding(rt: *Runtime, recv: Value) Error!Value {
+    const rio = try castIO(rt, recv);
+    if (rio.ext_enc) |idx| return encoding.REncoding.of(rt, idx);
+    if (rio.readable and !rio.writable) return rt.default_external_encoding;
+    return Value.qnil;
+}
+
+pub fn builtinIoInternalEncoding(rt: *Runtime, recv: Value) Error!Value {
+    const rio = try castIO(rt, recv);
+    if (rio.int_enc) |idx| return encoding.REncoding.of(rt, idx);
+    return Value.qnil;
+}
+
+pub fn builtinIoBinmode(rt: *Runtime, recv: Value) Error!Value {
+    const rio = try castIO(rt, recv);
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    rio.binmode = true;
+    rio.textmode = false;
+    rio.ext_enc = .ascii_8bit;
+    rio.int_enc = null;
+    rio.ecflags &= ~transcode.NEWLINE_DECORATOR_MASK;
+    return recv;
+}
+
+pub fn builtinIoBinmodeP(rt: *Runtime, recv: Value) Error!Value {
+    const rio = try castIO(rt, recv);
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    return Value.fromBool(rio.binmode);
+}
+
+pub fn builtinIoSetEncoding(rt: *Runtime, recv: Value, v1: Value, has_v2: Value, v2: Value, opts_v: Value) Error!Value {
+    const rio = try castIO(rt, recv);
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+
+    const scope = rt.newScope();
+    defer scope.release();
+    const io_h = scope.hold(RIO, recv);
+    const v1_h = scope.holdRef(v1);
+    const v2_h = scope.holdRef(v2);
+    const opts_h = scope.holdRef(opts_v);
+
+    var spec: EncSpec = .{};
+    var use_default_int_when_nil = false;
+
+    if (has_v2.isTruthy()) {
+        use_default_int_when_nil = true;
+        if (v1_h.get().isNil()) {
+            if (!v2_h.get().isNil()) {
+                return rt.raisef(rt.eTypeError, "no implicit conversion of nil into String", .{});
+            }
+        } else {
+            spec.ext = try resolveEncodingArg(rt, v1_h.get());
+            if (!v2_h.get().isNil()) {
+                if (encoding.REncoding.indexOf(v2_h.get())) |idx| {
+                    spec.int = idx;
+                } else {
+                    const s2 = try encoding.REncoding.coerceToStr(rt, v2_h.get());
+                    if (!encoding.get(s2.encodingIndex()).asciiCompatible()) {
+                        return rt.raiseWith(rt.eArgumentError, "ASCII incompatible encoding");
+                    }
+                    const slice2 = s2.cast(RString).slice();
+                    if (std.mem.eql(u8, slice2, "-")) {
+                        spec.explicit_no_int = true;
+                    } else {
+                        spec.int = try resolveEncodingName(rt, slice2);
+                    }
+                }
+            }
+        }
+    } else if (!v1_h.get().isNil()) {
+        if (encoding.REncoding.indexOf(v1_h.get())) |idx| {
+            spec.ext = idx;
+        } else {
+            const s1 = try encoding.REncoding.coerceToStr(rt, v1_h.get());
+            if (!encoding.get(s1.encodingIndex()).asciiCompatible()) {
+                return rt.raiseWith(rt.eArgumentError, "ASCII incompatible encoding");
+            }
+            const slice1 = s1.cast(RString).slice();
+            if (std.mem.indexOfScalar(u8, slice1, ':') != null) {
+                spec = try parseEncSpecSlice(rt, slice1);
+            } else {
+                spec.ext = try resolveEncodingName(rt, slice1);
+            }
+        }
+    }
+
+    try applyIoEncodingSpec(rt, io_h.get(), spec, use_default_int_when_nil, false, opts_h.get());
+    return io_h.get();
+}
+
+pub fn builtinIoSetEncodingByBom(rt: *Runtime, recv: Value) Error!Value {
+    const rio = try castIO(rt, recv);
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    if (!rio.binmode) return rt.raiseWith(rt.eArgumentError, "ASCII incompatible encoding needs binmode");
+    if (rio.int_enc != null) return rt.raiseWith(rt.eArgumentError, "encoding conversion is set");
+    if (rio.ext_enc) |ext| {
+        if (ext != .ascii_8bit) {
+            return rt.raisef(rt.eArgumentError, "encoding is set to {s} already", .{encoding.name(ext)});
+        }
+    }
+    if (!rio.readable) return Value.qnil;
+
+    const scope = rt.newScope();
+    defer scope.release();
+    const io_h = scope.hold(RIO, recv);
+
+    var buf: [4]u8 = undefined;
+    var n: usize = 0;
+    if (io_h.ptr().regular) {
+        while (n < buf.len) {
+            const got = try preadBlocking(rt, io_h.ptr().fd, buf[n..], io_h.ptr().offset + @as(i64, @intCast(n)));
+            if (got == 0) break;
+            n += got;
+        }
+    } else {
+        return Value.qnil;
+    }
+
+    var bom_len: usize = 0;
+    var bom_enc: ?encoding.Index = null;
+    if (n >= 3 and buf[0] == 0xEF and buf[1] == 0xBB and buf[2] == 0xBF) {
+        bom_len = 3;
+        bom_enc = .utf_8;
+    } else if (n >= 4 and buf[0] == 0xFF and buf[1] == 0xFE and buf[2] == 0x00 and buf[3] == 0x00) {
+        bom_len = 4;
+        bom_enc = .utf_32le;
+    } else if (n >= 2 and buf[0] == 0xFF and buf[1] == 0xFE) {
+        bom_len = 2;
+        bom_enc = .utf_16le;
+    } else if (n >= 2 and buf[0] == 0xFE and buf[1] == 0xFF) {
+        bom_len = 2;
+        bom_enc = .utf_16be;
+    } else if (n >= 4 and buf[0] == 0x00 and buf[1] == 0x00 and buf[2] == 0xFE and buf[3] == 0xFF) {
+        bom_len = 4;
+        bom_enc = .utf_32be;
+    }
+
+    if (bom_enc) |enc_idx| {
+        io_h.ptr().offset += @intCast(bom_len);
+        io_h.ptr().ext_enc = enc_idx;
+        return encoding.REncoding.of(rt, enc_idx);
+    }
+    return Value.qnil;
+}
+
+pub fn builtinIoApplyOpenOpts(rt: *Runtime, recv: Value, mode_arg: Value, opts_arg: Value) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const io_h = scope.hold(RIO, recv);
+    const mode_h = scope.holdRef(mode_arg);
+    const opts_h = scope.holdRef(opts_arg);
+
+    var spec: EncSpec = .{};
+    var binmode = false;
+    var textmode = false;
+
+    if (mode_h.get().isString()) {
+        if (parseModeFull(mode_h.get().cast(RString).slice())) |pm| {
+            binmode = pm.binmode;
+            textmode = pm.textmode;
+            if (pm.enc_spec.len > 0) {
+                spec = try parseEncSpecSlice(rt, pm.enc_spec);
+            }
+        }
+    }
+
+    if (!opts_h.get().isNil() and opts_h.get().isHash()) {
+        const RHash = @import("hash.zig").RHash;
+        const h = opts_h.get().cast(RHash);
+        if (try h.get(rt, Value.fromSymbolId(try rt.intern("binmode")))) |v| {
+            if (v.isTruthy()) binmode = true;
+        }
+        if (try h.get(rt, Value.fromSymbolId(try rt.intern("textmode")))) |v| {
+            if (v.isTruthy()) textmode = true;
+        }
+        if (binmode and textmode) {
+            return rt.raiseWith(rt.eArgumentError, "both textmode and binmode specified");
+        }
+        if (try h.get(rt, Value.fromSymbolId(try rt.intern("encoding")))) |v| {
+            if (!v.isNil() and spec.ext == null and spec.int == null) {
+                if (encoding.REncoding.indexOf(v)) |idx| {
+                    spec.ext = idx;
+                } else {
+                    const s = try encoding.REncoding.coerceToStr(rt, v);
+                    spec = try parseEncSpecSlice(rt, s.cast(RString).slice());
+                }
+            }
+        }
+        if (try h.get(rt, Value.fromSymbolId(try rt.intern("external_encoding")))) |v| {
+            if (!v.isNil() and spec.ext == null) {
+                spec.ext = try resolveEncodingArg(rt, v);
+            }
+        }
+        if (try h.get(rt, Value.fromSymbolId(try rt.intern("internal_encoding")))) |v| {
+            if (!v.isNil() and spec.int == null and !spec.explicit_no_int) {
+                if (encoding.REncoding.indexOf(v)) |idx| {
+                    spec.int = idx;
+                } else {
+                    const s = try encoding.REncoding.coerceToStr(rt, v);
+                    const sl = s.cast(RString).slice();
+                    if (std.mem.eql(u8, sl, "-")) {
+                        spec.explicit_no_int = true;
+                    } else {
+                        spec.int = try resolveEncodingName(rt, sl);
+                    }
+                }
+            }
+        }
+    }
+
+    io_h.ptr().binmode = binmode;
+    io_h.ptr().textmode = textmode;
+
+    try applyIoEncodingSpec(rt, io_h.get(), spec, true, binmode, opts_h.get());
+    if (spec.has_bom and io_h.ptr().readable) {
+        _ = try builtinIoSetEncodingByBom(rt, io_h.get());
+    }
+    return io_h.get();
 }
 
 pub fn builtinStrEndsWithNl(_: *Runtime, str: Value) Error!Value {
