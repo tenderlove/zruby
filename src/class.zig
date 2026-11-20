@@ -606,6 +606,22 @@ pub const RClass = struct {
         return cls.get();
     }
 
+    /// `Module#include?`
+    fn modIncludeP(rt: *Runtime, recv: Value, mod: Value) Error!Value {
+        if (!mod.isModule()) {
+            return rt.raisef(rt.eTypeError, "wrong argument type {s} (expected Module)", .{rt.nameOfClassOf(mod)});
+        }
+        var c = recv;
+        if (c.isHeapObject()) c = c.cast(RClass).super;
+        while (c.isHeapObject()) : (c = c.cast(RClass).super) {
+            if (isPrependedHead(c)) continue;
+            const resolved = c.resolveIClass();
+            if (resolved == recv) continue;
+            if (resolved == mod) return Value.qtrue;
+        }
+        return Value.qfalse;
+    }
+
     fn modAppendFeatures(rt: *Runtime, recv: Value, mod: Value) Error!Value {
         if (!mod.isClass() and !mod.isModule()) {
             return rt.raisef(rt.eTypeError, "wrong argument type {s} (expected Module)", .{rt.nameOfClassOf(mod)});
@@ -1431,6 +1447,7 @@ pub const RClass = struct {
         try rt.defineFrozenMethod(rt.cModule, "const_set", modConstSet);
         try rt.defineFrozenMethod(rt.cModule, "const_get", modConstGet);
         try rt.defineFrozenMethod(rt.cModule, "include", modInclude);
+        try rt.defineFrozenMethod(rt.cModule, "include?", modIncludeP);
         try rt.definePrivateFrozenMethod(rt.cModule, "append_features", modAppendFeatures);
         try rt.definePrivateFrozenMethod(rt.cModule, "included", modIncluded);
         try rt.defineSingletonMethod(rt.cModule, "nesting", modNesting);

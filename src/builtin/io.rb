@@ -83,6 +83,40 @@ class IO
   end
 
   # @frozen
+  #: (untyped) -> IO?
+  def self.try_convert obj
+    return obj if IO === obj
+    return nil unless Primitive.rb_respond_to(obj, :to_io)
+    res = obj.to_io
+    unless res.nil? || IO === res
+      raise TypeError, "can't convert #{obj.class} into IO (#{obj.class}#to_io gives #{res.class})"
+    end
+    res
+  end
+
+  # @frozen
+  #: (String, ?Integer?, ?Integer?, **untyped) -> String?
+  def self.read name, length = nil, offset = nil, **opts
+    open_opts = opts
+    unless opts.empty?
+      open_opts = opts.dup
+      open_opts.delete(:chomp)
+    end
+    name = File.path(name) unless Primitive.rb_builtin_is_string(name)
+    io = if name.start_with?("|")
+      popen(name[1..], "r", **open_opts)
+    else
+      File.open(name, "r", **open_opts)
+    end
+    begin
+      io.seek(offset) if offset
+      io.read(length)
+    ensure
+      io.close
+    end
+  end
+
+  # @frozen
   #: (untyped, ?(String | Integer | nil), ?(Integer | nil)) -> Integer
   def self.sysopen path, mode = "r", perm = 0o666
     path = File.path(path)
@@ -313,11 +347,15 @@ class IO
       limit = sep
       sep = $/
     end
-    return read(limit) if sep.nil?
+    if sep.nil?
+      line = read(limit)
+      $_ = line
+      return line
+    end
     unless Primitive.rb_builtin_is_string(sep)
       sep = String.try_convert(sep) || raise(TypeError, "no implicit conversion of #{sep.class} into String")
     end
-    Primitive.rb_builtin_io_gets(self, sep, limit)
+    $_ = Primitive.rb_builtin_io_gets(self, sep, limit)
   end
 
   # @frozen
@@ -743,8 +781,20 @@ class IO
   # @frozen
   #: (*untyped) -> nil
   def print *args
-    args.each do |arg|
+    args = [$_] if args.empty?
+    sep = $,
+    i = 0
+    while i < args.length
+      if i > 0 && !sep.nil?
+        Primitive.send(self, :write, if Primitive.rb_builtin_is_string(sep) then sep else sep.to_s end)
+      end
+      arg = args[i]
       Primitive.send(self, :write, if Primitive.rb_builtin_is_string(arg) then arg else arg.to_s end)
+      i += 1
+    end
+    rs = $\
+    unless rs.nil?
+      Primitive.send(self, :write, if Primitive.rb_builtin_is_string(rs) then rs else rs.to_s end)
     end
     nil
   end

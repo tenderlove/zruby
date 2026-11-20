@@ -90,10 +90,25 @@ pub const RString = extern struct {
         return object.mix64(h ^ @as(u64, @backingInt(idx)));
     }
 
-    /// `String#eql?`, and `String#==`
+    /// `String#eql?`
     fn strEql(_: *Runtime, recv: Value, other: Value) Error!Value {
         if (!other.isString()) return Value.qfalse;
         return Value.fromBool(eqlBytes(recv, other));
+    }
+
+    /// `String#==`
+    fn strEq(rt: *Runtime, recv: Value, other: Value) Error!Value {
+        if (recv.raw() == other.raw()) return Value.qtrue;
+        if (other.isString()) return Value.fromBool(eqlBytes(recv, other));
+        const scope = rt.newScope();
+        defer scope.release();
+        const recv_h = scope.holdRef(recv);
+        const other_h = scope.holdRef(other);
+        const id_to_str = try rt.intern("to_str");
+        const resp = try object.RObject.objRespondTo(rt, other_h.get(), Value.fromSymbolId(id_to_str));
+        if (!resp.isTruthy()) return Value.qfalse;
+        const res = try rt.funcall(other_h.get(), try rt.intern("=="), &.{recv_h.get()});
+        return Value.fromBool(res.isTruthy());
     }
 
     fn strCmp(_: *Runtime, recv: Value, other: Value) Error!Value {
@@ -746,7 +761,7 @@ pub const RString = extern struct {
         try rt.defineAllocFunc(rt.cString, stringAlloc);
         try rt.defineFrozenMethod(rt.cString, "hash", strHash);
         try rt.defineFrozenMethod(rt.cString, "eql?", strEql);
-        try rt.defineFrozenMethod(rt.cString, "==", strEql);
+        try rt.defineFrozenMethod(rt.cString, "==", strEq);
         try rt.defineFrozenMethod(rt.cString, "<=>", strCmp);
         try rt.defineFrozenMethod(rt.cString, "%", strFormat);
         try rt.defineFrozenMethod(rt.cString, "+", strPlus);
