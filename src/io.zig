@@ -1017,6 +1017,59 @@ pub fn builtinIoRewind(rt: *Runtime, recv: Value) Error!Value {
     return Value.fromInt(0);
 }
 
+pub fn builtinIoSeek(rt: *Runtime, recv: Value, amount_arg: Value, whence_arg: Value) Error!Value {
+    const rio = try castIO(rt, recv);
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    if (!amount_arg.isFixnum()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(amount_arg)});
+    const amount: i64 = amount_arg.toInt();
+
+    const whence: c_int = if (whence_arg.isFixnum()) blk: {
+        const w = whence_arg.toInt();
+        if (w != std.c.SEEK.SET and w != std.c.SEEK.CUR and w != std.c.SEEK.END) {
+            return errno.raise(rt, .INVAL, "lseek", null);
+        }
+        break :blk @intCast(w);
+    } else if (whence_arg.isSymbol()) blk: {
+        const sym = whence_arg.toSymbolId();
+        if (sym == try rt.intern("SET")) break :blk std.c.SEEK.SET;
+        if (sym == try rt.intern("CUR")) break :blk std.c.SEEK.CUR;
+        if (sym == try rt.intern("END")) break :blk std.c.SEEK.END;
+        return rt.raiseWith(rt.eArgumentError, "invalid whence");
+    } else {
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(whence_arg)});
+    };
+
+    const rc: i64 = if (rio.regular and whence == std.c.SEEK.CUR)
+        std.c.lseek(rio.fd, rio.offset + amount, std.c.SEEK.SET)
+    else
+        std.c.lseek(rio.fd, amount, whence);
+    if (rc < 0) return errno.raise(rt, std.c.errno(rc), "lseek", null);
+    if (rio.regular) rio.offset = rc;
+    return Value.fromInt(0);
+}
+
+pub fn builtinIoCloseOnExecP(rt: *Runtime, recv: Value) Error!Value {
+    const rio = try castIO(rt, recv);
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    const flags = std.c.fcntl(rio.fd, std.c.F.GETFD, @as(c_int, 0));
+    if (flags < 0) return errno.raise(rt, std.c.errno(flags), "fcntl", null);
+    return Value.fromBool((flags & std.c.FD_CLOEXEC) != 0);
+}
+
+pub fn builtinIoSetCloseOnExec(rt: *Runtime, recv: Value, val: Value) Error!Value {
+    const rio = try castIO(rt, recv);
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    const flags = std.c.fcntl(rio.fd, std.c.F.GETFD, @as(c_int, 0));
+    if (flags < 0) return errno.raise(rt, std.c.errno(flags), "fcntl", null);
+    const cloexec: c_int = std.c.FD_CLOEXEC;
+    const new_flags: c_int = if (val.isTruthy()) (flags | cloexec) else (flags & ~cloexec);
+    if (new_flags != flags) {
+        const rc = std.c.fcntl(rio.fd, std.c.F.SETFD, new_flags);
+        if (rc < 0) return errno.raise(rt, std.c.errno(rc), "fcntl", null);
+    }
+    return val;
+}
+
 fn readOneByte(rt: *Runtime, io_h: anytype) Error!?u8 {
     while (true) {
         const rio = io_h.ptr();
@@ -2100,17 +2153,17 @@ fn parseModeFull(mode: []const u8) ?ParsedMode {
     const m = clean_buf[0..clean_len];
     const eql = std.mem.eql;
     const oflag: std.c.O = if (eql(u8, m, "r"))
-        .{ .ACCMODE = .RDONLY }
+        .{ .ACCMODE = .RDONLY, .CLOEXEC = true }
     else if (eql(u8, m, "r+"))
-        .{ .ACCMODE = .RDWR }
+        .{ .ACCMODE = .RDWR, .CLOEXEC = true }
     else if (eql(u8, m, "w"))
-        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }
     else if (eql(u8, m, "w+"))
-        .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }
+        .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true }
     else if (eql(u8, m, "a"))
-        .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true }
     else if (eql(u8, m, "a+"))
-        .{ .ACCMODE = .RDWR, .CREAT = true, .APPEND = true }
+        .{ .ACCMODE = .RDWR, .CREAT = true, .APPEND = true, .CLOEXEC = true }
     else
         return null;
     return .{ .oflag = oflag, .binmode = is_bin, .textmode = is_text, .enc_spec = enc_spec };

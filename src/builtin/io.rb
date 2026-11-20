@@ -6,6 +6,10 @@ end
 class IO
   include Enumerable
 
+  SEEK_SET = 0
+  SEEK_CUR = 1
+  SEEK_END = 2
+
   module WaitReadable
   end
 
@@ -470,6 +474,33 @@ class IO
     Primitive.rb_builtin_io_pos(self)
   end
   alias tell pos
+
+  # @frozen
+  #: (Integer) -> Integer
+  def pos= pos
+    pos = Primitive.coerce_to(pos, :long)
+    Primitive.rb_builtin_io_seek(self, pos, SEEK_SET)
+    pos
+  end
+
+  # @frozen
+  #: (Integer, ?(Integer | Symbol)) -> Integer
+  def seek amount, whence = SEEK_SET
+    amount = Primitive.coerce_to(amount, :long)
+    Primitive.rb_builtin_io_seek(self, amount, whence)
+  end
+
+  # @frozen
+  #: () -> bool
+  def close_on_exec?
+    Primitive.rb_builtin_io_close_on_exec_p(self)
+  end
+
+  # @frozen
+  #: (boolish) -> boolish
+  def close_on_exec= val
+    Primitive.rb_builtin_io_set_close_on_exec(self, val)
+  end
 
   # @frozen
   #: () -> String?
