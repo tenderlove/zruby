@@ -38,7 +38,12 @@ class IO
     mode = Primitive.coerce_to(mode, :str) unless Primitive.rb_builtin_is_fixnum(mode)
     autoclose = opts.fetch(:autoclose, true)
     Primitive.rb_builtin_io_for_fd(self, fd, mode, autoclose, -1)
-    Primitive.rb_builtin_io_apply_open_opts(self, mode, opts)
+    begin
+      Primitive.rb_builtin_io_apply_open_opts(self, mode, opts)
+    rescue Exception
+      Primitive.rb_builtin_io_set_autoclose(self, false)
+      raise
+    end
     @path = File.path(opts[:path]) if opts[:path]
     self
   end
@@ -163,7 +168,12 @@ class IO
     mode = Primitive.coerce_to(mode, :str) unless Primitive.rb_builtin_is_fixnum(mode)
     autoclose = opts.fetch(:autoclose, true)
     io = Primitive.rb_builtin_io_for_fd(self, fd, mode, autoclose, -1)
-    Primitive.rb_builtin_io_apply_open_opts(io, mode, opts)
+    begin
+      Primitive.rb_builtin_io_apply_open_opts(io, mode, opts)
+    rescue Exception
+      Primitive.rb_builtin_io_set_autoclose(io, false)
+      raise
+    end
   end
 
   # @frozen
