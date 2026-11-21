@@ -2003,7 +2003,7 @@ fn preadBlocking(rt: *Runtime, fd: i32, buf: []u8, offset: i64) Error!usize {
             try rt.checkInterruptsBlocking();
             continue;
         }
-        if (job.err != .SUCCESS) return rt.raiseWith(rt.eIOError, "IO read failed");
+        if (job.err != .SUCCESS) return rt.raisef(rt.eIOError, "IO read failed ({s})", .{@tagName(job.err)});
         return job.n;
     }
 }
