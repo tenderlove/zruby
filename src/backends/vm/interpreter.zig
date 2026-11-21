@@ -3094,8 +3094,8 @@ pub const VM = struct {
                         continue :vm v.step(publish, pc);
                     },
                     .struct_aref => {
+                        self.ec.sp = sp;
                         regs[lir.ret] = struct_mod.aref(self.rt, regs[lir.arg(0)], def.structIndex()) catch |err| {
-                            self.ec.sp = sp;
                             try self.intoHandler(err, cursor, entry_sp);
                             continue :vm v.step(publish, pc);
                         };
