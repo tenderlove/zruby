@@ -687,6 +687,7 @@ pub fn builtinIoGets(rt: *Runtime, recv: Value, sep_val: Value, limit_val: Value
     }
     if (buf.items.len == 0) return Value.qnil;
     io_h.ptr().lineno += 1;
+    try rt.globalSet(try rt.intern("$."), Value.fromInt(io_h.ptr().lineno));
     return try decodeIoString(rt, io_h.ptr(), buf.items);
 }
 
@@ -1161,7 +1162,9 @@ pub fn builtinIoSetLineno(rt: *Runtime, recv: Value, val: Value) Error!Value {
     if (!val.isFixnum()) {
         return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(val)});
     }
-    rio.lineno = val.toInt();
+    const n = std.math.cast(c_int, val.toInt()) orelse
+        return rt.raiseWith(rt.eRangeError, "integer too big to convert to 'int'");
+    rio.lineno = n;
     return val;
 }
 

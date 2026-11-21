@@ -120,11 +120,7 @@ class IO
   #: (String, ?Integer?, ?Integer?) -> String?
   def self.binread name, length = nil, offset = nil
     name = File.path(name) unless Primitive.rb_builtin_is_string(name)
-    io = if name.start_with?("|")
-      popen(name[1..], "rb")
-    else
-      File.open(name, "rb")
-    end
+    io = File.open(name, "rb")
     begin
       io.seek(offset) if offset
       io.read(length)
@@ -394,7 +390,7 @@ class IO
   # @frozen
   #: (Integer) -> Integer
   def lineno= val
-    val = Primitive.coerce_to(val, :int)
+    val = Primitive.coerce_to(val, :long)
     Primitive.rb_builtin_io_set_lineno(self, val)
   end
 
@@ -835,6 +831,19 @@ class IO
   def << obj
     Primitive.send(self, :write, if Primitive.rb_builtin_is_string(obj) then obj else obj.to_s end)
     self
+  end
+
+  # @frozen
+  #: (String | Integer) -> (String | Integer)
+  def putc obj
+    raise IOError, "closed stream" if closed?
+    if Primitive.rb_builtin_is_string(obj)
+      Primitive.send(self, :write, obj[0, 1])
+    else
+      n = Primitive.coerce_to(obj, :long)
+      Primitive.send(self, :write, (n & 0xFF).chr)
+    end
+    obj
   end
 
   # @frozen
