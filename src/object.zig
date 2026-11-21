@@ -505,8 +505,12 @@ pub const ObjectHeader = extern struct {
     }
 
     fn canPrepareFields(self: *const ObjectHeader) bool {
+        return self.bits.layout == .block or self.bits.layout == .method or self.canPrepareEmbeddedField();
+    }
+
+    fn canPrepareEmbeddedField(self: *const ObjectHeader) bool {
         return switch (self.bits.layout) {
-            .block, .method, .array, .string, .hash, .set, .io, .regexp, .match_data, .exception, .struct_, .range, .data => true,
+            .array, .string, .hash, .set, .io, .regexp, .match_data, .exception, .struct_, .range, .data => true,
             else => false,
         };
     }
@@ -756,41 +760,82 @@ pub const RObject = struct {
         return bignum.RBignum.fromI128(rt, raw_id);
     }
 
+    /// An id in a dedicated word. Another Ractor may race to install one into a
+    /// shareable object, and the first to swap it in wins.
+    fn installId(rt: *Runtime, recv: Value, comptime slotOf: fn (Value) *Value) Error!Value {
+        const have = @atomicLoad(Value, slotOf(recv), .acquire);
+        if (have != Value.absent) return have;
+        const scope = rt.newScope();
+        defer scope.release();
+        const held = scope.holdRef(recv);
+        const id_val = try nextObjectId(rt);
+        const slot = slotOf(held.get());
+        if (@cmpxchgStrong(Value, slot, Value.absent, id_val, .acq_rel, .acquire)) |winner| return winner;
+        // Stored again for the barrier: the swap above told the collector nothing.
+        rt.heap.publishRef(held.get(), slot, id_val);
+        return id_val;
+    }
+
+    /// A frozen object can be shared between Ractors, so it can't take the shape
+    /// transition the usual way. `freeze` left the next field slot `undef`: swap the
+    /// id into it, and only the winner publishes the shape. A loser returns what won.
+    /// Nothing between the swap and the shape store can reach a safepoint, so the
+    /// collector never sees one without the other. Null when there's no free slot.
+    fn installFrozenId(rt: *Runtime, recv: Value) Error!?Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const obj = scope.hold(ObjectHeader, recv);
+        const id_val = try nextObjectId(rt);
+
+        var word = obj.ptr().shape();
+        if (word.layout == .none) {
+            if (!obj.ptr().canPrepareEmbeddedField()) return null;
+            var embedded = word;
+            embedded.layout = .embedded;
+            embedded.capacity = 1;
+            // A loser's shape was changed under it by the winner, and is re-read.
+            _ = @cmpxchgStrong(u32, ObjectHeader.shapeHalf(obj.ptr()), @bitCast(word), @bitCast(embedded), .acq_rel, .acquire);
+            word = obj.ptr().shape();
+        }
+        if (word.has_object_id) return obj.ptr().fieldsBase()[rt.shared.shapes.indexOf(word.id, rt.id_object_id).?];
+        if (word.layout != .embedded and word.layout != .spilled) return null;
+        const next_shape = (try rt.shared.shapes.transition(rt.mem, word.id, rt.id_object_id)) orelse return null;
+        const index = rt.shared.shapes.at(next_shape).field_count - 1;
+        const fields = obj.ptr().fieldsBase();
+        if (index >= fields.len) return null;
+        if (@cmpxchgStrong(Value, &fields[index], Value.qundef, id_val, .acq_rel, .acquire)) |winner| return winner;
+        rt.heap.publishRef(obj.ptr().fieldsOwner(), &fields[index], id_val);
+
+        var next = word;
+        next.id = next_shape;
+        next.has_object_id = true;
+        obj.ptr().setShape(next);
+        return id_val;
+    }
+
     pub fn objObjectId(rt: *Runtime, recv: Value) Error!Value {
         if (!recv.isHeapObject()) {
             const raw: i64 = @bitCast(recv.raw());
             return bignum.RBignum.fromI128(rt, raw);
         }
 
-        if (recv.header().bits.layout == .bignum) {
-            const big = recv.cast(RBignum);
-            if (big.object_id != Value.absent) return big.object_id;
-            const id_val = try nextObjectId(rt);
-            big.object_id = id_val;
-            return id_val;
-        }
-
-        if (recv.header().bits.layout == .float) {
-            const flt = recv.cast(RFloat);
-            if (flt.object_id != Value.absent) return flt.object_id;
-            const id_val = try nextObjectId(rt);
-            flt.object_id = id_val;
-            return id_val;
-        }
-
-        if (recv.isClass() or recv.isModule() or recv.isIClass()) {
-            const slot = &recv.cast(RClass).object_id;
-            const have = @atomicLoad(Value, slot, .acquire);
-            if (have != Value.absent) return have;
-            const scope = rt.newScope();
-            defer scope.release();
-            const cls = scope.holdRef(recv);
-            const id_val = try nextObjectId(rt);
-            const fresh = &cls.get().cast(RClass).object_id;
-            if (@cmpxchgStrong(Value, fresh, Value.absent, id_val, .acq_rel, .acquire)) |winner| return winner;
-            // Stored again for the barrier: the swap above told the collector nothing.
-            rt.heap.publishRef(cls.get(), fresh, id_val);
-            return id_val;
+        switch (recv.header().bits.layout) {
+            .bignum => return installId(rt, recv, struct {
+                fn slot(v: Value) *Value {
+                    return &v.cast(RBignum).object_id;
+                }
+            }.slot),
+            .float => return installId(rt, recv, struct {
+                fn slot(v: Value) *Value {
+                    return &v.cast(RFloat).object_id;
+                }
+            }.slot),
+            .class, .module, .iclass => return installId(rt, recv, struct {
+                fn slot(v: Value) *Value {
+                    return &v.cast(RClass).object_id;
+                }
+            }.slot),
+            else => {},
         }
 
         if (recv.header().shape().has_object_id) {
@@ -800,6 +845,8 @@ pub const RObject = struct {
             };
             return recv.header().fieldsBase()[idx];
         }
+
+        if (recv.isFrozen()) if (try installFrozenId(rt, recv)) |id| return id;
 
         const scope = rt.newScope();
         defer scope.release();

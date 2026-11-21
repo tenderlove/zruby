@@ -995,6 +995,24 @@ test "make_shareable leaves room for object_id in what it freezes" {
     );
 }
 
+test "Ractors racing for a shareable object's first object_id all get the same one" {
+    const mem = testing.allocator;
+    const proc = try @import("process.zig").Process.init(mem);
+    defer proc.deinit(mem);
+    const out = try proc.evalString(mem,
+        \\class Pt; def initialize(x) = (@x = x); end
+        \\kinds = { obj: -> { Pt.new(1) }, str: -> { +"s" }, ary: -> { [1] }, big: -> { 2**100 }, flt: -> { 1.0e300 }, cls: -> { Class.new } }
+        \\kinds.filter_map do |k, mk|
+        \\  objs = Ractor.make_shareable(Array.new(500) { mk.() })
+        \\  rs = 4.times.map { Ractor.new(objs) { |os| Ractor.receive; os.map(&:object_id) } }
+        \\  rs.each { |r| r << :go }
+        \\  ids = rs.map(&:value)
+        \\  k unless ids.uniq.size == 1 && ids.first == objs.map(&:object_id)
+        \\end.inspect
+    );
+    try testing.expectEqualStrings("[]", out.cast(@import("string.zig").RString).slice());
+}
+
 test "Ractor.new runs its block on another Ractor, and value and join wait for it" {
     const mem = testing.allocator;
     const proc = try @import("process.zig").Process.init(mem);
