@@ -21,10 +21,7 @@ class Ractor
       end
       name = name.to_str.dup.freeze
     end
-    args.each do |a|
-      next if Ractor.shareable?(a)
-      ::Kernel.raise NotImplementedError, "Ractor.new with unshareable arguments is not supported yet"
-    end
+    args = args.map { |a| Primitive.rb_ractor_copy(a) }
     native = Primitive.rb_getiv(block, :__symbol__) || Primitive.rb_getiv(block, :__method__)
     Primitive.rb_ractor_new(block, args, name, !native)
   end

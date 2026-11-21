@@ -16,6 +16,8 @@ const RBlock = @import("method.zig").RBlock;
 const RISeq = @import("iseq.zig").RISeq;
 const SymbolId = @import("symbol.zig").SymbolId;
 const RString = @import("string.zig").RString;
+const RClass = @import("class.zig").RClass;
+const handle = @import("handle.zig");
 const ObjectHeader = object.ObjectHeader;
 const Scheduler = @import("scheduler.zig").Scheduler;
 const line_program = @import("line_program.zig");
@@ -340,7 +342,7 @@ fn walk(rt: *Runtime, root: Value, mode: Mode) !Outcome {
                 v.freeze();
             },
         };
-        try pushChildren(rt, v, &stack);
+        try pushChildren(rt, v, &stack, .share);
     }
 
     var it = seen.keyIterator();
@@ -367,7 +369,8 @@ fn hasPlainFreeze(rt: *Runtime, v: Value) bool {
     return m.cast(RMethod).owner == rt.mKernel;
 }
 
-fn pushChildren(rt: *Runtime, v: Value, stack: *std.ArrayList(Value)) !void {
+/// `.copy` leaves out an exception's raw backtrace, which the copy shares.
+fn pushChildren(rt: *Runtime, v: Value, stack: *std.ArrayList(Value), comptime purpose: enum { share, copy }) !void {
     const h = v.header();
     switch (h.shape().layout) {
         .none, .side_table => {},
@@ -393,7 +396,11 @@ fn pushChildren(rt: *Runtime, v: Value, stack: *std.ArrayList(Value)) !void {
         .exception => {
             const e = v.cast(RException);
             try stack.appendSlice(rt.mem, &.{ e.message, e.path });
-            if (e.backtrace.isHeapObject()) try stack.appendSlice(rt.mem, e.backtrace.cast(ArrayBuffer).slice());
+            if (e.backtrace.isArray()) {
+                try stack.append(rt.mem, e.backtrace);
+            } else if (purpose == .share and e.backtrace.isHeapObject()) {
+                try stack.appendSlice(rt.mem, e.backtrace.cast(ArrayBuffer).slice());
+            }
         },
         .match_data => try stack.appendSlice(rt.mem, &.{ v.cast(RMatchData).str, v.cast(RMatchData).regexp }),
         else => {},
@@ -423,6 +430,191 @@ pub fn primitiveMakeShareable(rt: *Runtime, v: Value) Error!Value {
     pair.cast(RArray).pushPresized(rt.heap, sym);
     pair.cast(RArray).pushPresized(rt.heap, held.get());
     return pair;
+}
+
+pub fn primitiveCopy(rt: *Runtime, obj: Value) Error!Value {
+    if (!needsCopy(rt, obj)) return obj;
+    const scope = rt.newScope();
+    defer scope.release();
+    const root = scope.holdRef(obj);
+
+    const n = (collect(rt, root.get(), null) catch return error.OutOfMemory) orelse
+        return rt.raisef(rt.eRactorError, "can not copy {s} object.", .{rt.nameOfClassOf(root.get())});
+    const sources = scope.hold(ArrayBuffer, try ArrayBuffer.init(rt, n));
+    _ = collect(rt, root.get(), sources.ptr()) catch return error.OutOfMemory;
+
+    const copies = scope.hold(ArrayBuffer, try ArrayBuffer.init(rt, n));
+    // The entries of each copied hash or set, inserted last; nil for the rest.
+    const staged = scope.hold(ArrayBuffer, try ArrayBuffer.init(rt, n));
+    for (0..n) |i| {
+        try shallowCopy(rt, sources.ptr().slice()[i], copies, staged);
+    }
+
+    relink(rt, sources.ptr().slice(), copies.ptr().slice(), staged.ptr().slice()) catch return error.OutOfMemory;
+
+    for (0..n) |i| {
+        if (staged.ptr().slice()[i].isNil()) continue;
+        const is_set = copies.ptr().slice()[i].header().bits.layout == .set;
+        const step: usize = if (is_set) 1 else 2;
+        var j: usize = 0;
+        // Re-read every round: `put` can run Ruby, which can move all of these.
+        while (j < staged.ptr().slice()[i].cast(ArrayBuffer).len) : (j += step) {
+            const dst = copies.ptr().slice()[i];
+            const entries = staged.ptr().slice()[i].cast(ArrayBuffer).slice();
+            if (is_set) {
+                try dst.cast(hash.RSet).put(rt, entries[j], {});
+            } else {
+                try dst.cast(hash.RHash).put(rt, entries[j], entries[j + 1]);
+            }
+        }
+    }
+
+    for (0..n) |i| {
+        if (sources.ptr().slice()[i].isFrozen()) try object.freeze(rt, copies.ptr().slice()[i]);
+    }
+    return copies.ptr().slice()[0];
+}
+
+fn needsCopy(rt: *Runtime, v: Value) bool {
+    if (!v.isHeapObject() or object.isMarkedShareable(v) or kind(v) == .always) return false;
+    return !(v.isFrozen() and isShareable(rt, v));
+}
+
+fn copyable(v: Value) bool {
+    return switch (v.header().bits.layout) {
+        .string, .array, .set, .object, .struct_, .range, .exception => true,
+        .hash => !v.cast(hash.RHash).has_default_proc,
+        else => false,
+    };
+}
+
+/// What `primitiveCopy` copies, root first, into `out` when there is one. Returns
+/// how many, or null when one of them can't be copied. Never allocates on the
+/// heap, and visits in the same order every time on the same graph.
+fn collect(rt: *Runtime, root: Value, out: ?*ArrayBuffer) !?usize {
+    var stack: std.ArrayList(Value) = .empty;
+    defer stack.deinit(rt.mem);
+    var seen: std.AutoHashMapUnmanaged(Value, void) = .empty;
+    defer seen.deinit(rt.mem);
+
+    var n: usize = 0;
+    try stack.append(rt.mem, root);
+    while (stack.pop()) |v| {
+        if (!needsCopy(rt, v)) continue;
+        if ((try seen.getOrPut(rt.mem, v)).found_existing) continue;
+        if (!copyable(v)) return null;
+        if (out) |o| o.push(rt.heap, v);
+        n += 1;
+        try pushChildren(rt, v, &stack, .copy);
+    }
+    return n;
+}
+
+fn shallowCopy(rt: *Runtime, src_in: Value, copies: handle.Local(ArrayBuffer), staged: handle.Local(ArrayBuffer)) Error!void {
+    const scope = rt.newScope();
+    defer scope.release();
+    const src = scope.holdRef(src_in);
+    const cls = scope.holdRef(rt.realClassOf(src_in));
+    const stage = scope.holdRef(Value.qnil);
+
+    const copy = scope.holdRef(switch (src.get().header().bits.layout) {
+        .string => try RString.initFrom(rt, src.get(), cls.get()),
+        .array => blk: {
+            const len = src.get().cast(RArray).len();
+            const a = try RArray.init(rt, len, cls.get());
+            for (src.get().cast(RArray).slice()) |e| a.cast(RArray).pushPresized(rt.heap, e);
+            break :blk a;
+        },
+        .struct_ => blk: {
+            const st = try RStruct.alloc(rt, cls.get());
+            const from = src.get().cast(RStruct).values();
+            for (st.cast(RStruct).values(), from) |*slot, e| rt.heap.writeRef(st, slot, e);
+            break :blk st;
+        },
+        .range => blk: {
+            const r = src.get().cast(RRange);
+            break :blk try RRange.init(rt, cls.get(), r.begin, r.end, r.exclude_end);
+        },
+        .object, .exception => try RClass.classAllocate(rt, cls.get()),
+        .hash => blk: {
+            const size = src.get().cast(hash.RHash).size();
+            stage.set(try ArrayBuffer.init(rt, size * 2 + 1));
+            var it = src.get().cast(hash.RHash).iterator();
+            while (it.next() catch unreachable) |pair| {
+                stage.get().cast(ArrayBuffer).push(rt.heap, pair.key);
+                stage.get().cast(ArrayBuffer).push(rt.heap, pair.value);
+            }
+            const h = try hash.RHash.init(rt, size, cls.get());
+            h.cast(hash.RHash).by_identity = src.get().cast(hash.RHash).by_identity;
+            rt.heap.writeRef(h, &h.cast(hash.RHash).ifnone, src.get().cast(hash.RHash).ifnone);
+            break :blk h;
+        },
+        .set => blk: {
+            const size = src.get().cast(hash.RSet).size();
+            stage.set(try ArrayBuffer.init(rt, size + 1));
+            var it = src.get().cast(hash.RSet).iterator();
+            while (it.next() catch unreachable) |pair| stage.get().cast(ArrayBuffer).push(rt.heap, pair.key);
+            const h = try hash.RSet.init(rt, size, cls.get());
+            h.cast(hash.RSet).by_identity = src.get().cast(hash.RSet).by_identity;
+            break :blk h;
+        },
+        else => unreachable,
+    });
+    // Ivars, and an exception's message and backtrace.
+    _ = try object.objInitCopy(rt, copy.get(), src.get());
+    copies.ptr().push(rt.heap, copy.get());
+    staged.ptr().push(rt.heap, stage.get());
+}
+
+/// Points every reference in the copies, and in the staged entries, that names
+/// a source at that source's copy. Never allocates on the heap.
+fn relink(rt: *Runtime, sources: []const Value, copies: []const Value, staged: []const Value) !void {
+    var index: std.AutoHashMapUnmanaged(Value, u32) = .empty;
+    defer index.deinit(rt.mem);
+    try index.ensureTotalCapacity(rt.mem, @intCast(sources.len));
+    for (sources, 0..) |v, i| index.putAssumeCapacity(v, @intCast(i));
+
+    const Relinker = struct {
+        rt: *Runtime,
+        index: *const std.AutoHashMapUnmanaged(Value, u32),
+        copies: []const Value,
+
+        fn slots(self: @This(), owner: Value, vs: []Value) void {
+            for (vs) |*s| self.slot(owner, s);
+        }
+
+        fn slot(self: @This(), owner: Value, s: *Value) void {
+            if (!s.isHeapObject()) return;
+            const i = self.index.get(s.*) orelse return;
+            self.rt.heap.writeRef(owner, s, self.copies[i]);
+        }
+    };
+    const r: Relinker = .{ .rt = rt, .index = &index, .copies = copies };
+
+    for (copies, staged) |c, st| {
+        const h = c.header();
+        switch (h.shape().layout) {
+            .none, .side_table => {},
+            .embedded, .spilled => r.slots(h.fieldsOwner(), h.fieldsBase()[0..rt.shared.shapes.at(h.shape().id).field_count]),
+        }
+        switch (h.bits.layout) {
+            .array => r.slots(c.cast(RArray).buf, c.cast(RArray).slice()),
+            .struct_ => r.slots(c, c.cast(RStruct).values()),
+            .range => {
+                r.slot(c, &c.cast(RRange).begin);
+                r.slot(c, &c.cast(RRange).end);
+            },
+            .exception => {
+                const e = c.cast(RException);
+                r.slot(c, &e.message);
+                r.slot(c, &e.path);
+                if (e.backtrace.isArray()) r.slot(c, &e.backtrace);
+            },
+            .hash => r.slot(c, &c.cast(hash.RHash).ifnone),
+            else => {},
+        }
+        if (!st.isNil()) r.slots(st, st.cast(ArrayBuffer).slice());
+    }
 }
 
 const testing = std.testing;
@@ -566,6 +758,47 @@ test "Ractor.new rejects a block that reaches outer locals or yields" {
             "\"can not isolate a Proc because it uses 'yield'.\", " ++
             "\"can not isolate a Proc because it accesses outer variables (w) and uses 'yield'.\", " ++
             "2, 4, \"5\"]",
+        out.cast(RString).slice(),
+    );
+}
+
+test "Ractor.new copies unshareable arguments, keeping shared and cyclic references" {
+    const mem = testing.allocator;
+    const proc = try @import("process.zig").Process.init(mem);
+    defer proc.deinit(mem);
+    const out = try proc.evalString(mem,
+        \\class Foo; def initialize = (@a = "x"; @b = [1]); def ab = [@a, @b]; end
+        \\class MyA < Array; end
+        \\S = Struct.new(:x, :y)
+        \\s = "hi"
+        \\cyc = [s, s]; cyc << cyc
+        \\h = Hash.new(5); h[[1]] = s
+        \\idh = {}.compare_by_identity; idh["k"] = 1
+        \\fs = "f".freeze
+        \\fa = [+"m"].freeze
+        \\e = (raise "boom" rescue $!)
+        \\err = ->(v) { Ractor.new(v) { |o| o } rescue $!.message }
+        \\[
+        \\  Ractor.new(s) { |o| [o, o.frozen?] }.value,
+        \\  Ractor.new(cyc) { |o| [o[0].equal?(o[1]), o[2].equal?(o), o[0]] }.value,
+        \\  Ractor.new(h) { |o| [o[[1]], o[:none]] }.value,
+        \\  Ractor.new(idh) { |o| [o.compare_by_identity?, o.size] }.value,
+        \\  Ractor.new(Foo.new) { |o| [o.class, o.ab] }.value,
+        \\  Ractor.new(S.new(+"a", [2])) { |o| o.to_a }.value,
+        \\  Ractor.new(MyA.new) { |o| o.class }.value,
+        \\  Ractor.new(fa) { |o| [o.frozen?, o[0].frozen?] }.value,
+        \\  Ractor.new(e) { |o| [o.message, o.backtrace.size > 0] }.value,
+        \\  Ractor.new(fs) { |o| o }.value.equal?(fs),
+        \\  Ractor.new(s) { |o| o }.value.equal?(s),
+        \\  err.(proc { }),
+        \\  err.([1, proc { }]),
+        \\  err.(Hash.new { }),
+        \\].inspect
+    );
+    try testing.expectEqualStrings(
+        "[[\"hi\", false], [true, true, \"hi\"], [\"hi\", 5], [true, 1], [Foo, [\"x\", [1]]], [\"a\", [2]], MyA, " ++
+            "[true, false], [\"boom\", true], true, false, \"can not copy Proc object.\", " ++
+            "\"can not copy Array object.\", \"can not copy Hash object.\"]",
         out.cast(RString).slice(),
     );
 }
