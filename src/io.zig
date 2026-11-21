@@ -2739,13 +2739,13 @@ fn applyIoEncodingSpec(
         final_int = null;
     } else {
         const def_ext = encoding.REncoding.indexOf(rt.shared.default_external_encoding) orelse .ascii_8bit;
-        const def_int = encoding.REncoding.indexOf(rt.shared.default_internal_encoding);
+        const def_int = if (spec.explicit_no_int) null else (spec.int orelse encoding.REncoding.indexOf(rt.shared.default_internal_encoding));
         if (def_ext != .ascii_8bit and def_int != null) {
             final_ext = def_ext;
             final_int = if (def_int.? == def_ext) null else def_int.?;
         } else {
             final_ext = null;
-            final_int = null;
+            final_int = if (spec.int != null and !spec.explicit_no_int) spec.int else null;
         }
     }
 

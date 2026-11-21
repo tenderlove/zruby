@@ -659,6 +659,13 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
             e.print(rt, rt.ec().errinfo);
             std.process.exit(1);
         },
+        error.FileNotFound => {
+            var ebuf: [512]u8 = undefined;
+            var efw = std.Io.File.stderr().writerStreaming(io, &ebuf);
+            efw.interface.print("zruby: No such file or directory -- {s} (LoadError)\n", .{label}) catch {};
+            efw.interface.flush() catch {};
+            std.process.exit(1);
+        },
         else => |other| return other,
     };
 

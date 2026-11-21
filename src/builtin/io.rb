@@ -323,6 +323,7 @@ class IO
           w.close
           io = Primitive.rb_builtin_io_for_fd(self, r, mode, true, pid)
         end
+        Primitive.rb_builtin_io_apply_open_opts(io, mode, opts)
         return io unless block_given?
         begin
           return yield(io)
@@ -343,6 +344,7 @@ class IO
     end
 
     io = Primitive.rb_builtin_io_popen(self, argv, exe, env_pairs, mode, chdir, err_to_out, unsetenv)
+    Primitive.rb_builtin_io_apply_open_opts(io, mode, opts)
     return io unless block_given?
     begin
       yield io
