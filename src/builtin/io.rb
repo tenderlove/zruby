@@ -356,25 +356,38 @@ class IO
   # @frozen
   #: (?(String | Integer)?, ?Integer?, ?chomp: bool) -> String?
   def gets sep = $/, limit = nil, chomp: false
-    if sep.is_a?(Integer) && limit.nil?
-      limit = sep
-      sep = $/
+    sep, limit = io_parse_gets_args(sep, limit)
+    line = io_gets_raw(sep, limit, chomp)
+    $_ = line
+  end
+
+  private def io_parse_gets_args sep, limit
+    if !sep.nil? && !Primitive.rb_builtin_is_string(sep) && limit.nil?
+      if sep.is_a?(Integer)
+        limit = sep
+        sep = $/
+      elsif Primitive.rb_respond_to(sep, :to_str)
+        sep = String.try_convert(sep) || raise(TypeError, "no implicit conversion of #{sep.class} into String")
+      elsif Primitive.rb_respond_to(sep, :to_int)
+        limit = Primitive.coerce_to(sep, :long)
+        sep = $/
+      else
+        raise TypeError, "no implicit conversion of #{sep.class} into String"
+      end
     end
     limit = Primitive.coerce_to(limit, :long) if !limit.nil? && !limit.is_a?(Integer)
-    if sep.nil?
-      line = read(limit)
-      line = line.chomp if chomp && line
-      $_ = line
-      return line
-    end
-    unless Primitive.rb_builtin_is_string(sep)
+    if !sep.nil? && !Primitive.rb_builtin_is_string(sep)
       sep = String.try_convert(sep) || raise(TypeError, "no implicit conversion of #{sep.class} into String")
     end
+    [sep, limit]
+  end
+
+  private def io_gets_raw sep, limit, chomp
     line = Primitive.rb_builtin_io_gets(self, sep, limit)
-    if chomp && line
+    if chomp && line && !sep.nil?
       line = sep == "\n" ? line.chomp : line.chomp(sep)
     end
-    $_ = line
+    line
   end
 
   # @frozen
@@ -461,11 +474,14 @@ class IO
   end
 
   # @frozen
-  #: (?String?, ?Integer?) { (String) -> void } -> self
-  #: (?String?, ?Integer?) -> Enumerator[String, self]
-  def each_line sep = $/, limit = nil
-    return enum_for(:each_line, sep, limit) unless block_given?
-    while line = gets(sep, limit)
+  #: (?(String | Integer)?, ?Integer?, **untyped) { (String) -> void } -> self
+  #: (?(String | Integer)?, ?Integer?, **untyped) -> Enumerator[String, self]
+  def each_line sep = $/, limit = nil, chomp: false, **opts
+    return enum_for(:each_line, sep, limit, chomp: chomp) unless block_given?
+    sep, limit = io_parse_gets_args(sep, limit)
+    raise ArgumentError, "invalid limit: 0 for each_line" if limit == 0
+    limit = nil if limit && limit < 0
+    while line = io_gets_raw(sep, limit, chomp)
       yield line
     end
     self
@@ -473,7 +489,7 @@ class IO
   alias each each_line
 
   # @frozen
-  #: (?String?, ?Integer?, ?chomp: bool) -> String
+  #: (?(String | Integer)?, ?Integer?, ?chomp: bool) -> String
   def readline sep = $/, limit = nil, chomp: false
     res = gets(sep, limit, chomp: chomp)
     raise EOFError, "end of file reached" if res.nil?
@@ -481,11 +497,45 @@ class IO
   end
 
   # @frozen
-  #: (?String?, ?Integer?) -> Array[String]
-  def readlines sep = $/, limit = nil
+  #: (?(String | Integer)?, ?Integer?, **untyped) -> Array[String]
+  def readlines sep = $/, limit = nil, chomp: false, **opts
+    sep, limit = io_parse_gets_args(sep, limit)
+    raise ArgumentError, "invalid limit: 0 for readlines" if limit == 0
+    limit = nil if limit && limit < 0
     lines = []
-    each_line(sep, limit) { |line| lines << line }
+    while line = io_gets_raw(sep, limit, chomp)
+      lines << line
+    end
     lines
+  end
+
+  # @frozen
+  #: (String, ?(String | Integer)?, ?Integer?, **untyped) { (String) -> void } -> nil
+  #: (String, ?(String | Integer)?, ?Integer?, **untyped) -> Enumerator[String, nil]
+  def self.foreach name, sep = $/, limit = nil, **opts, &block
+    return enum_for(:foreach, name, sep, limit, **opts) unless block_given?
+    path = File.path(name) unless Primitive.rb_builtin_is_string(name)
+    path ||= name
+    open_opts = opts.dup
+    chomp = open_opts.delete(:chomp) || false
+    mode = open_opts.delete(:mode) || "r"
+    File.open(path, mode, **open_opts) do |f|
+      f.each_line(sep, limit, chomp: chomp, &block)
+    end
+    $_ = nil
+  end
+
+  # @frozen
+  #: (String, ?(String | Integer)?, ?Integer?, **untyped) -> Array[String]
+  def self.readlines name, sep = $/, limit = nil, **opts
+    path = File.path(name) unless Primitive.rb_builtin_is_string(name)
+    path ||= name
+    open_opts = opts.dup
+    chomp = open_opts.delete(:chomp) || false
+    mode = open_opts.delete(:mode) || "r"
+    File.open(path, mode, **open_opts) do |f|
+      f.readlines(sep, limit, chomp: chomp)
+    end
   end
 
   # @frozen

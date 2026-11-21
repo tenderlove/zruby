@@ -192,6 +192,19 @@ fn popPushbackByte(rio: *RIO) ?u8 {
     return b;
 }
 
+fn pushPushbackByte(rt: *Runtime, io_h: anytype, b: u8) Error!void {
+    const cur_len = pushbackLen(io_h.ptr());
+    const new_s = try RString.initSizedBuffer(rt, cur_len + 1, rt.cString);
+    const new_rs = new_s.cast(RString);
+    new_rs.len = cur_len + 1;
+    const dst: [*]u8 = @constCast(new_rs.slice().ptr);
+    if (cur_len > 0) {
+        @memcpy(dst[0..cur_len], io_h.ptr().pushback.cast(RString).slice());
+    }
+    dst[cur_len] = b;
+    io_h.ptr().pushback = new_s;
+}
+
 pub fn builtinIoEofP(rt: *Runtime, recv: Value) Error!Value {
     const scope = rt.newScope();
     defer scope.release();
@@ -631,7 +644,8 @@ pub fn builtinIoRead(rt: *Runtime, recv: Value, len_arg: Value) Error!Value {
 
 pub fn builtinIoGets(rt: *Runtime, recv: Value, sep_val: Value, limit_val: Value) Error!Value {
     _ = try castIO(rt, recv);
-    const sep = sep_val.cast(RString).slice();
+    const has_sep = !sep_val.isNil();
+    const paragraph = has_sep and sep_val.cast(RString).len == 0;
     const limit: ?usize = if (limit_val.isNil()) null else blk: {
         if (!limit_val.isFixnum()) {
             if (limit_val.isBignum()) {
@@ -649,14 +663,27 @@ pub fn builtinIoGets(rt: *Runtime, recv: Value, sep_val: Value, limit_val: Value
     const io_h = scope.hold(RIO, recv);
     const sep_h = scope.holdRef(sep_val);
 
-    if (limit == 0) return rt.raiseWith(rt.eArgumentError, "invalid limit: 0 for gets");
+    if (limit == 0) return try decodeIoString(rt, io_h.ptr(), "");
 
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(rt.mem);
 
-    const paragraph = sep.len == 0;
+    const ext_idx = io_h.ptr().ext_enc orelse encoding.REncoding.indexOf(rt.default_external_encoding) orelse .ascii_8bit;
+    const onig_enc = if (encoding.get(ext_idx).max_len > 1) encoding.onig.encodingFor(ext_idx) else null;
+    var char_pos: usize = 0;
+
     while (true) {
-        if (limit) |lim| if (buf.items.len >= lim) break;
+        if (limit) |lim| if (buf.items.len >= lim) {
+            if (onig_enc == null or buf.items.len >= lim + 16) break;
+            while (char_pos < buf.items.len) {
+                switch (encoding.onig.preciseLen(onig_enc.?, buf.items[char_pos..])) {
+                    .char => |w| char_pos += w,
+                    .invalid => char_pos += 1,
+                    .needmore => break,
+                }
+            }
+            if (char_pos >= buf.items.len) break;
+        };
         const rio = io_h.ptr();
         if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
         if (!rio.readable) return rt.raiseWith(rt.eIOError, "not opened for reading");
@@ -675,11 +702,21 @@ pub fn builtinIoGets(rt: *Runtime, recv: Value, sep_val: Value, limit_val: Value
             if (n == 0) break;
             if (paragraph and buf.items.len == 0 and byte[0] == '\n') continue;
             try buf.append(rt.mem, byte[0]);
-            const s = sep_h.get().cast(RString).slice();
             if (paragraph) {
-                if (std.mem.endsWith(u8, buf.items, "\n\n")) break;
-            } else if (buf.items.len >= s.len and std.mem.endsWith(u8, buf.items, s)) {
-                break;
+                if (std.mem.endsWith(u8, buf.items, "\n\n")) {
+                    while (try readOneByte(rt, io_h)) |extra| {
+                        if (extra != '\n') {
+                            try pushPushbackByte(rt, io_h, extra);
+                            break;
+                        }
+                    }
+                    break;
+                }
+            } else if (has_sep) {
+                const s = sep_h.get().cast(RString).slice();
+                if (buf.items.len >= s.len and std.mem.endsWith(u8, buf.items, s)) {
+                    break;
+                }
             }
         } else {
             try rt.checkThreadInterrupt(true);
@@ -2742,6 +2779,7 @@ pub fn builtinIoSetEncoding(rt: *Runtime, recv: Value, v1: Value, has_v2: Value,
             }
         }
     } else if (!v1_h.get().isNil()) {
+        use_default_int_when_nil = true;
         if (encoding.REncoding.indexOf(v1_h.get())) |idx| {
             spec.ext = idx;
         } else {
