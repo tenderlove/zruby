@@ -875,7 +875,9 @@ class IO
   # @frozen
   #: () -> IO
   def dup
-    Primitive.rb_builtin_io_dup self
+    copy = Primitive.rb_builtin_io_dup self
+    copy.sync = sync
+    copy
   end
 
   # @frozen
@@ -889,6 +891,7 @@ class IO
     file = File.open(File.path(other), mode || Primitive.rb_io_access_mode(self))
     begin
       Primitive.rb_io_reopen(self, file, false)
+      @sync = file.sync
     ensure
       file.close
     end
