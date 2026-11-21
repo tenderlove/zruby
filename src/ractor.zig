@@ -80,6 +80,7 @@ pub const RRactor = struct {
     /// The ports to tell when it terminates, as `[port, next]` Arrays linked under
     /// `state.mutex`.
     monitors: Value = Value.qnil,
+    object_id: Value = Value.absent,
 
     fn init(rt: *Runtime, state: *State) !Value {
         const words = try rt.heap.allocCell(@sizeOf(RRactor));
@@ -104,6 +105,7 @@ pub const RPort = struct {
     id: u32,
     closed: bool = false,
     mutex: std.Io.Mutex = .init,
+    object_id: Value = Value.absent,
 
     fn init(rt: *Runtime, owner: Value, id: u32) !Value {
         const scope = rt.newScope();
@@ -1001,7 +1003,7 @@ test "Ractors racing for a shareable object's first object_id all get the same o
     defer proc.deinit(mem);
     const out = try proc.evalString(mem,
         \\class Pt; def initialize(x) = (@x = x); end
-        \\kinds = { obj: -> { Pt.new(1) }, str: -> { +"s" }, ary: -> { [1] }, big: -> { 2**100 }, flt: -> { 1.0e300 }, cls: -> { Class.new } }
+        \\kinds = { obj: -> { Pt.new(1) }, str: -> { +"s" }, ary: -> { [1] }, big: -> { 2**100 }, flt: -> { 1.0e300 }, cls: -> { Class.new }, port: -> { Ractor::Port.new }, ractor: -> { Ractor.current } }
         \\kinds.filter_map do |k, mk|
         \\  objs = Ractor.make_shareable(Array.new(500) { mk.() })
         \\  rs = 4.times.map { Ractor.new(objs) { |os| Ractor.receive; os.map(&:object_id) } }

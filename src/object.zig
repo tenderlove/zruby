@@ -835,6 +835,16 @@ pub const RObject = struct {
                     return &v.cast(RClass).object_id;
                 }
             }.slot),
+            .ractor => return installId(rt, recv, struct {
+                fn slot(v: Value) *Value {
+                    return &v.cast(RRactor).object_id;
+                }
+            }.slot),
+            .port => return installId(rt, recv, struct {
+                fn slot(v: Value) *Value {
+                    return &v.cast(RPort).object_id;
+                }
+            }.slot),
             else => {},
         }
 
@@ -1493,13 +1503,13 @@ pub fn forEachReference(
         },
         .ractor => {
             const r = v.cast(RRactor);
-            inline for (.{ &r.name, &r.location, &r.body, &r.args, &r.value, &r.port, &r.monitors }) |slot| {
+            inline for (.{ &r.name, &r.location, &r.body, &r.args, &r.value, &r.port, &r.monitors, &r.object_id }) |slot| {
                 if (slot.isHeapObject()) visit(ctx, slot);
             }
         },
         .port => {
             const p = v.cast(RPort);
-            inline for (.{ &p.owner, &p.head, &p.tail }) |slot| {
+            inline for (.{ &p.owner, &p.head, &p.tail, &p.object_id }) |slot| {
                 if (slot.isHeapObject()) visit(ctx, slot);
             }
         },
