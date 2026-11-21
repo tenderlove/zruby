@@ -3659,11 +3659,15 @@ pub const VM = struct {
                 const x: GetGlobal = @bitCast(v.words[pc]);
                 if (self.rt.ractor_id != 0) {
                     self.ec.sp = sp;
-                    self.rt.checkGlobalAccess(v.iseq.symbolIds()[x.sym]) catch |err| {
-                        try self.intoHandler(err, cursor, entry_sp);
-                        continue :vm v.step(publish, pc);
-                    };
+                    try self.intoHandler(self.rt.raiseGlobalAccess(v.iseq.symbolIds()[x.sym]), cursor, entry_sp);
+                    continue :vm v.step(publish, pc);
                 }
+                regs[x.dst] = self.rt.globalGet(v.iseq.symbolIds()[x.sym]);
+                pc += 1;
+                continue :vm v.step(publish, pc);
+            },
+            .ldrrglobal => {
+                const x: GetGlobal = @bitCast(v.words[pc]);
                 regs[x.dst] = self.rt.globalGet(v.iseq.symbolIds()[x.sym]);
                 pc += 1;
                 continue :vm v.step(publish, pc);
@@ -4525,6 +4529,7 @@ pub const Encoded = union(Op) {
     invokebuiltin: InvokeBuiltin,
     strglobal: SetGlobal,
     ldrglobal: GetGlobal,
+    ldrrglobal: GetGlobal,
     pusharg: PushArg,
     pushcount: PushCount,
     ldrarg: LoadIncoming,
@@ -4647,6 +4652,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .invokebuiltin => .{ .invokebuiltin = @bitCast(word) },
         .strglobal => .{ .strglobal = @bitCast(word) },
         .ldrglobal => .{ .ldrglobal = @bitCast(word) },
+        .ldrrglobal => .{ .ldrrglobal = @bitCast(word) },
         .pusharg => .{ .pusharg = @bitCast(word) },
         .pushcount => .{ .pushcount = @bitCast(word) },
         .ldrarg => .{ .ldrarg = @bitCast(word) },
@@ -4913,6 +4919,11 @@ const Pools = struct {
             }),
             .ldrglobal => |x| @bitCast(GetGlobal{
                 .op = .ldrglobal,
+                .dst = try p.reg(x.dst),
+                .sym = try p.symbolIndex(x.name),
+            }),
+            .ldrrglobal => |x| @bitCast(GetGlobal{
+                .op = .ldrrglobal,
                 .dst = try p.reg(x.dst),
                 .sym = try p.symbolIndex(x.name),
             }),
@@ -5878,6 +5889,7 @@ pub fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir
         .ldrexc => |x| .{ .ldrexc = .{ .dst = x.dst } },
         .strexc => |x| .{ .strexc = .{ .src = x.src } },
         .ldrglobal => |x| .{ .ldrglobal = .{ .dst = x.dst, .name = try symbolAt(rt, iseq, x.sym) } },
+        .ldrrglobal => |x| .{ .ldrrglobal = .{ .dst = x.dst, .name = try symbolAt(rt, iseq, x.sym) } },
         .strglobal => |x| .{ .strglobal = .{ .name = try symbolAt(rt, iseq, x.sym), .src = x.src } },
         .pusharg => |x| .{ .pusharg = .{ .src = x.src } },
         .pushcount => |x| .{ .pushcount = .{ .count = x.count } },
@@ -6432,6 +6444,7 @@ test "every instruction survives a trip through the ISeq" {
         .{ .invokebuiltin = .{ .index = 3, .argc = 2 } },
         .{ .strglobal = .{ .name = "$gvar", .src = 1 } },
         .{ .ldrglobal = .{ .dst = 1, .name = "$gvar" } },
+        .{ .ldrrglobal = .{ .dst = 1, .name = "$stdout" } },
         .{ .pusharg = .{ .src = 1 } },
         .{ .pushcount = .{ .count = 4 } },
         .{ .ldrarg = .{ .dst = 1, .back = 2 } },

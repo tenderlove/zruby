@@ -101,6 +101,8 @@ pub const Immediate = union(enum) {
 
 pub const CmpKind = enum { lt, lte, gt, gte };
 
+pub const GlobalRead = struct { dst: Reg, name: []const u8 };
+
 pub const LirInsn = union(enum) {
     alen: struct { dst: Reg, src: Reg },
     mov: struct { dst: Reg, src: Reg },
@@ -197,7 +199,9 @@ pub const LirInsn = union(enum) {
     ldrclsivar: struct { dst: Reg, recv: Reg, name: []const u8 },
     invokebuiltin: struct { index: u16, argc: u8, saved: u16 = 0 },
     strglobal: struct { name: []const u8, src: Reg },
-    ldrglobal: struct { dst: Reg, name: []const u8 },
+    ldrglobal: GlobalRead,
+    /// A global each Ractor has its own copy of, so the read never raises.
+    ldrrglobal: GlobalRead,
     pusharg: struct { src: Reg },
     pushcount: struct { count: u16 },
     ldrarg: struct { dst: Reg, back: u16 },
@@ -438,6 +442,7 @@ pub const LirInsn = union(enum) {
             .ldrblock,
             .ldrexc,
             .ldrglobal,
+            .ldrrglobal,
             .ldrep,
             .ldrlayout,
             => |x| op.writes(x.dst),
@@ -1046,10 +1051,10 @@ const LirAssembler = struct {
                 .dst = site.write(insn),
                 .cref = try site.read(x.cref),
             } }),
-            .get_global => |x| try self.append(mem, insn, .{ .ldrglobal = .{
-                .dst = site.write(insn),
-                .name = x.name,
-            } }),
+            .get_global => |x| if (@import("../../ractor.zig").isLocalGlobal(x.name))
+                try self.append(mem, insn, .{ .ldrrglobal = .{ .dst = site.write(insn), .name = x.name } })
+            else
+                try self.append(mem, insn, .{ .ldrglobal = .{ .dst = site.write(insn), .name = x.name } }),
             .set_global => |x| try self.append(mem, insn, .{ .strglobal = .{
                 .src = try site.read(x.value),
                 .name = x.name,
@@ -2906,7 +2911,7 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try w.print(", ", .{});
             try writeReg(x.end, w);
         },
-        .ldrglobal => |x| {
+        .ldrglobal, .ldrrglobal => |x| {
             try writeReg(x.dst, w);
             try w.print(" (\"{s}\")", .{x.name});
         },

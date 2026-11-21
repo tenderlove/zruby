@@ -1193,21 +1193,17 @@ pub const Runtime = struct {
         return self.vm.backref();
     }
 
-    /// The globals a non-main Ractor may touch. Each has its own value per Ractor.
-    const ractor_local_globals = std.StaticStringMap(void).initComptime(.{
-        .{"$stdin"}, .{"$stdout"}, .{"$>"},  .{"$stderr"}, .{"$VERBOSE"}, .{"$-v"}, .{"$-w"},
-        .{"$DEBUG"}, .{"$-d"},     .{"$_"},  .{"$/"},      .{"$-0"},      .{"$-i"}, .{"$-p"},
-        .{"$-l"},    .{"$-a"},     .{"$$"},  .{"$?"},      .{"$~"},       .{"$&"},  .{"$`"},
-        .{"$'"},     .{"$+"},      .{"$!"},  .{"$@"},
-    });
-
     fn isRactorLocalGlobal(self: *const Runtime, id: SymbolId) bool {
-        return ractor_local_globals.has(self.shared.symbols.nameOf(id));
+        return @import("ractor.zig").isLocalGlobal(self.shared.symbols.nameOf(id));
     }
 
     /// For Ruby code and C extensions. Zig callers read globals without it.
     pub fn checkGlobalAccess(self: *Runtime, id: SymbolId) Error!void {
         if (self.ractor_id == 0 or self.isRactorLocalGlobal(id)) return;
+        return self.raiseGlobalAccess(id);
+    }
+
+    pub fn raiseGlobalAccess(self: *Runtime, id: SymbolId) Error {
         return self.raisef(self.eRactorIsolationError, "can not access global variable {s} from non-main Ractor", .{self.shared.symbols.nameOf(id)});
     }
 

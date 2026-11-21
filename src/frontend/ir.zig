@@ -838,8 +838,9 @@ pub const Instruction = union(InstructionName) {
             // Env frame slots.
             .getlocal => Effect.readOnly(.Locals),
             .setlocal => Effect.writeOnly(.Locals),
-            // Both raise from a non-main Ractor for a global it may not touch.
-            .get_global => Effect.readWrite(.Heap, .Raise),
+            // Both raise from a non-main Ractor for a global it may not touch, but
+            // reading a Ractor-local one never raises. Writing one can (`$/ = 1`).
+            .get_global => |x| if (@import("../ractor.zig").isLocalGlobal(x.name)) Effect.readOnly(.Heap) else Effect.readWrite(.Heap, .Raise),
             .loadself => Effect.readOnly(.Self),
             .set_global => Effect.writeOnly(effect.AbstractHeap.Heap.unionWith(.Raise)),
 

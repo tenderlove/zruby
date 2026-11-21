@@ -598,6 +598,18 @@ pub fn primitiveInfo(rt: *Runtime, r: Value) Error!Value {
 
 /// Can `v` be reached from more than one Ractor? Deep-frozen graphs are, and are
 /// marked on the way out so the next ask is one bit test.
+/// The globals a non-main Ractor may touch. Each has its own value per Ractor.
+const local_globals = std.StaticStringMap(void).initComptime(.{
+    .{"$stdin"}, .{"$stdout"}, .{"$>"},  .{"$stderr"}, .{"$VERBOSE"}, .{"$-v"}, .{"$-w"},
+    .{"$DEBUG"}, .{"$-d"},     .{"$_"},  .{"$/"},      .{"$-0"},      .{"$-i"}, .{"$-p"},
+    .{"$-l"},    .{"$-a"},     .{"$$"},  .{"$?"},      .{"$~"},       .{"$&"},  .{"$`"},
+    .{"$'"},     .{"$+"},      .{"$!"},  .{"$@"},
+});
+
+pub fn isLocalGlobal(name: []const u8) bool {
+    return local_globals.has(name);
+}
+
 pub fn isShareable(rt: *Runtime, v: Value) bool {
     if (!v.isHeapObject() or object.isMarkedShareable(v)) return true;
     return switch (walk(rt, v, .check) catch return false) {
@@ -1258,13 +1270,14 @@ test "another Ractor's class ivars and globals are readable only when shareable"
         \\  Ractor.new { C.fz }.value, Ractor.new { C.guarded }.value, Ractor.new { S.new(1).a }.value,
         \\  Ractor.new { k = Class.new { @d = +"d"; def self.d = @d }; k.d }.value,
         \\  Ractor.new { defined?($g) rescue $!.class }.value, Ractor.new { defined?($stdout) }.value,
+        \\  Ractor.new { begin; $g; :kept; rescue => e; e.class; end }.value, Ractor.new { $stdout; [$stdout.class, $/] }.value,
         \\  C.raw,
         \\].inspect
     );
     const msg = "can not get unshareable values from instance variables of classes/modules created by another Ractor";
     try testing.expectEqualStrings(
         "[\"" ++ msg ++ " (@iv from C)\", \"" ++ msg ++ " (@iv from C)\", \"" ++ msg ++ " (@iv from C)\", \"" ++
-            msg ++ " (@m from M)\", \"f\", Ractor::IsolationError, 1, \"d\", Ractor::IsolationError, \"global-variable\", \"s\"]",
+            msg ++ " (@m from M)\", \"f\", Ractor::IsolationError, 1, \"d\", Ractor::IsolationError, \"global-variable\", Ractor::IsolationError, [IO, \"\\n\"], \"s\"]",
         out.cast(RString).slice(),
     );
 }
