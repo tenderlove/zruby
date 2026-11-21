@@ -649,7 +649,7 @@ pub fn builtinIoGets(rt: *Runtime, recv: Value, sep_val: Value, limit_val: Value
     const io_h = scope.hold(RIO, recv);
     const sep_h = scope.holdRef(sep_val);
 
-    if (limit == 0) return try rt.newStringIn("", .ascii_8bit);
+    if (limit == 0) return rt.raiseWith(rt.eArgumentError, "invalid limit: 0 for gets");
 
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(rt.mem);

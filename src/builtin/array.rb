@@ -877,7 +877,7 @@ class Array
   end
 
   # @frozen
-  #: (Integer) -> Array[untyped]
+  #: (Integer) -> Array
   #: (String) -> String
   public def * arg
     if Primitive.rb_respond_to(arg, :to_str)

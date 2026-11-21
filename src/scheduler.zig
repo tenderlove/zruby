@@ -751,10 +751,20 @@ pub const Scheduler = struct {
             self.timeslicer = null;
         }
         const current = self.current;
+        self.run_head = null;
+        self.run_tail = null;
+        self.timers.clearRetainingCapacity();
+        self.wait_queues.clearRetainingCapacity();
+
+        var it_rel = self.iterator();
+        while (it_rel.next()) |t| {
+            if (t == current) continue;
+            _ = current.rt.callRuby(t.rthread, "release_mutexes", &.{}) catch {};
+        }
+
         var it = self.iterator();
         while (it.next()) |t| {
             if (t == current) continue;
-            _ = current.rt.callRuby(t.rthread, "release_mutexes", &.{}) catch {};
             t.rthread.cast(RThread).done = true;
             t.rthread.cast(RThread).state = null;
             t.deinit(t.rt.mem);
