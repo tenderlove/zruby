@@ -27,12 +27,16 @@ pub fn initialize(rt: *Runtime) !void {
     try rt.undefAllocFunc(rt.cRactor);
     rt.eRactorError = try rt.defineClassUnder(rt.cRactor, "Error", rt.eRuntimeError);
     rt.eRactorIsolationError = try rt.defineClassUnder(rt.cRactor, "IsolationError", rt.eRactorError);
+    rt.cRactorPort = try rt.defineClassUnder(rt.cRactor, "Port", rt.cObject);
+    try rt.undefAllocFunc(rt.cRactorPort);
 
     const state = try rt.mem.create(State);
     state.* = .{ .rt = rt };
     try rt.shared.addRactorState(rt, state);
     rt.shared.main_ractor = state;
     rt.ractor_obj = try RRactor.init(rt, state);
+    const port = try RPort.init(rt, rt.ractor_obj, 0);
+    rt.heap.writeRef(rt.ractor_obj, &rt.ractor_obj.cast(RRactor).port, port);
 }
 
 /// A Ractor's native half, which outlives its time in the barrier: what it ended
@@ -47,6 +51,8 @@ pub const State = struct {
     waiters: std.ArrayList(Waiter) = .empty,
     /// What the block escaped with, if it did.
     escaped: ?anyerror = null,
+    /// Only the Ractor itself takes these; its default port is 0.
+    next_port_id: u32 = 1,
 
     const Waiter = struct { sched: *Scheduler, key: u64 };
 
@@ -67,6 +73,8 @@ pub const RRactor = struct {
     args: Value = Value.qnil,
     /// The block's value or the exception it raised, until taken.
     value: Value = Value.qnil,
+    /// Its default port.
+    port: Value = Value.qnil,
 
     fn init(rt: *Runtime, state: *State) !Value {
         const words = try rt.heap.allocCell(@sizeOf(RRactor));
@@ -75,6 +83,164 @@ pub const RRactor = struct {
         return Value.fromHeapPtr(r);
     }
 };
+
+/// Messages queue as `[msg, next]` Arrays, linked under `mutex` so no sender
+/// allocates while holding it. Closed once closed or its owner has terminated.
+pub const RPort = struct {
+    header: ObjectHeader,
+    owner: Value,
+    head: Value = Value.qnil,
+    tail: Value = Value.qnil,
+    /// Receivers park on it in the owner's scheduler.
+    key: u64,
+    id: u32,
+    closed: bool = false,
+    mutex: std.Io.Mutex = .init,
+
+    fn init(rt: *Runtime, owner: Value, id: u32) !Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const o = scope.holdRef(owner);
+        const words = try rt.heap.allocCell(@sizeOf(RPort));
+        const p: *RPort = @ptrCast(words.ptr);
+        p.* = .{
+            .header = .{ .bits = .{ .layout = .port }, .class = rt.cRactorPort },
+            .owner = o.get(),
+            .key = rt.shared.next_port_key.fetchAdd(1, .monotonic),
+            .id = id,
+        };
+        const v = Value.fromHeapPtr(p);
+        v.freeze();
+        object.markShareable(v);
+        return v;
+    }
+
+    fn ownerState(self: *const RPort) *State {
+        return self.owner.cast(RRactor).state;
+    }
+};
+
+/// `Primitive.rb_ractor_port_new`: a port the current Ractor receives on.
+pub fn primitivePortNew(rt: *Runtime) Error!Value {
+    const state = rt.ractor_obj.cast(RRactor).state;
+    const id = state.next_port_id;
+    state.next_port_id += 1;
+    return RPort.init(rt, rt.ractor_obj, id);
+}
+
+/// `Primitive.rb_ractor_default_port(r)`
+pub fn primitiveDefaultPort(_: *Runtime, r: Value) Error!Value {
+    return r.cast(RRactor).port;
+}
+
+/// `Primitive.rb_ractor_port_info(port)`: `[owner, id, closed]`.
+pub fn primitivePortInfo(rt: *Runtime, port: Value) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const held = scope.holdRef(port);
+    const closed = blk: {
+        const p = port.cast(RPort);
+        p.mutex.lockUncancelable(rt.io);
+        defer p.mutex.unlock(rt.io);
+        const state = p.ownerState();
+        state.mutex.lockUncancelable(rt.io);
+        defer state.mutex.unlock(rt.io);
+        break :blk p.closed or state.terminated;
+    };
+    const out = try RArray.init(rt, 3, rt.cArray);
+    const p = held.get().cast(RPort);
+    out.cast(RArray).pushPresized(rt.heap, p.owner);
+    out.cast(RArray).pushPresized(rt.heap, Value.fromInt(p.id));
+    out.cast(RArray).pushPresized(rt.heap, Value.fromBool(closed));
+    return out;
+}
+
+/// `Primitive.rb_ractor_port_send(port, obj)`: queue `obj`, which the caller copied
+/// already. False when the port is closed.
+pub fn primitivePortSend(rt: *Runtime, port: Value, obj: Value) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const held = scope.holdRef(port);
+    const msg = scope.holdRef(obj);
+    const node = try RArray.init(rt, 2, rt.cArray);
+    node.cast(RArray).pushPresized(rt.heap, msg.get());
+    node.cast(RArray).pushPresized(rt.heap, Value.qnil);
+
+    const pv = held.get();
+    const p = pv.cast(RPort);
+    p.mutex.lockUncancelable(rt.io);
+    defer p.mutex.unlock(rt.io);
+    const state = p.ownerState();
+    state.mutex.lockUncancelable(rt.io);
+    defer state.mutex.unlock(rt.io);
+    if (p.closed or state.terminated) return Value.qfalse;
+    if (p.tail.isHeapObject()) {
+        p.tail.cast(RArray).buf.cast(ArrayBuffer).put(rt.heap, 1, node);
+    } else {
+        rt.heap.writeRef(pv, &p.head, node);
+    }
+    rt.heap.writeRef(pv, &p.tail, node);
+    if (state.rt == rt) {
+        _ = rt.scheduler.wakeKey(p.key, std.math.maxInt(usize));
+    } else {
+        state.rt.scheduler.postRemoteWake(p.key);
+    }
+    return Value.qtrue;
+}
+
+/// `Primitive.rb_ractor_port_receive(port, timeout_ns)`: the next message's
+/// `[msg, next]` node, nil once the timeout passes, or false when the port is closed
+/// and empty. A timeout of 0 only takes what is already there.
+pub fn primitivePortReceive(rt: *Runtime, port: Value, timeout_ns: Value) Error!Value {
+    if (port.cast(RPort).owner != rt.ractor_obj) {
+        return rt.raiseWith(rt.eRactorError, "only allowed from the creator Ractor of this port");
+    }
+    const scope = rt.newScope();
+    defer scope.release();
+    const held = scope.holdRef(port);
+    var deadline: ?u64 = null;
+    if (timeout_ns.isFixnum()) {
+        const ns: u64 = @intCast(timeout_ns.toInt());
+        deadline = if (ns == 0) 0 else Scheduler.monotonicNs() +| ns;
+    }
+    while (true) {
+        try rt.checkThreadInterrupt(true);
+        rt.scheduler.enableRemoteWake() catch return error.OutOfMemory;
+        const pv = held.get();
+        const p = pv.cast(RPort);
+        {
+            p.mutex.lockUncancelable(rt.io);
+            defer p.mutex.unlock(rt.io);
+            const node = p.head;
+            if (node.isHeapObject()) {
+                rt.heap.writeRef(pv, &p.head, node.cast(RArray).slice()[1]);
+                if (p.head.isNil()) p.tail = Value.qnil;
+                node.cast(RArray).slice()[1] = Value.qnil;
+                return node;
+            }
+            if (p.closed) return Value.qfalse;
+        }
+        if (deadline) |d| if (d == 0 or Scheduler.monotonicNs() >= d) return Value.qnil;
+        rt.scheduler.parkRemote(p.key, deadline);
+        try rt.checkInterruptsBlocking();
+    }
+}
+
+/// `Primitive.rb_ractor_port_close(port)`: wakes its receivers, which find it closed
+/// once they have taken what is queued.
+pub fn primitivePortClose(rt: *Runtime, port: Value) Error!Value {
+    const p = port.cast(RPort);
+    if (p.owner != rt.ractor_obj) {
+        return rt.raiseWith(rt.eRactorError, "closing port by other ractors is not allowed");
+    }
+    {
+        p.mutex.lockUncancelable(rt.io);
+        defer p.mutex.unlock(rt.io);
+        p.closed = true;
+    }
+    _ = rt.scheduler.wakeKey(p.key, std.math.maxInt(usize));
+    return port;
+}
 
 /// `Primitive.rb_ractor_new(block, args, name)`: start `block` on a new Ractor with
 /// `args`, which are shareable.
@@ -95,6 +261,8 @@ pub fn primitiveNew(rt: *Runtime, body: Value, args: Value, name: Value, isolate
         return e;
     };
     const r = scope.holdRef(try RRactor.init(rt, state));
+    const port = try RPort.init(rt, r.get(), 0);
+    rt.heap.writeRef(r.get(), &r.get().cast(RRactor).port, port);
     rt.heap.writeRef(r.get(), &r.get().cast(RRactor).name, n.get());
     rt.heap.writeRef(r.get(), &r.get().cast(RRactor).location, loc.get());
     rt.heap.writeRef(r.get(), &r.get().cast(RRactor).args, a.get());
@@ -212,7 +380,7 @@ pub fn primitiveWait(rt: *Runtime, r: Value) Error!Value {
             if (state.terminated) return Value.qnil;
             try state.waiters.append(rt.mem, .{ .sched = &rt.scheduler, .key = key });
         }
-        rt.scheduler.parkRemote(key);
+        rt.scheduler.parkRemote(key, null);
         {
             state.mutex.lockUncancelable(rt.io);
             defer state.mutex.unlock(rt.io);
@@ -354,7 +522,7 @@ const Kind = enum { always, never, frozen };
 
 fn kind(v: Value) Kind {
     return switch (v.header().bits.layout) {
-        .class, .module, .iclass, .ractor => .always,
+        .class, .module, .iclass, .ractor, .port => .always,
         // Procs need isolating first.
         .io, .data, .thread, .fiber, .bound_method, .block => .never,
         // Never a Ruby-visible object, so never reached from one by `pushChildren`.
@@ -799,6 +967,83 @@ test "Ractor.new copies unshareable arguments, keeping shared and cyclic referen
         "[[\"hi\", false], [true, true, \"hi\"], [\"hi\", 5], [true, 1], [Foo, [\"x\", [1]]], [\"a\", [2]], MyA, " ++
             "[true, false], [\"boom\", true], true, false, \"can not copy Proc object.\", " ++
             "\"can not copy Array object.\", \"can not copy Hash object.\"]",
+        out.cast(RString).slice(),
+    );
+}
+
+test "ports deliver copies in order, and only their owner receives or closes them" {
+    const mem = testing.allocator;
+    const proc = try @import("process.zig").Process.init(mem);
+    defer proc.deinit(mem);
+    const out = try proc.evalString(mem,
+        \\port = Ractor::Port.new
+        \\s = +"hi"
+        \\fs = "f".freeze
+        \\port << s << fs << [1, 2]
+        \\got = [port.receive, port.receive, port.receive]
+        \\rs = 3.times.map { |i| Ractor.new(port, i) { |pt, i| 5.times { |j| pt << [i, j] }; :sent } }
+        \\many = 15.times.map { port.receive }
+        \\r = Ractor.new { Ractor.receive.upcase }
+        \\[
+        \\  got, got[0].equal?(s), got[1].equal?(fs),
+        \\  many.sort == 3.times.flat_map { |i| 5.times.map { |j| [i, j] } },
+        \\  rs.map(&:value),
+        \\  r.send(+"x").equal?(r), r.value,
+        \\  Ractor.new(port) { |pt| pt.receive rescue $!.message }.value,
+        \\  Ractor.new(port) { |pt| pt.close rescue $!.message }.value,
+        \\  (port.send(proc { }) rescue $!.message),
+        \\  Ractor.shareable?(port), port.frozen?,
+        \\].inspect
+    );
+    try testing.expectEqualStrings(
+        "[[\"hi\", \"f\", [1, 2]], false, true, true, [:sent, :sent, :sent], true, \"X\", " ++
+            "\"only allowed from the creator Ractor of this port\", " ++
+            "\"closing port by other ractors is not allowed\", \"can not copy Proc object.\", true, true]",
+        out.cast(RString).slice(),
+    );
+}
+
+test "a closed port takes no messages and gives up its queue before raising" {
+    const mem = testing.allocator;
+    const proc = try @import("process.zig").Process.init(mem);
+    defer proc.deinit(mem);
+    const out = try proc.evalString(mem,
+        \\port = Ractor::Port.new
+        \\port << :a
+        \\before = port.closed?
+        \\port.close
+        \\dead = Ractor.new { Ractor::Port.new }.value
+        \\[
+        \\  before, port.closed?, port.receive, (port.receive rescue $!.class),
+        \\  (port << 1 rescue $!.message), port.close.equal?(port),
+        \\  dead.closed?, (dead << 1 rescue $!.class),
+        \\  Ractor.new { Ractor.current.close.equal?(Ractor.current.default_port) }.value,
+        \\].inspect
+    );
+    try testing.expectEqualStrings(
+        "[false, true, :a, Ractor::ClosedError, \"The port was already closed\", true, true, Ractor::ClosedError, true]",
+        out.cast(RString).slice(),
+    );
+}
+
+test "receive waits for a send or a close, or returns nil at its timeout" {
+    const mem = testing.allocator;
+    const proc = try @import("process.zig").Process.init(mem);
+    defer proc.deinit(mem);
+    const out = try proc.evalString(mem,
+        \\a = Ractor::Port.new
+        \\Thread.new { sleep 0.01; a << nil }
+        \\b = Ractor::Port.new
+        \\Thread.new { sleep 0.01; b.close }
+        \\r = Ractor.new { sleep 0.01; Ractor.main << :late; :ok }
+        \\[
+        \\  a.receive, (b.receive rescue $!.class), Ractor.receive, r.value,
+        \\  Ractor::Port.new.receive(timeout: 0), Ractor.receive(timeout: 0.01),
+        \\  (a.receive(timeout: -1) rescue $!.message),
+        \\].inspect
+    );
+    try testing.expectEqualStrings(
+        "[nil, Ractor::ClosedError, :late, :ok, nil, nil, \"time interval must not be negative\"]",
         out.cast(RString).slice(),
     );
 }

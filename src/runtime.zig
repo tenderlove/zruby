@@ -222,6 +222,7 @@ pub const Runtime = struct {
     cRactor: Value = Value.absent,
     eRactorError: Value = Value.absent,
     eRactorIsolationError: Value = Value.absent,
+    cRactorPort: Value = Value.absent,
     eNoMethodError: Value = Value.absent,
     eArgumentError: Value = Value.absent,
     eUncaughtThrowError: Value = Value.absent,

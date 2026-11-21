@@ -264,10 +264,10 @@ pub const Scheduler = struct {
 
     /// `parkOnKey` until another Ractor passes `key` to `postRemoteWake`. Never counted
     /// as a deadlock: the other Ractor may still run.
-    pub fn parkRemote(self: *Scheduler, key: u64) void {
+    pub fn parkRemote(self: *Scheduler, key: u64, deadline: ?u64) void {
         self.remote_waits += 1;
         defer self.remote_waits -= 1;
-        self.parkOnKey(key, null);
+        self.parkOnKey(key, deadline);
     }
 
     /// From any OS thread: wake whatever is parked on `key` here.
