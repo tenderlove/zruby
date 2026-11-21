@@ -14,12 +14,7 @@ class Ractor
     # @frozen
     #: (?timeout: Numeric?) -> untyped
     def receive timeout: nil
-      unless timeout.nil?
-        raise TypeError, "can't convert #{timeout.class} into time interval" unless timeout.is_a?(Numeric)
-        raise ArgumentError, "time interval must not be negative" if timeout < 0
-      end
-      ns = timeout.nil? || timeout.to_f.infinite? ? nil : (timeout * 1_000_000_000).to_i
-      node = Primitive.rb_ractor_port_receive(self, ns)
+      node = Primitive.rb_ractor_port_receive(self, Primitive.send(Ractor, :__timeout_ns, timeout))
       raise ClosedError, "The port was already closed" if node == false
       node && node[0]
     end
@@ -92,6 +87,59 @@ class Ractor
   def self.main
     Primitive.rb_ractor_main
   end
+
+  # @frozen
+  #: (*Ractor | Ractor::Port, ?timeout: Numeric?) -> [Ractor | Ractor::Port, untyped]?
+  def self.select *ports, timeout: nil
+    raise ArgumentError, "specify at least one Ractor::Port or Ractor" if ports.empty?
+    monitored = []
+    others = []
+    mp = nil
+    begin
+      ports.each do |arg|
+        case arg
+        when Ractor then monitored << arg
+        when Ractor::Port then others << arg
+        else raise ArgumentError, "should be Ractor::Port or Ractor"
+        end
+      end
+      # One port for every watched Ractor: the exit message names the Ractor.
+      unless monitored.empty?
+        mp = Ractor::Port.new
+        monitored.each { |r| r.monitor mp }
+      end
+      if others.empty?
+        token = mp.receive(timeout: timeout)
+        return nil if token.nil?
+      else
+        # Last, so a message a Ractor sent before it terminated comes first.
+        others << mp if mp
+        result = Primitive.rb_ractor_select(others, __timeout_ns(timeout))
+        return nil if result.nil?
+        raise ClosedError, "The port was already closed" if result == false
+        return result unless result[0].equal?(mp)
+        token = result[1]
+      end
+      r = token[0]
+      [r, r.value]
+    ensure
+      if mp
+        monitored.each { |r| r.unmonitor mp }
+        mp.close
+      end
+    end
+  end
+
+  # Nanoseconds, nil for no timeout.
+  # @frozen
+  #: (Numeric?) -> Integer?
+  def self.__timeout_ns timeout
+    return nil if timeout.nil?
+    raise TypeError, "can't convert #{timeout.class} into time interval" unless timeout.is_a?(Numeric)
+    raise ArgumentError, "time interval must not be negative" if timeout < 0
+    timeout.to_f.infinite? ? nil : (timeout * 1_000_000_000).to_i
+  end
+  private_class_method :__timeout_ns
 
   # @frozen
   #: (?timeout: Numeric?) -> untyped
@@ -168,6 +216,25 @@ class Ractor
   #: () -> Ractor::Port
   def close
     default_port.close
+  end
+
+  # Send `[self, :exited]` or `[self, :aborted]` to `port` when this Ractor
+  # terminates, or now if it has. Returns false in that case.
+  # @frozen
+  #: (Ractor::Port) -> bool
+  def monitor port
+    raise TypeError, "wrong argument type #{port.class} (expected Ractor::Port)" unless Ractor::Port === port
+    how = Primitive.rb_ractor_monitor(self, port)
+    return true if how.nil?
+    Primitive.rb_ractor_port_send(port, [self, how])
+    false
+  end
+
+  # @frozen
+  #: (Ractor::Port) -> Ractor
+  def unmonitor port
+    raise TypeError, "wrong argument type #{port.class} (expected Ractor::Port)" unless Ractor::Port === port
+    Primitive.rb_ractor_unmonitor(self, port)
   end
 
   # @frozen

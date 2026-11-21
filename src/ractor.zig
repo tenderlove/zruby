@@ -53,6 +53,8 @@ pub const State = struct {
     escaped: ?anyerror = null,
     /// Only the Ractor itself takes these; its default port is 0.
     next_port_id: u32 = 1,
+    /// Set once it has told its monitors it terminated; `monitor` sends it itself after.
+    monitors_done: bool = false,
 
     const Waiter = struct { sched: *Scheduler, key: u64 };
 
@@ -75,6 +77,9 @@ pub const RRactor = struct {
     value: Value = Value.qnil,
     /// Its default port.
     port: Value = Value.qnil,
+    /// The ports to tell when it terminates, as `[port, next]` Arrays linked under
+    /// `state.mutex`.
+    monitors: Value = Value.qnil,
 
     fn init(rt: *Runtime, state: *State) !Value {
         const words = try rt.heap.allocCell(@sizeOf(RRactor));
@@ -84,6 +89,11 @@ pub const RRactor = struct {
     }
 };
 
+/// What every receiver parks on in its own scheduler, whichever of its ports it
+/// waits for, so `select` can wait on several. The top bit keeps it apart from the
+/// scheduler's own keys.
+const port_wait_key: u64 = 1 << 63;
+
 /// Messages queue as `[msg, next]` Arrays, linked under `mutex` so no sender
 /// allocates while holding it. Closed once closed or its owner has terminated.
 pub const RPort = struct {
@@ -91,8 +101,6 @@ pub const RPort = struct {
     owner: Value,
     head: Value = Value.qnil,
     tail: Value = Value.qnil,
-    /// Receivers park on it in the owner's scheduler.
-    key: u64,
     id: u32,
     closed: bool = false,
     mutex: std.Io.Mutex = .init,
@@ -106,7 +114,6 @@ pub const RPort = struct {
         p.* = .{
             .header = .{ .bits = .{ .layout = .port }, .class = rt.cRactorPort },
             .owner = o.get(),
-            .key = rt.shared.next_port_key.fetchAdd(1, .monotonic),
             .id = id,
         };
         const v = Value.fromHeapPtr(p);
@@ -118,7 +125,93 @@ pub const RPort = struct {
     fn ownerState(self: *const RPort) *State {
         return self.owner.cast(RRactor).state;
     }
+
+    /// The next `[msg, next]` node, false when closed and empty, null when empty.
+    fn take(pv: Value, rt: *Runtime) ?Value {
+        const p = pv.cast(RPort);
+        p.mutex.lockUncancelable(rt.io);
+        defer p.mutex.unlock(rt.io);
+        const node = p.head;
+        if (node.isHeapObject()) {
+            rt.heap.writeRef(pv, &p.head, node.cast(RArray).slice()[1]);
+            if (p.head.isNil()) p.tail = Value.qnil;
+            node.cast(RArray).slice()[1] = Value.qnil;
+            return node;
+        }
+        return if (p.closed) Value.qfalse else null;
+    }
+
+    fn checkOwner(pv: Value, rt: *Runtime) Error!void {
+        if (pv.cast(RPort).owner != rt.ractor_obj) {
+            return rt.raiseWith(rt.eRactorError, "only allowed from the creator Ractor of this port");
+        }
+    }
 };
+
+/// Queue `obj`, which the caller copied already. False when the port is closed.
+fn send(rt: *Runtime, port: Value, obj: Value) Error!bool {
+    const scope = rt.newScope();
+    defer scope.release();
+    const held = scope.holdRef(port);
+    const msg = scope.holdRef(obj);
+    const node = try RArray.init(rt, 2, rt.cArray);
+    node.cast(RArray).pushPresized(rt.heap, msg.get());
+    node.cast(RArray).pushPresized(rt.heap, Value.qnil);
+
+    const pv = held.get();
+    const p = pv.cast(RPort);
+    p.mutex.lockUncancelable(rt.io);
+    defer p.mutex.unlock(rt.io);
+    const state = p.ownerState();
+    state.mutex.lockUncancelable(rt.io);
+    defer state.mutex.unlock(rt.io);
+    if (p.closed or state.terminated) return false;
+    if (p.tail.isHeapObject()) {
+        p.tail.cast(RArray).buf.cast(ArrayBuffer).put(rt.heap, 1, node);
+    } else {
+        rt.heap.writeRef(pv, &p.head, node);
+    }
+    rt.heap.writeRef(pv, &p.tail, node);
+    if (state.rt == rt) {
+        _ = rt.scheduler.wakeKey(port_wait_key, std.math.maxInt(usize));
+    } else {
+        state.rt.scheduler.postRemoteWake(port_wait_key);
+    }
+    return true;
+}
+
+const Ports = union(enum) {
+    one: handle.Ref,
+    many: handle.Local(RArray),
+
+    fn slice(self: *const Ports) []const Value {
+        return switch (self.*) {
+            .one => |h| h.slotPtr()[0..1],
+            .many => |h| h.ptr().slice(),
+        };
+    }
+};
+
+/// Park until one of `ports`, all the current Ractor's, has a message or is
+/// closed. Returns its index and what `take` got, or null once `timeout_ns` passes.
+fn waitPorts(rt: *Runtime, ports: Ports, timeout_ns: Value) Error!?struct { usize, Value } {
+    for (ports.slice()) |pv| try RPort.checkOwner(pv, rt);
+    var deadline: ?u64 = null;
+    if (timeout_ns.isFixnum()) {
+        const ns: u64 = @intCast(timeout_ns.toInt());
+        deadline = if (ns == 0) 0 else Scheduler.monotonicNs() +| ns;
+    }
+    while (true) {
+        try rt.checkThreadInterrupt(true);
+        rt.scheduler.enableRemoteWake() catch return error.OutOfMemory;
+        for (ports.slice(), 0..) |pv, i| {
+            if (RPort.take(pv, rt)) |got| return .{ i, got };
+        }
+        if (deadline) |d| if (d == 0 or Scheduler.monotonicNs() >= d) return null;
+        rt.scheduler.parkRemote(port_wait_key, deadline);
+        try rt.checkInterruptsBlocking();
+    }
+}
 
 /// `Primitive.rb_ractor_port_new`: a port the current Ractor receives on.
 pub fn primitivePortNew(rt: *Runtime) Error!Value {
@@ -158,71 +251,105 @@ pub fn primitivePortInfo(rt: *Runtime, port: Value) Error!Value {
 /// `Primitive.rb_ractor_port_send(port, obj)`: queue `obj`, which the caller copied
 /// already. False when the port is closed.
 pub fn primitivePortSend(rt: *Runtime, port: Value, obj: Value) Error!Value {
-    const scope = rt.newScope();
-    defer scope.release();
-    const held = scope.holdRef(port);
-    const msg = scope.holdRef(obj);
-    const node = try RArray.init(rt, 2, rt.cArray);
-    node.cast(RArray).pushPresized(rt.heap, msg.get());
-    node.cast(RArray).pushPresized(rt.heap, Value.qnil);
-
-    const pv = held.get();
-    const p = pv.cast(RPort);
-    p.mutex.lockUncancelable(rt.io);
-    defer p.mutex.unlock(rt.io);
-    const state = p.ownerState();
-    state.mutex.lockUncancelable(rt.io);
-    defer state.mutex.unlock(rt.io);
-    if (p.closed or state.terminated) return Value.qfalse;
-    if (p.tail.isHeapObject()) {
-        p.tail.cast(RArray).buf.cast(ArrayBuffer).put(rt.heap, 1, node);
-    } else {
-        rt.heap.writeRef(pv, &p.head, node);
-    }
-    rt.heap.writeRef(pv, &p.tail, node);
-    if (state.rt == rt) {
-        _ = rt.scheduler.wakeKey(p.key, std.math.maxInt(usize));
-    } else {
-        state.rt.scheduler.postRemoteWake(p.key);
-    }
-    return Value.qtrue;
+    return Value.fromBool(try send(rt, port, obj));
 }
 
 /// `Primitive.rb_ractor_port_receive(port, timeout_ns)`: the next message's
 /// `[msg, next]` node, nil once the timeout passes, or false when the port is closed
 /// and empty. A timeout of 0 only takes what is already there.
 pub fn primitivePortReceive(rt: *Runtime, port: Value, timeout_ns: Value) Error!Value {
-    if (port.cast(RPort).owner != rt.ractor_obj) {
-        return rt.raiseWith(rt.eRactorError, "only allowed from the creator Ractor of this port");
-    }
     const scope = rt.newScope();
     defer scope.release();
-    const held = scope.holdRef(port);
-    var deadline: ?u64 = null;
-    if (timeout_ns.isFixnum()) {
-        const ns: u64 = @intCast(timeout_ns.toInt());
-        deadline = if (ns == 0) 0 else Scheduler.monotonicNs() +| ns;
-    }
-    while (true) {
-        try rt.checkThreadInterrupt(true);
-        rt.scheduler.enableRemoteWake() catch return error.OutOfMemory;
-        const pv = held.get();
-        const p = pv.cast(RPort);
-        {
-            p.mutex.lockUncancelable(rt.io);
-            defer p.mutex.unlock(rt.io);
-            const node = p.head;
-            if (node.isHeapObject()) {
-                rt.heap.writeRef(pv, &p.head, node.cast(RArray).slice()[1]);
-                if (p.head.isNil()) p.tail = Value.qnil;
-                node.cast(RArray).slice()[1] = Value.qnil;
-                return node;
-            }
-            if (p.closed) return Value.qfalse;
+    const got = (try waitPorts(rt, .{ .one = scope.holdRef(port) }, timeout_ns)) orelse return Value.qnil;
+    return got[1];
+}
+
+/// `Primitive.rb_ractor_select(ports, timeout_ns)`: `[port, msg]` from the first of
+/// `ports` with a message, nil once the timeout passes, or false when one is closed.
+pub fn primitiveSelect(rt: *Runtime, ports: Value, timeout_ns: Value) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const held = scope.hold(RArray, ports);
+    const i, const node = (try waitPorts(rt, .{ .many = held }, timeout_ns)) orelse return Value.qnil;
+    if (node == Value.qfalse) return node;
+    // The node becomes the pair.
+    const buf = node.cast(RArray).buf.cast(ArrayBuffer);
+    buf.put(rt.heap, 1, buf.get(0));
+    buf.put(rt.heap, 0, held.ptr().slice()[i]);
+    return node;
+}
+
+/// `Primitive.rb_ractor_monitor(r, port)`: nil once `port` is on `r`'s list, or
+/// `:exited`/`:aborted` when `r` has terminated already, for the caller to send.
+pub fn primitiveMonitor(rt: *Runtime, r: Value, port: Value) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const hr = scope.holdRef(r);
+    const hp = scope.holdRef(port);
+    const node = try RArray.init(rt, 2, rt.cArray);
+    node.cast(RArray).pushPresized(rt.heap, hp.get());
+    node.cast(RArray).pushPresized(rt.heap, Value.qnil);
+    const rv = hr.get();
+    const state = rv.cast(RRactor).state;
+    const aborted = blk: {
+        state.mutex.lockUncancelable(rt.io);
+        defer state.mutex.unlock(rt.io);
+        if (!state.monitors_done) {
+            node.cast(RArray).buf.cast(ArrayBuffer).put(rt.heap, 1, rv.cast(RRactor).monitors);
+            rt.heap.writeRef(rv, &rv.cast(RRactor).monitors, node);
+            return Value.qnil;
         }
-        if (deadline) |d| if (d == 0 or Scheduler.monotonicNs() >= d) return Value.qnil;
-        rt.scheduler.parkRemote(p.key, deadline);
-        try rt.checkInterruptsBlocking();
+        break :blk state.escaped != null;
+    };
+    return Value.fromSymbolId(try rt.intern(if (aborted) "aborted" else "exited"));
+}
+
+/// `Primitive.rb_ractor_unmonitor(r, port)`
+pub fn primitiveUnmonitor(rt: *Runtime, r: Value, port: Value) Error!Value {
+    const state = r.cast(RRactor).state;
+    state.mutex.lockUncancelable(rt.io);
+    defer state.mutex.unlock(rt.io);
+    var prev = Value.qnil;
+    var node = r.cast(RRactor).monitors;
+    while (node.isHeapObject()) {
+        const next = node.cast(RArray).slice()[1];
+        if (node.cast(RArray).slice()[0] == port) {
+            if (prev.isNil()) {
+                rt.heap.writeRef(r, &r.cast(RRactor).monitors, next);
+            } else {
+                prev.cast(RArray).buf.cast(ArrayBuffer).put(rt.heap, 1, next);
+            }
+        } else {
+            prev = node;
+        }
+        node = next;
+    }
+    return r;
+}
+
+/// Send `[ractor, :exited]` or `[ractor, :aborted]` to every monitor, while this
+/// Ractor can still allocate.
+fn notifyMonitors(rt: *Runtime) Error!void {
+    const self_val = rt.ractor_obj;
+    const state = self_val.cast(RRactor).state;
+    const scope = rt.newScope();
+    defer scope.release();
+    const node = scope.holdRef(blk: {
+        state.mutex.lockUncancelable(rt.io);
+        defer state.mutex.unlock(rt.io);
+        state.monitors_done = true;
+        const head = self_val.cast(RRactor).monitors;
+        self_val.cast(RRactor).monitors = Value.qnil;
+        break :blk head;
+    });
+    if (!node.get().isHeapObject()) return;
+    const how = Value.fromSymbolId(try rt.intern(if (state.escaped == null) "exited" else "aborted"));
+    while (node.get().isHeapObject()) {
+        const msg = try RArray.init(rt, 2, rt.cArray);
+        msg.cast(RArray).pushPresized(rt.heap, rt.ractor_obj);
+        msg.cast(RArray).pushPresized(rt.heap, how);
+        _ = try send(rt, node.get().cast(RArray).slice()[0], msg);
+        node.set(node.get().cast(RArray).slice()[1]);
     }
 }
 
@@ -238,7 +365,7 @@ pub fn primitivePortClose(rt: *Runtime, port: Value) Error!Value {
         defer p.mutex.unlock(rt.io);
         p.closed = true;
     }
-    _ = rt.scheduler.wakeKey(p.key, std.math.maxInt(usize));
+    _ = rt.scheduler.wakeKey(port_wait_key, std.math.maxInt(usize));
     return port;
 }
 
@@ -353,8 +480,10 @@ fn finish(rt: *Runtime, outcome: Error!Value) void {
         state.escaped = e;
         if (e == error.RubyException) rt.heap.writeRef(self_val, &r.value, rt.ec().errinfo);
     }
-    r.body = Value.qnil;
-    r.args = Value.qnil;
+    notifyMonitors(rt) catch {};
+    const ractor = rt.ractor_obj.cast(RRactor);
+    ractor.body = Value.qnil;
+    ractor.args = Value.qnil;
     rt.shared.retireRactor(rt);
 
     // No longer in the barrier, so nothing below may touch the heap.
@@ -1044,6 +1173,65 @@ test "receive waits for a send or a close, or returns nil at its timeout" {
     );
     try testing.expectEqualStrings(
         "[nil, Ractor::ClosedError, :late, :ok, nil, nil, \"time interval must not be negative\"]",
+        out.cast(RString).slice(),
+    );
+}
+
+test "monitor reports how a Ractor ended, and unmonitor stops it" {
+    const mem = testing.allocator;
+    const proc = try @import("process.zig").Process.init(mem);
+    defer proc.deinit(mem);
+    const out = try proc.evalString(mem,
+        \\port = Ractor::Port.new
+        \\ok = Ractor.new { Ractor.receive }
+        \\bad = Ractor.new { Ractor.receive; raise "x" }
+        \\quiet = Ractor.new { Ractor.receive }
+        \\regs = [ok.monitor(port), bad.monitor(port), quiet.monitor(port), quiet.unmonitor(port).equal?(quiet)]
+        \\[ok, bad, quiet].each { |r| r << 1 }
+        \\ok.join; quiet.join; (bad.join rescue nil)
+        \\got = [port.receive, port.receive].sort_by { |r, _| r.equal?(ok) ? 0 : 1 }
+        \\[
+        \\  regs, got.map { |r, how| [r.equal?(ok) || r.equal?(bad), how] },
+        \\  port.receive(timeout: 0), ok.monitor(port), port.receive[1],
+        \\  (ok.monitor(1) rescue $!.class),
+        \\].inspect
+    );
+    try testing.expectEqualStrings(
+        "[[true, true, true, true], [[true, :exited], [true, :aborted]], nil, false, :exited, TypeError]",
+        out.cast(RString).slice(),
+    );
+}
+
+test "Ractor.select returns the first port with a message or Ractor that ended" {
+    const mem = testing.allocator;
+    const proc = try @import("process.zig").Process.init(mem);
+    defer proc.deinit(mem);
+    const out = try proc.evalString(mem,
+        \\a, b = Ractor::Port.new, Ractor::Port.new
+        \\b << :two
+        \\rs = 3.times.map { |i| Ractor.new(i) { |i| i * 10 } }
+        \\vals = []
+        \\until rs.empty?
+        \\  r, v = Ractor.select(*rs)
+        \\  rs.delete(r)
+        \\  vals << v
+        \\end
+        \\c = Ractor::Port.new
+        \\w = Ractor.new(c) { |pt| pt << :hey; :done }
+        \\first = Ractor.select(c, w)
+        \\closed = Ractor::Port.new
+        \\closed.close
+        \\[
+        \\  Ractor.select(a, b) == [b, :two], vals.sort, first == [c, :hey], Ractor.select(w, a) == [w, :done],
+        \\  Ractor.select(a, timeout: 0.01), Ractor.select(Ractor.new { Ractor.receive }, timeout: 0),
+        \\  (Ractor.select(a, closed) rescue $!.class),
+        \\  (Ractor.select(Ractor.new { raise "boom" }) rescue $!.cause.message),
+        \\  (Ractor.select rescue $!.message), (Ractor.select(1) rescue $!.message),
+        \\].inspect
+    );
+    try testing.expectEqualStrings(
+        "[true, [0, 10, 20], true, true, nil, nil, Ractor::ClosedError, \"boom\", " ++
+            "\"specify at least one Ractor::Port or Ractor\", \"should be Ractor::Port or Ractor\"]",
         out.cast(RString).slice(),
     );
 }

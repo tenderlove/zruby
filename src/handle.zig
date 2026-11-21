@@ -18,7 +18,7 @@ pub fn Local(comptime T: type) type {
 
         const Self = @This();
 
-        inline fn slotPtr(self: Self) *Value {
+        pub inline fn slotPtr(self: Self) *Value {
             // Reading a handle after its scope released names a slot that a later
             // scope is free to reuse. The released slot sits above the live length,
             // so this catches the common shape of that bug.

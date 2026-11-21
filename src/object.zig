@@ -1446,7 +1446,7 @@ pub fn forEachReference(
         },
         .ractor => {
             const r = v.cast(RRactor);
-            inline for (.{ &r.name, &r.location, &r.body, &r.args, &r.value, &r.port }) |slot| {
+            inline for (.{ &r.name, &r.location, &r.body, &r.args, &r.value, &r.port, &r.monitors }) |slot| {
                 if (slot.isHeapObject()) visit(ctx, slot);
             }
         },

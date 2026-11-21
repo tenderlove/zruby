@@ -53,9 +53,6 @@ pub const Shared = struct {
     hierarchy: @import("barrier.zig").RecursiveLock = .{},
     /// The main Ractor is 0.
     next_ractor_id: std.atomic.Value(u32) = .init(1),
-    /// Wait keys for ports, which wake their owner whoever sends; the top bit keeps
-    /// them apart from a scheduler's own keys.
-    next_port_key: std.atomic.Value(u64) = .init(1 << 63),
 
     c_handles: HandlePool,
 
