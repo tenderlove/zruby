@@ -1,2 +1,0 @@
-fails:IO#inspect contains the file descriptor number if no path is given
-fails:IO#inspect contains the path if a path is given

@@ -102,6 +102,8 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_builtin_io_ungetbyte", io.builtinIoUngetbyte, .top),
     Builtin.of("rb_builtin_io_close_on_exec_p", io.builtinIoCloseOnExecP, .initMany(&.{ .true_, .false_ })),
     Builtin.of("rb_builtin_io_set_close_on_exec", io.builtinIoSetCloseOnExec, .top),
+    Builtin.of("rb_builtin_io_advise", io.builtinIoAdvise, .initOne(.nil)),
+    Builtin.of("rb_builtin_io_ioctl", io.builtinIoIoctl, .initOne(.fixnum)),
     Builtin.of("rb_builtin_io_getc", io.builtinIoGetc, .top),
     Builtin.of("rb_io_reopen", io.builtinIoReopen, .top),
     Builtin.of("rb_errno_class", errno.builtinErrnoClass, .top),

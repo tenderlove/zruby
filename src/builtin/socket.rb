@@ -206,8 +206,17 @@ class TCPServer < TCPSocket
     Primitive.rb_socket_tcp_server self, hostname, port
   end
 
-  class << self
-    alias open new
+  # @frozen
+  #: ((String | Integer | nil), ?(Integer | String)?) -> TCPServer
+  #: ((String | Integer | nil), ?(Integer | String)?) { (TCPServer) -> untyped } -> untyped
+  def self.open hostname, port = nil
+    sock = new(hostname, port)
+    return sock unless block_given?
+    begin
+      yield sock
+    ensure
+      sock.close unless sock.closed?
+    end
   end
 
   # @frozen

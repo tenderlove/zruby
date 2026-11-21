@@ -228,9 +228,14 @@ pub fn builtinIoEofP(rt: *Runtime, recv: Value) Error!Value {
             .INTR => try rt.checkInterruptsBlocking(),
             .AGAIN => rt.scheduler.parkOnFd(rio.fd, .read, rio.fifo) catch return rt.raiseWith(rt.eIOError, "IO wait failed"),
             .NOTSOCK => {
-                var st: Stat = undefined;
-                if (statOf(.{ .fd = rio.fd }, &st) != .SUCCESS) return Value.qfalse;
-                return Value.fromBool(st.size >= 0 and rio.offset >= st.size);
+                const rn = readOnce(rio.fd, &b) catch
+                    return rt.raiseWith(rt.eIOError, "IO read failed");
+                if (rn) |bytes_read| {
+                    if (bytes_read == 0) return Value.qtrue;
+                    try pushPushbackByte(rt, io_h, b[0]);
+                    return Value.qfalse;
+                }
+                rt.scheduler.parkOnFd(rio.fd, .read, rio.fifo) catch return rt.raiseWith(rt.eIOError, "IO wait failed");
             },
             else => return errno.raise(rt, e, "eof?", null),
         }
@@ -1440,6 +1445,68 @@ pub fn builtinIoSetCloseOnExec(rt: *Runtime, recv: Value, val: Value) Error!Valu
         if (rc < 0) return errno.raise(rt, std.c.errno(rc), "fcntl", null);
     }
     return val;
+}
+
+pub fn builtinIoAdvise(rt: *Runtime, recv: Value, advice_v: Value, offset_v: Value, len_v: Value) Error!Value {
+    const rio = try castIO(rt, recv);
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    if (comptime builtin.os.tag == .linux) {
+        const LinuxAdvise = struct {
+            extern "c" fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice: c_int) c_int;
+        };
+        const sym_name = rt.symbolName(advice_v.toSymbolId());
+        const advice: c_int = if (std.mem.eql(u8, sym_name, "normal"))
+            0
+        else if (std.mem.eql(u8, sym_name, "random"))
+            1
+        else if (std.mem.eql(u8, sym_name, "sequential"))
+            2
+        else if (std.mem.eql(u8, sym_name, "willneed"))
+            3
+        else if (std.mem.eql(u8, sym_name, "dontneed"))
+            4
+        else if (std.mem.eql(u8, sym_name, "noreuse"))
+            5
+        else
+            return Value.qnil;
+        const rv = LinuxAdvise.posix_fadvise(rio.fd, offset_v.toInt(), len_v.toInt(), advice);
+        if (rv != 0 and rv != @intFromEnum(std.posix.E.NOSYS)) {
+            return errno.raise(rt, @enumFromInt(rv), "posix_fadvise", null);
+        }
+    }
+    return Value.qnil;
+}
+
+pub fn builtinIoIoctl(rt: *Runtime, recv: Value, cmd_v: Value, arg_v: Value) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const io_h = scope.hold(RIO, recv);
+    const arg_h = scope.holdRef(arg_v);
+
+    const rio0 = try castIO(rt, io_h.get());
+    if (rio0.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+
+    const cmd: u64 = @bitCast(cmd_v.toInt());
+    var rc: c_int = undefined;
+    if (arg_h.get().isNil() or arg_h.get() == Value.qfalse) {
+        rc = std.c.ioctl(rio0.fd, @intCast(cmd), @as(c_long, 0));
+    } else if (arg_h.get() == Value.qtrue) {
+        rc = std.c.ioctl(rio0.fd, @intCast(cmd), @as(c_long, 1));
+    } else if (arg_h.get().isFixnum()) {
+        rc = std.c.ioctl(rio0.fd, @intCast(cmd), @as(c_long, arg_h.get().toInt()));
+    } else if (arg_h.get().isString()) {
+        const rs = arg_h.get().cast(RString);
+        if (rs.len == 0) {
+            try RString.resize(rt, arg_h.get(), 256);
+            @memset(arg_h.get().cast(RString).mutablePtr()[0..256], 0);
+        }
+        const ptr = arg_h.get().cast(RString).mutablePtr();
+        rc = std.c.ioctl(io_h.ptr().fd, @intCast(cmd), ptr);
+    } else {
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(arg_h.get())});
+    }
+    if (rc < 0) return errno.raise(rt, std.c.errno(rc), "ioctl", null);
+    return Value.fromInt(rc);
 }
 
 fn readOneByte(rt: *Runtime, io_h: anytype) Error!?u8 {

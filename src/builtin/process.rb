@@ -60,6 +60,12 @@ module Process
   end
 
   # @frozen
+  #: (?untyped) -> bot
+  def self.exit! status = false
+    Kernel.exit!(status)
+  end
+
+  # @frozen
   #: () ?{ () -> void } -> Integer?
   def self.fork &block
     raise Ractor::IsolationError, "can not fork from non-main Ractors" unless Ractor.main?

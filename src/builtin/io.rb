@@ -142,6 +142,19 @@ class IO
 
   # @frozen
   #: (Integer, ?(String | Integer | nil), **untyped) -> IO
+  #: (Integer, ?(String | Integer | nil), **untyped) { (IO) -> untyped } -> untyped
+  def self.open fd, mode = nil, **opts
+    io = new(fd, mode, **opts)
+    return io unless block_given?
+    begin
+      yield io
+    ensure
+      io.close unless io.closed?
+    end
+  end
+
+  # @frozen
+  #: (Integer, ?(String | Integer | nil), **untyped) -> IO
   def self.for_fd fd, mode = (mode_omitted = true; "r"), **opts
     fd = Primitive.coerce_to(fd, :int)
     raise ArgumentError, "mode specified twice" if !mode_omitted && !mode.nil? && opts.key?(:mode)
@@ -731,8 +744,39 @@ class IO
   # @frozen
   #: () -> String
   def inspect
-    state = closed? ? "(closed)" : (@path || "fd #{fileno}")
+    state = if closed?
+      @path ? "#{@path} (closed)" : "(closed)"
+    else
+      @path || "fd #{fileno}"
+    end
     "#<#{self.class}:#{state}>"
+  end
+
+  # @frozen
+  #: (Symbol, ?Integer, ?Integer) -> nil
+  def advise advice, offset = 0, len = 0
+    raise TypeError, "#{advice.inspect} is not a symbol" unless advice.is_a?(Symbol)
+    offset = Primitive.coerce_to(offset, :long)
+    len = Primitive.coerce_to(len, :long)
+    unless advice == :normal || advice == :sequential || advice == :random ||
+           advice == :dontneed || advice == :noreuse || advice == :willneed
+      raise NotImplementedError, "Unsupported advice: #{advice.inspect}"
+    end
+    Primitive.rb_builtin_io_advise(self, advice, offset, len)
+  end
+
+  # @frozen
+  #: (Integer, ?untyped) -> Integer
+  def ioctl integer_cmd, arg = 0
+    integer_cmd = Primitive.coerce_to(integer_cmd, :long)
+    if !arg.nil? && arg != true && arg != false && !arg.is_a?(Integer) && !Primitive.rb_builtin_is_string(arg)
+      if Primitive.rb_respond_to(arg, :to_str)
+        arg = String.try_convert(arg)
+      else
+        arg = Primitive.coerce_to(arg, :long)
+      end
+    end
+    Primitive.rb_builtin_io_ioctl(self, integer_cmd, arg)
   end
 
   # @frozen
@@ -1135,7 +1179,14 @@ module Kernel
     false
   end
 
-  private :system
+  # @frozen
+  #: (String, *untyped, **untyped) -> File
+  #: (String, *untyped, **untyped) { (File) -> untyped } -> untyped
+  def open name, *rest, **opts, &block
+    File.open(name, *rest, **opts, &block)
+  end
+
+  private :system, :open
 end
 
 STDERR.sync = true

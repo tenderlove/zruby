@@ -269,5 +269,6 @@ module Kernel
     Primitive.coerce_to(status, :long)
   end
 
-  private :exit, :exit!, :abort, :exit_status
+  module_function :exit, :exit!, :abort
+  private :exit_status
 end
