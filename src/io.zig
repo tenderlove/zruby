@@ -1454,7 +1454,7 @@ pub fn builtinIoAdvise(rt: *Runtime, recv: Value, advice_v: Value, offset_v: Val
         const LinuxAdvise = struct {
             extern "c" fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice: c_int) c_int;
         };
-        const sym_name = rt.symbolName(advice_v.toSymbolId());
+        const sym_name = rt.symbols.nameOf(advice_v.toSymbolId());
         const advice: c_int = if (std.mem.eql(u8, sym_name, "normal"))
             0
         else if (std.mem.eql(u8, sym_name, "random"))
