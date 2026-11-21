@@ -272,6 +272,8 @@ pub const Runtime = struct {
     ractor_obj: Value = Value.absent,
     /// The group this Ractor's threads start in.
     thread_group: Value = Value.absent,
+    /// `[Hash, Thread::Mutex]` for `Ractor.[]` and `Ractor.store_if_absent`.
+    ractor_locals: Value = Value.absent,
     /// A non-main Ractor's own values for `ractor_local_globals`, as an `IdTable`.
     /// Main keeps them in `shared.global_variables` with the rest.
     ractor_globals: Value = Value.absent,
@@ -379,6 +381,7 @@ pub const Runtime = struct {
         self.sym_proc_cache = .qnil;
         self.ractor_obj = .absent;
         self.thread_group = .absent;
+        self.ractor_locals = .absent;
         self.top_self = .absent;
     }
 

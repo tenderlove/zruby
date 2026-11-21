@@ -89,6 +89,37 @@ class Ractor
   end
 
   # @frozen
+  #: () -> bool
+  def self.main?
+    Primitive.rb_ractor_current.equal?(Primitive.rb_ractor_main)
+  end
+
+  # @frozen
+  #: (Symbol | String) -> untyped
+  def self.[] sym
+    key = __local_key(sym)
+    locals = Primitive.rb_ractor_locals(nil)
+    locals.nil? ? nil : locals[0][key]
+  end
+
+  # @frozen
+  #: (Symbol | String, untyped) -> untyped
+  def self.[]= sym, val
+    __locals[0][__local_key(sym)] = val
+  end
+
+  # Yields at most once per key, however many threads ask at the same time.
+  # @frozen
+  #: (Symbol | String) { (nil) -> untyped } -> untyped
+  def self.store_if_absent sym
+    key = __local_key(sym)
+    h, lock = __locals
+    return h[key] if h.key?(key)
+    raise LocalJumpError, "no block given" unless block_given?
+    lock.synchronize { h.key?(key) ? h[key] : (h[key] = yield(nil)) }
+  end
+
+  # @frozen
   #: (*Ractor | Ractor::Port, ?timeout: Numeric?) -> [Ractor | Ractor::Port, untyped]?
   def self.select *ports, timeout: nil
     raise ArgumentError, "specify at least one Ractor::Port or Ractor" if ports.empty?
@@ -140,6 +171,22 @@ class Ractor
     timeout.to_f.infinite? ? nil : (timeout * 1_000_000_000).to_i
   end
   private_class_method :__timeout_ns
+
+  # @frozen
+  #: () -> [Hash[Symbol, untyped], Thread::Mutex]
+  def self.__locals
+    Primitive.rb_ractor_locals(nil) || Primitive.rb_ractor_locals([{}, Thread::Mutex.new])
+  end
+  private_class_method :__locals
+
+  # @frozen
+  #: (untyped) -> Symbol
+  def self.__local_key key
+    return key if key.is_a?(Symbol)
+    return key.to_sym if key.is_a?(String)
+    raise TypeError, "#{key.inspect} is not a symbol nor a string"
+  end
+  private_class_method :__local_key
 
   # @frozen
   #: (?timeout: Numeric?) -> untyped
@@ -196,6 +243,20 @@ class Ractor
     kind, v = Primitive.rb_ractor_take(self, true)
     __raise_outcome kind, v unless kind.nil?
     self
+  end
+
+  # @frozen
+  #: (Symbol | String) -> untyped
+  def [] sym
+    raise RuntimeError, "Cannot get ractor local storage for non-current ractor" unless equal?(Ractor.current)
+    Ractor[sym]
+  end
+
+  # @frozen
+  #: (Symbol | String, untyped) -> untyped
+  def []= sym, val
+    raise RuntimeError, "Cannot set ractor local storage for non-current ractor" unless equal?(Ractor.current)
+    Ractor[sym] = val
   end
 
   # @frozen

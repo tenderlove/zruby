@@ -254,6 +254,7 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_ractor_main", @import("ractor.zig").primitiveMain, .top).leaf(),
     Builtin.of("rb_ractor_count", @import("ractor.zig").primitiveCount, .initOne(.fixnum)).leaf(),
     Builtin.of("rb_ractor_thread_group", @import("ractor.zig").primitiveThreadGroup, .top).leaf(),
+    Builtin.of("rb_ractor_locals", @import("ractor.zig").primitiveLocals, .initMany(&.{ .array, .nil })).leaf(),
     Builtin.of("rb_ractor_info", @import("ractor.zig").primitiveInfo, .initOne(.array)).leaf(),
     Builtin.of("rb_ractor_default_port", @import("ractor.zig").primitiveDefaultPort, .top).leaf(),
     Builtin.of("rb_ractor_port_new", @import("ractor.zig").primitivePortNew, .top).leaf(),

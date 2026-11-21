@@ -560,6 +560,13 @@ pub fn primitiveThreadGroup(rt: *Runtime, group: Value) Error!Value {
     return if (rt.thread_group.isHeapObject()) rt.thread_group else Value.qnil;
 }
 
+/// `Primitive.rb_ractor_locals(init)`: this Ractor's local storage, which becomes
+/// `init` if it has none yet. Nil when neither.
+pub fn primitiveLocals(rt: *Runtime, init: Value) Error!Value {
+    if (!rt.ractor_locals.isHeapObject() and init.isHeapObject()) rt.ractor_locals = init;
+    return if (rt.ractor_locals.isHeapObject()) rt.ractor_locals else Value.qnil;
+}
+
 /// `Primitive.rb_ractor_current`
 pub fn primitiveCurrent(rt: *Runtime) Error!Value {
     return rt.ractor_obj;
@@ -1013,6 +1020,33 @@ test "Ractors racing for a shareable object's first object_id all get the same o
         \\end.inspect
     );
     try testing.expectEqualStrings("[]", out.cast(@import("string.zig").RString).slice());
+}
+
+test "Ractor-local storage belongs to the current Ractor" {
+    const mem = testing.allocator;
+    const proc = try @import("process.zig").Process.init(mem);
+    defer proc.deinit(mem);
+    const out = try proc.evalString(mem,
+        \\Ractor[:a] = 1
+        \\Ractor["s"] = 2
+        \\other = Ractor.new { Ractor.receive }
+        \\c = 0
+        \\r = [
+        \\  Ractor.main?, Ractor.new { Ractor.main? }.value,
+        \\  Ractor[:a], Ractor.current["a"], Ractor[:s], Ractor[:nope], (Ractor[1] rescue $!.class),
+        \\  Ractor.new { [Ractor[:a], (Ractor.current[:a] = 9), Ractor[:a]] }.value, Ractor[:a],
+        \\  (other[:a] rescue $!.message),
+        \\  5.times.map { Thread.new { Ractor.store_if_absent(:t) { c += 1; sleep 0.01; c } } }.map(&:value), c,
+        \\  Ractor.store_if_absent(:a), (Ractor.store_if_absent(:nb) rescue $!.message),
+        \\]
+        \\other << 1
+        \\other.join
+        \\r.inspect
+    );
+    try testing.expectEqualStrings(
+        "[true, false, 1, 1, 2, nil, TypeError, [nil, 9, 9], 1, \"Cannot get ractor local storage for non-current ractor\", [1, 1, 1, 1, 1], 1, 1, \"no block given\"]",
+        out.cast(@import("string.zig").RString).slice(),
+    );
 }
 
 test "Ractor.new runs its block on another Ractor, and value and join wait for it" {
