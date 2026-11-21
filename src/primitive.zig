@@ -75,6 +75,8 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_builtin_io_gets", io.builtinIoGets, .top),
     Builtin.of("rb_builtin_io_read_nonblock", io.builtinIoReadNonblock, .top),
     Builtin.of("rb_builtin_io_write_nonblock", io.builtinIoWriteNonblock, .top),
+    Builtin.of("rb_builtin_io_pread", io.builtinIoPread, .initOne(.string)),
+    Builtin.of("rb_builtin_io_pwrite", io.builtinIoPwrite, .initOne(.fixnum)),
     Builtin.of("rb_builtin_io_nonblock_p", io.builtinIoNonblockP, .initMany(&.{ .true_, .false_ })),
     Builtin.of("rb_builtin_io_set_nonblock", io.builtinIoSetNonblock, .top),
     Builtin.of("rb_builtin_io_autoclose_p", io.builtinIoAutocloseP, .initMany(&.{ .true_, .false_ })),

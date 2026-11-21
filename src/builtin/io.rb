@@ -354,30 +354,54 @@ class IO
   end
 
   # @frozen
-  #: (?(String | Integer)?, ?Integer?) -> String?
-  def gets sep = $/, limit = nil
+  #: (?(String | Integer)?, ?Integer?, ?chomp: bool) -> String?
+  def gets sep = $/, limit = nil, chomp: false
     if sep.is_a?(Integer) && limit.nil?
       limit = sep
       sep = $/
     end
+    limit = Primitive.coerce_to(limit, :long) if !limit.nil? && !limit.is_a?(Integer)
     if sep.nil?
       line = read(limit)
+      line = line.chomp if chomp && line
       $_ = line
       return line
     end
     unless Primitive.rb_builtin_is_string(sep)
       sep = String.try_convert(sep) || raise(TypeError, "no implicit conversion of #{sep.class} into String")
     end
-    $_ = Primitive.rb_builtin_io_gets(self, sep, limit)
+    line = Primitive.rb_builtin_io_gets(self, sep, limit)
+    if chomp && line
+      line = sep == "\n" ? line.chomp : line.chomp(sep)
+    end
+    $_ = line
   end
 
   # @frozen
   #: (String, untyped, ?Integer?, **untyped) -> Integer
   def self.binwrite path, data, offset = nil, **opts
-    mode = opts.fetch(:mode, offset ? "r+b" : "wb")
-    mode = "wb" if mode == "w"
-    File.open(path, mode, **opts) do |f|
-      f.write(data.to_s)
+    path = File.path(path) unless Primitive.rb_builtin_is_string(path)
+    data = data.to_s
+    if opts.key?(:mode)
+      open_opts = opts.dup
+      mode = open_opts.delete(:mode)
+      mode = "wb" if mode == "w"
+      File.open(path, mode, **open_opts) do |f|
+        f.binmode
+        f.seek(offset) if offset
+        f.write(data)
+      end
+    elsif offset
+      offset = Primitive.coerce_to(offset, :long)
+      File.open(path, File::WRONLY | File::CREAT, **opts) do |f|
+        f.binmode
+        f.seek(offset)
+        f.write(data)
+      end
+    else
+      File.open(path, "wb", **opts) do |f|
+        f.write(data)
+      end
     end
   end
 
@@ -449,9 +473,9 @@ class IO
   alias each each_line
 
   # @frozen
-  #: (?String?, ?Integer?) -> String
-  def readline sep = $/, limit = nil
-    res = gets(sep, limit)
+  #: (?String?, ?Integer?, ?chomp: bool) -> String
+  def readline sep = $/, limit = nil, chomp: false
+    res = gets(sep, limit, chomp: chomp)
     raise EOFError, "end of file reached" if res.nil?
     res
   end
@@ -462,6 +486,23 @@ class IO
     lines = []
     each_line(sep, limit) { |line| lines << line }
     lines
+  end
+
+  # @frozen
+  #: (Integer, Integer, ?String?) -> String
+  def pread maxlen, offset, outbuf = nil
+    maxlen = Primitive.coerce_to(maxlen, :long)
+    offset = Primitive.coerce_to(offset, :long)
+    outbuf = Primitive.coerce_to(outbuf, :str) unless outbuf.nil?
+    Primitive.rb_builtin_io_pread(self, maxlen, offset, outbuf)
+  end
+
+  # @frozen
+  #: (untyped, Integer) -> Integer
+  def pwrite str, offset
+    str = str.to_s unless Primitive.rb_builtin_is_string(str)
+    offset = Primitive.coerce_to(offset, :long)
+    Primitive.rb_builtin_io_pwrite(self, str, offset)
   end
 
   # @frozen

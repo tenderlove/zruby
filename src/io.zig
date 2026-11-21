@@ -634,6 +634,9 @@ pub fn builtinIoGets(rt: *Runtime, recv: Value, sep_val: Value, limit_val: Value
     const sep = sep_val.cast(RString).slice();
     const limit: ?usize = if (limit_val.isNil()) null else blk: {
         if (!limit_val.isFixnum()) {
+            if (limit_val.isBignum()) {
+                return rt.raiseWith(rt.eRangeError, "bignum too big to convert into 'long'");
+            }
             return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(limit_val)});
         }
         const n_i = limit_val.toInt();
@@ -929,6 +932,70 @@ pub fn builtinIoWriteNonblock(rt: *Runtime, recv: Value, str: Value, exception_a
             else => return errno.raise(rt, e, "write(2)", null),
         }
     }
+}
+
+pub fn builtinIoPread(rt: *Runtime, recv: Value, len_arg: Value, offset_arg: Value, outbuf_arg: Value) Error!Value {
+    const rio = try castIO(rt, recv);
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    if (!rio.readable) return rt.raiseWith(rt.eIOError, "not opened for reading");
+    if (!len_arg.isFixnum()) {
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(len_arg)});
+    }
+    const len_i = len_arg.toInt();
+    if (len_i < 0) return rt.raiseWith(rt.eArgumentError, "negative string size (or size too big)");
+    if (!offset_arg.isFixnum()) {
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(offset_arg)});
+    }
+    const offset = offset_arg.toInt();
+    if (offset < 0) return errno.raise(rt, .INVAL, "pread", null);
+
+    if (!outbuf_arg.isNil() and !outbuf_arg.isString()) {
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(outbuf_arg)});
+    }
+
+    const scope = rt.newScope();
+    defer scope.release();
+    const io_h = scope.hold(RIO, recv);
+    const out_h = if (!outbuf_arg.isNil()) scope.holdRef(outbuf_arg) else null;
+
+    const maxlen: usize = @intCast(len_i);
+    if (maxlen == 0) {
+        if (out_h) |oh| return oh.get();
+        return rt.newStringIn("", .ascii_8bit);
+    }
+
+    const buf = try rt.mem.alloc(u8, maxlen);
+    defer rt.mem.free(buf);
+    const got = try preadBlocking(rt, io_h.ptr().fd, buf, offset);
+    if (got == 0) {
+        const RClass = @import("class.zig").RClass;
+        const eof_cls = rt.cObject.cast(RClass).constGet(try rt.intern("EOFError")) orelse rt.eIOError;
+        return rt.raiseWith(eof_cls, "end of file reached");
+    }
+    const slice = buf[0..got];
+    if (out_h) |oh| return writeOutbuf(rt, oh, slice);
+    return rt.newStringIn(slice, .ascii_8bit);
+}
+
+pub fn builtinIoPwrite(rt: *Runtime, recv: Value, str_arg: Value, offset_arg: Value) Error!Value {
+    const rio = try castIO(rt, recv);
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    if (!rio.writable) return rt.raiseWith(rt.eIOError, "not opened for writing");
+    if (!str_arg.isString()) {
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(str_arg)});
+    }
+    if (!offset_arg.isFixnum()) {
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(offset_arg)});
+    }
+    const offset = offset_arg.toInt();
+    if (offset < 0) return errno.raise(rt, .INVAL, "pwrite", null);
+
+    const scope = rt.newScope();
+    defer scope.release();
+    const io_h = scope.hold(RIO, recv);
+    const str_h = scope.hold(RString, str_arg);
+    const wrote = try pwriteBlocking(rt, io_h.ptr().fd, str_h.ptr().slice(), offset);
+    return Value.fromInt(@intCast(wrote));
 }
 
 fn parseTimeoutNs(rt: *Runtime, timeout: Value) Error!?u64 {
@@ -1428,12 +1495,17 @@ pub fn builtinIoGetc(rt: *Runtime, recv: Value) Error!Value {
                 len = 2;
             }
         }
-    } else if (ext == .utf_8 and first >= 0xC0) {
-        const expected: usize = if (first < 0xE0) 2 else if (first < 0xF0) 3 else if (first < 0xF8) 4 else 1;
-        while (len < expected) {
-            const b = (try readOneByte(rt, io_h)) orelse break;
-            buf[len] = b;
-            len += 1;
+    } else if (@import("encoding/onig.zig").encodingFor(ext)) |oenc| {
+        const onig = @import("encoding/onig.zig");
+        while (len < buf.len) {
+            switch (onig.preciseLen(oenc, buf[0..len])) {
+                .char, .invalid => break,
+                .needmore => {
+                    const b = (try readOneByte(rt, io_h)) orelse break;
+                    buf[len] = b;
+                    len += 1;
+                },
+            }
         }
     } else if (encoding.Enc.of(ext) == null and (first >= 0x80 or !encoding.get(ext).asciiCompatible())) {
         // The transcoder is what knows where a character in `ext` ends.
