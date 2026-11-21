@@ -1,8 +1,1 @@
-fails:IO#sysread on a file reads the specified number of bytes from the file to the buffer
-fails:IO#sysread on a file coerces the second argument to string and uses it as a buffer
 fails:IO#sysread on a file raises an error when called after buffered reads
-fails:IO#sysread on a file reads normally even when called immediately after a buffered IO#read
-fails:IO#sysread on a file reads updated content after the flushed buffered IO#write
-fails:IO#sysread on a file immediately returns the given buffer if the length argument is 0
-fails:IO#sysread on a file discards the existing buffer content upon error
-fails:IO#sysread on a file preserves the encoding of the given buffer

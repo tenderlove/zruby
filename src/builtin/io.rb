@@ -467,20 +467,30 @@ class IO
   # @frozen
   #: (Integer, ?String?, ?exception: bool) -> (String | Symbol | nil)
   def read_nonblock maxlen, outbuf = nil, exception: true
-    Primitive.rb_builtin_io_read_nonblock(self, maxlen, outbuf, exception, false)
+    raise ArgumentError, "expected true or false as exception: #{exception.inspect}" unless exception == true || exception == false
+    outbuf = Primitive.coerce_to(outbuf, :str) unless outbuf.nil?
+    Primitive.rb_builtin_io_read_nonblock(self, maxlen, outbuf, exception, false, true)
   end
 
   # @frozen
   #: (Integer, ?String?) -> String
   def sysread maxlen, outbuf = nil
-    Primitive.rb_builtin_io_read_nonblock(self, maxlen, outbuf, true, true)
+    outbuf = Primitive.coerce_to(outbuf, :str) unless outbuf.nil?
+    Primitive.rb_builtin_io_read_nonblock(self, maxlen, outbuf, true, true, false)
   end
 
-  alias readpartial sysread
+  # @frozen
+  #: (Integer, ?String?) -> String
+  def readpartial maxlen, outbuf = nil
+    outbuf = Primitive.coerce_to(outbuf, :str) unless outbuf.nil?
+    Primitive.rb_builtin_io_read_nonblock(self, maxlen, outbuf, true, true, true)
+  end
 
   # @frozen
-  #: (String, ?exception: bool) -> (Integer | Symbol)
+  #: (untyped, ?exception: bool) -> (Integer | Symbol)
   def write_nonblock str, exception: true
+    raise ArgumentError, "expected true or false as exception: #{exception.inspect}" unless exception == true || exception == false
+    str = str.to_s unless Primitive.rb_builtin_is_string(str)
     Primitive.rb_builtin_io_write_nonblock(self, str, exception, false)
   end
 

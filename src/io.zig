@@ -702,7 +702,16 @@ pub fn raiseIoConstError(rt: *Runtime, name: []const u8, msg: []const u8) Error 
     return error.RubyException;
 }
 
-pub fn builtinIoReadNonblock(rt: *Runtime, recv: Value, len_arg: Value, outbuf_arg: Value, exception_arg: Value, blocking_arg: Value) Error!Value {
+fn writeOutbuf(rt: *Runtime, out_h: anytype, slice: []const u8) Error!Value {
+    try RString.resize(rt, out_h.get(), slice.len);
+    if (slice.len > 0) {
+        @memcpy(out_h.get().cast(RString).mutablePtr()[0..slice.len], slice);
+    }
+    out_h.get().setCoderange(.unknown);
+    return out_h.get();
+}
+
+pub fn builtinIoReadNonblock(rt: *Runtime, recv: Value, len_arg: Value, outbuf_arg: Value, exception_arg: Value, blocking_arg: Value, allow_pushback_arg: Value) Error!Value {
     const rio = try castIO(rt, recv);
     if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
     if (!rio.readable) return rt.raiseWith(rt.eIOError, "not opened for reading");
@@ -714,6 +723,7 @@ pub fn builtinIoReadNonblock(rt: *Runtime, recv: Value, len_arg: Value, outbuf_a
     const maxlen: usize = @intCast(n_i);
     const raise_exc = exception_arg.isTruthy();
     const blocking = blocking_arg.isTruthy();
+    const allow_pushback = allow_pushback_arg.isTruthy();
 
     if (!outbuf_arg.isNil() and !outbuf_arg.isString()) {
         return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(outbuf_arg)});
@@ -726,8 +736,7 @@ pub fn builtinIoReadNonblock(rt: *Runtime, recv: Value, len_arg: Value, outbuf_a
 
     if (maxlen == 0) {
         if (out_h) |oh| {
-            const empty = try rt.newStringIn("", .ascii_8bit);
-            _ = try rt.funcall(oh.get(), try rt.intern("replace"), &.{empty});
+            if (allow_pushback) return writeOutbuf(rt, oh, "");
             return oh.get();
         }
         return rt.newStringIn("", .ascii_8bit);
@@ -738,11 +747,60 @@ pub fn builtinIoReadNonblock(rt: *Runtime, recv: Value, len_arg: Value, outbuf_a
 
     while (true) {
         const cur_io = io_h.ptr();
-        if (cur_io.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
-        if (!cur_io.readable) return rt.raiseWith(rt.eIOError, "not opened for reading");
+        if (cur_io.fd < 0) {
+            if (out_h) |oh| try RString.setLen(rt, oh.get(), 0);
+            return rt.raiseWith(rt.eIOError, "closed stream");
+        }
+        if (!cur_io.readable) {
+            if (out_h) |oh| try RString.setLen(rt, oh.get(), 0);
+            return rt.raiseWith(rt.eIOError, "not opened for reading");
+        }
+        if (pushbackLen(cur_io) > 0) {
+            if (!allow_pushback) {
+                if (out_h) |oh| try RString.setLen(rt, oh.get(), 0);
+                return rt.raiseWith(rt.eIOError, "sysread for buffered IO");
+            }
+            var pb_count: usize = 0;
+            while (pb_count < maxlen) {
+                const b = popPushbackByte(cur_io) orelse break;
+                buf[pb_count] = b;
+                pb_count += 1;
+            }
+            if (pb_count < maxlen) {
+                if (cur_io.regular) {
+                    const got = preadBlocking(rt, cur_io.fd, buf[pb_count..maxlen], cur_io.offset) catch 0;
+                    io_h.ptr().offset += @intCast(got);
+                    pb_count += got;
+                } else {
+                    const n = std.c.read(cur_io.fd, buf[pb_count..].ptr, maxlen - pb_count);
+                    if (n > 0) pb_count += @intCast(n);
+                }
+            }
+            const slice = buf[0..pb_count];
+            if (out_h) |oh| return writeOutbuf(rt, oh, slice);
+            return rt.newStringIn(slice, .ascii_8bit);
+        }
+        if (cur_io.regular and blocking) {
+            const got = try preadBlocking(rt, cur_io.fd, buf, cur_io.offset);
+            if (got == 0) {
+                if (out_h) |oh| try RString.setLen(rt, oh.get(), 0);
+                if (!raise_exc) return Value.qnil;
+                const RClass = @import("class.zig").RClass;
+                const eof_cls = rt.cObject.cast(RClass).constGet(try rt.intern("EOFError")) orelse rt.eIOError;
+                return rt.raiseWith(eof_cls, "end of file reached");
+            }
+            io_h.ptr().offset += @intCast(got);
+            const slice = buf[0..got];
+            if (out_h) |oh| return writeOutbuf(rt, oh, slice);
+            return rt.newStringIn(slice, .ascii_8bit);
+        }
+        if (cur_io.regular and !cur_io.append) {
+            _ = std.c.lseek(cur_io.fd, cur_io.offset, std.c.SEEK.SET);
+        }
         const n = std.c.read(cur_io.fd, buf.ptr, maxlen);
         if (n >= 0) {
             if (n == 0) {
+                if (out_h) |oh| try RString.setLen(rt, oh.get(), 0);
                 if (!raise_exc) return Value.qnil;
                 const RClass = @import("class.zig").RClass;
                 const eof_cls = rt.cObject.cast(RClass).constGet(try rt.intern("EOFError")) orelse rt.eIOError;
@@ -752,11 +810,7 @@ pub fn builtinIoReadNonblock(rt: *Runtime, recv: Value, len_arg: Value, outbuf_a
                 io_h.ptr().offset += @intCast(n);
             }
             const slice = buf[0..@intCast(n)];
-            if (out_h) |oh| {
-                const s = try rt.newStringIn(slice, .ascii_8bit);
-                _ = try rt.funcall(oh.get(), try rt.intern("replace"), &.{s});
-                return oh.get();
-            }
+            if (out_h) |oh| return writeOutbuf(rt, oh, slice);
             return rt.newStringIn(slice, .ascii_8bit);
         }
         const e = errno.last();
@@ -764,16 +818,22 @@ pub fn builtinIoReadNonblock(rt: *Runtime, recv: Value, len_arg: Value, outbuf_a
             .AGAIN => {
                 if (blocking) {
                     try rt.checkThreadInterrupt(true);
-                    rt.scheduler.parkOnFd(cur_io.fd, .read, cur_io.fifo) catch
+                    rt.scheduler.parkOnFd(cur_io.fd, .read, cur_io.fifo) catch {
+                        if (out_h) |oh| try RString.setLen(rt, oh.get(), 0);
                         return rt.raiseWith(rt.eIOError, "IO read failed");
+                    };
                     try rt.checkInterruptsBlocking();
                 } else {
+                    if (out_h) |oh| try RString.setLen(rt, oh.get(), 0);
                     if (!raise_exc) return Value.fromSymbolId(try rt.intern("wait_readable"));
                     return raiseIoConstError(rt, "EAGAINWaitReadable", "read would block");
                 }
             },
             .INTR => try rt.checkInterruptsBlocking(),
-            else => return errno.raise(rt, e, "read(2)", null),
+            else => {
+                if (out_h) |oh| try RString.setLen(rt, oh.get(), 0);
+                return errno.raise(rt, e, "read(2)", null);
+            },
         }
     }
 }
@@ -832,8 +892,26 @@ pub fn builtinIoWriteNonblock(rt: *Runtime, recv: Value, str: Value, exception_a
         if (cur_io.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
         if (!cur_io.writable) return rt.raiseWith(rt.eIOError, "not opened for writing");
         const bytes = str_h.ptr().slice();
+        if (cur_io.regular and blocking) {
+            const wrote = if (cur_io.append)
+                try writeBlocking(rt, cur_io.fd, bytes)
+            else blk: {
+                const w = try pwriteBlocking(rt, cur_io.fd, bytes, cur_io.offset);
+                io_h.ptr().offset += @intCast(w);
+                break :blk w;
+            };
+            return Value.fromInt(@intCast(wrote));
+        }
+        if (cur_io.regular and !cur_io.append) {
+            _ = std.c.lseek(cur_io.fd, cur_io.offset, std.c.SEEK.SET);
+        }
         const n = std.c.write(cur_io.fd, bytes.ptr, bytes.len);
-        if (n >= 0) return Value.fromInt(@intCast(n));
+        if (n >= 0) {
+            if (io_h.ptr().regular and !io_h.ptr().append) {
+                io_h.ptr().offset += @intCast(n);
+            }
+            return Value.fromInt(@intCast(n));
+        }
         const e = errno.last();
         switch (e) {
             .AGAIN => {

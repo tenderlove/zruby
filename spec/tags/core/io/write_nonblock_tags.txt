@@ -1,8 +1,0 @@
-fails:IO#write_nonblock on a file writes all of the string's bytes but does not buffer them
-fails:IO#write_nonblock on a file does not modify the passed argument
-fails:IO#write_nonblock coerces the argument to a string using to_s
-fails:IO#write_nonblock invokes to_s on non-String argument
-fails:IO#write_nonblock writes to the current position after IO#read
-fails:IO#write_nonblock advances the file position by the count of given bytes
-fails:IO#write_nonblock does not transcode the given string even when the external encoding is set
-fails:IO#write_nonblock raises an ArgumentError if exception: is not true or false
