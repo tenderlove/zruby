@@ -355,7 +355,13 @@ pub const Value = enum(u64) {
         return @as(i64, @bitCast(self.raw())) >> 1;
     }
 
-    pub fn ivarGet(self: Value, rt: *const Runtime, name: SymbolId) Value {
+    /// The ivar read Ruby code sees; `readIvarInternal` skips the Ractor check.
+    pub fn readIvar(self: Value, rt: *Runtime, name: SymbolId) runtime.Error!Value {
+        const val = self.readIvarInternal(rt, name);
+        return if (rt.ivarReadNeedsCheck(self, val)) rt.checkIvarRead(self, name, val) else val;
+    }
+
+    pub fn readIvarInternal(self: Value, rt: *const Runtime, name: SymbolId) Value {
         if (!self.isHeapObject()) return Value.qnil;
         const h = self.header();
         const index = rt.shared.shapes.indexOf(h.shape().id, name) orelse return Value.qnil;
@@ -466,11 +472,11 @@ pub const Value = enum(u64) {
                 }
             }
             try rt.checkCvarOwner(tgt, name);
-            return tgt.ivarSet(rt, name, val);
+            return tgt.writeIvarInternal(rt, name, val);
         } else {
             const dest = cvarOwner(self);
             try rt.checkCvarOwner(dest, name);
-            return dest.ivarSet(rt, name, val);
+            return dest.writeIvarInternal(rt, name, val);
         }
     }
 
@@ -521,9 +527,14 @@ pub const Value = enum(u64) {
         return cur.resolveIClass();
     }
 
-    pub fn ivarSet(self: Value, rt: *Runtime, name: SymbolId, val: Value) runtime.Error!void {
+    /// The ivar write Ruby code sees; `writeIvarInternal` skips the Ractor check.
+    pub fn writeIvar(self: Value, rt: *Runtime, name: SymbolId, val: Value) runtime.Error!void {
+        if ((self.isClass() or self.isModule()) and !self.isFrozen() and isInstanceVarName(rt, name)) try rt.checkIvarOwner(self, name);
+        return self.writeIvarInternal(rt, name, val);
+    }
+
+    pub fn writeIvarInternal(self: Value, rt: *Runtime, name: SymbolId, val: Value) runtime.Error!void {
         if (self.isFrozen()) return rt.raiseFrozen(self);
-        if ((self.isClass() or self.isModule()) and isInstanceVarName(rt, name)) try rt.checkIvarOwner(self, name);
 
         const scope = rt.newScope();
         defer scope.release();

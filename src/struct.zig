@@ -52,7 +52,7 @@ fn membersOf(rt: *Runtime, class: Value) ?Value {
     var k = class;
     while (k.isHeapObject()) : (k = k.cast(RClass).getSuper()) {
         if (k.isIClass()) continue;
-        const m = k.ivarGet(rt, id);
+        const m = k.readIvarInternal(rt, id);
         if (m.isArray()) return m;
     }
     return null;

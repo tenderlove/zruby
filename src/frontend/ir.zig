@@ -851,7 +851,9 @@ pub const Instruction = union(InstructionName) {
 
             .defined => |x| switch (x.kind) {
                 .constant => Effect.readOnly(.Constant),
-                .ivar, .func, .method, .cvar, .gvar => Effect.readOnly(.Heap),
+                .ivar, .func, .method, .cvar => Effect.readOnly(.Heap),
+                // Raises from a non-main Ractor, like a read.
+                .gvar => Effect.readWrite(.Heap, .Raise),
             },
 
             .aset, .hset, .setiv, .setselfiv, .setclassiv => Effect.promote(.Heap),

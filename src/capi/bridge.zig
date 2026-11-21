@@ -1879,7 +1879,7 @@ pub export fn rb_ivar_get(c_obj: usize, id: usize) callconv(.c) usize {
     const rt = getActiveRuntime();
     const obj = toVal(rt, c_obj);
     const sym_id = cIdToSymId(rt, id);
-    return toC(rt, obj.ivarGet(rt, sym_id));
+    return toC(rt, obj.readIvar(rt, sym_id) catch |err| raiseErr(rt, err));
 }
 
 pub export fn rb_attr_get(c_obj: usize, id: usize) callconv(.c) usize {
@@ -1891,7 +1891,7 @@ pub export fn rb_ivar_set(c_obj: usize, id: usize, c_val: usize) callconv(.c) us
     const obj = toVal(rt, c_obj);
     const val = toVal(rt, c_val);
     const sym_id = cIdToSymId(rt, id);
-    unwrapVoid(rt, obj.ivarSet(rt, sym_id, val));
+    unwrapVoid(rt, obj.writeIvar(rt, sym_id, val));
     return c_val;
 }
 

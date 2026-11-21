@@ -393,10 +393,10 @@ pub const RClass = struct {
         if (m.get().cast(RClass).constGet(id) != null) return Value.qnil;
 
         const key = try rt.intern("__autoload__");
-        var table = scope.holdRef(m.get().ivarGet(rt, key));
+        var table = scope.holdRef(m.get().readIvarInternal(rt, key));
         if (!table.get().isHeapObject()) {
             table = scope.holdRef(try RHash.init(rt, 4, rt.cHash));
-            try m.get().ivarSet(rt, key, table.get());
+            try m.get().writeIvarInternal(rt, key, table.get());
         }
         _ = try RHash.hashAset(rt, table.get(), Value.fromSymbolId(id), p.get());
         try m.get().cast(RClass).constSet(rt, id, Value.absent);
@@ -412,7 +412,7 @@ pub const RClass = struct {
         else
             mod.resolveIClass();
         if (!owner.cast(RClass).isAutoload(id)) return Value.qnil;
-        const table = owner.ivarGet(rt, try rt.intern("__autoload__"));
+        const table = owner.readIvarInternal(rt, try rt.intern("__autoload__"));
         if (!table.isHeapObject()) return Value.qnil;
         return RHash.aref(rt, table, Value.fromSymbolId(id));
     }
@@ -1794,7 +1794,7 @@ test "a write through attr_accessor survives the collections it causes" {
 
     // Each iteration allocates a receiver, a String and an Array, and the writes
     // transition the receiver's shape. Nothing here holds the receiver or the value
-    // across `ivarSet`, so a moved object would show up as a wrong sum.
+    // across `writeIvar`, so a moved object would show up as a wrong sum.
     const out = try vm.evalString(mem,
         \\ class C
         \\   attr_accessor :a, :b

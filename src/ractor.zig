@@ -1236,6 +1236,39 @@ test "Ractor.select returns the first port with a message or Ractor that ended" 
     );
 }
 
+test "another Ractor's class ivars and globals are readable only when shareable" {
+    const mem = testing.allocator;
+    const proc = try @import("process.zig").Process.init(mem);
+    defer proc.deinit(mem);
+    const out = try proc.evalString(mem,
+        \\class C
+        \\  @iv = +"s"
+        \\  @fz = "f".freeze
+        \\  class << self; attr_reader :iv; end
+        \\  def self.raw = @iv
+        \\  def self.fz = @fz
+        \\  def self.guarded = (begin; @iv; rescue => e; e.class; end)
+        \\end
+        \\module M; @m = [1]; def self.m = @m; end
+        \\S = Struct.new(:a)
+        \\$g = 1
+        \\err = ->(&b) { Ractor.new(&b).value rescue $!.cause.message }
+        \\[
+        \\  err.() { C.raw }, err.() { C.iv }, err.() { C.instance_variable_get(:@iv) }, err.() { M.m },
+        \\  Ractor.new { C.fz }.value, Ractor.new { C.guarded }.value, Ractor.new { S.new(1).a }.value,
+        \\  Ractor.new { k = Class.new { @d = +"d"; def self.d = @d }; k.d }.value,
+        \\  Ractor.new { defined?($g) rescue $!.class }.value, Ractor.new { defined?($stdout) }.value,
+        \\  C.raw,
+        \\].inspect
+    );
+    const msg = "can not get unshareable values from instance variables of classes/modules created by another Ractor";
+    try testing.expectEqualStrings(
+        "[\"" ++ msg ++ " (@iv from C)\", \"" ++ msg ++ " (@iv from C)\", \"" ++ msg ++ " (@iv from C)\", \"" ++
+            msg ++ " (@m from M)\", \"f\", Ractor::IsolationError, 1, \"d\", Ractor::IsolationError, \"global-variable\", \"s\"]",
+        out.cast(RString).slice(),
+    );
+}
+
 test "Ractors collect while others are being made" {
     const mem = testing.allocator;
     const proc = try @import("process.zig").Process.init(mem);

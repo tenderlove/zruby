@@ -554,7 +554,7 @@ test "another Ractor reads a class's ivars and ancestors while its owner changes
             if (main.findInstanceMethod(cls.get(), m) == null) misses += 1;
         }
         for (ivars, 0..) |iv, i| {
-            if (cls.get().ivarGet(main, iv) != Value.fromInt(@intCast(i))) misses += 1;
+            if (cls.get().readIvarInternal(main, iv) != Value.fromInt(@intCast(i))) misses += 1;
         }
         // Asked from a Ractor that doesn't own the class, so it mustn't touch the shape.
         const id = try @import("object.zig").RObject.objObjectId(main, cls.get());

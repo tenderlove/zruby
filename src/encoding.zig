@@ -581,7 +581,7 @@ pub const REncoding = struct {
         defer scope.release();
         const held = scope.holdRef(v);
         const id = try rt.intern(key);
-        try obj.get().ivarSet(rt, id, held.get());
+        try obj.get().writeIvarInternal(rt, id, held.get());
     }
 
     /// The exception for the error `ec` stopped on.
@@ -889,7 +889,7 @@ pub const REncoding = struct {
     fn errorIvar(comptime key: []const u8) fn (*Runtime, Value) Error!Value {
         return struct {
             fn read(rt: *Runtime, recv: Value) Error!Value {
-                return recv.ivarGet(rt, try rt.intern(key));
+                return recv.readIvarInternal(rt, try rt.intern(key));
             }
         }.read;
     }

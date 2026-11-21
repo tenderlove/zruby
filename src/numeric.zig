@@ -658,8 +658,8 @@ pub const RNumeric = struct {
         const ha = scope.holdRef(a);
         const hb = scope.holdRef(b);
         const obj = scope.holdRef(try object.RObject.init(rt, class));
-        try obj.get().ivarSet(rt, try rt.intern(a_name), ha.get());
-        try obj.get().ivarSet(rt, try rt.intern(b_name), hb.get());
+        try obj.get().writeIvarInternal(rt, try rt.intern(a_name), ha.get());
+        try obj.get().writeIvarInternal(rt, try rt.intern(b_name), hb.get());
         try object.freeze(rt, obj.get());
         return obj.get();
     }

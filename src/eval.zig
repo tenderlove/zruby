@@ -21,11 +21,11 @@ const EvalScope = Compiler.EvalScope;
 const Field = enum { self, cref, block, code, env };
 
 fn field(rt: *Runtime, b: Value, f: Field) Error!Value {
-    return b.ivarGet(rt, try rt.intern(@tagName(f)));
+    return b.readIvarInternal(rt, try rt.intern(@tagName(f)));
 }
 
 fn setField(rt: *Runtime, b: Value, f: Field, v: Value) Error!void {
-    try b.ivarSet(rt, try rt.intern(@tagName(f)), v);
+    try b.writeIvarInternal(rt, try rt.intern(@tagName(f)), v);
 }
 
 fn newBinding(rt: *Runtime, self_v: Value, cref: Value, block: Value, code: Value, env: Value) Error!Value {

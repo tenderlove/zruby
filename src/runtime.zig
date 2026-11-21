@@ -442,6 +442,23 @@ pub const Runtime = struct {
         return self.raisef(self.eRactorIsolationError, "can not set class variable {s} of {s}, which was created by another Ractor", .{ self.shared.symbols.nameOf(name), cls.class2name(&buf) });
     }
 
+    /// Whether `val`, just read from `recv`'s ivars, needs `checkIvarRead`: only
+    /// another Ractor's class or module can hold what this one may not see.
+    pub inline fn ivarReadNeedsCheck(self: *const Runtime, recv: Value, val: Value) bool {
+        if (!val.isHeapObject() or object.isMarkedShareable(val)) return false;
+        const layout = recv.header().bits.layout;
+        return (layout == .class or layout == .module) and recv.cast(RClass).owner != self.ractor_id;
+    }
+
+    /// Another Ractor's class and module ivars are visible only when their values are
+    /// shareable. Hidden ivars, without the `@`, are ZRuby's own.
+    pub fn checkIvarRead(self: *Runtime, recv: Value, name: SymbolId, val: Value) Error!Value {
+        const n = self.shared.symbols.nameOf(name);
+        if (n.len == 0 or n[0] != '@' or @import("ractor.zig").isShareable(self, val)) return val;
+        var buf: [128]u8 = undefined;
+        return self.raisef(self.eRactorIsolationError, "can not get unshareable values from instance variables of classes/modules created by another Ractor ({s} from {s})", .{ n, recv.cast(RClass).class2name(&buf) });
+    }
+
     /// Another Ractor's constants are visible only when their values are shareable.
     pub fn checkConstRead(self: *Runtime, class: Value, id: SymbolId, val: Value) Error!Value {
         const cls = class.resolveIClass().cast(RClass);
@@ -1439,7 +1456,7 @@ pub const Runtime = struct {
         defer scope.release();
         const owner = scope.holdRef(owner_in);
 
-        const table = owner.get().ivarGet(self, try self.intern("__autoload__"));
+        const table = owner.get().readIvarInternal(self, try self.intern("__autoload__"));
         if (table.isHeapObject()) {
             const path = scope.holdRef(try RHash.aref(self, table, Value.fromSymbolId(id)));
             if (path.get().isString()) {
@@ -2371,9 +2388,9 @@ pub const Runtime = struct {
             },
             .block_given => return error.NotImplemented,
             .binding => return self.raiseLocalsEscape("binding"),
-            .ivar_get => return recv.ivarGet(self, def.ivar()),
+            .ivar_get => return recv.readIvar(self, def.ivar()),
             .ivar_set => {
-                try recv.ivarSet(self, def.ivar(), args[0]);
+                try recv.writeIvar(self, def.ivar(), args[0]);
                 return args[0];
             },
             .struct_aref => return struct_mod.aref(self, recv, def.structIndex()),

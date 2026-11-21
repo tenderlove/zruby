@@ -887,14 +887,14 @@ pub const RObject = struct {
 
     /// `instance_variable_set(name, value)`, and `Primitive.rb_setiv(obj, name, value)`.
     pub fn objInstanceVariableSet(rt: *Runtime, recv: Value, name: Value, value: Value) Error!Value {
-        // Held across the intern and `ivarSet`, which both can allocate.
+        // Held across the intern and `writeIvar`, which both can allocate.
         const scope = rt.newScope();
         defer scope.release();
         const obj = scope.holdRef(recv);
         const val = scope.holdRef(value);
         const id = try rt.nameArgToId(name);
 
-        try obj.get().ivarSet(rt, id, val.get());
+        try obj.get().writeIvar(rt, id, val.get());
         return val.get();
     }
 
@@ -902,7 +902,7 @@ pub const RObject = struct {
     pub fn objInstanceVariableGet(rt: *Runtime, recv: Value, name: Value) Error!Value {
         const id = try rt.nameArgToId(name);
 
-        return recv.ivarGet(rt, id);
+        return recv.readIvar(rt, id);
     }
 
     /// `instance_variable_defined?(name)`, and `Primitive.rb_ivar_defined_p(obj, name)`

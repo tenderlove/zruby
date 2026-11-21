@@ -2655,7 +2655,10 @@ pub const VM = struct {
             .defined => {
                 const x: Defined = @bitCast(v.words[pc]);
                 self.ec.sp = sp;
-                regs[x.dst] = try definedValue(self.rt, x.kind, regs[x.on], regs[x.caller], v.iseq.symbolIds()[x.sym]);
+                regs[x.dst] = definedValue(self.rt, x.kind, regs[x.on], regs[x.caller], v.iseq.symbolIds()[x.sym]) catch |err| {
+                    try self.intoHandler(err, cursor, entry_sp);
+                    continue :vm v.step(publish, pc);
+                };
                 v.reload();
                 pc += 1;
                 continue :vm v.step(publish, pc);
@@ -3064,7 +3067,15 @@ pub const VM = struct {
                         continue :vm v.step(publish, pc);
                     },
                     .ivar_get => {
-                        regs[lir.ret] = regs[lir.arg(0)].ivarGet(self.rt, def.ivar());
+                        const recv = regs[lir.arg(0)];
+                        const val = recv.readIvarInternal(self.rt, def.ivar());
+                        regs[lir.ret] = if (!self.rt.ivarReadNeedsCheck(recv, val)) val else blk: {
+                            self.ec.sp = sp;
+                            break :blk self.rt.checkIvarRead(recv, def.ivar(), val) catch |err| {
+                                try self.intoHandler(err, cursor, entry_sp);
+                                continue :vm v.step(publish, pc);
+                            };
+                        };
                         returnSaved(self.ec.stack, &sp, regs, x.saved);
                         pc += 1;
                         continue :vm v.step(publish, pc);
@@ -3072,7 +3083,7 @@ pub const VM = struct {
                     .ivar_set => {
                         const name = def.ivar();
                         self.ec.sp = sp;
-                        regs[lir.arg(0)].ivarSet(self.rt, name, regs[lir.arg(1)]) catch |err| {
+                        regs[lir.arg(0)].writeIvar(self.rt, name, regs[lir.arg(1)]) catch |err| {
                             try self.intoHandler(err, cursor, entry_sp);
                             continue :vm v.step(publish, pc);
                         };
@@ -3671,7 +3682,7 @@ pub const VM = struct {
             .strivar => {
                 const x: SetIvar = @bitCast(v.words[pc]);
                 self.ec.sp = sp;
-                regs[x.recv].ivarSet(self.rt, v.iseq.symbolIds()[x.sym], regs[x.src]) catch |err| {
+                regs[x.recv].writeIvar(self.rt, v.iseq.symbolIds()[x.sym], regs[x.src]) catch |err| {
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.step(publish, pc);
                 };
@@ -3682,15 +3693,25 @@ pub const VM = struct {
             .ldrivar => {
                 const x: GetIvar = @bitCast(v.words[pc]);
                 // No `sp` publish and no reload: the read cannot allocate, so nothing
-                // can move under it, and an unset name answers nil rather than raising.
-                regs[x.dst] = regs[x.recv].ivarGet(self.rt, v.iseq.symbolIds()[x.sym]);
+                // can move under it, and an unset name is nil rather than raising. Only
+                // another Ractor's class can raise, which publishes `sp` first.
+                const recv = regs[x.recv];
+                const name = v.iseq.symbolIds()[x.sym];
+                const val = recv.readIvarInternal(self.rt, name);
+                regs[x.dst] = if (!self.rt.ivarReadNeedsCheck(recv, val)) val else blk: {
+                    self.ec.sp = sp;
+                    break :blk self.rt.checkIvarRead(recv, name, val) catch |err| {
+                        try self.intoHandler(err, cursor, entry_sp);
+                        continue :vm v.step(publish, pc);
+                    };
+                };
                 pc += 1;
                 continue :vm v.step(publish, pc);
             },
             .strselfivar => {
                 const x: SetGlobal = @bitCast(v.words[pc]);
                 self.ec.sp = sp;
-                self.ec.stack[fp + frame_self].ivarSet(self.rt, v.iseq.symbolIds()[x.sym], regs[x.src]) catch |err| {
+                self.ec.stack[fp + frame_self].writeIvar(self.rt, v.iseq.symbolIds()[x.sym], regs[x.src]) catch |err| {
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.step(publish, pc);
                 };
@@ -3700,7 +3721,16 @@ pub const VM = struct {
             },
             .ldrselfivar => {
                 const x: GetGlobal = @bitCast(v.words[pc]);
-                regs[x.dst] = self.ec.stack[fp + frame_self].ivarGet(self.rt, v.iseq.symbolIds()[x.sym]);
+                const recv = self.ec.stack[fp + frame_self];
+                const name = v.iseq.symbolIds()[x.sym];
+                const val = recv.readIvarInternal(self.rt, name);
+                regs[x.dst] = if (!self.rt.ivarReadNeedsCheck(recv, val)) val else blk: {
+                    self.ec.sp = sp;
+                    break :blk self.rt.checkIvarRead(recv, name, val) catch |err| {
+                        try self.intoHandler(err, cursor, entry_sp);
+                        continue :vm v.step(publish, pc);
+                    };
+                };
                 pc += 1;
                 continue :vm v.step(publish, pc);
             },
@@ -4213,7 +4243,10 @@ fn definedValue(rt: *Runtime, kind: ir.DefinedKind, on: Value, caller: Value, id
         else
             (on.isClass() or on.isModule()) and rt.scopedConstDefined(on, id),
         .ivar => on.isHeapObject() and rt.shared.shapes.indexOf(on.header().shape().id, id) != null,
-        .gvar => rt.globalDefined(id),
+        .gvar => blk: {
+            try rt.checkGlobalAccess(id);
+            break :blk rt.globalDefined(id);
+        },
         .cvar => on.cvarDefined(rt, id),
         .func => if (rt.findMethod(on, id)) |m| rt.resolveZSuper(rt.classOf(on), m) != null else false,
         .method => if (rt.findMethod(on, id)) |m|
@@ -4393,7 +4426,7 @@ pub const Hget = bitpack struct(u64) { op: Op, recv: u8, key: u8, _pad: u24 = 0,
 /// the `call` handler on this same word.
 pub const Index = bitpack struct(u64) { op: Op, ci: u16, recv: u8, key: u8, value: u8 = 0, saved: u16 = 0 };
 pub const SetIvar = bitpack struct(u64) { op: Op, recv: u8, src: u8, sym: u16, _pad: u24 = 0 };
-/// `sym` indexes the symbol pool, the same as `SetIvar`: `Runtime.ivarGet` looks the
+/// `sym` indexes the symbol pool, the same as `SetIvar`: `Value.readIvarInternal` looks the
 /// name up in the shape tree.
 pub const GetIvar = bitpack struct(u64) { op: Op, dst: u8, recv: u8, sym: u16, _pad: u24 = 0 };
 /// `index` selects the native fn from `primitive.table`; `argc` counts `self`.

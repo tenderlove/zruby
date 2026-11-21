@@ -94,7 +94,7 @@ pub const RException = struct {
     pub fn systemExitStatus(rt: *Runtime, exc: Value) ?u8 {
         if (!rt.isExceptionInstance(exc) or !rt.isKindOf(exc, rt.eSystemExit)) return null;
         const id = rt.intern("@status") catch return 1;
-        const status = exc.ivarGet(rt, id);
+        const status = exc.readIvarInternal(rt, id);
         if (!status.isFixnum()) return 1;
         return @truncate(@as(u64, @bitCast(status.toInt())));
     }
@@ -103,7 +103,7 @@ pub const RException = struct {
     pub fn signalNumber(rt: *Runtime, exc: Value) ?u8 {
         if (!rt.isExceptionInstance(exc) or !rt.isKindOf(exc, rt.eSignalException)) return null;
         const id = rt.intern("@signo") catch return null;
-        const signo = exc.ivarGet(rt, id);
+        const signo = exc.readIvarInternal(rt, id);
         if (!signo.isFixnum()) return null;
         return std.math.cast(u8, signo.toInt());
     }

@@ -912,7 +912,7 @@ const Loader = struct {
             } else if (obj.get().isLayout(.exception) and sym == id_bt) {
                 self.rt.heap.writeRef(obj.get(), &obj.get().cast(RException).backtrace, val.get());
             } else {
-                try obj.get().ivarSet(self.rt, sym, val.get());
+                try obj.get().writeIvar(self.rt, sym, val.get());
             }
         }
     }
