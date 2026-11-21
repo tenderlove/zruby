@@ -342,15 +342,33 @@ class IO
   end
 
   # @frozen
-  #: () ?{ (IO, IO) -> untyped } -> (Array[IO] | untyped)
-  def self.pipe
-    ios = Primitive.rb_builtin_io_pipe
+  #: (?(Encoding | String)?, ?(Encoding | String)?, **untyped) ?{ (IO, IO) -> untyped } -> (Array[IO] | untyped)
+  def self.pipe ext_enc = nil, int_enc = nil, **opts
+    r_mode = if !ext_enc.nil?
+      ext_s = ext_enc.is_a?(Encoding) ? ext_enc.name : Primitive.coerce_to(ext_enc, :str)
+      if !int_enc.nil?
+        int_s = int_enc.is_a?(Encoding) ? int_enc.name : Primitive.coerce_to(int_enc, :str)
+        "r:#{ext_s}:#{int_s}"
+      else
+        "r:#{ext_s}"
+      end
+    else
+      "r"
+    end
+    r = allocate
+    w = allocate
+    fds = Primitive.rb_builtin_io_pipe
+    Primitive.send(r, :initialize, fds[0], r_mode, **opts)
+    Primitive.send(w, :initialize, fds[1], "w")
+    Primitive.rb_builtin_io_mark_pipe(r)
+    Primitive.rb_builtin_io_mark_pipe(w)
+    ios = [r, w]
     return ios unless block_given?
     begin
-      yield ios[0], ios[1]
+      yield r, w
     ensure
-      ios[0].close unless ios[0].closed?
-      ios[1].close unless ios[1].closed?
+      r.close unless r.closed?
+      w.close unless w.closed?
     end
   end
 

@@ -2294,36 +2294,30 @@ pub fn builtinIoPipe(rt: *Runtime) Error!Value {
         return errno.raise(rt, e, null, null);
     }
 
-    // From here the fds are owned by this function: any failure before both ends are
-    // wrapped would leak them, since no Ruby object is around yet to be finalized.
-    var wrapped: u2 = 0;
-    errdefer {
-        if (wrapped < 1) _ = std.c.close(fds[0]);
-        if (wrapped < 2) _ = std.c.close(fds[1]);
-    }
-
-    const scope = rt.newScope();
-    defer scope.release();
-
     // Non-blocking from birth: this is the first IO in ZRuby that can actually park,
     // so both ends go through the reactor rather than stalling the whole process.
-    setNonblock(fds[0]) catch return rt.raiseWith(rt.eIOError, "could not set O_NONBLOCK on pipe");
-    setNonblock(fds[1]) catch return rt.raiseWith(rt.eIOError, "could not set O_NONBLOCK on pipe");
-
-    // Each `init` allocates, so the earlier end has to be held across the later one.
-    const r = scope.holdRef(try RIO.init(rt, rt.cIO, fds[0], true));
-    r.get().cast(RIO).writable = false;
-    wrapped = 1;
-    const w = scope.holdRef(try RIO.init(rt, rt.cIO, fds[1], true));
-    w.get().cast(RIO).readable = false;
-    wrapped = 2;
+    setNonblock(fds[0]) catch {
+        _ = std.c.close(fds[0]);
+        _ = std.c.close(fds[1]);
+        return rt.raiseWith(rt.eIOError, "could not set O_NONBLOCK on pipe");
+    };
+    setNonblock(fds[1]) catch {
+        _ = std.c.close(fds[0]);
+        _ = std.c.close(fds[1]);
+        return rt.raiseWith(rt.eIOError, "could not set O_NONBLOCK on pipe");
+    };
 
     const ary = try rt.newArray(2);
     const a = ary.cast(RArray);
-    // Sized for two above, so these append without reallocating.
-    a.pushPresized(rt.heap, r.get());
-    a.pushPresized(rt.heap, w.get());
+    a.pushPresized(rt.heap, Value.fromInt(fds[0]));
+    a.pushPresized(rt.heap, Value.fromInt(fds[1]));
     return ary;
+}
+
+pub fn builtinIoMarkPipe(rt: *Runtime, recv: Value) Error!Value {
+    const rio = try castIO(rt, recv);
+    rio.fifo = false;
+    return recv;
 }
 
 fn parseModeVal(rt: *Runtime, mode_arg: Value) Error!std.c.O {
@@ -3006,7 +3000,7 @@ pub fn builtinIoApplyOpenOpts(rt: *Runtime, recv: Value, mode_arg: Value, opts_a
     io_h.ptr().textmode = textmode;
 
     try applyIoEncodingSpec(rt, io_h.get(), spec, true, binmode, opts_h.get());
-    if (spec.has_bom and io_h.ptr().readable) {
+    if (spec.has_bom and io_h.ptr().readable and io_h.ptr().regular) {
         _ = try builtinIoSetEncodingByBom(rt, io_h.get());
     }
     return io_h.get();
