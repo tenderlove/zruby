@@ -2348,6 +2348,12 @@ pub fn builtinIoForFd(rt: *Runtime, klass: Value, fd_or_io: Value, mode_arg: Val
         if (fd < 0) return errno.raise(rt, .BADF, "rb_io_s_for_fd", null);
         const rc = std.c.fcntl(fd, std.c.F.GETFD, @as(c_int, 0));
         if (rc < 0) return errno.raise(rt, std.c.errno(rc), "rb_io_s_for_fd", null);
+        const fl = std.c.fcntl(fd, std.c.F.GETFL, @as(c_int, 0));
+        if (fl < 0) return errno.raise(rt, std.c.errno(fl), "rb_io_s_for_fd", null);
+        const fd_o: std.c.O = @bitCast(@as(u32, @bitCast(fl)));
+        if (fd_o.ACCMODE != .RDWR and fd_o.ACCMODE != oflag.ACCMODE) {
+            return errno.raise(rt, .INVAL, "rb_io_s_for_fd", null);
+        }
     } else {
         return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(fd_or_io)});
     }
@@ -2734,7 +2740,7 @@ fn applyIoEncodingSpec(
         } else {
             final_int = null;
         }
-    } else if (binmode_default) {
+    } else if (binmode_default and spec.int == null and !spec.explicit_no_int) {
         final_ext = .ascii_8bit;
         final_int = null;
     } else {
@@ -2961,10 +2967,25 @@ pub fn builtinIoApplyOpenOpts(rt: *Runtime, recv: Value, mode_arg: Value, opts_a
         if (mode_has_enc and (enc_opt != null or ext_opt != null or int_opt != null)) {
             return rt.raiseWith(rt.eArgumentError, "encoding specified twice");
         }
-        if (enc_opt != null and (ext_opt != null or int_opt != null)) {
-            return rt.raiseWith(rt.eArgumentError, "encoding specified twice");
-        }
-        if (enc_opt) |v| {
+        const ext_h = scope.holdRef(ext_opt orelse Value.qnil);
+        const int_h = scope.holdRef(int_opt orelse Value.qnil);
+        const has_ext = ext_opt != null;
+        const has_int = int_opt != null;
+        if (enc_opt != null and (has_ext or has_int)) {
+            const ev = enc_opt.?;
+            if (!ev.isNil()) {
+                const used = if (has_ext) "external_encoding" else "internal_encoding";
+                const enc_str = if (encoding.REncoding.indexOf(ev)) |idx|
+                    encoding.get(idx).name
+                else blk: {
+                    const s = try encoding.REncoding.coerceToStr(rt, ev);
+                    break :blk s.cast(RString).slice();
+                };
+                const msg = try std.fmt.allocPrint(rt.mem, "Ignoring encoding parameter '{s}': {s} is used", .{ enc_str, used });
+                defer rt.mem.free(msg);
+                try rt.warn(null, null, msg);
+            }
+        } else if (enc_opt) |v| {
             if (!v.isNil()) {
                 if (encoding.REncoding.indexOf(v)) |idx| {
                     spec.ext = idx;
@@ -2974,12 +2995,14 @@ pub fn builtinIoApplyOpenOpts(rt: *Runtime, recv: Value, mode_arg: Value, opts_a
                 }
             }
         }
-        if (ext_opt) |v| {
+        if (has_ext) {
+            const v = ext_h.get();
             if (!v.isNil()) {
                 spec.ext = try resolveEncodingArg(rt, v);
             }
         }
-        if (int_opt) |v| {
+        if (has_int) {
+            const v = int_h.get();
             if (!v.isNil()) {
                 if (encoding.REncoding.indexOf(v)) |idx| {
                     spec.int = idx;

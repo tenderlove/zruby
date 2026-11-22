@@ -32,10 +32,7 @@ class IO
   #: (Integer, ?(String | Integer | nil), **untyped) -> self
   def initialize fd, mode = (mode_omitted = true; "r"), **opts
     fd = Primitive.coerce_to(fd, :long)
-    raise ArgumentError, "mode specified twice" if !mode_omitted && !mode.nil? && opts.key?(:mode)
-    mode = opts[:mode] if (mode_omitted || mode.nil?) && opts.key?(:mode)
-    mode = "r" if mode.nil?
-    mode = Primitive.coerce_to(mode, :str) unless Primitive.rb_builtin_is_fixnum(mode)
+    mode = IO.__send__(:__coerce_fd_mode, mode, mode_omitted, opts)
     autoclose = opts.fetch(:autoclose, true)
     Primitive.rb_builtin_io_for_fd(self, fd, mode, autoclose, -1)
     begin
@@ -154,18 +151,29 @@ class IO
     begin
       yield io
     ensure
-      io.close unless io.closed?
+      begin
+        io.close unless io.closed?
+      rescue IOError => e
+        raise unless e.message == "closed stream"
+      end
     end
   end
+
+  def self.__coerce_fd_mode mode, mode_omitted, opts
+    raise ArgumentError, "mode specified twice" if !mode_omitted && !mode.nil? && !opts[:mode].nil?
+    mode = opts[:mode] if (mode_omitted || mode.nil?) && !opts[:mode].nil?
+    mode = "r" if mode.nil?
+    return mode if Primitive.rb_builtin_is_fixnum(mode)
+    return Primitive.coerce_to(mode, :long) if Primitive.rb_respond_to(mode, :to_int)
+    Primitive.coerce_to(mode, :str)
+  end
+  private_class_method :__coerce_fd_mode
 
   # @frozen
   #: (Integer, ?(String | Integer | nil), **untyped) -> IO
   def self.for_fd fd, mode = (mode_omitted = true; "r"), **opts
-    fd = Primitive.coerce_to(fd, :int)
-    raise ArgumentError, "mode specified twice" if !mode_omitted && !mode.nil? && opts.key?(:mode)
-    mode = opts[:mode] if (mode_omitted || mode.nil?) && opts.key?(:mode)
-    mode = "r" if mode.nil?
-    mode = Primitive.coerce_to(mode, :str) unless Primitive.rb_builtin_is_fixnum(mode)
+    fd = Primitive.coerce_to(fd, :long)
+    mode = __coerce_fd_mode(mode, mode_omitted, opts)
     autoclose = opts.fetch(:autoclose, true)
     io = Primitive.rb_builtin_io_for_fd(self, fd, mode, autoclose, -1)
     begin
