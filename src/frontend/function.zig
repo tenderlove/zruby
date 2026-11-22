@@ -253,6 +253,10 @@ pub const Function = struct {
     is_method: bool = false,
     /// See `Scope.outer_vars`.
     outer_vars: []const []const u8 = &.{},
+    /// See `Scope.outer_writes`.
+    outer_writes: []const []const u8 = &.{},
+    /// Locals that may be reassigned. See `Scope.VarInfo.writes`.
+    reassigned: []const []const u8 = &.{},
     arity: Arity = .{},
     trusted: bool = false,
     sealed: bool = false,

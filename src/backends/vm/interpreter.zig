@@ -4136,10 +4136,10 @@ const FrameCall = bitpack struct(u64) {
 };
 
 const frame_prev_fp = 0;
-const frame_ret_pc = 1;
-const frame_method = 2;
+pub const frame_ret_pc = 1;
+pub const frame_method = 2;
 const frame_block = 3;
-const frame_env = 4;
+pub const frame_env = 4;
 const frame_self = 5;
 pub const frame_header_len = 6;
 
@@ -5327,9 +5327,18 @@ pub const EncodedISeq = struct {
     locals: []const []const u8 = &.{},
     locals_in_env: bool = false,
     outer_vars: []const []const u8 = &.{},
+    outer_writes: []const []const u8 = &.{},
+    reassigned: []const []const u8 = &.{},
     origins: Origins = .{},
     meta: Meta = .{},
 };
+
+fn internAll(rt: *Runtime, mem: std.mem.Allocator, names: []const []const u8) ![]SymbolId {
+    const ids = try mem.alloc(SymbolId, names.len);
+    errdefer mem.free(ids);
+    for (names, ids) |name, *slot| slot.* = try rt.intern(name);
+    return ids;
+}
 
 fn dupeStrings(alloc: std.mem.Allocator, list: []const []const u8) ![]const []const u8 {
     if (list.len == 0) return &.{};
@@ -5378,6 +5387,8 @@ pub fn compileISeq(alloc: std.mem.Allocator, func: *Function, regs: usize) !Enco
         .locals = func.locals,
         .locals_in_env = func.locals_in_env,
         .outer_vars = func.outer_vars,
+        .outer_writes = func.outer_writes,
+        .reassigned = func.reassigned,
         .children = children,
         .meta = .{
             .arity = func.arity,
@@ -5442,6 +5453,8 @@ pub fn encodeAssembly(alloc: std.mem.Allocator, spec: Assembly) !EncodedISeq {
         .locals = try dupeStrings(alloc, spec.locals),
         .locals_in_env = spec.locals_in_env,
         .outer_vars = try dupeStrings(alloc, spec.outer_vars),
+        .outer_writes = try dupeStrings(alloc, spec.outer_writes),
+        .reassigned = try dupeStrings(alloc, spec.reassigned),
         .origins = owned_origins,
         .meta = spec.meta,
     };
@@ -5540,9 +5553,12 @@ fn loadISeqOnce(mem: std.mem.Allocator, rt: *Runtime, encoded: EncodedISeq) !Val
     const local_ids = try mem.alloc(SymbolId, encoded.locals.len);
     defer mem.free(local_ids);
     for (encoded.locals, local_ids) |name, *slot| slot.* = try rt.intern(name);
-    const outer_ids = try mem.alloc(SymbolId, encoded.outer_vars.len);
+    const outer_ids = try internAll(rt, mem, encoded.outer_vars);
     defer mem.free(outer_ids);
-    for (encoded.outer_vars, outer_ids) |name, *slot| slot.* = try rt.intern(name);
+    const outer_write_ids = try internAll(rt, mem, encoded.outer_writes);
+    defer mem.free(outer_write_ids);
+    const reassigned_ids = try internAll(rt, mem, encoded.reassigned);
+    defer mem.free(reassigned_ids);
 
     const name_id = try rt.intern(encoded.name);
 
@@ -5565,6 +5581,8 @@ fn loadISeqOnce(mem: std.mem.Allocator, rt: *Runtime, encoded: EncodedISeq) !Val
             .self_types = encoded.meta.self_types,
             .locals = local_ids,
             .outer_vars = outer_ids,
+            .outer_writes = outer_write_ids,
+            .reassigned = reassigned_ids,
             .locals_in_env = encoded.locals_in_env,
             .locals_escape = encoded.meta.locals_escape,
             .is_method = encoded.meta.is_method,
@@ -5625,6 +5643,8 @@ pub const Assembly = struct {
     locals: []const []const u8 = &.{},
     locals_in_env: bool = false,
     outer_vars: []const []const u8 = &.{},
+    outer_writes: []const []const u8 = &.{},
+    reassigned: []const []const u8 = &.{},
     children: []const EncodedISeq = &.{},
     meta: Meta = .{},
 };

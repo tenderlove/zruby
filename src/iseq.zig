@@ -130,6 +130,10 @@ pub const Meta = struct {
     locals: []const SymbolId = &.{},
     /// See `Scope.outer_vars`.
     outer_vars: []const SymbolId = &.{},
+    /// See `Scope.outer_writes`.
+    outer_writes: []const SymbolId = &.{},
+    /// Locals that may be reassigned. See `Scope.VarInfo.writes`.
+    reassigned: []const SymbolId = &.{},
     locals_in_env: bool = false,
     /// An `eval` or `binding` call site is here
     locals_escape: bool = false,
@@ -163,6 +167,8 @@ pub const RISeq = struct {
     arity: Arity,
     local_len: u32,
     outer_len: u32,
+    outer_write_len: u32,
+    reassigned_len: u32,
     locals_in_env: bool,
     locals_escape: bool,
     is_method: bool,
@@ -202,7 +208,7 @@ pub const RISeq = struct {
             words.len,
             catches.len,
             symbols.len,
-            meta.locals.len + meta.outer_vars.len,
+            meta.locals.len + meta.outer_vars.len + meta.outer_writes.len + meta.reassigned.len,
             origins.program.len,
             origins.node_program.len,
         ));
@@ -220,6 +226,8 @@ pub const RISeq = struct {
             .arity = meta.arity,
             .local_len = @intCast(meta.locals.len),
             .outer_len = @intCast(meta.outer_vars.len),
+            .outer_write_len = @intCast(meta.outer_writes.len),
+            .reassigned_len = @intCast(meta.reassigned.len),
             .locals_in_env = meta.locals_in_env,
             .locals_escape = meta.locals_escape,
             .is_method = meta.is_method,
@@ -234,6 +242,8 @@ pub const RISeq = struct {
         @memcpy(obj.symbolIds(), symbols);
         @memcpy(obj.localIds(), meta.locals);
         @memcpy(obj.outerIds(), meta.outer_vars);
+        @memcpy(obj.outerWriteIds(), meta.outer_writes);
+        @memcpy(obj.reassignedIds(), meta.reassigned);
         @memcpy(obj.originProgram(), origins.program);
         @memcpy(obj.nodeProgram(), origins.node_program);
         rt.heap.writeRef(Value.fromHeapPtr(obj), &obj.consts, k.get());
@@ -250,7 +260,7 @@ pub const RISeq = struct {
         insn_len: usize,
         catch_len: usize,
         sym_len: usize,
-        /// The locals and the outer variables after them.
+        /// The locals and the name lists after them (see `namesLen`).
         local_len: usize,
         origin_len: usize,
         node_len: usize,
@@ -322,6 +332,21 @@ pub const RISeq = struct {
         return locals.ptr[locals.len..][0..self.outer_len];
     }
 
+    pub fn outerWriteIds(self: *RISeq) []SymbolId {
+        const outer = self.outerIds();
+        return outer.ptr[outer.len..][0..self.outer_write_len];
+    }
+
+    pub fn reassignedIds(self: *RISeq) []SymbolId {
+        const writes = self.outerWriteIds();
+        return writes.ptr[writes.len..][0..self.reassigned_len];
+    }
+
+    /// Every name in the table: locals, outer variables, outer writes, reassigned.
+    pub fn namesLen(self: *const RISeq) usize {
+        return self.local_len + self.outer_len + self.outer_write_len + self.reassigned_len;
+    }
+
     pub fn envSize(self: *RISeq) u16 {
         return if (self.locals_in_env) @intCast(self.local_len) else 0;
     }
@@ -332,7 +357,7 @@ pub const RISeq = struct {
             self.insn_len * @sizeOf(u64) +
             self.catch_len * @sizeOf(CatchEntry) +
             self.sym_len * @sizeOf(SymbolId) +
-            (self.local_len + self.outer_len) * @sizeOf(SymbolId);
+            self.namesLen() * @sizeOf(SymbolId);
         return bytes[off..][0..self.origin_len];
     }
 
@@ -350,7 +375,7 @@ pub const RISeq = struct {
             self.insn_len * @sizeOf(u64) +
             self.catch_len * @sizeOf(CatchEntry) +
             self.sym_len * @sizeOf(SymbolId) +
-            (self.local_len + self.outer_len) * @sizeOf(SymbolId) +
+            self.namesLen() * @sizeOf(SymbolId) +
             self.origin_len;
         return bytes[off..][0..self.node_len];
     }

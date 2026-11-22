@@ -1303,7 +1303,7 @@ fn baseSizeOf(v: Value) usize {
             v.cast(RISeq).insn_len,
             v.cast(RISeq).catch_len,
             v.cast(RISeq).sym_len,
-            v.cast(RISeq).local_len + v.cast(RISeq).outer_len,
+            v.cast(RISeq).namesLen(),
             v.cast(RISeq).origin_len,
             v.cast(RISeq).node_len,
         ),

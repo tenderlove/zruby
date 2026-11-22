@@ -2137,7 +2137,7 @@ pub const Compiler = struct {
         var levels: u16 = 0;
         while (owner.is_block) : (levels += 1) owner = owner.parent orelse break;
         if (!owner.is_method) return cc.syntaxError(@ptrCast(node), "Invalid yield");
-        try scope.noteOuter("yield", levels);
+        try scope.noteOuter("yield", levels, false);
 
         var params: std.ArrayList(*Insn) = .empty;
         defer params.deinit(cc.allocator);
@@ -2960,6 +2960,11 @@ pub const Compiler = struct {
                 try scope.writeVariable(scope.local_vars[slot], scope.currentBlock(), val);
             }
             scope.forward_env = first;
+        }
+
+        // Only parameters are bound so far, and each counts as an assignment.
+        for (scope.local_vars, 0..) |v, slot| {
+            if (scope.hasDef(v)) scope.noteWrite(@intCast(slot));
         }
 
         // Define all locals as nil up front
@@ -4663,11 +4668,12 @@ pub const Compiler = struct {
         // Reaching a local from a nested scope captures it in its owner.
         const owner = scope.ancestor(depth).?;
         owner.markCaptured(slot);
-        try scope.noteOuter(owner.locals[slot], depth);
+        try scope.noteOuter(owner.locals[slot], depth, false);
         return try scope.pushGetLocal(try scope.pushGetEp(depth), slot);
     }
 
     fn writeSlotAt(cc: *Compiler, scope: *Scope, slot: u16, depth: u16, val: *Insn) !void {
+        scope.ancestor(depth).?.noteWrite(slot);
         if (depth == 0) {
             const v = scope.local_vars[slot];
             if (scope.isCaptured(v)) {
@@ -4683,7 +4689,7 @@ pub const Compiler = struct {
         }
         const owner = scope.ancestor(depth).?;
         owner.markCaptured(slot);
-        try scope.noteOuter(owner.locals[slot], depth);
+        try scope.noteOuter(owner.locals[slot], depth, true);
         try scope.pushSetLocal(try scope.pushGetEp(depth), slot, val);
     }
 

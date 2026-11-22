@@ -219,11 +219,29 @@ class Ractor
     while (step = Primitive.rb_ractor_make_shareable(obj))
       kind, o = step
       raise Ractor::Error, "can not make shareable object for #{o.inspect}" if kind == :unshareable
+      if kind == :proc
+        __make_proc_shareable o
+        next
+      end
       o.freeze
       raise Ractor::Error, "#freeze does not freeze object correctly" unless o.frozen?
     end
     obj
   end
+
+  # @frozen
+  #: (Proc) -> void
+  def self.__make_proc_shareable pr
+    raise RuntimeError, "not supported yet" if Primitive.rb_getiv(pr, :__method__)
+    kind, v, name = Primitive.rb_proc_make_shareable(pr)
+    case kind
+    when :self
+      raise Ractor::IsolationError, "Proc's self is not shareable: #{pr}"
+    when :unshareable
+      raise Ractor::IsolationError, "cannot make a shareable Proc because it can refer unshareable object #{v.inspect} from variable '#{name}'"
+    end
+  end
+  private_class_method :__make_proc_shareable
 
   # Wait for the block to finish and return its value, which only one caller gets.
   # @frozen

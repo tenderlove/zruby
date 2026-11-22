@@ -44,6 +44,9 @@ pub const Scope = struct {
         /// The env slot, when this is one of `locals`.
         slot: ?u16 = null,
         captured: bool = false,
+        /// Assignments compiled anywhere, parameters counting as one. Two means
+        /// the local may be reassigned, so a shareable Proc can't read it.
+        writes: u2 = 0,
         /// A temporary whose construct is finished (a loop's break value, a
         /// flip-flop's result). It is undefined on paths that skipped the construct,
         /// so nothing reads it any more.
@@ -110,6 +113,11 @@ pub const Scope = struct {
     /// Locals of enclosing scopes this one or a scope inside it reaches, plus
     /// "yield" for a `yield` to the method's block. In the scope arena.
     outer_vars: std.ArrayList([]const u8) = .empty,
+    /// The `outer_vars` this scope or a scope inside it assigns.
+    outer_writes: std.ArrayList([]const u8) = .empty,
+    /// Set by a lift, which has no assignments to count: the locals that may be
+    /// reassigned.
+    lifted_reassigned: ?[]const []const u8 = null,
     arity: function.Arity = .{},
     /// Track locals so we can forward all to a bare super. The `_vars` run
     /// parallel to the `_names`.
@@ -402,6 +410,8 @@ pub const Scope = struct {
         resolveAllOperands(blocks);
         const insn_count = try Function.numberInsns(blocks);
 
+        const reassigned = self.lifted_reassigned orelse try self.reassignedLocals();
+
         // Move the arena out. Replace with a fresh empty one so the
         // subsequent `deinit()` finds nothing to free.
         const arena_out = self.arena;
@@ -433,6 +443,8 @@ pub const Scope = struct {
         cfg_ptr.locals_escape = self.locals_escape;
         cfg_ptr.is_method = self.is_method;
         cfg_ptr.outer_vars = self.outer_vars.items;
+        cfg_ptr.outer_writes = self.outer_writes.items;
+        cfg_ptr.reassigned = reassigned;
 
         self.deinit();
         return cfg_ptr;
@@ -742,17 +754,34 @@ pub const Scope = struct {
 
     /// Records `name` as an outer variable of this scope and the next `levels - 1`
     /// out, each of which the access passes through.
-    pub fn noteOuter(self: *Scope, name: []const u8, levels: u16) !void {
+    pub fn noteOuter(self: *Scope, name: []const u8, levels: u16, write: bool) !void {
         var s = self;
         for (0..levels) |_| {
-            for (s.outer_vars.items) |n| {
-                if (std.mem.eql(u8, n, name)) break;
-            } else {
-                const arena = s.arena.allocator();
-                try s.outer_vars.append(arena, try arena.dupe(u8, name));
-            }
+            try addName(s, &s.outer_vars, name);
+            if (write) try addName(s, &s.outer_writes, name);
             s = s.parent orelse return;
         }
+    }
+
+    fn addName(s: *Scope, list: *std.ArrayList([]const u8), name: []const u8) !void {
+        for (list.items) |n| {
+            if (std.mem.eql(u8, n, name)) return;
+        }
+        const arena = s.arena.allocator();
+        try list.append(arena, try arena.dupe(u8, name));
+    }
+
+    pub fn noteWrite(self: *Scope, slot: u16) void {
+        const i = self.info(self.local_vars[slot]);
+        i.writes +|= 1;
+    }
+
+    fn reassignedLocals(self: *Scope) ![]const []const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
+        for (self.local_vars, 0..) |v, slot| {
+            if (self.info(v).writes >= 2) try out.append(self.arena.allocator(), self.locals[slot]);
+        }
+        return out.items;
     }
 
     pub fn markAllCaptured(self: *Scope) void {

@@ -25,7 +25,7 @@ const regexp = @import("regexp.zig");
 const primitive = @import("primitive.zig");
 
 pub const Magic = [4]u8{ 'Z', 'R', 'B', 1 };
-pub const CurrentVersion = 2;
+pub const CurrentVersion = 3;
 
 pub const Header = extern struct {
     magic: [4]u8 = Magic,
@@ -96,6 +96,10 @@ pub const ISeqRecord = extern struct {
     locals_len: u32,
     outer_vars_offset: u32,
     outer_vars_len: u32,
+    outer_writes_offset: u32,
+    outer_writes_len: u32,
+    reassigned_offset: u32,
+    reassigned_len: u32,
     locals_in_env: u8,
     pad: [3]u8 = .{ 0, 0, 0 },
     origin_path_str: u32,
@@ -224,6 +228,8 @@ pub fn dumpWithTargetHash(alloc: std.mem.Allocator, roots: []const EncodedISeq, 
         for (iseq.symbols) |s| _ = try pool.put(alloc, s);
         for (iseq.locals) |s| _ = try pool.put(alloc, s);
         for (iseq.outer_vars) |s| _ = try pool.put(alloc, s);
+        for (iseq.outer_writes) |s| _ = try pool.put(alloc, s);
+        for (iseq.reassigned) |s| _ = try pool.put(alloc, s);
         for (iseq.kw_names) |s| _ = try pool.put(alloc, s);
         for (iseq.call_infos) |ci| {
             _ = try pool.put(alloc, ci.name);
@@ -268,6 +274,14 @@ pub fn dumpWithTargetHash(alloc: std.mem.Allocator, roots: []const EncodedISeq, 
         const outer_indices = try alloc.alloc(u32, iseq.outer_vars.len);
         for (iseq.outer_vars, outer_indices) |s, *idx| idx.* = pool.map.get(s).?;
         const outer_vars_offset = try payload.writeSlice(u32, outer_indices);
+
+        const outer_write_indices = try alloc.alloc(u32, iseq.outer_writes.len);
+        for (iseq.outer_writes, outer_write_indices) |s, *idx| idx.* = pool.map.get(s).?;
+        const outer_writes_offset = try payload.writeSlice(u32, outer_write_indices);
+
+        const reassigned_indices = try alloc.alloc(u32, iseq.reassigned.len);
+        for (iseq.reassigned, reassigned_indices) |s, *idx| idx.* = pool.map.get(s).?;
+        const reassigned_offset = try payload.writeSlice(u32, reassigned_indices);
 
         // Keyword names indices
         const kw_indices = try alloc.alloc(u32, iseq.kw_names.len);
@@ -348,6 +362,10 @@ pub fn dumpWithTargetHash(alloc: std.mem.Allocator, roots: []const EncodedISeq, 
             .locals_len = @intCast(iseq.locals.len),
             .outer_vars_offset = outer_vars_offset,
             .outer_vars_len = @intCast(iseq.outer_vars.len),
+            .outer_writes_offset = outer_writes_offset,
+            .outer_writes_len = @intCast(iseq.outer_writes.len),
+            .reassigned_offset = reassigned_offset,
+            .reassigned_len = @intCast(iseq.reassigned.len),
             .locals_in_env = @intFromBool(iseq.locals_in_env),
             .origin_path_str = pool.map.get(iseq.origins.path).?,
             .origin_prog_offset = origin_prog_offset,
@@ -478,6 +496,15 @@ pub const DeserializeError = error{
 
 /// Deserialize a binary byte buffer into an array of root `EncodedISeq`s.
 /// Strings and byte slices in the returned ISeqs point directly into `bytes`.
+fn readNames(alloc: std.mem.Allocator, payload: []const u8, strings: []const []const u8, offset: u32, len: u32) DeserializeError![]const []const u8 {
+    if (len == 0) return &.{};
+    if (offset + len * @sizeOf(u32) > payload.len) return error.CorruptBytecode;
+    const indices: [*]const u32 = @ptrCast(@alignCast(payload.ptr + offset));
+    const list = try alloc.alloc([]const u8, len);
+    for (0..len) |o| list[o] = strings[indices[o]];
+    return list;
+}
+
 pub fn deserialize(alloc: std.mem.Allocator, raw_bytes: []const u8) DeserializeError![]const EncodedISeq {
     var bytes = raw_bytes;
     if (@intFromPtr(bytes.ptr) % 8 != 0) {
@@ -559,13 +586,9 @@ pub fn deserialize(alloc: std.mem.Allocator, raw_bytes: []const u8) DeserializeE
             break :blk list;
         };
 
-        const outer_vars = if (rec.outer_vars_len == 0) &[_][]const u8{} else blk: {
-            if (rec.outer_vars_offset + rec.outer_vars_len * @sizeOf(u32) > payload.len) return error.CorruptBytecode;
-            const indices: [*]const u32 = @ptrCast(@alignCast(payload.ptr + rec.outer_vars_offset));
-            const list = try alloc.alloc([]const u8, rec.outer_vars_len);
-            for (0..rec.outer_vars_len) |o| list[o] = strings[indices[o]];
-            break :blk list;
-        };
+        const outer_vars = try readNames(alloc, payload, strings, rec.outer_vars_offset, rec.outer_vars_len);
+        const outer_writes = try readNames(alloc, payload, strings, rec.outer_writes_offset, rec.outer_writes_len);
+        const reassigned = try readNames(alloc, payload, strings, rec.reassigned_offset, rec.reassigned_len);
 
         // Keyword names
         const kw_names = if (rec.kw_names_len == 0) &[_][]const u8{} else blk: {
@@ -647,6 +670,8 @@ pub fn deserialize(alloc: std.mem.Allocator, raw_bytes: []const u8) DeserializeE
             .locals = locals,
             .locals_in_env = rec.locals_in_env != 0,
             .outer_vars = outer_vars,
+            .outer_writes = outer_writes,
+            .reassigned = reassigned,
             .origins = .{
                 .path = strings[rec.origin_path_str],
                 .program = origins_prog,

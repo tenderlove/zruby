@@ -248,6 +248,7 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_ractor_make_shareable", @import("ractor.zig").primitiveMakeShareable, .top).leaf(),
     Builtin.of("rb_ractor_new", @import("ractor.zig").primitiveNew, .top),
     Builtin.of("rb_proc_isolate", @import("ractor.zig").primitiveProcIsolate, .initOne(.block)),
+    Builtin.of("rb_proc_make_shareable", @import("ractor.zig").primitiveProcMakeShareable, .initMany(&.{ .nil, .array })),
     Builtin.of("rb_ractor_copy", @import("ractor.zig").primitiveCopy, .top),
     Builtin.of("rb_ractor_wait", @import("ractor.zig").primitiveWait, .initOne(.nil)),
     Builtin.of("rb_ractor_take", @import("ractor.zig").primitiveTake, .top).leaf(),

@@ -63,16 +63,16 @@ class Symbol
   # @frozen
   #: () -> Proc
   def to_proc
+    # Assigned once, so `Ractor.make_shareable` can take the proc along.
+    sym = self
     cref = Primitive.rb_caller_cref
     if Primitive.rb_cref_has_refinements(cref)
-      sym = self
       pr = ->(recv, *args, &blk) { recv.public_send(sym, *args, &blk) }
       Primitive.rb_setiv(pr, :__symbol__, true)
       return Primitive.rb_block_inherit_refinements(pr, cref)
     end
     cached = Primitive.rb_sym_proc_lookup(self)
     return cached unless cached.nil?
-    sym = self
     pr = ->(recv, *args, &blk) { recv.public_send(sym, *args, &blk) }
     Primitive.rb_setiv(pr, :__symbol__, true)
     Primitive.rb_sym_proc_store(self, pr)

@@ -21,6 +21,8 @@ const handle = @import("handle.zig");
 const ObjectHeader = object.ObjectHeader;
 const Scheduler = @import("scheduler.zig").Scheduler;
 const line_program = @import("line_program.zig");
+const method_mod = @import("method.zig");
+const interpreter = @import("backends/vm/interpreter.zig");
 
 pub fn initialize(rt: *Runtime) !void {
     rt.cRactor = try rt.defineClass("Ractor", rt.cObject);
@@ -438,14 +440,25 @@ pub fn primitiveProcIsolate(rt: *Runtime, blk: Value) Error!Value {
 /// Raises unless the block's code reaches nothing outside itself: no outer local
 /// and no `yield` to the method's block.
 fn checkIsolated(rt: *Runtime, iseq: *RISeq) Error!void {
+    return raiseOuterAccess(rt, iseq.outerIds(), usesYield(rt, iseq), "isolate a Proc");
+}
+
+fn usesYield(rt: *Runtime, iseq: *RISeq) bool {
+    for (iseq.outerIds()) |id| if (isYield(rt, id)) return true;
+    return false;
+}
+
+fn isYield(rt: *Runtime, id: SymbolId) bool {
+    return std.mem.eql(u8, rt.id2name(id), "yield");
+}
+
+/// Raises if `ids` names any outer local, or `yields`.
+fn raiseOuterAccess(rt: *Runtime, ids: []const SymbolId, yields: bool, what: []const u8) Error!void {
     var names: std.ArrayList(SymbolId) = .empty;
     defer names.deinit(rt.mem);
-    var yields = false;
-    for (iseq.outerIds()) |id| {
-        if (std.mem.eql(u8, rt.id2name(id), "yield")) yields = true else try names.append(rt.mem, id);
-    }
+    for (ids) |id| if (!isYield(rt, id)) try names.append(rt.mem, id);
     if (names.items.len == 0) {
-        if (yields) return rt.raiseWith(rt.eRactorIsolationError, "can not isolate a Proc because it uses 'yield'.");
+        if (yields) return rt.raisef(rt.eRactorIsolationError, "can not {s} because it uses 'yield'.", .{what});
         return;
     }
     std.mem.sortUnstable(SymbolId, names.items, {}, struct {
@@ -456,13 +469,119 @@ fn checkIsolated(rt: *Runtime, iseq: *RISeq) Error!void {
     var msg: std.Io.Writer.Allocating = .init(rt.mem);
     defer msg.deinit();
     const w = &msg.writer;
-    w.writeAll("can not isolate a Proc because it accesses outer variables (") catch return error.OutOfMemory;
+    w.print("can not {s} because it accesses outer variables (", .{what}) catch return error.OutOfMemory;
     for (names.items, 0..) |id, i| {
         if (i > 0) w.writeAll(", ") catch return error.OutOfMemory;
         w.writeAll(rt.id2name(id)) catch return error.OutOfMemory;
     }
     w.writeAll(if (yields) ") and uses 'yield'." else ").") catch return error.OutOfMemory;
     return rt.raiseWith(rt.eRactorIsolationError, msg.written());
+}
+
+const frame_ret_pc = interpreter.frame_ret_pc;
+const frame_method = interpreter.frame_method;
+const frame_env = interpreter.frame_env;
+const frame_header_len = interpreter.frame_header_len;
+
+/// `Primitive.rb_proc_make_shareable(proc)`: let `proc` run in any Ractor. It gets
+/// envs of its own holding only the outer locals it reads, each of which must
+/// never be reassigned and hold a shareable value. Returns nil when done, `[:self]`
+/// when its self isn't shareable, or `[:unshareable, value, name]`.
+pub fn primitiveProcMakeShareable(rt: *Runtime, blk_v: Value) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const blk = scope.holdRef(blk_v);
+    if (!isShareable(rt, blk.get().cast(RBlock).self)) return tagged(rt, "self", Value.qnil, null);
+    const iseq = blk.get().cast(RBlock).iseq.cast(RISeq);
+    try raiseOuterAccess(rt, iseq.outerWriteIds(), usesYield(rt, iseq), "make a Proc shareable");
+    try rt.vm.escapeChain(blk.get());
+
+    // The envs out from the proc, each with the code whose frame it was. A method
+    // frame's code ends the chain.
+    var envs: std.ArrayList(handle.Ref) = .empty;
+    defer envs.deinit(rt.mem);
+    var ep = blk.get().cast(RBlock).ep;
+    while (ep.isHeapObject()) {
+        try envs.append(rt.mem, scope.holdRef(ep));
+        const code = ep.cast(ArrayBuffer).slice()[frame_method];
+        if (!code.isLayout(.block)) break;
+        ep = code.cast(RBlock).ep;
+    }
+
+    const Read = struct { level: usize, slot: usize };
+    var reads: std.ArrayList(Read) = .empty;
+    defer reads.deinit(rt.mem);
+    outer: for (iseq.outerIds()) |id| {
+        if (isYield(rt, id)) continue;
+        for (envs.items, 0..) |e, level| {
+            const owner = method_mod.codeIseq(e.get().cast(ArrayBuffer).slice()[frame_method]).cast(RISeq);
+            const slot = std.mem.indexOfScalar(SymbolId, owner.localIds(), id) orelse continue;
+            if (std.mem.indexOfScalar(SymbolId, owner.reassignedIds(), id) != null) {
+                return rt.raisef(rt.eRactorIsolationError, "cannot make a shareable Proc because the outer variable '{s}' may be reassigned.", .{rt.id2name(id)});
+            }
+            const v = e.get().cast(ArrayBuffer).slice()[frame_header_len + slot];
+            if (!isShareable(rt, v)) return tagged(rt, "unshareable", v, id);
+            try reads.append(rt.mem, .{ .level = level, .slot = slot });
+            continue :outer;
+        }
+        // Past a `define_method` body, whose def holds the next env.
+        return rt.raiseWith(rt.eRuntimeError, "not supported yet");
+    }
+
+    // Outermost first: each copy's code points at the copy outside it.
+    var next = scope.holdRef(Value.qnil);
+    var level = envs.items.len;
+    while (level > 0) {
+        level -= 1;
+        const len = envs.items[level].get().cast(ArrayBuffer).len;
+        const copy = scope.holdRef(try ArrayBuffer.init(rt, len));
+        const src = envs.items[level].get().cast(ArrayBuffer).slice();
+        const code = src[frame_method];
+        const code_copy = scope.holdRef(if (code.isLayout(.block)) try rebindEnv(rt, code, next.get()) else code);
+        const buf = copy.get().cast(ArrayBuffer);
+        for (0..len) |_| buf.push(rt.heap, Value.qnil);
+        const fresh = envs.items[level].get().cast(ArrayBuffer).slice();
+        rt.heap.writeRef(copy.get(), &buf.slice()[frame_ret_pc], fresh[frame_ret_pc]);
+        rt.heap.writeRef(copy.get(), &buf.slice()[frame_method], code_copy.get());
+        rt.heap.writeRef(copy.get(), &buf.slice()[frame_env], copy.get());
+        for (reads.items) |r| {
+            if (r.level != level) continue;
+            rt.heap.writeRef(copy.get(), &buf.slice()[frame_header_len + r.slot], fresh[frame_header_len + r.slot]);
+        }
+        next.set(copy.get());
+    }
+
+    const b = blk.get().cast(RBlock);
+    rt.heap.writeRef(blk.get(), &b.ep, next.get());
+    b.block = Value.qnil;
+    blk.get().freeze();
+    object.markShareable(blk.get());
+    return Value.qnil;
+}
+
+/// A copy of the block `code` that only anchors an env chain: nil self and
+/// block, and `ep` for its outer env.
+fn rebindEnv(rt: *Runtime, code: Value, ep: Value) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const c = scope.holdRef(code);
+    const e = scope.holdRef(ep);
+    const run = try rebind(rt, c.get(), Value.qnil, true);
+    rt.heap.writeRef(run, &run.cast(RBlock).ep, e.get());
+    return run;
+}
+
+fn tagged(rt: *Runtime, tag: []const u8, v: Value, name: ?SymbolId) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const held = scope.holdRef(v);
+    const sym = Value.fromSymbolId(try rt.intern(tag));
+    const n = scope.holdRef(if (name) |id| try rt.newString(rt.id2name(id)) else Value.qnil);
+    const out = try RArray.init(rt, 3, rt.cArray);
+    out.cast(RArray).pushPresized(rt.heap, sym);
+    out.cast(RArray).pushPresized(rt.heap, held.get());
+    out.cast(RArray).pushPresized(rt.heap, n.get());
+    return out;
 }
 
 fn blockLocation(rt: *Runtime, blk: Value) Error!Value {
@@ -641,7 +760,7 @@ pub fn isShareable(rt: *Runtime, v: Value) bool {
     if (!v.isHeapObject() or object.isMarkedShareable(v)) return true;
     return switch (walk(rt, v, .check) catch return false) {
         .done => true,
-        .unshareable, .needs_freeze => false,
+        .unshareable, .needs_freeze, .proc => false,
     };
 }
 
@@ -653,6 +772,8 @@ const Outcome = union(enum) {
     /// Not frozen, and only Ruby can freeze it: its class has a `freeze` of its own,
     /// or freezing has to allocate room for `object_id`.
     needs_freeze: Value,
+    /// A Proc, which `Primitive.rb_proc_make_shareable` has to isolate first.
+    proc: Value,
 };
 
 /// Never allocates on the heap, so no collection can move what it holds.
@@ -668,6 +789,7 @@ fn walk(rt: *Runtime, root: Value, mode: Mode) !Outcome {
         switch (kind(v)) {
             .always => continue,
             .never => return .{ .unshareable = v },
+            .proc => return if (mode == .make) .{ .proc = v } else .{ .unshareable = v },
             .frozen => {},
         }
         if ((try seen.getOrPut(rt.mem, v)).found_existing) continue;
@@ -686,13 +808,13 @@ fn walk(rt: *Runtime, root: Value, mode: Mode) !Outcome {
     return .done;
 }
 
-const Kind = enum { always, never, frozen };
+const Kind = enum { always, never, frozen, proc };
 
 fn kind(v: Value) Kind {
     return switch (v.header().bits.layout) {
         .class, .module, .iclass, .ractor, .port => .always,
-        // Procs need isolating first.
-        .io, .data, .thread, .fiber, .bound_method, .block => .never,
+        .block => .proc,
+        .io, .data, .thread, .fiber, .bound_method => .never,
         // Never a Ruby-visible object, so never reached from one by `pushChildren`.
         .array_buffer, .id_table, .st_hash, .fields, .weak_list, .method, .method_def, .iseq, .call_info, .cref, .ivar_type, .method_type => .never,
         .string, .array, .hash, .set, .object, .exception, .range, .regexp, .match_data, .bignum, .float, .struct_ => .frozen,
@@ -757,6 +879,7 @@ pub fn primitiveMakeShareable(rt: *Runtime, v: Value) Error!Value {
         .done => return Value.qnil,
         .needs_freeze => |o| .{ "freeze", o },
         .unshareable => |o| .{ "unshareable", o },
+        .proc => |o| .{ "proc", o },
     };
     const scope = rt.newScope();
     defer scope.release();
@@ -972,7 +1095,7 @@ test "make_shareable deep-freezes what an object reaches, and shareable? follows
         \\ (Ractor.make_shareable(Thread.current) rescue $!.class), (Ractor.make_shareable([proc { }]) rescue $!.class)].inspect
     );
     try testing.expectEqualStrings(
-        "[[false, true, false], true, true, true, true, true, true, true, Ractor::Error, Ractor::Error]",
+        "[[false, true, false], true, true, true, true, true, true, true, Ractor::Error, Ractor::IsolationError]",
         out.cast(@import("string.zig").RString).slice(),
     );
 }
@@ -1081,6 +1204,52 @@ test "a method defined with an unshareable Proc runs only in the Ractor that def
         "[" ++ msg ++ ", " ++ msg ++ ", " ++ msg ++ ", " ++ msg ++ ", :z, :a]",
         out.cast(@import("string.zig").RString).slice(),
     );
+}
+
+test "make_shareable takes a Proc's outer locals along only when they're shareable and never reassigned" {
+    const mem = testing.allocator;
+    const proc = try @import("process.zig").Process.init(mem);
+    defer proc.deinit(mem);
+    const out = try proc.evalString(mem,
+        \\t = ->(&b) { b.() rescue $!.message.sub(/0x\h+/, "0x0") }
+        \\a = 1
+        \\s = "str"
+        \\r = 2
+        \\r = 3
+        \\w = 4
+        \\[
+        \\  t.() { pr = Ractor.make_shareable(nil.instance_eval { proc { proc { a + 1 } } }.call); [pr.call, Ractor.shareable?(pr), pr.frozen?] },
+        \\  t.() { Ractor.make_shareable(nil.instance_eval { proc { s } }) },
+        \\  t.() { Ractor.make_shareable(nil.instance_eval { proc { r } }) },
+        \\  t.() { Ractor.make_shareable(nil.instance_eval { proc { w = 2 } }) },
+        \\  t.() { Ractor.make_shareable(proc { 1 }).class },
+        \\  t.() { Ractor.make_shareable(:upcase.to_proc).call("x") },
+        \\  t.() { Ractor.new(Ractor.make_shareable(nil.instance_eval { ->(q) { q + a } })) { |f| f.(1) }.value },
+        \\  Ractor.shareable?(nil.instance_eval { proc { 1 } }),
+        \\].inspect
+    );
+    try testing.expectEqualStrings(
+        "[[2, true, true], " ++
+            "\"cannot make a shareable Proc because it can refer unshareable object \\\"str\\\" from variable 's'\", " ++
+            "\"cannot make a shareable Proc because the outer variable 'r' may be reassigned.\", " ++
+            "\"can not make a Proc shareable because it accesses outer variables (w).\", " ++
+            "\"Proc's self is not shareable: #<Proc:0x0>\", \"X\", 2, false]",
+        out.cast(@import("string.zig").RString).slice(),
+    );
+}
+
+test "a method defined with a shareable Proc runs in any Ractor" {
+    const mem = testing.allocator;
+    const proc = try @import("process.zig").Process.init(mem);
+    defer proc.deinit(mem);
+    const out = try proc.evalString(mem,
+        \\class DmS
+        \\  v = 7
+        \\  define_method(:f, Ractor.make_shareable(proc { v }))
+        \\end
+        \\Ractor.new { DmS.new.f }.value.inspect
+    );
+    try testing.expectEqualStrings("7", out.cast(@import("string.zig").RString).slice());
 }
 
 test "Ractor-local storage belongs to the current Ractor" {
