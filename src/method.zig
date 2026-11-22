@@ -142,6 +142,9 @@ pub const RMethodDef = struct {
     _arity: i32,
     original_id: SymbolId,
     kind: Kind,
+    defined_ractor: u32 = any_ractor,
+
+    pub const any_ractor = std.math.maxInt(u32);
 
     pub fn iseq(self: *const RMethodDef) Value {
         std.debug.assert(self.kind == .iseq or self.kind == .bmethod);
@@ -209,7 +212,7 @@ pub const RMethodDef = struct {
         return Value.fromHeapPtr(d);
     }
 
-    pub fn initISeqBlock(rt: *Runtime, seq_v: Value, cref: Value, epv: Value, blockv: Value, original_id: SymbolId) !Value {
+    pub fn initISeqBlock(rt: *Runtime, seq_v: Value, cref: Value, epv: Value, blockv: Value, defined_ractor: u32, original_id: SymbolId) !Value {
         const scope = rt.newScope();
         defer scope.release();
         const seq = scope.holdRef(seq_v);
@@ -224,6 +227,7 @@ pub const RMethodDef = struct {
         d.cref = cr.get();
         d.ep = ep.get();
         d.block = blk.get();
+        d.defined_ractor = defined_ractor;
         return Value.fromHeapPtr(d);
     }
 
@@ -244,6 +248,12 @@ pub const RMethodDef = struct {
             .kind = kind,
         };
         return d;
+    }
+
+    pub fn checkRactor(self: *const RMethodDef, rt: *Runtime) Error!void {
+        if (self.defined_ractor != any_ractor and self.defined_ractor != rt.ractor_id) {
+            return rt.raiseWith(rt.eRuntimeError, "defined with an un-shareable Proc in a different Ractor");
+        }
     }
 
     pub fn arity(self: RMethodDef) Arity {
@@ -1004,6 +1014,7 @@ pub fn primitiveDefineMethod(rt: *Runtime, targetv: Value, name: Value, bodyv: V
     const is_module_func = in_scope and crefv.cast(RCRef).is_module_func;
 
     if (body.get().isLayout(.block)) {
+        const owner: u32 = if (@import("ractor.zig").isShareable(rt, body.get())) RMethodDef.any_ractor else rt.ractor_id;
         const blk = body.get().cast(RBlock);
         if (blk.cref.isCref() and blk.cref.cast(RCRef).is_refined_proc) {
             return rt.raiseWith(rt.eArgumentError, "can't define method with a refined Proc");
@@ -1013,6 +1024,7 @@ pub fn primitiveDefineMethod(rt: *Runtime, targetv: Value, name: Value, bodyv: V
             .cref = blk.cref,
             .ep = blk.ep,
             .block = blk.block,
+            .ractor = owner,
         } }, visibility);
         if (is_module_func) {
             const sclass = scope.holdRef(try rt.singletonClassOf(target.get()));
@@ -1022,6 +1034,7 @@ pub fn primitiveDefineMethod(rt: *Runtime, targetv: Value, name: Value, bodyv: V
                 .cref = b.cref,
                 .ep = b.ep,
                 .block = b.block,
+                .ractor = owner,
             } }, .public);
         }
         return id.toValue();

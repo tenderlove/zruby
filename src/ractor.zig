@@ -1057,6 +1057,32 @@ test "at_exit and fork are main-Ractor only" {
     );
 }
 
+test "a method defined with an unshareable Proc runs only in the Ractor that defined it" {
+    const mem = testing.allocator;
+    const proc = try @import("process.zig").Process.init(mem);
+    defer proc.deinit(mem);
+    const out = try proc.evalString(mem,
+        \\class DmA
+        \\  define_method(:f) { :a }
+        \\  define_method(:to_s) { "A!" }
+        \\end
+        \\class DmB < DmA
+        \\  def f = super
+        \\end
+        \\r = Ractor.new do
+        \\  err = ->(&b) { b.() rescue $!.message }
+        \\  [err.() { DmA.new.f }, err.() { DmB.new.f }, err.() { "#{DmA.new}" },
+        \\   err.() { DmA.new.method(:f).call }, Class.new { define_method(:z) { :z } }.new.z]
+        \\end
+        \\(r.value + [DmB.new.f]).inspect
+    );
+    const msg = "\"defined with an un-shareable Proc in a different Ractor\"";
+    try testing.expectEqualStrings(
+        "[" ++ msg ++ ", " ++ msg ++ ", " ++ msg ++ ", " ++ msg ++ ", :z, :a]",
+        out.cast(@import("string.zig").RString).slice(),
+    );
+}
+
 test "Ractor-local storage belongs to the current Ractor" {
     const mem = testing.allocator;
     const proc = try @import("process.zig").Process.init(mem);

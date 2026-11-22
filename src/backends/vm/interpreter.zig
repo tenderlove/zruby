@@ -2880,6 +2880,12 @@ pub const VM = struct {
                     };
                 }
 
+                if (def.kind == .bmethod) def.checkRactor(self.rt) catch |err| {
+                    self.ec.sp = cc.sp;
+                    try self.intoHandler(err, cursor, entry_sp);
+                    continue :vm v.step(publish, pc);
+                };
+
                 cc.bindForCallee(fp, info, v.iseq.callInfoSlice()[x.ci], &target, &def, &v) catch |err| {
                     sp = cc.sp;
                     try self.intoHandler(err, cursor, entry_sp);
@@ -3891,6 +3897,10 @@ pub const VM = struct {
     /// A packing block arrives here with its `(value, argc)` pair already made when it
     /// was passed several values, since making it allocates.
     fn enterISeq(self: *VM, method: Value, recv: Value, args: []const Value, blk: Value) RtError!Value {
+        if (method.isLayout(.method)) {
+            const def = method.cast(RMethod).body();
+            if (def.kind == .bmethod) try def.checkRactor(self.rt);
+        }
         // `arg(0)` is the receiver, so args get one slot fewer. This re-entrant entry
         // stages straight into the register window and does not spill, so it caps at
         // `max_args`. A Ruby call never reaches here — those go through the interpreter's
