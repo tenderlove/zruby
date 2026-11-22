@@ -62,6 +62,7 @@ module Process
   # @frozen
   #: () ?{ () -> void } -> Integer?
   def self.fork &block
+    raise Ractor::IsolationError, "can not fork from non-main Ractors" unless Ractor.main?
     pid = Primitive.rb_process_fork
     if pid == 0
       if block

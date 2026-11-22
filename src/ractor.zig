@@ -1022,6 +1022,23 @@ test "Ractors racing for a shareable object's first object_id all get the same o
     try testing.expectEqualStrings("[]", out.cast(@import("string.zig").RString).slice());
 }
 
+test "at_exit and fork are main-Ractor only" {
+    const mem = testing.allocator;
+    const proc = try @import("process.zig").Process.init(mem);
+    defer proc.deinit(mem);
+    const out = try proc.evalString(mem,
+        \\err = ->(&b) { Ractor.new(&b).value rescue $!.cause.message }
+        \\[
+        \\  err.() { at_exit { } }, err.() { at_exit }, err.() { fork { } }, err.() { Process.fork { } },
+        \\].inspect
+    );
+    try testing.expectEqualStrings(
+        "[\"can not call at_exit from non-main Ractors\", \"called without a block\", " ++
+            "\"can not fork from non-main Ractors\", \"can not fork from non-main Ractors\"]",
+        out.cast(@import("string.zig").RString).slice(),
+    );
+}
+
 test "Ractor-local storage belongs to the current Ractor" {
     const mem = testing.allocator;
     const proc = try @import("process.zig").Process.init(mem);
