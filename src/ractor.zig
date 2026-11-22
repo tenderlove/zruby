@@ -39,6 +39,8 @@ pub fn initialize(rt: *Runtime) !void {
     rt.ractor_obj = try RRactor.init(rt, state);
     const port = try RPort.init(rt, rt.ractor_obj, 0);
     rt.heap.writeRef(rt.ractor_obj, &rt.ractor_obj.cast(RRactor).port, port);
+    const requests = try RPort.init(rt, rt.ractor_obj, std.math.maxInt(u32));
+    rt.heap.writeRef(rt.ractor_obj, &rt.ractor_obj.cast(RRactor).requests, requests);
 }
 
 /// A Ractor's native half, which outlives its time in the barrier: what it ended
@@ -79,6 +81,8 @@ pub const RRactor = struct {
     value: Value = Value.qnil,
     /// Its default port.
     port: Value = Value.qnil,
+    /// Main only: where other Ractors send the `require`s and autoloads it runs.
+    requests: Value = Value.qnil,
     /// The ports to tell when it terminates, as `[port, next]` Arrays linked under
     /// `state.mutex`.
     monitors: Value = Value.qnil,
@@ -371,6 +375,27 @@ pub fn primitivePortClose(rt: *Runtime, port: Value) Error!Value {
     }
     _ = rt.scheduler.wakeKey(port_wait_key, std.math.maxInt(usize));
     return port;
+}
+
+/// `Primitive.rb_ractor_request(msg)`: queue the shareable `msg` for the main
+/// Ractor, whose main thread takes it at its next interrupt check.
+pub fn primitiveRequest(rt: *Runtime, msg: Value) Error!Value {
+    const main = rt.shared.main_ractor.?.rt;
+    _ = try send(rt, main.ractor_obj.cast(RRactor).requests, msg);
+    main.requestService();
+    return Value.qnil;
+}
+
+/// `Primitive.rb_ractor_take_requests`: what other Ractors have queued for main.
+pub fn primitiveTakeRequests(rt: *Runtime) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const out = scope.hold(RArray, try RArray.init(rt, 0, rt.cArray));
+    while (RPort.take(rt.ractor_obj.cast(RRactor).requests, rt)) |node| {
+        if (!node.isHeapObject()) break;
+        try out.ptr().push(rt, node.cast(RArray).slice()[0]);
+    }
+    return out.get();
 }
 
 /// `Primitive.rb_ractor_new(block, args, name)`: start `block` on a new Ractor with
@@ -1594,5 +1619,35 @@ test "teardown terminates a Ractor that is still running, running its ensure" {
     _ = try proc.evalString(mem,
         \\$r = Ractor.new { begin; sleep; ensure; Ractor.make_shareable(:ensured); end }
         \\Ractor.new($r) { |r| r.value }
+    );
+}
+
+test "require and autoload from another Ractor run on a new thread of the main Ractor" {
+    const mem = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", mem);
+    defer mem.free(root);
+
+    const proc = try @import("process.zig").Process.init(mem);
+    defer proc.deinit(mem);
+    const src = try std.fmt.allocPrint(mem,
+        \\File.write("{0s}/lib_a.rb", "class LibA; def self.hi = :hi; end; $on_main = Ractor.main? && Thread.current != Thread.main")
+        \\File.write("{0s}/lib_err.rb", "raise ArgumentError, 'boom'")
+        \\File.write("{0s}/lib_auto.rb", "module AutoMod; VALUE = 42; end")
+        \\$LOAD_PATH.unshift "{0s}"
+        \\autoload :AutoMod, "{0s}/lib_auto.rb"
+        \\r = Ractor.new do
+        \\  out = [require("lib_a"), require("lib_a"), LibA.hi]
+        \\  out << (begin; require "lib_err"; rescue => e; [e.class, e.message]; end)
+        \\  out << (begin; require "nope"; rescue LoadError => e; [e.class, e.path]; end)
+        \\  out << AutoMod::VALUE
+        \\end
+        \\(r.value << $on_main << Object.autoload?(:AutoMod)).inspect
+    , .{root});
+    defer mem.free(src);
+    try testing.expectEqualStrings(
+        "[true, false, :hi, [ArgumentError, \"boom\"], [LoadError, \"nope\"], 42, true, nil]",
+        (try proc.evalString(mem, src)).cast(RString).slice(),
     );
 }

@@ -243,6 +243,41 @@ class Ractor
   end
   private_class_method :__make_proc_shareable
 
+  # Runs a `require` or an autoload on the main Ractor and waits for it there.
+  # @frozen
+  #: (Symbol, untyped, ?Symbol?) -> untyped
+  def self.__on_main kind, a, b = nil
+    port = Port.new
+    Primitive.rb_ractor_request(make_shareable([kind, a, b, port]))
+    result, raised = port.receive
+    port.close
+    raise result if raised
+    result
+  end
+  private_class_method :__on_main
+
+  # Main's side of `__on_main`: each request gets its own thread.
+  # @frozen
+  #: () -> void
+  def self.__serve_requests
+    Primitive.rb_ractor_take_requests.each do |kind, a, b, port|
+      Thread.new do
+        begin
+          result = kind == :require ? Primitive.send(nil, :require, a) : Primitive.rb_autoload_load(a, b)
+          raised = false
+        rescue Exception => e
+          result = e
+          raised = true
+        end
+        begin
+          port << [result, raised]
+        rescue Ractor::ClosedError
+        end
+      end
+    end
+  end
+  private_class_method :__serve_requests
+
   # Wait for the block to finish and return its value, which only one caller gets.
   # @frozen
   #: () -> untyped

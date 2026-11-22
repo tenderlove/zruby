@@ -1462,6 +1462,12 @@ pub const Runtime = struct {
         const scope = self.newScope();
         defer scope.release();
         const owner = scope.holdRef(owner_in);
+        if (self.ractor_id != 0) {
+            const on_main = try self.intern("__on_main");
+            const kind = try self.intern("autoload");
+            const settled = try self.funcall(self.cRactor, on_main, &.{ Value.fromSymbolId(kind), owner.get(), Value.fromSymbolId(id) });
+            return settled.isTruthy();
+        }
 
         const table = owner.get().readIvarInternal(self, try self.intern("__autoload__"));
         if (table.isHeapObject()) {
@@ -1475,6 +1481,12 @@ pub const Runtime = struct {
 
         owner.get().cast(RClass).removeAutoloadPlaceholder(self.heap, id);
         return true;
+    }
+
+    /// `Primitive.rb_autoload_load(mod, name)`: `autoloadConst` on the main Ractor for
+    /// another one.
+    pub fn primitiveAutoloadLoad(self: *Runtime, mod: Value, name: Value) Error!Value {
+        return Value.fromBool(try self.autoloadConst(mod, name.toSymbolId()));
     }
 
     pub fn crefConstSet(self: *Runtime, cref: Value, id: SymbolId, val: Value) !void {
@@ -2496,6 +2508,7 @@ pub const Runtime = struct {
         const timeslice: u32 = 8;
         const safepoint: u32 = 16;
         const terminate: u32 = 32;
+        const request: u32 = 64;
     };
 
     /// Put `errinfo` back in flight as a fatal error, CRuby's `rb_exc_fatal`.
@@ -2552,13 +2565,19 @@ pub const Runtime = struct {
         self.scheduler.reactor.poke();
     }
 
+    /// From another Ractor: main's main thread takes its queued requests.
+    pub fn requestService(self: *Runtime) void {
+        _ = self.interrupt.fetchOr(Interrupt.request, .release);
+        self.scheduler.reactor.poke();
+    }
+
     pub inline fn interruptPending(self: *const Runtime) bool {
         return self.interrupt.load(.monotonic) != 0;
     }
 
     /// Work only the main thread can do: a trap handler to run, or a fatal to raise.
     pub fn trapPending(self: *const Runtime) bool {
-        return self.interrupt.load(.acquire) & (Interrupt.trap | Interrupt.fatal | Interrupt.deadlock | Interrupt.terminate) != 0;
+        return self.interrupt.load(.acquire) & (Interrupt.trap | Interrupt.fatal | Interrupt.deadlock | Interrupt.terminate | Interrupt.request) != 0;
     }
 
     pub fn checkInterrupts(self: *Runtime) Error!void {
@@ -2596,6 +2615,11 @@ pub const Runtime = struct {
         if (self.interrupt.load(.acquire) & Interrupt.terminate != 0) {
             _ = self.interrupt.fetchAnd(~Interrupt.terminate, .acq_rel);
             return self.raiseKill();
+        }
+        if (self.interrupt.load(.acquire) & Interrupt.request != 0 and !self.scheduler.current.uninterruptible) {
+            _ = self.interrupt.fetchAnd(~Interrupt.request, .acq_rel);
+            const serve = try self.intern("__serve_requests");
+            _ = try self.funcall(self.cRactor, serve, &.{});
         }
         if (self.interrupt.load(.acquire) & Interrupt.trap == 0) return;
         // A signal during a handler waits for it to finish rather than nesting, and one
