@@ -622,7 +622,7 @@ fn encodeForWrite(rt: *Runtime, rio: *const RIO, str: Value) Error!?[]u8 {
 
 /// `read` with no length takes everything to EOF as text. With one it takes up to
 /// that many bytes as binary, and is nil at EOF.
-pub fn builtinIoRead(rt: *Runtime, recv: Value, len_arg: Value) Error!Value {
+pub fn builtinIoRead(rt: *Runtime, recv: Value, len_arg: Value, outbuf_arg: Value) Error!Value {
     _ = try castIO(rt, recv);
     const want: ?usize = if (len_arg.isNil())
         null
@@ -631,11 +631,20 @@ pub fn builtinIoRead(rt: *Runtime, recv: Value, len_arg: Value) Error!Value {
         if (n < 0) return rt.raisef(rt.eArgumentError, "negative length {d} given", .{n});
         break :blk @intCast(n);
     } else return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(len_arg)});
-    if (want == 0) return rt.newStringIn("", .ascii_8bit);
+
+    if (!outbuf_arg.isNil() and !outbuf_arg.isString()) {
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(outbuf_arg)});
+    }
 
     const scope = rt.newScope();
     defer scope.release();
     const io_h = scope.hold(RIO, recv);
+    const out_h = if (!outbuf_arg.isNil()) scope.holdRef(outbuf_arg) else null;
+
+    if (want == 0) {
+        if (out_h) |oh| return try writeOutbuf(rt, oh, "");
+        return rt.newStringIn("", .ascii_8bit);
+    }
 
     // A plain allocation, not a Ruby object, so a collection during a park leaves it
     // exactly where it is — only the `*RIO` below has to be re-derived.
@@ -679,8 +688,22 @@ pub fn builtinIoRead(rt: *Runtime, recv: Value, len_arg: Value) Error!Value {
             try rt.checkInterruptsBlocking();
         }
     }
-    if (want == null) return try decodeIoString(rt, io_h.ptr(), buf[0..len]);
-    if (len == 0) return Value.qnil;
+    if (want == null) {
+        const decoded = try decodeIoString(rt, io_h.ptr(), buf[0..len]);
+        if (out_h) |oh| {
+            const dec_h = scope.holdRef(decoded);
+            const dec_enc = dec_h.get().encodingIndex();
+            const res = try writeOutbuf(rt, oh, dec_h.get().cast(RString).slice());
+            res.setEncodingIndex(dec_enc);
+            return res;
+        }
+        return decoded;
+    }
+    if (len == 0) {
+        if (out_h) |oh| _ = try writeOutbuf(rt, oh, "");
+        return Value.qnil;
+    }
+    if (out_h) |oh| return try writeOutbuf(rt, oh, buf[0..len]);
     return try rt.newStringIn(buf[0..len], .ascii_8bit);
 }
 
@@ -2304,7 +2327,7 @@ pub fn builtinBackquote(rt: *Runtime, cmd: Value) Error!Value {
     wrapped = true;
     defer port.ptr().closeFd();
 
-    return builtinIoRead(rt, port.get(), Value.qnil);
+    return builtinIoRead(rt, port.get(), Value.qnil, Value.qnil);
 }
 
 fn tuple(rt: *Runtime, items: []const Value) Error!Value {
@@ -2909,13 +2932,19 @@ pub fn builtinIoSetEncoding(rt: *Runtime, recv: Value, v1: Value, has_v2: Value,
 }
 
 pub fn builtinIoSetEncodingByBom(rt: *Runtime, recv: Value) Error!Value {
+    return setEncodingByBomInternal(rt, recv, false);
+}
+
+fn setEncodingByBomInternal(rt: *Runtime, recv: Value, from_open_opts: bool) Error!Value {
     const rio = try castIO(rt, recv);
     if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
     if (!rio.binmode) return rt.raiseWith(rt.eArgumentError, "ASCII incompatible encoding needs binmode");
-    if (rio.int_enc != null) return rt.raiseWith(rt.eArgumentError, "encoding conversion is set");
-    if (rio.ext_enc) |ext| {
-        if (ext != .ascii_8bit) {
-            return rt.raisef(rt.eArgumentError, "encoding is set to {s} already", .{encoding.name(ext)});
+    if (!from_open_opts) {
+        if (rio.int_enc != null) return rt.raiseWith(rt.eArgumentError, "encoding conversion is set");
+        if (rio.ext_enc) |ext| {
+            if (ext != .ascii_8bit) {
+                return rt.raisef(rt.eArgumentError, "encoding is set to {s} already", .{encoding.name(ext)});
+            }
         }
     }
     if (!rio.readable) return Value.qnil;
@@ -3068,7 +3097,7 @@ pub fn builtinIoApplyOpenOpts(rt: *Runtime, recv: Value, mode_arg: Value, opts_a
 
     try applyIoEncodingSpec(rt, io_h.get(), spec, true, binmode, opts_h.get());
     if (spec.has_bom and io_h.ptr().readable and io_h.ptr().regular) {
-        _ = try builtinIoSetEncodingByBom(rt, io_h.get());
+        _ = try setEncodingByBomInternal(rt, io_h.get(), true);
     }
     return io_h.get();
 }

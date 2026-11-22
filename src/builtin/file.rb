@@ -43,23 +43,6 @@ class File < IO
 
   # @frozen
   #: (String) -> String
-  def self.read(path)
-    f = File.open(path)
-    begin
-      f.read
-    ensure
-      f.close
-    end
-  end
-
-  # @frozen
-  #: (String, untyped, ?mode: String) -> Integer
-  def self.write path, data, mode: "w"
-    File.open(path, mode) { |f| f.write(data.to_s) }
-  end
-
-  # @frozen
-  #: (String) -> String
   def self.dirname path
     Primitive.rb_file_dirname path_of(path)
   end

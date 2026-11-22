@@ -100,22 +100,37 @@ class IO
   # @frozen
   #: (String, ?Integer?, ?Integer?, **untyped) -> String?
   def self.read name, length = nil, offset = nil, **opts
-    open_opts = opts
-    unless opts.empty?
+    name = File.path(name) unless Primitive.rb_builtin_is_string(name)
+    open_args = opts[:open_args]
+    cb = ->(io) do
+      unless io.binmode?
+        # IO.read still respects offset when given
+      end
+      if offset
+        off = Primitive.coerce_to(offset, :long)
+        raise ArgumentError, "negative offset #{off} given" if off < 0
+        io.seek(off)
+      end
+      io.read(length)
+    end
+    if open_args
+      open_args = Primitive.coerce_to(open_args, :array)
+      open_opts = open_args.last.is_a?(Hash) ? open_args.last : nil
+      pos_args = open_opts ? open_args[0..-2] : open_args
+      if open_opts
+        File.open(name, *pos_args, **open_opts, &cb)
+      else
+        File.open(name, *pos_args, &cb)
+      end
+    elsif opts.key?(:mode)
       open_opts = opts.dup
       open_opts.delete(:chomp)
-    end
-    name = File.path(name) unless Primitive.rb_builtin_is_string(name)
-    io = if name.start_with?("|")
-      popen(name[1..], "r", **open_opts)
+      mode = open_opts.delete(:mode)
+      File.open(name, mode, **open_opts, &cb)
     else
-      File.open(name, "r", **open_opts)
-    end
-    begin
-      io.seek(offset) if offset
-      io.read(length)
-    ensure
-      io.close
+      open_opts = opts.dup
+      open_opts.delete(:chomp)
+      File.open(name, "r", **open_opts, &cb)
     end
   end
 
@@ -409,9 +424,11 @@ class IO
   end
 
   # @frozen
-  #: (?Integer?) -> String?
-  def read length = nil
-    Primitive.rb_builtin_io_read(self, length)
+  #: (?Integer?, ?String?) -> String?
+  def read length = nil, outbuf = nil
+    length = Primitive.coerce_to(length, :long) unless length.nil?
+    outbuf = Primitive.coerce_to(outbuf, :str) unless outbuf.nil?
+    Primitive.rb_builtin_io_read(self, length, outbuf)
   end
 
   # @frozen
