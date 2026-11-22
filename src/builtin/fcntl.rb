@@ -1,0 +1,5 @@
+module Fcntl
+  F_DUPFD, F_GETFD, F_SETFD, F_GETFL, F_SETFL, F_GETLK, F_SETLK, F_SETLKW, FD_CLOEXEC,
+    O_RDONLY, O_WRONLY, O_RDWR, O_APPEND, O_CREAT, O_EXCL, O_NONBLOCK, O_TRUNC, O_ACCMODE =
+    Primitive.rb_fcntl_constants
+end

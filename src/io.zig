@@ -1770,7 +1770,7 @@ pub fn builtinIoReopen(rt: *Runtime, recv: Value, other: Value, adopt_class: Val
     if (rio == orig) return recv;
     if (orig.fd < 0 or (rio.fd < 0 and adopt_class.isTruthy())) return rt.raiseWith(rt.eIOError, "closed stream");
     if (rio.fd < 0) {
-        rio.fd = std.c.dup(orig.fd);
+        rio.fd = std.c.fcntl(orig.fd, std.c.F.DUPFD_CLOEXEC, @as(c_int, 0));
         if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "dup failed");
         copyIoState(rio, orig);
         return recv;
@@ -1782,6 +1782,7 @@ pub fn builtinIoReopen(rt: *Runtime, recv: Value, other: Value, adopt_class: Val
             return rt.raisef(rt.eArgumentError, "{s} can't change access mode from \"{s}\" to \"{s}\"", .{ name, want.modeString(), have.modeString() });
     }
     if (rio.fd != orig.fd and std.c.dup2(orig.fd, rio.fd) < 0) return rt.raiseWith(rt.eIOError, "dup2 failed");
+    if (rio.fd > 2) _ = std.c.fcntl(rio.fd, std.c.F.SETFD, @as(c_int, std.posix.FD_CLOEXEC));
     copyIoState(rio, orig);
     if (adopt_class.isTruthy()) rio.header.class = rt.realClassOf(other);
     return recv;
@@ -1790,6 +1791,9 @@ pub fn builtinIoReopen(rt: *Runtime, recv: Value, other: Value, adopt_class: Val
 /// The mode `reopen(path)` opens with when it isn't given one.
 pub fn builtinIoAccessMode(rt: *Runtime, recv: Value) Error!Value {
     const rio = try castIO(rt, recv);
+    if (rio.append) {
+        return try rt.newString(if (rio.readable) "a+" else "a");
+    }
     return try rt.newString(Access.of(rio).modeString());
 }
 
@@ -2605,6 +2609,57 @@ pub fn castIO(rt: *Runtime, v: Value) Error!*RIO {
 }
 
 /// The platform's values for `File::Constants`, in the order `file.rb` unpacks them.
+pub fn builtinFcntlConstants(rt: *Runtime) Error!Value {
+    const O = std.c.O;
+    const accmode: u32 = @as(u32, @bitCast(O{ .ACCMODE = .RDONLY })) |
+        @as(u32, @bitCast(O{ .ACCMODE = .WRONLY })) |
+        @as(u32, @bitCast(O{ .ACCMODE = .RDWR }));
+    const vals = [_]i64{
+        std.c.F.DUPFD,
+        std.c.F.GETFD,
+        std.c.F.SETFD,
+        std.c.F.GETFL,
+        std.c.F.SETFL,
+        std.c.F.GETLK,
+        std.c.F.SETLK,
+        std.c.F.SETLKW,
+        std.posix.FD_CLOEXEC,
+        @as(u32, @bitCast(O{ .ACCMODE = .RDONLY })),
+        @as(u32, @bitCast(O{ .ACCMODE = .WRONLY })),
+        @as(u32, @bitCast(O{ .ACCMODE = .RDWR })),
+        @as(u32, @bitCast(O{ .APPEND = true })),
+        @as(u32, @bitCast(O{ .CREAT = true })),
+        @as(u32, @bitCast(O{ .EXCL = true })),
+        @as(u32, @bitCast(O{ .NONBLOCK = true })),
+        @as(u32, @bitCast(O{ .TRUNC = true })),
+        accmode,
+    };
+    const ary = try rt.newArray(vals.len);
+    const a = ary.cast(RArray);
+    for (vals) |v| a.pushPresized(rt.heap, Value.fromInt(v));
+    return ary;
+}
+
+pub fn builtinIoFcntl(rt: *Runtime, recv: Value, cmd_arg: Value, arg: Value) Error!Value {
+    const rio = try castIO(rt, recv);
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    const cmd: c_int = std.math.cast(c_int, cmd_arg.toInt()) orelse
+        return rt.raiseWith(rt.eRangeError, "integer too big to convert to 'int'");
+    const rc: c_int = if (arg.isNil() or arg == Value.qfalse)
+        std.c.fcntl(rio.fd, cmd, @as(c_int, 0))
+    else if (arg == Value.qtrue)
+        std.c.fcntl(rio.fd, cmd, @as(c_int, 1))
+    else if (arg.isFixnum()) blk: {
+        const v: usize = @bitCast(@as(isize, arg.toInt()));
+        break :blk std.c.fcntl(rio.fd, cmd, v);
+    } else if (arg.isString()) blk: {
+        try RString.resize(rt, arg, arg.cast(RString).len);
+        break :blk std.c.fcntl(rio.fd, cmd, arg.cast(RString).mutablePtr());
+    } else return rt.raiseWith(rt.eTypeError, "no implicit conversion into Integer or String");
+    if (rc < 0) return errno.raise(rt, std.c.errno(rc), "fcntl", null);
+    return Value.fromInt(rc);
+}
+
 pub fn builtinFileOflags(rt: *Runtime) Error!Value {
     const O = std.c.O;
     const flags = [_]O{

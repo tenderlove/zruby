@@ -158,6 +158,8 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_file_stat_mode", io.builtinFileStatMode, .top),
     Builtin.of("rb_file_realpath", io.builtinFileRealpath, .initOne(.string)),
     Builtin.of("rb_file_oflags", io.builtinFileOflags, .initOne(.array)),
+    Builtin.of("rb_fcntl_constants", io.builtinFcntlConstants, .initOne(.array)),
+    Builtin.of("rb_builtin_io_fcntl", io.builtinIoFcntl, .initOne(.fixnum)),
     Builtin.of("rb_file_access", io.builtinFileAccess, .initMany(&.{ .true_, .false_ })),
     Builtin.of("rb_file_unlink", io.builtinFileUnlink, .initOne(.nil)),
     Builtin.of("rb_prepend_module", @import("class.zig").RClass.primPrependModule, .top),

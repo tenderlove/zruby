@@ -97,7 +97,7 @@ module Kernel
     return Primitive.send(Ractor, :__on_main, :require, File.path(feature).dup) unless Ractor.main?
     path = RubyVM::FeatureLoader.find_feature_or_file(feature)
     if path.nil?
-      return false if feature == "thread" || feature == "thread.rb" || feature == "monitor.so" || feature == "monitor" || feature == "monitor.rb" || feature == "socket" || feature == "socket.rb" || feature == "socket.so" || feature == "io/nonblock" || feature == "io/nonblock.rb" || feature == "io/nonblock.so" || feature == "fiber" || feature == "fiber.rb" || feature == "fiber.so"
+      return false if feature == "thread" || feature == "thread.rb" || feature == "monitor.so" || feature == "monitor" || feature == "monitor.rb" || feature == "socket" || feature == "socket.rb" || feature == "socket.so" || feature == "fcntl" || feature == "fcntl.rb" || feature == "fcntl.so" || feature == "io/nonblock" || feature == "io/nonblock.rb" || feature == "io/nonblock.so" || feature == "fiber" || feature == "fiber.rb" || feature == "fiber.so"
       raise Primitive.rb_new_load_error("cannot load such file -- #{feature}", feature)
     end
 

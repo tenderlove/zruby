@@ -898,8 +898,9 @@ class IO
   # @frozen
   #: (Integer, ?untyped) -> Integer
   def fcntl cmd, arg = 0
-    raise IOError, "closed stream" if closed?
-    raise NotImplementedError, "IO#fcntl is not implemented"
+    cmd = Primitive.coerce_to(cmd, :long)
+    arg = Primitive.coerce_to(arg, :long) if !arg.nil? && arg != true && arg != false && !Primitive.rb_builtin_is_string(arg) && !Primitive.rb_builtin_is_fixnum(arg)
+    Primitive.rb_builtin_io_fcntl(self, cmd, arg)
   end
 
   # @frozen
@@ -956,15 +957,24 @@ class IO
   # @frozen
   #: (IO | String, ?String?) -> IO
   def reopen other, mode = nil
-    if mode.nil? && IO === other
+    if mode.nil? && (IO === other || (!Primitive.rb_respond_to(other, :to_path) && !Primitive.rb_respond_to(other, :to_str) && Primitive.rb_respond_to(other, :to_io)))
+      raise IOError, "closed stream" if closed?
+      unless IO === other
+        orig_cls = other.class
+        other = other.to_io
+        raise TypeError, "can't convert #{orig_cls} to IO (#{orig_cls}#to_io gives #{other.class})" unless IO === other
+      end
       Primitive.rb_io_reopen(self, other, true)
       @sync = other.sync
+      @path = other.path if other.is_a?(File)
       return self
     end
-    file = File.open(File.path(other), mode || Primitive.rb_io_access_mode(self))
+    path = File.path(other)
+    file = File.open(path, mode || Primitive.rb_io_access_mode(self))
     begin
       Primitive.rb_io_reopen(self, file, false)
       @sync = file.sync
+      @path = path if is_a?(File)
     ensure
       file.close
     end
