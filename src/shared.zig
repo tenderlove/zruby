@@ -44,6 +44,9 @@ pub const Shared = struct {
     end_procs: Value = Value.qnil,
     trap_handlers: Value = Value.qnil,
     signals: signal.State = .{},
+    /// Held to change `trap_handlers` or `signals`, which any Ractor may `trap`.
+    /// Main reads them without it. Take it with `Runtime.lockTraps`.
+    trap_lock: std.Io.Mutex = .init,
 
     global_variables: Value = Value.absent,
 

@@ -376,6 +376,8 @@ pub fn primitivePortClose(rt: *Runtime, port: Value) Error!Value {
 /// `isolate` is false for a Symbol or Method proc, which runs as it is.
 pub fn primitiveNew(rt: *Runtime, body: Value, args: Value, name: Value, isolate: Value) Error!Value {
     if (isolate.isTruthy()) try checkIsolated(rt, body.cast(RBlock).iseq.cast(RISeq));
+    // Before there's another Ractor to wake main: a signal one of them traps.
+    if (rt.ractor_id == 0) rt.scheduler.enableRemoteWake() catch return error.OutOfMemory;
     const scope = rt.newScope();
     defer scope.release();
     const b = scope.holdRef(body);
@@ -396,15 +398,8 @@ pub fn primitiveNew(rt: *Runtime, body: Value, args: Value, name: Value, isolate
     rt.heap.writeRef(r.get(), &r.get().cast(RRactor).location, loc.get());
     rt.heap.writeRef(r.get(), &r.get().cast(RRactor).args, a.get());
 
-    // An isolated block keeps nothing of the frames it was made in but its
-    // lexical scope and method.
-    const src = b.get().cast(RBlock);
-    const outer_block = if (isolate.isTruthy()) Value.qnil else src.block;
-    const ep = if (isolate.isTruthy()) Value.qnil else src.ep;
-    const run = scope.holdRef(try RBlock.init(rt, src.header.class, src.iseq, src.cref, r.get(), outer_block, ep));
-    run.get().cast(RBlock).header.bits.payload = b.get().cast(RBlock).header.bits.payload;
-    rt.heap.writeRef(run.get(), &run.get().cast(RBlock).home, b.get().cast(RBlock).home);
-    rt.heap.writeRef(r.get(), &r.get().cast(RRactor).body, run.get());
+    const run = try rebind(rt, b.get(), r.get(), isolate.isTruthy());
+    rt.heap.writeRef(r.get(), &r.get().cast(RRactor).body, run);
 
     const child = Runtime.initRactor(rt) catch return error.OutOfMemory;
     child.ractor_obj = r.get();
@@ -415,6 +410,29 @@ pub fn primitiveNew(rt: *Runtime, body: Value, args: Value, name: Value, isolate
         return rt.raiseWith(rt.eRactorError, "can not create a thread for the Ractor");
     };
     return r.get();
+}
+
+/// A copy of `blk` running with `self_v`. An isolated copy keeps nothing of the
+/// frames it was made in but its lexical scope and method.
+fn rebind(rt: *Runtime, blk: Value, self_v: Value, isolate: bool) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const b = scope.holdRef(blk);
+    const s = scope.holdRef(self_v);
+    const src = b.get().cast(RBlock);
+    const outer_block = if (isolate) Value.qnil else src.block;
+    const ep = if (isolate) Value.qnil else src.ep;
+    const run = try RBlock.init(rt, src.header.class, src.iseq, src.cref, s.get(), outer_block, ep);
+    run.cast(RBlock).header.bits.payload = b.get().cast(RBlock).header.bits.payload;
+    rt.heap.writeRef(run, &run.cast(RBlock).home, b.get().cast(RBlock).home);
+    return run;
+}
+
+/// `Primitive.rb_proc_isolate(proc)`: a copy of `proc` that reaches nothing
+/// outside itself, with a nil `self`.
+pub fn primitiveProcIsolate(rt: *Runtime, blk: Value) Error!Value {
+    try checkIsolated(rt, blk.cast(RBlock).iseq.cast(RISeq));
+    return rebind(rt, blk, Value.qnil, true);
 }
 
 /// Raises unless the block's code reaches nothing outside itself: no outer local

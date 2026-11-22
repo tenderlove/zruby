@@ -1141,6 +1141,14 @@ pub const Runtime = struct {
         self.shared.env_lock.unlock(self.io);
     }
 
+    pub fn lockTraps(self: *Runtime) void {
+        self.shared.barrier.lock(self, &self.shared.trap_lock);
+    }
+
+    pub fn unlockTraps(self: *Runtime) void {
+        self.shared.trap_lock.unlock(self.io);
+    }
+
     /// See `Shared.hierarchy`.
     pub fn lockHierarchy(self: *Runtime) void {
         self.shared.hierarchy.lock(self);

@@ -42,7 +42,8 @@ pub const State = struct {
 };
 
 // Process-global, because signals are. Only `target` ever sees them: tests build many
-// Runtimes in one process, and the first to trap claims it until `release`.
+// Processes in one OS process, and the first to trap claims it for its main Ractor
+// until `release`.
 pub var pending: [nsig]std.atomic.Value(u32) = @splat(.init(0));
 var target = std.atomic.Value(?*Runtime).init(null);
 
@@ -55,8 +56,9 @@ fn handle(sig: SIG) callconv(.c) void {
     rt.requestTrap();
 }
 
-/// Make `rt` the Runtime this process's signals go to. The wakeup pipe exists before
-/// `target` is published, so the first signal `handle` sees has somewhere to write.
+/// Send this process's signals to `rt`'s main Ractor, whichever Ractor traps. The
+/// wakeup pipe exists before `target` is published, so the first signal `handle`
+/// sees has somewhere to write.
 fn claim(rt: *Runtime) Error!void {
     tryClaim(rt) catch |e| return switch (e) {
         error.Wakeup => rt.raiseWith(rt.eRuntimeError, "could not set up signal wakeup"),
@@ -65,9 +67,12 @@ fn claim(rt: *Runtime) Error!void {
 }
 
 fn tryClaim(rt: *Runtime) error{ Wakeup, Taken }!void {
-    if (target.load(.acquire) == rt) return;
-    rt.enableSignalWakeup() catch return error.Wakeup;
-    if (target.cmpxchgStrong(null, rt, .acq_rel, .acquire) != null) return error.Taken;
+    const main = rt.shared.main_ractor.?.rt;
+    if (target.load(.acquire) == main) return;
+    // Another Ractor can't touch main's reactor; main set up the pipe before
+    // making its first Ractor.
+    if (rt == main) rt.enableSignalWakeup() catch return error.Wakeup;
+    if (target.cmpxchgStrong(null, main, .acq_rel, .acquire) != null) return error.Taken;
 }
 
 /// Ruby's boot-time handlers: the signals that raise by default do, unless the process
@@ -269,6 +274,8 @@ pub fn primTrap(rt: *Runtime, signo_v: Value, kind_v: Value, handler: Value) Err
     std.debug.assert(kind != .untouched);
     if (signo == 0) return trapExit(rt, kind, handler);
 
+    rt.lockTraps();
+    defer rt.unlockTraps();
     const scope = rt.newScope();
     defer scope.release();
     const h = scope.holdRef(handler);
@@ -288,6 +295,8 @@ pub fn primTrap(rt: *Runtime, signo_v: Value, kind_v: Value, handler: Value) Err
 
 /// `trap("EXIT")`: nothing at the OS level, just the handler teardown runs.
 fn trapExit(rt: *Runtime, kind: Disposition, handler: Value) Error!Value {
+    rt.lockTraps();
+    defer rt.unlockTraps();
     const scope = rt.newScope();
     defer scope.release();
     const h = scope.holdRef(handler);
@@ -477,6 +486,29 @@ test "only one Runtime traps at a time, and teardown hands the signals back" {
     a.deinit(mem);
     // The OS action is back to what it was, so `b` sees an untouched signal.
     try testing.expectEqualStrings("\"DEFAULT\"", try evalInspect(b, "trap(:USR1) {}.inspect"));
+}
+
+test "a trap set from another Ractor is isolated and runs on the main Ractor's main thread" {
+    const mem = testing.allocator;
+    const proc = try Process.init(mem);
+    defer proc.deinit(mem);
+
+    try testing.expectEqualStrings(
+        \\[[Ractor::IsolationError, "can not isolate a Proc because it accesses outer variables (x)."], "DEFAULT", [true, true, "nil"], "ran"]
+    , try evalInspect(proc,
+        \\$got = []
+        \\r = Ractor.new do
+        \\  x = 1
+        \\  err = begin; trap(:USR1) { x }; rescue => e; [e.class, e.message]; end
+        \\  prev = trap(:USR1) { $got << [Ractor.main?, Thread.current == Thread.main, self.inspect] }
+        \\  trap(:USR2, "$got << 'ran'")
+        \\  [err, prev]
+        \\end
+        \\out = r.value
+        \\Process.kill(:USR1, Process.pid)
+        \\Process.kill(:USR2, Process.pid)
+        \\(out + $got).inspect
+    ));
 }
 
 test "SignalException and Interrupt take a signal by name or number" {
