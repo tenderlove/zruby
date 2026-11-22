@@ -463,7 +463,13 @@ class IO
   private def io_gets_raw sep, limit, chomp
     line = Primitive.rb_builtin_io_gets(self, sep, limit)
     if chomp && line && !sep.nil?
-      line = sep == "\n" ? line.chomp : line.chomp(sep)
+      if sep == "\n"
+        line = line.chomp
+      elsif sep == ""
+        line = line.chomp("") if line.end_with?("\n\n") || line.end_with?("\r\n\r\n")
+      else
+        line = line.chomp(sep)
+      end
     end
     line
   end
