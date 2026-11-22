@@ -27,6 +27,8 @@ const Kind = union(enum) {
     str,
     /// `x`: `count` NUL bytes, or that many skipped.
     nul,
+    /// `U`: UTF-8 character(s).
+    utf8,
 };
 
 const Directive = struct {
@@ -92,7 +94,11 @@ fn nextDirective(rt: *Runtime, mode: []const u8, tmpl: []const u8, i: *usize) Er
         'g' => .{ .float = .{ .size = 4, .endian = .big } },
         'a', 'A', 'Z' => .str,
         'x' => .nul,
-        'U', 'w', 'm', 'M', 'u', 'B', 'b', 'H', 'h', 'p', 'P', '@', 'X' => {
+        'U' => if (std.mem.eql(u8, mode, "pack"))
+            .utf8
+        else
+            return rt.raisef(rt.eNotImplementedError, "{s} directive '{c}' is not implemented", .{ mode, code }),
+        'w', 'm', 'M', 'u', 'B', 'b', 'H', 'h', 'p', 'P', '@', 'X' => {
             return rt.raisef(rt.eNotImplementedError, "{s} directive '{c}' is not implemented", .{ mode, code });
         },
         else => {
@@ -194,6 +200,7 @@ pub fn builtinAryPack(rt: *Runtime, ary: Value, fmt: Value, buffer: Value) Error
     defer out.deinit(rt.mem);
     var idx: usize = 0;
     var any = false;
+    var is_utf8 = false;
     var i: usize = 0;
     while (try nextDirective(rt, "pack", tmpl.ptr().slice(), &i)) |dir| {
         any = true;
@@ -246,14 +253,34 @@ pub fn builtinAryPack(rt: *Runtime, ary: Value, fmt: Value, buffer: Value) Error
                     }
                 }
             },
+            .utf8 => {
+                is_utf8 = true;
+                const n = switch (dir.count) {
+                    .star => items.ptr().len() -| idx,
+                    .fixed => |n| n,
+                };
+                for (0..n) |_| {
+                    if (idx >= items.ptr().len()) return rt.raiseWith(rt.eArgumentError, "too few arguments");
+                    const from = items.ptr().slice()[idx];
+                    idx += 1;
+                    const bits = try intBits(rt, from);
+                    const cp = std.math.cast(u21, @as(i64, @bitCast(bits))) orelse
+                        return rt.raiseWith(rt.eRangeError, "pack(U): value out of range");
+                    var ubuf: [4]u8 = undefined;
+                    const ulen = std.unicode.utf8Encode(cp, &ubuf) catch
+                        return rt.raiseWith(rt.eRangeError, "pack(U): value out of range");
+                    try out.appendSlice(rt.mem, ubuf[0..ulen]);
+                }
+            },
         }
     }
 
+    const enc: @import("encoding.zig").Index = if (any and !is_utf8) .ascii_8bit else .utf_8;
     if (buf.get().isNil()) {
-        return RString.initIn(rt, out.items, rt.cString, if (any) .ascii_8bit else .utf_8);
+        return RString.initIn(rt, out.items, rt.cString, enc);
     }
     try RString.appendRaw(rt, buf.get(), out.items);
-    if (!any) buf.get().setEncodingIndex(.utf_8);
+    if (!any or is_utf8) buf.get().setEncodingIndex(enc);
     return buf.get();
 }
 
@@ -288,6 +315,7 @@ fn unpackLength(rt: *Runtime, len: usize, tmpl: []const u8) Error!usize {
                 total += n;
                 off += @min(n, (len -| off) / w) * w;
             },
+            .utf8 => unreachable,
         }
     }
     return total;
@@ -388,6 +416,7 @@ pub fn strUnpack(rt: *Runtime, recv: Value, fmt: Value) Error!Value {
                     arr.ptr().pushPresized(rt.heap, v);
                 }
             },
+            .utf8 => unreachable,
         }
     }
     return arr.get();

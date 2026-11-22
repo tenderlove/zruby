@@ -515,6 +515,16 @@ class String
   alias slice []
 
   # @frozen
+  #: (Integer | Range[Integer?] | Regexp | String, ?(Integer | String)) -> String?
+  def slice! *args
+    raise FrozenError, "can't modify frozen String: #{inspect}" if frozen?
+    res = slice(*args)
+    return nil if res.nil?
+    self[*args] = ""
+    res
+  end
+
+  # @frozen
   #: () ?{ (Integer) -> void } -> (self | Enumerator)
   def each_byte
     return to_enum(:each_byte) { bytesize } unless block_given?
