@@ -426,6 +426,10 @@ pub const Scheduler = struct {
         self.yieldToSched();
     }
 
+    pub fn wakeFd(self: *Scheduler, fd: i32) void {
+        self.reactor.wakeFd(self.current.vm.rt.mem, fd);
+    }
+
     /// Like `parkOnFd`, but returns `false` if `deadline` on the monotonic clock expires first.
     pub fn parkOnFdTimeout(self: *Scheduler, fd: i32, wants: Wants, fifo: bool, deadline: ?u64) !bool {
         if (deadline == null or (fifo and builtin.os.tag.isDarwin() and FifoWait.applies(fd))) {

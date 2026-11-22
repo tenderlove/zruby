@@ -655,6 +655,7 @@ pub fn builtinIoRead(rt: *Runtime, recv: Value, len_arg: Value, outbuf_arg: Valu
     var buf = try rt.mem.alloc(u8, cap);
     defer rt.mem.free(buf);
     var len: usize = 0;
+    var waited = false;
     while (true) {
         if (len == cap) {
             if (want != null) break;
@@ -662,7 +663,7 @@ pub fn builtinIoRead(rt: *Runtime, recv: Value, len_arg: Value, outbuf_arg: Valu
             buf = try rt.mem.realloc(buf, cap);
         }
         const rio = io_h.ptr();
-        if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+        if (rio.fd < 0) return rt.raiseWith(rt.eIOError, if (waited) "stream closed in another thread" else "closed stream");
         if (!rio.readable) return rt.raiseWith(rt.eIOError, "not opened for reading");
 
         if (popPushbackByte(rio)) |b| {
@@ -686,6 +687,7 @@ pub fn builtinIoRead(rt: *Runtime, recv: Value, len_arg: Value, outbuf_arg: Valu
             len += n;
         } else {
             try rt.checkThreadInterrupt(true);
+            waited = true;
             rt.scheduler.parkOnFd(rio.fd, .read, rio.fifo) catch
                 return rt.raiseWith(rt.eIOError, "IO read failed");
             try rt.checkInterruptsBlocking();
@@ -1315,11 +1317,13 @@ pub fn builtinIoClose(rt: *Runtime, recv: Value) Error!Value {
     defer scope.release();
     const io_h = scope.hold(RIO, recv);
     _ = try castIO(rt, recv);
+    const fd = io_h.ptr().fd;
     if (io_h.ptr().autoclose) {
         io_h.ptr().closeFd();
     } else {
         io_h.ptr().fd = -1;
     }
+    if (fd >= 0) rt.scheduler.wakeFd(fd);
     const pid = io_h.ptr().pid;
     if (pid <= 0) return Value.qnil;
     io_h.ptr().pid = -1;

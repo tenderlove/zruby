@@ -209,6 +209,12 @@ pub const Reactor = struct {
         self.parked -= 1;
     }
 
+    /// Wake every thread parked on `fd` (both read and write), e.g. when `fd` is closed.
+    pub fn wakeFd(self: *Reactor, mem: std.mem.Allocator, fd: i32) void {
+        self.wakeKey(mem, fd, .read);
+        self.wakeKey(mem, fd, .write);
+    }
+
     /// Make every thread parked on `(fd, wants)` runnable.
     fn wakeKey(self: *Reactor, mem: std.mem.Allocator, fd: i32, wants: Wants) void {
         const s = self.slotPtr(fd, wants) orelse return;
