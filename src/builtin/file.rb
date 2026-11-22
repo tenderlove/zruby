@@ -6,7 +6,7 @@ class File < IO
   # @frozen
   #: (String | Integer, ?(String | Integer), ?Integer, **untyped) -> self
   def initialize path, mode = (mode_omitted = true; "r"), perm = 0o666, **opts
-    raise ArgumentError, "mode specified twice" if !mode_omitted && !mode.nil? && opts.key?(:mode)
+    raise ArgumentError, "mode specified twice" if !mode_omitted && !mode.nil? && !opts[:mode].nil?
     mode = opts[:mode] if (mode_omitted || mode.nil?) && opts.key?(:mode)
     if path.is_a?(Integer) || (!path.is_a?(String) && !Primitive.rb_respond_to(path, :to_path) && !Primitive.rb_respond_to(path, :to_str) && Primitive.rb_respond_to(path, :to_int))
       fd = Primitive.coerce_to(path, :long)
@@ -18,6 +18,7 @@ class File < IO
     else
       path = File.path(path)
       mode = "r" if mode.nil?
+      perm = opts.fetch(:perm, perm)
       perm = 0o666 if perm.nil?
       mode = Primitive.coerce_to(mode, :str) unless Primitive.rb_builtin_is_fixnum(mode)
       perm = Primitive.coerce_to(perm, :long)
@@ -30,7 +31,7 @@ class File < IO
 
   # @frozen
   #: (String | Integer, ?(String | Integer), ?Integer, **untyped) ?{ (File) -> untyped } -> (File | untyped)
-  def self.open path, mode = "r", perm = 0o666, **opts
+  def self.open path, mode = nil, perm = 0o666, **opts
     f = new(path, mode, perm, **opts)
     return f unless block_given?
     begin

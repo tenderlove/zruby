@@ -106,13 +106,22 @@ pub fn finalizeIO(v: Value) void {
 /// to re-derive its `*RIO` and any byte slice on every pass. A loop inside these
 /// functions would be holding exactly the pointers that go stale.
 pub fn writeOnce(fd: i32, bytes: []const u8) !?usize {
+    return switch (writeOnceErrno(fd, bytes)) {
+        .ok => |n| n,
+        .again => null,
+        .err => error.WriteFailed,
+    };
+}
+
+fn writeOnceErrno(fd: i32, bytes: []const u8) union(enum) { ok: usize, again, err: std.c.E } {
     const n = std.c.write(fd, bytes.ptr, bytes.len);
-    if (n >= 0) return @intCast(n);
-    return switch (std.c.errno(n)) {
-        .AGAIN => null,
+    if (n >= 0) return .{ .ok = @intCast(n) };
+    const e = std.c.errno(n);
+    return switch (e) {
+        .AGAIN => .again,
         // Interrupted before writing anything: no progress, but not an error either.
-        .INTR => @as(usize, 0),
-        else => error.WriteFailed,
+        .INTR => .{ .ok = 0 },
+        else => .{ .err = e },
     };
 }
 
@@ -262,7 +271,35 @@ pub fn builtinIoWrite(rt: *Runtime, recv: Value, str: Value) Error!Value {
     }
 
     const rio0 = io_h.ptr();
-    if (!rio0.binmode and (rio0.ecflags & (transcode.CRLF_NEWLINE_DECORATOR | transcode.CR_NEWLINE_DECORATOR)) != 0) {
+    if (rio0.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    if (str_h.ptr().slice().len == 0) return Value.fromInt(0);
+    if (!rio0.writable) return rt.raiseWith(rt.eIOError, "not opened for writing");
+
+    const src_enc = str_h.get().encodingIndex();
+    if (rio0.ext_enc) |ext_enc| {
+        if (ext_enc != .ascii_8bit and src_enc != ext_enc) {
+            const write_mask = transcode.CRLF_NEWLINE_DECORATOR | transcode.CR_NEWLINE_DECORATOR |
+                transcode.INVALID_MASK | transcode.UNDEF_MASK | transcode.XML_TEXT_DECORATOR |
+                transcode.XML_ATTR_CONTENT_DECORATOR | transcode.XML_ATTR_QUOTE_DECORATOR;
+            var ecflags = rio0.ecflags & write_mask;
+            if (rio0.binmode) ecflags &= ~transcode.NEWLINE_DECORATOR_MASK;
+            const ecopts_v = rio0.ecopts;
+            const ec_opts: encoding.REncoding.EcOpts = if (!ecopts_v.isNil())
+                try encoding.REncoding.prepareOptions(rt, scope, scope.holdRef(ecopts_v), ecflags)
+            else
+                .{ .flags = ecflags };
+            const converted = try encoding.REncoding.convertBytes(
+                rt,
+                str_h.ptr().slice(),
+                encoding.name(src_enc),
+                encoding.name(ext_enc),
+                ec_opts.flags & (write_mask | transcode.XML_ATTR_QUOTE_DECORATOR),
+                ec_opts,
+            );
+            defer rt.mem.free(converted);
+            str_h.set(try rt.newStringIn(converted, ext_enc));
+        }
+    } else if (!rio0.binmode and (rio0.ecflags & (transcode.CRLF_NEWLINE_DECORATOR | transcode.CR_NEWLINE_DECORATOR)) != 0) {
         const raw = str_h.ptr().slice();
         if (std.mem.indexOfScalar(u8, raw, '\n') != null) {
             if ((rio0.ecflags & transcode.CRLF_NEWLINE_DECORATOR) != 0) {
@@ -319,15 +356,15 @@ pub fn builtinIoWrite(rt: *Runtime, recv: Value, str: Value) Error!Value {
             continue;
         }
 
-        const wrote = writeOnce(rio.fd, bytes[off..]) catch
-            return rt.raiseWith(rt.eIOError, "IO write failed");
-        if (wrote) |n| {
-            off += n;
-        } else {
-            try rt.checkThreadInterrupt(true);
-            rt.scheduler.parkOnFd(rio.fd, .write, rio.fifo) catch
-                return rt.raiseWith(rt.eIOError, "IO write failed");
-            try rt.checkInterruptsBlocking();
+        switch (writeOnceErrno(rio.fd, bytes[off..])) {
+            .ok => |n| off += n,
+            .again => {
+                try rt.checkThreadInterrupt(true);
+                rt.scheduler.parkOnFd(rio.fd, .write, rio.fifo) catch
+                    return rt.raiseWith(rt.eIOError, "IO write failed");
+                try rt.checkInterruptsBlocking();
+            },
+            .err => |e| return errno.raise(rt, e, null, null),
         }
     }
     return Value.fromInt(@intCast(off));

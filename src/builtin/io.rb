@@ -394,9 +394,18 @@ class IO
   end
 
   # @frozen
-  #: (String) -> Integer
-  def write str
-    Primitive.rb_builtin_io_write(self, str)
+  #: (*untyped) -> Integer
+  def write *args
+    return 0 if args.empty?
+    total = 0
+    i = 0
+    while i < args.length
+      s = args[i]
+      s = s.to_s unless Primitive.rb_builtin_is_string(s)
+      total += Primitive.rb_builtin_io_write(self, s)
+      i += 1
+    end
+    total
   end
 
   # @frozen
@@ -442,32 +451,58 @@ class IO
     line
   end
 
-  # @frozen
-  #: (String, untyped, ?Integer?, **untyped) -> Integer
-  def self.binwrite path, data, offset = nil, **opts
+  def self.__write_file path, data, offset, opts, bin
     path = File.path(path) unless Primitive.rb_builtin_is_string(path)
-    data = data.to_s
-    if opts.key?(:mode)
+    data = data.to_s unless Primitive.rb_builtin_is_string(data)
+    open_args = opts[:open_args]
+    if open_args
+      open_args = Primitive.coerce_to(open_args, :array)
+      open_opts = open_args.last.is_a?(Hash) ? open_args.last : nil
+      pos_args = open_opts ? open_args[0..-2] : open_args
+      cb = ->(f) do
+        f.binmode if bin
+        f.seek(Primitive.coerce_to(offset, :long)) if offset
+        f.write(data)
+      end
+      if open_opts
+        File.open(path, *pos_args, **open_opts, &cb)
+      else
+        File.open(path, *pos_args, &cb)
+      end
+    elsif opts.key?(:mode)
       open_opts = opts.dup
       mode = open_opts.delete(:mode)
-      mode = "wb" if mode == "w"
+      mode = "wb" if bin && mode == "w"
       File.open(path, mode, **open_opts) do |f|
-        f.binmode
-        f.seek(offset) if offset
+        f.binmode if bin
+        f.seek(Primitive.coerce_to(offset, :long)) if offset
         f.write(data)
       end
     elsif offset
       offset = Primitive.coerce_to(offset, :long)
       File.open(path, File::WRONLY | File::CREAT, **opts) do |f|
-        f.binmode
+        f.binmode if bin
         f.seek(offset)
         f.write(data)
       end
     else
-      File.open(path, "wb", **opts) do |f|
+      File.open(path, bin ? "wb" : "w", **opts) do |f|
         f.write(data)
       end
     end
+  end
+  private_class_method :__write_file
+
+  # @frozen
+  #: (String, untyped, ?Integer?, **untyped) -> Integer
+  def self.write path, data, offset = nil, **opts
+    __write_file(path, data, offset, opts, false)
+  end
+
+  # @frozen
+  #: (String, untyped, ?Integer?, **untyped) -> Integer
+  def self.binwrite path, data, offset = nil, **opts
+    __write_file(path, data, offset, opts, true)
   end
 
   # @frozen
