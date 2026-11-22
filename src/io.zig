@@ -2332,7 +2332,8 @@ fn parseModeVal(rt: *Runtime, mode_arg: Value) Error!std.c.O {
 }
 
 pub fn builtinIoForFd(rt: *Runtime, klass: Value, fd_or_io: Value, mode_arg: Value, autoclose_arg: Value, pid_arg: Value) Error!Value {
-    const oflag = try parseModeVal(rt, mode_arg);
+    const has_mode = !mode_arg.isNil();
+    var oflag: std.c.O = if (has_mode) try parseModeVal(rt, mode_arg) else .{};
     const pid: std.c.pid_t = if (pid_arg.isFixnum()) @intCast(pid_arg.toInt()) else -1;
     const autoclose = autoclose_arg.isTruthy();
 
@@ -2341,6 +2342,10 @@ pub fn builtinIoForFd(rt: *Runtime, klass: Value, fd_or_io: Value, mode_arg: Val
         const src = fd_or_io.cast(RIO);
         if (src.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
         fd = src.fd;
+        if (!has_mode) {
+            const fl = std.c.fcntl(fd, std.c.F.GETFL, @as(c_int, 0));
+            if (fl >= 0) oflag = @bitCast(@as(u32, @bitCast(fl)));
+        }
         src.fd = -1;
         src.autoclose = false;
     } else if (fd_or_io.isFixnum()) {
@@ -2351,7 +2356,9 @@ pub fn builtinIoForFd(rt: *Runtime, klass: Value, fd_or_io: Value, mode_arg: Val
         const fl = std.c.fcntl(fd, std.c.F.GETFL, @as(c_int, 0));
         if (fl < 0) return errno.raise(rt, std.c.errno(fl), "rb_io_s_for_fd", null);
         const fd_o: std.c.O = @bitCast(@as(u32, @bitCast(fl)));
-        if (fd_o.ACCMODE != .RDWR and fd_o.ACCMODE != oflag.ACCMODE) {
+        if (!has_mode) {
+            oflag = fd_o;
+        } else if (fd_o.ACCMODE != .RDWR and fd_o.ACCMODE != oflag.ACCMODE) {
             return errno.raise(rt, .INVAL, "rb_io_s_for_fd", null);
         }
     } else {
