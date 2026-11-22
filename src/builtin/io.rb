@@ -70,18 +70,65 @@ class IO
     Primitive.rb_builtin_io_wait(self, true, timeout)
   end
 
+  def self.__copy_stream_ruby src, dst, copy_length, src_offset
+    raise ArgumentError, "negative length #{copy_length} given" if copy_length && copy_length < 0
+    if src_offset
+      raise ArgumentError, "negative offset #{src_offset} given" if src_offset < 0
+      raise TypeError, "cannot specify src_offset for non-IO" unless src.is_a?(IO)
+      saved_pos = src.pos
+      src.seek(src_offset, IO::SEEK_SET)
+    end
+    total = 0
+    buf = +""
+    use_readpartial = Primitive.rb_respond_to(src, :readpartial)
+    begin
+      while copy_length.nil? || total < copy_length
+        want = copy_length ? copy_length - total : 65536
+        want = 65536 if want > 65536
+        chunk = if use_readpartial
+          begin
+            src.readpartial(want, buf)
+          rescue EOFError
+            nil
+          end
+        else
+          src.read(want, buf)
+        end
+        break if chunk.nil? || chunk.empty?
+        wrote = dst.write(chunk)
+        total += wrote.to_i
+      end
+    ensure
+      src.seek(saved_pos, IO::SEEK_SET) if saved_pos
+    end
+    total
+  end
+  private_class_method :__copy_stream_ruby
+
   # @frozen
   #: (IO | String, IO | String, ?Integer?, ?Integer?) -> Integer
   def self.copy_stream src, dst, copy_length = nil, src_offset = nil
-    src_io = src.is_a?(IO) ? src : nil
-    dst_io = dst.is_a?(IO) ? dst : nil
+    copy_length = Primitive.coerce_to(copy_length, :long) unless copy_length.nil?
+    src_offset = Primitive.coerce_to(src_offset, :long) unless src_offset.nil?
+
+    src_conv = IO.try_convert(src)
+    dst_conv = IO.try_convert(dst)
+    src_is_custom = src_conv.nil? && (Primitive.rb_respond_to(src, :readpartial) || Primitive.rb_respond_to(src, :read))
+    dst_is_custom = dst_conv.nil? && Primitive.rb_respond_to(dst, :write)
+
+    src_io = src_conv
+    dst_io = dst_conv
     begin
-      src_io ||= File.open(src, "rb")
-      dst_io ||= File.open(dst, "wb")
-      Primitive.rb_builtin_io_copy_stream(self, src_io, dst_io, copy_length, src_offset)
+      src_io ||= src_is_custom ? src : File.open(src, "rb")
+      dst_io ||= dst_is_custom ? dst : File.open(dst, "wb")
+      if src_is_custom || dst_is_custom
+        __copy_stream_ruby(src_io, dst_io, copy_length, src_offset)
+      else
+        Primitive.rb_builtin_io_copy_stream(self, src_io, dst_io, copy_length, src_offset)
+      end
     ensure
-      src_io.close if !src.is_a?(IO) && src_io && !src_io.closed?
-      dst_io.close if !dst.is_a?(IO) && dst_io && !dst_io.closed?
+      src_io.close if src_conv.nil? && !src_is_custom && src_io && !src_io.closed?
+      dst_io.close if dst_conv.nil? && !dst_is_custom && dst_io && !dst_io.closed?
     end
   end
 

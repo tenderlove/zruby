@@ -27,7 +27,6 @@ timeout	spec/ruby/core/hash/equal_value_spec.rb
 timeout	spec/ruby/core/integer/left_shift_spec.rb
 timeout	spec/ruby/core/integer/right_shift_spec.rb
 timeout	spec/ruby/core/io/close_spec.rb
-timeout	spec/ruby/core/io/copy_stream_spec.rb
 timeout	spec/ruby/core/io/select_spec.rb
 load_error	spec/ruby/core/kernel/__callee___spec.rb
 load_error	spec/ruby/core/kernel/__method___spec.rb

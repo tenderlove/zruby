@@ -448,7 +448,6 @@ pub fn builtinIoCopyStream(rt: *Runtime, _: Value, src_val: Value, dst_val: Valu
         if (o < 0) return rt.raisef(rt.eArgumentError, "negative offset {d} given", .{o});
         break :blk o;
     };
-    if (copy_len == 0) return Value.fromInt(0);
 
     const scope = rt.newScope();
     defer scope.release();
@@ -458,6 +457,10 @@ pub fn builtinIoCopyStream(rt: *Runtime, _: Value, src_val: Value, dst_val: Valu
     const src0 = src_h.ptr();
     const dst0 = dst_h.ptr();
     if (src0.fd < 0 or dst0.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    if (!src0.readable) return rt.raiseWith(rt.eIOError, "not opened for reading");
+    if (!dst0.writable) return rt.raiseWith(rt.eIOError, "not opened for writing");
+    if (copy_len == 0) return Value.fromInt(0);
+    if (explicit_off != null and !src0.regular) return errno.raise(rt, .SPIPE, "lseek", null);
 
     var src_off: i64 = explicit_off orelse src0.offset;
 
