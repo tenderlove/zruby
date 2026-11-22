@@ -1,0 +1,17 @@
+fails:IO.copy_stream from an IO to a Tempfile copies the entire IO contents to the IO
+fails:IO.copy_stream from an IO to a Tempfile returns the number of bytes copied
+fails:IO.copy_stream from an IO to a Tempfile starts writing at the destination IO's current position
+fails:IO.copy_stream from an IO to a Tempfile leaves the destination IO position at the last write
+fails:IO.copy_stream from an IO to a Tempfile raises an IOError if the destination IO is not open for writing
+fails:IO.copy_stream from an IO to a Tempfile does not close the destination IO
+fails:IO.copy_stream from an IO to a Tempfile copies only length bytes when specified
+fails:IO.copy_stream from an IO to a Tempfile copies nothing when given 0 bytes length to read
+fails:IO.copy_stream from an IO to a Tempfile calls #to_int to convert length
+fails:IO.copy_stream from an IO to a Tempfile raises a TypeError if #to_int does not return an Integer
+fails:IO.copy_stream from an IO to a Tempfile raises a TypeError if passed an object that does not respond to #to_int
+fails:IO.copy_stream from an IO to a Tempfile copies only length bytes from the offset
+fails:IO.copy_stream from an IO to a Tempfile calls #to_int to convert the offset
+fails:IO.copy_stream from an IO to a Tempfile raises a TypeError if #to_int does not return an Integer
+fails:IO.copy_stream from an IO to a Tempfile raises a TypeError if passed an object that does not respond to #to_int
+fails:IO.copy_stream does not use buffering when writing to STDOUT
+fails:IO.copy_stream given length calls #read/#readpartial with remaining bytes count

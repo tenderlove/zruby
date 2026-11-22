@@ -1152,7 +1152,12 @@ pub fn builtinIoWait(rt: *Runtime, recv: Value, wants_write: Value, timeout_val:
     return if (ready) io_h.get() else Value.qnil;
 }
 
-fn resolveIoList(rt: *Runtime, arg: Value, scope: anytype) Error!?@import("handle.zig").Local(RArray) {
+const ResolvedIoList = struct {
+    orig: @import("handle.zig").Local(RArray),
+    ios: @import("handle.zig").Local(RArray),
+};
+
+fn resolveIoList(rt: *Runtime, arg: Value, scope: anytype) Error!?ResolvedIoList {
     if (arg.isNil()) return null;
     if (!arg.isArray()) {
         return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Array", .{rt.nameOfClassOf(arg)});
@@ -1168,17 +1173,36 @@ fn resolveIoList(rt: *Runtime, arg: Value, scope: anytype) Error!?@import("handl
             break;
         }
     }
-    if (all_io) return ary_h;
+    if (all_io) return .{ .orig = ary_h, .ios = ary_h };
 
     const out_h = scope.hold(RArray, try rt.newArray(len));
-    const to_io_id = try rt.intern("to_io");
+    const try_convert_id = try rt.intern("try_convert");
     for (0..len) |i| {
         const elem = ary_h.ptr().slice()[i];
-        const io_v = if (elem.isIO()) elem else try rt.funcall(elem, to_io_id, &.{});
-        _ = try castIO(rt, io_v);
+        const io_v = if (elem.isIO()) elem else blk: {
+            const elem_h = scope.holdRef(elem);
+            const res = try rt.funcall(rt.cIO, try_convert_id, &.{elem_h.get()});
+            if (res.isNil()) {
+                return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into IO", .{rt.nameOfClassOf(elem_h.get())});
+            }
+            break :blk res;
+        };
         out_h.ptr().pushPresized(rt.heap, io_v);
     }
-    return out_h;
+    return .{ .orig = ary_h, .ios = out_h };
+}
+
+fn addSelectPollFd(pfds: []std.posix.pollfd, count: *usize, fd: i32, events: i16) usize {
+    for (pfds[0..count.*], 0..) |*p, idx| {
+        if (p.fd == fd) {
+            p.events |= events;
+            return idx;
+        }
+    }
+    const idx = count.*;
+    pfds[idx] = .{ .fd = fd, .events = events, .revents = 0 };
+    count.* = idx + 1;
+    return idx;
 }
 
 pub fn builtinIoSelect(rt: *Runtime, reads_arg: Value, writes_arg: Value, excepts_arg: Value, timeout_val: Value) Error!Value {
@@ -1188,100 +1212,130 @@ pub fn builtinIoSelect(rt: *Runtime, reads_arg: Value, writes_arg: Value, except
     const scope = rt.newScope();
     defer scope.release();
 
-    const reads_h = try resolveIoList(rt, reads_arg, scope);
-    const writes_h = try resolveIoList(rt, writes_arg, scope);
-    const excepts_h = try resolveIoList(rt, excepts_arg, scope);
+    const reads_l = try resolveIoList(rt, reads_arg, scope);
+    const writes_l = try resolveIoList(rt, writes_arg, scope);
+    const excepts_l = try resolveIoList(rt, excepts_arg, scope);
 
-    const r_len: usize = if (reads_h) |h| h.ptr().slice().len else 0;
-    const w_len: usize = if (writes_h) |h| h.ptr().slice().len else 0;
-    const e_len: usize = if (excepts_h) |h| h.ptr().slice().len else 0;
+    const r_len: usize = if (reads_l) |l| l.ios.ptr().slice().len else 0;
+    const w_len: usize = if (writes_l) |l| l.ios.ptr().slice().len else 0;
+    const e_len: usize = if (excepts_l) |l| l.ios.ptr().slice().len else 0;
     const total = r_len + w_len + e_len;
 
     if (total == 0) {
-        if (timeout_ns) |ns| {
-            if (ns > 0) {
-                try rt.checkThreadInterrupt(true);
-                rt.scheduler.sleepUntil(deadline, false);
-                try rt.checkInterruptsBlocking();
-            }
+        if (timeout_ns == null or timeout_ns.? > 0) {
+            try rt.checkThreadInterrupt(true);
+            rt.scheduler.sleepUntil(deadline, false);
+            try rt.checkInterruptsBlocking();
         }
         return Value.qnil;
     }
 
     const pfds = try rt.mem.alloc(std.posix.pollfd, total);
     defer rt.mem.free(pfds);
+    const pfd_map = try rt.mem.alloc(usize, total);
+    defer rt.mem.free(pfd_map);
     const watches = try rt.mem.alloc(Reactor.Watch, r_len + w_len);
     defer rt.mem.free(watches);
 
     while (true) {
-        var idx: usize = 0;
+        var pfd_count: usize = 0;
+        var map_idx: usize = 0;
         var w_idx: usize = 0;
-        if (reads_h) |rh| {
-            for (rh.ptr().slice()) |v| {
+        if (reads_l) |rl| {
+            for (rl.ios.ptr().slice()) |v| {
                 const fd = v.cast(RIO).fd;
                 if (fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
-                pfds[idx] = .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 };
+                pfd_map[map_idx] = addSelectPollFd(pfds, &pfd_count, fd, std.posix.POLL.IN);
                 watches[w_idx] = .{ .fd = fd, .wants = .read };
-                idx += 1;
+                map_idx += 1;
                 w_idx += 1;
             }
         }
-        if (writes_h) |wh| {
-            for (wh.ptr().slice()) |v| {
+        if (writes_l) |wl| {
+            for (wl.ios.ptr().slice()) |v| {
                 const fd = v.cast(RIO).fd;
                 if (fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
-                pfds[idx] = .{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 };
+                pfd_map[map_idx] = addSelectPollFd(pfds, &pfd_count, fd, std.posix.POLL.OUT);
                 watches[w_idx] = .{ .fd = fd, .wants = .write };
-                idx += 1;
+                map_idx += 1;
                 w_idx += 1;
             }
         }
-        if (excepts_h) |eh| {
-            for (eh.ptr().slice()) |v| {
+        if (excepts_l) |el| {
+            for (el.ios.ptr().slice()) |v| {
                 const fd = v.cast(RIO).fd;
                 if (fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
-                pfds[idx] = .{ .fd = fd, .events = std.posix.POLL.PRI, .revents = 0 };
-                idx += 1;
+                pfd_map[map_idx] = addSelectPollFd(pfds, &pfd_count, fd, std.posix.POLL.PRI);
+                map_idx += 1;
             }
         }
 
-        const ready_count = std.posix.poll(pfds, 0) catch return rt.raiseWith(rt.eIOError, "poll failed");
+        const ready_count = std.posix.poll(pfds[0..pfd_count], 0) catch return rt.raiseWith(rt.eIOError, "poll failed");
         if (ready_count > 0) {
             var r_ready: usize = 0;
             var w_ready: usize = 0;
             var e_ready: usize = 0;
             const r_mask = std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR;
             const w_mask = std.posix.POLL.OUT | std.posix.POLL.ERR;
-            for (pfds[0..r_len]) |p| if (p.revents & r_mask != 0) {
+            for (pfd_map[0..r_len]) |pi| if (pfds[pi].revents & r_mask != 0) {
                 r_ready += 1;
             };
-            for (pfds[r_len..][0..w_len]) |p| if (p.revents & w_mask != 0) {
+            for (pfd_map[r_len..][0..w_len]) |pi| if (pfds[pi].revents & w_mask != 0) {
                 w_ready += 1;
             };
-            for (pfds[r_len + w_len ..][0..e_len]) |p| if (p.revents & std.posix.POLL.PRI != 0) {
-                e_ready += 1;
-            };
+            for (pfd_map[r_len + w_len ..][0..e_len]) |*pi| {
+                const p = &pfds[pi.*];
+                if (p.revents & std.posix.POLL.PRI != 0) {
+                    if (p.events & std.posix.POLL.IN != 0) {
+                        // On Darwin poll(2), POLLIN and POLLPRI share EVFILT_READ so normal readable
+                        // pipe data sets POLLPRI; verify with select(2) exceptfds.
+                        if (comptime builtin.os.tag.isDarwin()) {
+                            if (p.fd >= 0 and p.fd < 1024) {
+                                const FdSet = extern struct { bits: [32]u32 = @splat(0) };
+                                const c_select = struct {
+                                    extern "c" fn select(nfds: c_int, r: ?*FdSet, w: ?*FdSet, e: ?*FdSet, tv: ?*std.c.timeval) c_int;
+                                }.select;
+                                var eset: FdSet = .{};
+                                eset.bits[@intCast(@divTrunc(p.fd, 32))] |= @as(u32, 1) << @intCast(@mod(p.fd, 32));
+                                var tv: std.c.timeval = .{ .sec = 0, .usec = 0 };
+                                if (c_select(p.fd + 1, null, null, &eset, &tv) <= 0) {
+                                    p.revents &= ~@as(i16, std.posix.POLL.PRI);
+                                    continue;
+                                }
+                            }
+                        } else {
+                            var ep = [_]std.posix.pollfd{.{ .fd = p.fd, .events = std.posix.POLL.PRI, .revents = 0 }};
+                            _ = std.posix.poll(&ep, 0) catch 0;
+                            if (ep[0].revents & std.posix.POLL.PRI == 0) {
+                                p.revents &= ~@as(i16, std.posix.POLL.PRI);
+                                continue;
+                            }
+                        }
+                    }
+                    e_ready += 1;
+                }
+            }
 
             const r_out = scope.holdRef(try rt.newArray(r_ready));
             const w_out = scope.holdRef(try rt.newArray(w_ready));
             const e_out = scope.holdRef(try rt.newArray(e_ready));
 
-            if (reads_h) |rh| {
+            if (reads_l) |rl| {
                 const ra = r_out.get().cast(RArray);
-                for (rh.ptr().slice(), 0..) |v, i| {
-                    if (pfds[i].revents & r_mask != 0) ra.pushPresized(rt.heap, v);
+                for (rl.orig.ptr().slice(), 0..) |v, i| {
+                    if (pfds[pfd_map[i]].revents & r_mask != 0) ra.pushPresized(rt.heap, v);
                 }
             }
-            if (writes_h) |wh| {
+            if (writes_l) |wl| {
                 const wa = w_out.get().cast(RArray);
-                for (wh.ptr().slice(), 0..) |v, i| {
-                    if (pfds[r_len + i].revents & w_mask != 0) wa.pushPresized(rt.heap, v);
+                for (wl.orig.ptr().slice(), 0..) |v, i| {
+                    if (pfds[pfd_map[r_len + i]].revents & w_mask != 0) wa.pushPresized(rt.heap, v);
                 }
             }
-            if (excepts_h) |eh| {
+            if (excepts_l) |el| {
                 const ea = e_out.get().cast(RArray);
-                for (eh.ptr().slice(), 0..) |v, i| {
-                    if (pfds[r_len + w_len + i].revents & std.posix.POLL.PRI != 0) ea.pushPresized(rt.heap, v);
+                for (el.orig.ptr().slice(), 0..) |v, i| {
+                    if (pfds[pfd_map[r_len + w_len + i]].revents & std.posix.POLL.PRI != 0) ea.pushPresized(rt.heap, v);
                 }
             }
             const res = try rt.newArray(3);
