@@ -444,7 +444,7 @@ pub const ObjectHeader = extern struct {
     }
 
     pub fn setClass(self: *ObjectHeader, heap: *Heap, klass: Value) void {
-        heap.writeRef(Value.fromHeapPtr(self), &self.class, klass);
+        heap.publishRef(Value.fromHeapPtr(self), &self.class, klass);
     }
 
     /// Atomic, because another Ractor reads a class's shape while its owner adds

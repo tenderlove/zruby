@@ -315,7 +315,7 @@ pub const Value = enum(u64) {
     }
 
     pub inline fn classOf(self: Value) Value {
-        const cls = self.header().class;
+        const cls = @atomicLoad(Value, &self.header().class, .acquire);
         std.debug.assert(cls.isHeapObject());
         return cls;
     }
@@ -612,9 +612,15 @@ pub const Value = enum(u64) {
     /// Sets the bit only; `object.freeze` also reserves `object_id`'s field.
     pub fn freeze(v: Value) void {
         if (!v.isHeapObject()) return;
-        var word = v.header().shape();
-        word.frozen = true;
-        v.header().setShape(word);
+        var cur = v;
+        while (true) {
+            var word = cur.header().shape();
+            word.frozen = true;
+            cur.header().setShape(word);
+            const cls = @atomicLoad(Value, &cur.header().class, .acquire);
+            if (!cls.isHeapObject() or !cls.isClass() or cls.cast(RClass).attached != cur or cls.isFrozen()) break;
+            cur = cls;
+        }
     }
 
     // ---- Flonum (immediate Float) ----

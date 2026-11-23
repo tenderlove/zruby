@@ -1651,3 +1651,35 @@ test "require and autoload from another Ractor run on a new thread of the main R
         (try proc.evalString(mem, src)).cast(RString).slice(),
     );
 }
+
+test "a singleton class follows its attached module's owner, or main for a shareable object" {
+    const mem = testing.allocator;
+    const proc = try @import("process.zig").Process.init(mem);
+    defer proc.deinit(mem);
+    const out = try proc.evalString(mem,
+        \\module MainMod; end
+        \\r = Ractor.new do
+        \\  err = ->(&b) { b.() rescue [$!.class, $!.message.sub(/:0x\h+/, ":0x0")] }
+        \\  own_mod = Module.new
+        \\  def own_mod.ok = :own
+        \\  [
+        \\    err.() { def MainMod.x = 1 },
+        \\    err.() { def Enumerable.x = 1 },
+        \\    err.() { Ractor.main.define_singleton_method(:zzz) { :sub } },
+        \\    err.() { Ractor.current.define_singleton_method(:zzz) { :sub } },
+        \\    own_mod.ok,
+        \\  ]
+        \\end
+        \\def MainMod.from_main = :main_mod
+        \\Ractor.main.define_singleton_method(:zzz) { :main_ractor }
+        \\[r.value, MainMod.from_main, Ractor.main.zzz].inspect
+    );
+    try testing.expectEqualStrings(
+        "[[[Ractor::IsolationError, \"can not modify MainMod because it is created by another Ractor\"], " ++
+            "[Ractor::IsolationError, \"can not modify Enumerable because it is created by another Ractor\"], " ++
+            "[Ractor::IsolationError, \"can not modify #<Ractor:0x0> because it is created by another Ractor\"], " ++
+            "[Ractor::IsolationError, \"can not modify #<Ractor:0x0> because it is created by another Ractor\"], :own], " ++
+            ":main_mod, :main_ractor]",
+        out.cast(RString).slice(),
+    );
+}

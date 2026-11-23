@@ -134,6 +134,13 @@ pub const RClass = struct {
 
         const flds = scope.holdRef(try RFields.init(rt, initial_fields_cap));
 
+        const owner: u32 = if (att.get() != Value.absent) blk: {
+            const a = att.get();
+            if (a.isClass() or a.isModule()) break :blk a.cast(RClass).owner;
+            if (@import("ractor.zig").isShareable(rt, a)) break :blk 0;
+            break :blk rt.ractor_id;
+        } else rt.ractor_id;
+
         const words = try rt.heap.allocCell(@sizeOf(RClass));
         const cls: *RClass = @ptrCast(words.ptr);
         cls.* = .{
@@ -149,9 +156,14 @@ pub const RClass = struct {
             .classpath = path.get(),
             .attached = att.get(),
             .builtin = rt.booting,
-            .owner = rt.ractor_id,
+            .owner = owner,
         };
         return Value.fromHeapPtr(cls);
+    }
+
+    pub fn ownerName(self: *RClass, buf: []u8) []const u8 {
+        if (self.attached != Value.absent) return attachedName(self.attached, buf);
+        return self.class2name(buf);
     }
 
     pub fn class2name(self: *RClass, buf: []u8) []const u8 {

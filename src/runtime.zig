@@ -455,7 +455,7 @@ pub const Runtime = struct {
         const cls = class.resolveIClass().cast(RClass);
         if (cls.owner == self.ractor_id) return;
         var buf: [128]u8 = undefined;
-        return self.raisef(self.eRactorIsolationError, "can not modify {s} because it is created by another Ractor", .{cls.class2name(&buf)});
+        return self.raisef(self.eRactorIsolationError, "can not modify {s} because it is created by another Ractor", .{cls.ownerName(&buf)});
     }
 
     pub fn checkConstOwner(self: *Runtime, class: Value) Error!void {
@@ -932,20 +932,29 @@ pub const Runtime = struct {
             return cur;
         }
 
+        self.lockHierarchy();
+        defer self.unlockHierarchy();
+
+        const rechecked = self.classOf(obj.get());
+        if (rechecked.isHeapObject() and rechecked.cast(RClass).attached == obj.get()) {
+            if (obj.get().isFrozen()) rechecked.freeze();
+            return rechecked;
+        }
+
         var super_meta: Value = self.cClass;
         if (obj.get().isClass() or obj.get().isModule()) {
             if (obj.get().isModule()) super_meta = self.cModule;
             const s = obj.get().cast(RClass).getSuper();
             if (s.isClass()) super_meta = try self.singletonClassOf(s);
         } else {
-            super_meta = cur;
+            super_meta = rechecked;
         }
 
         const sm = scope.holdRef(super_meta);
         const meta = try RClass.initSingleton(self, sm.get(), self.cClass, obj.get());
+        if (obj.get().isFrozen()) meta.freeze();
         // The allocation above may have moved `obj`; re-read before writing it.
         obj.get().cast(ObjectHeader).setClass(self.heap, meta);
-        if (obj.get().isFrozen()) meta.freeze();
         return meta;
     }
 
