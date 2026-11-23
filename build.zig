@@ -311,6 +311,7 @@ pub fn addPrismSource(b: *std.Build, mod: *std.Build.Module, prism_path: []const
         prism_path,
         .{ .iterate = true },
     ) catch return;
+    b.dependOnDirectoryContents(.{ .cwd_relative = prism_path });
 
     defer {
         iter_dir.close(io);
@@ -364,6 +365,7 @@ fn addOnigmoDir(b: *std.Build, mod: *std.Build.Module, dir: []const u8) void {
     var d = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch |err|
         std.debug.panic("cannot read {s}: {t}", .{ dir, err });
     defer d.close(io);
+    b.dependOnDirectoryContents(b.path(dir));
 
     var names: std.ArrayList([]const u8) = .empty;
     var it = d.iterate();
@@ -452,6 +454,7 @@ fn transcodeDataSource(b: *std.Build) std.Build.LazyPath {
         var dir = std.Io.Dir.cwd().openDir(io, abs, .{ .iterate = true }) catch |err|
             std.debug.panic("cannot read {s} (run `git submodule update --init test/cruby`): {t}", .{ rel, err });
         defer dir.close(io);
+        b.dependOnDirectoryContents(b.path(rel));
         var it = dir.iterate();
         while (it.next(io) catch |err| std.debug.panic("cannot walk {s}: {t}", .{ rel, err })) |e| {
             if (e.kind != .file) continue;
@@ -529,6 +532,7 @@ fn addRbsSource(b: *std.Build, mod: *std.Build.Module) void {
         var dir = std.Io.Dir.cwd().openDir(io, abs, .{ .iterate = true }) catch |err|
             std.debug.panic("cannot read {s} (run `git submodule update --init rbs`): {t}", .{ rel, err });
         defer dir.close(io);
+        b.dependOnDirectoryContents(b.path(rel));
         var it = dir.iterate();
         while (it.next(io) catch |err| std.debug.panic("cannot walk {s}: {t}", .{ rel, err })) |e| {
             if (e.kind != .file or !std.mem.endsWith(u8, e.name, ".c")) continue;
@@ -561,6 +565,9 @@ fn collectRubySources(b: *std.Build, out: *std.ArrayList([]const u8), rel: []con
     var dir = std.Io.Dir.cwd().openDir(io, abs, .{ .iterate = true }) catch |err|
         std.debug.panic("cannot read {s}: {t}", .{ rel, err });
     defer dir.close(io);
+    // The configure cache would otherwise keep the old file list when a builtin
+    // is added or removed.
+    b.dependOnDirectoryContents(b.path(rel));
 
     var it = dir.iterate();
     while (it.next(io) catch |err|
