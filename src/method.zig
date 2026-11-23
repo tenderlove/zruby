@@ -960,6 +960,14 @@ pub const RBlock = struct {
         self.header.bits.payload.block.proc = 1;
     }
 
+    pub fn isIsolated(self: *const RBlock) bool {
+        return self.header.bits.payload.block.isolated == 1;
+    }
+
+    pub fn markIsolated(self: *RBlock) void {
+        self.header.bits.payload.block.isolated = 1;
+    }
+
     fn procLambdaP(_: *Runtime, self: Value) Value {
         return Value.fromBool(self.cast(RBlock).isLambda());
     }

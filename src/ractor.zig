@@ -404,7 +404,7 @@ pub fn primitiveTakeRequests(rt: *Runtime) Error!Value {
 /// `args`, which are shareable.
 /// `isolate` is false for a Symbol or Method proc, which runs as it is.
 pub fn primitiveNew(rt: *Runtime, body: Value, args: Value, name: Value, isolate: Value) Error!Value {
-    if (isolate.isTruthy()) try checkIsolated(rt, body.cast(RBlock).iseq.cast(RISeq));
+    if (isolate.isTruthy()) try checkIsolated(rt, body);
     // Before there's another Ractor to wake main: a signal one of them traps.
     if (rt.ractor_id == 0) rt.scheduler.enableRemoteWake() catch return error.OutOfMemory;
     const scope = rt.newScope();
@@ -460,14 +460,33 @@ fn rebind(rt: *Runtime, blk: Value, self_v: Value, isolate: bool) Error!Value {
 /// `Primitive.rb_proc_isolate(proc)`: a copy of `proc` that reaches nothing
 /// outside itself, with a nil `self`.
 pub fn primitiveProcIsolate(rt: *Runtime, blk: Value) Error!Value {
-    try checkIsolated(rt, blk.cast(RBlock).iseq.cast(RISeq));
+    try checkIsolated(rt, blk);
     return rebind(rt, blk, Value.qnil, true);
 }
 
-/// Raises unless the block's code reaches nothing outside itself: no outer local
-/// and no `yield` to the method's block.
-fn checkIsolated(rt: *Runtime, iseq: *RISeq) Error!void {
-    return raiseOuterAccess(rt, iseq.outerIds(), usesYield(rt, iseq), "isolate a Proc");
+/// Raises unless the block's code reaches nothing outside itself: no outer local,
+/// no `yield` to the method's block, and no instance variables of its own.
+fn checkIsolated(rt: *Runtime, blk: Value) Error!void {
+    const iseq = blk.cast(RBlock).iseq.cast(RISeq);
+    try raiseOuterAccess(rt, iseq.outerIds(), usesYield(rt, iseq), "isolate a Proc");
+    if (hasInstanceVars(rt, blk)) {
+        return rt.raiseWith(rt.eRactorIsolationError, "can not isolate a Proc because it has instance variables");
+    }
+}
+
+fn hasInstanceVars(rt: *const Runtime, v: Value) bool {
+    const h = v.header();
+    if (h.shape().layout == .none) return false;
+    var cur = h.shape().id;
+    while (rt.shared.shapes.at(cur).parent != .none) {
+        const s = rt.shared.shapes.at(cur);
+        const name = rt.shared.symbols.nameOf(s.edge_name);
+        if (name.len > 1 and name[0] == '@' and name[1] != '@' and h.fieldsBase()[s.field_count - 1] != Value.qundef) {
+            return true;
+        }
+        cur = s.parent;
+    }
+    return false;
 }
 
 fn usesYield(rt: *Runtime, iseq: *RISeq) bool {
@@ -578,11 +597,11 @@ pub fn primitiveProcMakeShareable(rt: *Runtime, blk_v: Value) Error!Value {
         next.set(copy.get());
     }
 
+    try object.freeze(rt, blk.get());
     const b = blk.get().cast(RBlock);
     rt.heap.writeRef(blk.get(), &b.ep, next.get());
     b.block = Value.qnil;
-    blk.get().freeze();
-    object.markShareable(blk.get());
+    b.markIsolated();
     return Value.qnil;
 }
 
@@ -816,7 +835,7 @@ fn walk(rt: *Runtime, root: Value, mode: Mode) !Outcome {
         switch (kind(v)) {
             .always => continue,
             .never => return .{ .unshareable = v },
-            .proc => return if (mode == .make) .{ .proc = v } else .{ .unshareable = v },
+            .proc => if (!v.cast(RBlock).isIsolated()) return if (mode == .make) .{ .proc = v } else .{ .unshareable = v },
             .frozen => {},
         }
         if ((try seen.getOrPut(rt.mem, v)).found_existing) continue;
@@ -1710,6 +1729,44 @@ test "unfrozen shareable objects refuse instance variable writes from any Ractor
             "[Ractor::IsolationError, \"can't modify instance variables of a shareable Ractor\"], " ++
             "[[Ractor::IsolationError, \"can't modify instance variables of a shareable Object\"], " ++
             "[Ractor::IsolationError, \"can't modify instance variables of a shareable Ractor\"]], nil, nil]",
+        out.cast(RString).slice(),
+    );
+}
+
+test "make_shareable freezes a Proc's instance variables and reserves its object_id, while Ractor.new rejects a Proc with ivars" {
+    const mem = testing.allocator;
+    const proc = try @import("process.zig").Process.init(mem);
+    defer proc.deinit(mem);
+    const out = try proc.evalString(mem,
+        \\pr = nil.instance_eval { proc { 1 } }
+        \\pr.instance_variable_set(:@a, [+"str"])
+        \\Ractor.make_shareable(pr)
+        \\
+        \\bad = nil.instance_eval { proc { 1 } }
+        \\bad.instance_variable_set(:@t, Thread.current)
+        \\bad_err = (Ractor.make_shareable(bad) rescue $!.class)
+        \\
+        \\with_iv = proc { 1 }
+        \\with_iv.instance_variable_set(:@x, 1)
+        \\iso_err1 = (Ractor.new(&with_iv) rescue $!.message)
+        \\with_iv.freeze
+        \\iso_err2 = (Ractor.new(&with_iv) rescue $!.message)
+        \\[
+        \\  Ractor.shareable?(pr),
+        \\  pr.instance_variable_get(:@a).frozen?,
+        \\  pr.instance_variable_get(:@a).first.frozen?,
+        \\  Ractor.shareable?(pr.instance_variable_get(:@a)),
+        \\  pr.object_id == Ractor.new(pr) { |p| p.object_id }.value,
+        \\  bad_err,
+        \\  Ractor.shareable?(bad),
+        \\  iso_err1,
+        \\  iso_err2,
+        \\].inspect
+    );
+    try testing.expectEqualStrings(
+        "[true, true, true, true, true, Ractor::Error, false, " ++
+            "\"can not isolate a Proc because it has instance variables\", " ++
+            "\"can not isolate a Proc because it has instance variables\"]",
         out.cast(RString).slice(),
     );
 }
