@@ -392,16 +392,16 @@ pub const RClass = struct {
         if (!mod.isClass() and !mod.isModule()) {
             return rt.raisef(rt.eTypeError, "{s} is not a class/module", .{rt.nameOfClassOf(mod)});
         }
-        const id = try autoloadName(rt, name);
-        if (!path.isString()) {
-            return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(path)});
-        }
-        if (path.cast(RString).slice().len == 0) return rt.raiseWith(rt.eArgumentError, "empty file name");
-
         const scope = rt.newScope();
         defer scope.release();
         const m = scope.holdRef(mod);
         const p = scope.holdRef(path);
+        const id = try autoloadName(rt, name);
+        try rt.checkClassOwner(m.get());
+        if (!p.get().isString()) {
+            return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(p.get())});
+        }
+        if (p.get().cast(RString).slice().len == 0) return rt.raiseWith(rt.eArgumentError, "empty file name");
         if (m.get().cast(RClass).constGet(id) != null) return Value.qnil;
 
         const key = try rt.intern("__autoload__");

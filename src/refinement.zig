@@ -83,6 +83,8 @@ fn refToS(rt: *Runtime, self: Value) Error!Value {
 }
 
 fn refImportMethods(rt: *Runtime, self: Value, args: []const Value) Error!Value {
+    try rt.checkClassOwner(self);
+    if (self.isFrozen()) return rt.raiseFrozen(self);
     const scope = rt.newScope();
     defer scope.release();
     const ref = scope.holdRef(self);
@@ -176,6 +178,8 @@ fn modRefine(rt: *Runtime, self: Value, target_arg: Value) Error!Value {
         return rt.raiseWith(rt.eArgumentError, "no block given");
     }
     try ensureClassOrModule(rt, target_arg);
+    try rt.checkClassOwner(self);
+    if (self.isFrozen()) return rt.raiseFrozen(self);
 
     const scope = rt.newScope();
     defer scope.release();

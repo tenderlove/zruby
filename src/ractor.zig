@@ -1770,3 +1770,33 @@ test "make_shareable freezes a Proc's instance variables and reserves its object
         out.cast(RString).slice(),
     );
 }
+
+test "refine and autoload require ownership of the receiver module" {
+    const mem = testing.allocator;
+    const proc = try @import("process.zig").Process.init(mem);
+    defer proc.deinit(mem);
+    const out = try proc.evalString(mem,
+        \\module MainMod; end
+        \\Object.autoload(:AlreadyAutoloaded, "./legit.rb")
+        \\r = Ractor.new do
+        \\  err = ->(&b) { b.() rescue [$!.class, $!.message] }
+        \\  own = Module.new
+        \\  own.module_eval { refine(String) { def z = :refined } }
+        \\  own.autoload(:OwnAuto, "./own.rb")
+        \\  [
+        \\    err.() { MainMod.module_eval { refine(String) { def z = 1 } } },
+        \\    err.() { Object.autoload(:NewAuto, "./evil.rb") },
+        \\    err.() { Object.autoload(:AlreadyAutoloaded, "./evil.rb") },
+        \\    own.autoload?(:OwnAuto),
+        \\  ]
+        \\end
+        \\[r.value, Object.autoload?(:AlreadyAutoloaded), MainMod.refinements].inspect
+    );
+    try testing.expectEqualStrings(
+        "[[[Ractor::IsolationError, \"can not modify MainMod because it is created by another Ractor\"], " ++
+            "[Ractor::IsolationError, \"can not modify Object because it is created by another Ractor\"], " ++
+            "[Ractor::IsolationError, \"can not modify Object because it is created by another Ractor\"], " ++
+            "\"./own.rb\"], \"./legit.rb\", []]",
+        out.cast(RString).slice(),
+    );
+}
