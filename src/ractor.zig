@@ -1853,3 +1853,24 @@ test "exiting a Ractor terminates its remaining threads, running their ensures" 
         out.cast(RString).slice(),
     );
 }
+
+test "Ractors racing coderange caching with object_id on shared strings do not clobber header bits" {
+    const mem = testing.allocator;
+    const proc = try @import("process.zig").Process.init(mem);
+    defer proc.deinit(mem);
+    const out = try proc.evalString(mem,
+        \\strs = Ractor.make_shareable(Array.new(1000) { |i| i.even? ? +"ascii_#{i}" : +"utf8_\u{3042}_#{i}" })
+        \\r1 = Ractor.new(strs) { |ss| Ractor.receive; ss.map(&:ascii_only?) }
+        \\r2 = Ractor.new(strs) { |ss| Ractor.receive; ss.map(&:object_id) }
+        \\r3 = Ractor.new(strs) { |ss| Ractor.receive; ss.map(&:object_id) }
+        \\[r1, r2, r3].each { |r| r << :go }
+        \\a = r1.value
+        \\ids1 = r2.value
+        \\ids2 = r3.value
+        \\[a == Array.new(1000) { |i| i.even? }, ids1 == ids2, ids1 == strs.map(&:object_id)].inspect
+    );
+    try testing.expectEqualStrings(
+        "[true, true, true]",
+        out.cast(RString).slice(),
+    );
+}

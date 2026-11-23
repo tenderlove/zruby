@@ -261,6 +261,7 @@ pub const Value = enum(u64) {
     }
 
     pub inline fn setEncodingIndex(self: Value, enc: encoding.Enc) void {
+        std.debug.assert(!self.isFrozen());
         const p = &self.header().bits.payload.string;
         p.encoding = enc;
         p.coderange = .unknown;
@@ -271,6 +272,7 @@ pub const Value = enum(u64) {
     }
 
     pub inline fn setCoderange(self: Value, cr: CodeRange) void {
+        std.debug.assert(!self.isFrozen());
         self.header().bits.payload.string.coderange = cr;
     }
 
@@ -618,6 +620,7 @@ pub const Value = enum(u64) {
     /// Sets the bit only; `object.freeze` also reserves `object_id`'s field.
     pub fn freeze(v: Value) void {
         if (!v.isHeapObject()) return;
+        if (v.isString()) _ = v.coderange();
         var cur = v;
         while (true) {
             var word = cur.header().shape();

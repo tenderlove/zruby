@@ -1414,10 +1414,11 @@ pub const RString = extern struct {
             .len = bytes.len,
             .capa = bytes.len,
         };
-        obj.header.bits.shape.frozen = frozen;
         const dst: [*]u8 = @ptrFromInt(@intFromPtr(obj) + @sizeOf(RString));
         @memcpy(dst[0..bytes.len], bytes);
-        return Value.fromHeapPtr(obj);
+        const v = Value.fromHeapPtr(obj);
+        if (frozen) v.freeze();
+        return v;
     }
 
     pub fn initSizedBuffer(rt: *Runtime, size: usize, class: Value) !Value {
@@ -1467,12 +1468,13 @@ pub const RString = extern struct {
             .len = len,
             .capa = len,
         };
-        obj.header.bits.shape.frozen = frozen;
         const dst: [*]u8 = @ptrFromInt(@intFromPtr(obj) + @sizeOf(RString));
         @memcpy(dst[0..len], from.ptr().slice());
         // Same bytes, same encoding, so the source's answer still holds.
         obj.header.bits.payload.string.coderange = cr;
-        return Value.fromHeapPtr(obj);
+        const v = Value.fromHeapPtr(obj);
+        if (frozen) v.freeze();
+        return v;
     }
 
     /// Total heap-cell size for a string of `len` bytes, rounded up so the
