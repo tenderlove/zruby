@@ -218,6 +218,8 @@ pub const RRegexp = struct {
         const prev = match_guard;
         match_guard = &guard;
         defer match_guard = prev;
+        const prof = rt.shared.profiler;
+        const start = if (prof != null) Scheduler.monotonicNs() else 0;
         const str = bytes.ptr;
         const end = str + bytes.len;
         const pos = switch (how) {
@@ -225,6 +227,7 @@ pub const RRegexp = struct {
             .anchored => c.onig_match(self.ptr, str, end, str + at, region, c.ONIG_OPTION_NONE),
             .gpos => |g| c.onig_search_gpos(self.ptr, str, end, str + @min(g, bytes.len), str + at, end, region, c.ONIG_OPTION_NONE),
         };
+        if (prof) |p| if (p.rt == rt) p.regexpMatch(rt.scheduler.current.serial, start, self.src.cast(RString).slice(), bytes.len);
         if (pos != c.ONIGERR_TIMEOUT) return pos;
         if (guard.stop == .timeout) return rt.raiseWith(rt.eRegexpTimeoutError, "regexp match timeout");
         return null;

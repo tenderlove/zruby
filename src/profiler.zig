@@ -64,6 +64,17 @@ pub const ThreadEvent = struct {
     pub const Kind = enum(u8) { started, ready, resumed, suspended, exited };
 };
 
+/// An Onigmo call that held the OS thread for at least one sample interval, so no
+/// other green thread could run.
+pub const RegexpMatch = struct {
+    start_ns: u64,
+    end_ns: u64,
+    serial: u32,
+    /// The pattern's source, owned by the profiler.
+    source: []const u8,
+    subject_len: usize,
+};
+
 pub const Profiler = struct {
     mem: std.mem.Allocator,
     rt: *Runtime,
@@ -91,6 +102,7 @@ pub const Profiler = struct {
     /// Samples dropped because the interpreter did not answer the signal in time.
     dropped_samples: u64 = 0,
     thread_events: std.ArrayList(ThreadEvent) = .empty,
+    regexp_matches: std.ArrayList(RegexpMatch) = .empty,
     dropped_events: u64 = 0,
 
     pub const Owner = enum { cli, ruby };
@@ -124,6 +136,8 @@ pub const Profiler = struct {
         self.gc_time_ns.deinit(mem);
         self.gc_log.deinit();
         self.thread_events.deinit(mem);
+        for (self.regexp_matches.items) |m| mem.free(m.source);
+        self.regexp_matches.deinit(mem);
         mem.destroy(self);
     }
 
@@ -180,6 +194,26 @@ pub const Profiler = struct {
             .kind = kind,
             .status = status,
         }) catch {
+            self.dropped_events += 1;
+        };
+    }
+
+    /// An Onigmo call on thread `serial` that began at `start_ns` just returned.
+    pub fn regexpMatch(self: *Profiler, serial: u32, start_ns: u64, source: []const u8, subject_len: usize) void {
+        const end_ns = monotonicNs();
+        if (end_ns -| start_ns < self.options.interval_ns) return;
+        const copy = self.mem.dupe(u8, source) catch {
+            self.dropped_events += 1;
+            return;
+        };
+        self.regexp_matches.append(self.mem, .{
+            .start_ns = start_ns,
+            .end_ns = end_ns,
+            .serial = serial,
+            .source = copy,
+            .subject_len = subject_len,
+        }) catch {
+            self.mem.free(copy);
             self.dropped_events += 1;
         };
     }
@@ -374,12 +408,12 @@ pub const Profiler = struct {
     }
 };
 
-const Category = enum(u8) { other, ruby, kernel, cfunc, idle, stalled, gc, ready, waiting };
+const Category = enum(u8) { other, ruby, kernel, cfunc, idle, stalled, gc, ready, waiting, regexp };
 
 // `ready` and `waiting` colour the thread-state markers; samples keep using
 // `stalled` and `idle`, which stay transparent so they don't paint the activity graph.
-const category_colors = [_][]const u8{ "grey", "purple", "magenta", "yellow", "transparent", "transparent", "red", "orange", "blue" };
-const category_names = [_][]const u8{ "Other", "Ruby", "Kernel", "cfunc", "Idle", "Stalled", "GC", "Ready", "Waiting" };
+const category_colors = [_][]const u8{ "grey", "purple", "magenta", "yellow", "transparent", "transparent", "red", "orange", "blue", "green" };
+const category_names = [_][]const u8{ "Other", "Ruby", "Kernel", "cfunc", "Idle", "Stalled", "GC", "Ready", "Waiting", "Regexp" };
 
 /// What a green thread was doing when sampled, as the category its sample shows in.
 /// Null keeps the category of the stack's own leaf frame.
@@ -421,6 +455,7 @@ const Firefox = struct {
     gc_marker_name: u32 = 0,
     gc_trace_name: u32 = 0,
     gc_release_name: u32 = 0,
+    regexp_marker_name: u32 = 0,
     origin_ns: u64 = 0,
 
     threads: std.ArrayList(Thread) = .empty,
@@ -430,6 +465,7 @@ const Firefox = struct {
         stack: std.ArrayList(?u32) = .empty,
         time_ms: std.ArrayList(f64) = .empty,
         gc_pauses: std.ArrayList(sampler.GcLog.Pause) = .empty,
+        regexp_matches: std.ArrayList(RegexpMatch) = .empty,
         /// Its scheduling states, in time order, from `attachThreadEvents`.
         states: std.ArrayList(Marker) = .empty,
     };
@@ -444,6 +480,7 @@ const Firefox = struct {
             t.stack.deinit(mem);
             t.time_ms.deinit(mem);
             t.gc_pauses.deinit(mem);
+            t.regexp_matches.deinit(mem);
             t.states.deinit(mem);
         }
         f.threads.deinit(mem);
@@ -494,6 +531,7 @@ const Firefox = struct {
         f.gc_marker_name = try f.intern("GC pause");
         f.gc_trace_name = try f.intern("GC trace");
         f.gc_release_name = try f.intern("GC release");
+        f.regexp_marker_name = try f.intern("Regexp match");
 
         for (p.threads.keys(), p.threads.values()) |serial, samples| {
             var t: Thread = .{ .serial = serial };
@@ -512,6 +550,9 @@ const Firefox = struct {
         }
         try f.attachGcSamples(p);
         try f.attachThreadEvents(p);
+        for (p.regexp_matches.items) |m| {
+            try f.threads.items[try f.threadIndex(m.serial)].regexp_matches.append(mem, m);
+        }
     }
 
     /// Turn each thread's event stream into state intervals: a `ready`, `resumed` or
@@ -728,6 +769,16 @@ const Firefox = struct {
             .tooltipLabel = "{marker.name}",
             .data = .{.{ .label = "Description", .value = "Ready is runnable but waiting for the OS thread; Blocked, Sleeping and IO wait are parked until woken" }},
         });
+        try jw.write(.{
+            .name = "REGEXP_MATCH",
+            .display = .{ "marker-chart", "marker-table", "timeline-overview" },
+            .tooltipLabel = "{marker.name} /{marker.data.pattern}/",
+            .data = .{
+                .{ .label = "Description", .value = "No other thread in this Ractor runs during a match" },
+                .{ .key = "pattern", .label = "Pattern", .format = "string" },
+                .{ .key = "bytes", .label = "Subject bytes", .format = "integer" },
+            },
+        });
         try jw.endArray();
         try jw.objectField("sampleUnits");
         try jw.write(.{ .time = "ms", .eventDelay = "ms", .threadCPUDelta = "µs" });
@@ -772,6 +823,7 @@ const Firefox = struct {
         category: Category,
         /// Set on a GC pause marker; a phase or a thread state has none.
         pause: ?sampler.GcLog.Pause = null,
+        regexp: ?RegexpMatch = null,
 
         fn before(_: void, a: Marker, b: Marker) bool {
             return a.start < b.start;
@@ -794,13 +846,19 @@ const Firefox = struct {
                 try markers.append(f.mem, .{ .name = f.gc_release_name, .start = traced, .end = end, .category = .gc });
             }
         }
+        for (t.regexp_matches.items) |m| {
+            try markers.append(f.mem, .{ .name = f.regexp_marker_name, .start = f.ms(m.start_ns), .end = f.ms(m.end_ns), .category = .regexp, .regexp = m });
+        }
         std.mem.sort(Marker, markers.items, {}, Marker.before);
 
         try jw.beginObject();
         try jw.objectField("data");
         try jw.beginArray();
         for (markers.items) |m| {
-            if (m.pause) |pause| {
+            if (m.regexp) |re| {
+                const pattern = if (std.unicode.utf8ValidateSlice(re.source)) re.source else "(not UTF-8)";
+                try jw.write(.{ .type = "REGEXP_MATCH", .pattern = pattern, .bytes = re.subject_len });
+            } else if (m.pause) |pause| {
                 const kind = if (pause.major) |major| (if (major) "major" else "minor") else "unknown";
                 try jw.write(.{ .type = "GC_PAUSE", .kind = kind, .reason = pause.reason.label() });
             } else if (m.category == .gc) {
@@ -1203,6 +1261,50 @@ test "the Firefox profile marks every collection, with its kind, reason and phas
     }
     // The collector may add collections of its own, but not lose these.
     try testing.expectEqual(3, requested);
+}
+
+test "the Firefox profile marks a regexp match that held the thread for a sample interval or longer" {
+    const mem = testing.allocator;
+    const proc = try Process.init(mem);
+    defer proc.deinit(mem);
+
+    const json = try proc.evalString(mem,
+        \\ZRuby::Profiler.run(interval: 500) do
+        \\  /fast/ =~ "fast"
+        \\  /^(a*)*\1$/ =~ "a" * 12 + "b"
+        \\end
+    );
+
+    const Profile = struct {
+        meta: struct { markerSchema: []const struct { name: []const u8 } },
+        threads: []const struct {
+            stringArray: []const []const u8,
+            markers: struct {
+                data: []const struct { type: []const u8, pattern: ?[]const u8 = null, bytes: ?u64 = null },
+                name: []const u32,
+                startTime: []const f64,
+                endTime: []const ?f64,
+            },
+        },
+    };
+    const parsed = try std.json.parseFromSlice(Profile, mem, json.cast(RString).slice(), .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    const p = parsed.value;
+    try testing.expectEqualStrings("REGEXP_MATCH", p.meta.markerSchema[3].name);
+
+    var found: usize = 0;
+    for (p.threads) |t| {
+        const m = t.markers;
+        for (m.data, m.name, m.startTime, m.endTime) |d, name, start, end| {
+            if (!std.mem.eql(u8, d.type, "REGEXP_MATCH")) continue;
+            found += 1;
+            try testing.expectEqualStrings("Regexp match", t.stringArray[name]);
+            try testing.expectEqualStrings("^(a*)*\\1$", d.pattern.?);
+            try testing.expectEqual(13, d.bytes.?);
+            try testing.expect(end.? - start >= 0.5);
+        }
+    }
+    try testing.expectEqual(1, found);
 }
 
 test "the Firefox profile marks each thread's scheduling states as they happened" {
