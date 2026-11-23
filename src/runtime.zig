@@ -135,6 +135,38 @@ pub fn methodMissingDefault(rt: *Runtime, recv: Value, args: []const Value) Erro
 
 pub const AllocFn = *const fn (*Runtime, Value) Error!Value;
 
+/// Global names that are another name for one global. The compiler stores the
+/// global under the name on the right.
+pub const global_aliases = std.StaticStringMap([]const u8).initComptime(.{
+    .{ "$:", "$LOAD_PATH" },
+    .{ "$-I", "$LOAD_PATH" },
+    .{ "$\"", "$LOADED_FEATURES" },
+    .{ "$PROGRAM_NAME", "$0" },
+    .{ "$>", "$stdout" },
+    .{ "$-0", "$/" },
+    .{ "$-F", "$;" },
+    .{ "$-d", "$DEBUG" },
+    .{ "$-v", "$VERBOSE" },
+    .{ "$-w", "$VERBOSE" },
+});
+
+/// What `Primitive.rb_gvar_check` does before a global, by its canonical name, is
+/// stored.
+pub const GlobalSetter = enum { read_only, string, string_or_regexp, writer, program_name, inplace, verbose };
+
+pub const global_setters = std.StaticStringMap(GlobalSetter).initComptime(.{
+    .{ "$$", .read_only },              .{ "$?", .read_only },
+    .{ "$!", .read_only },              .{ "$LOAD_PATH", .read_only },
+    .{ "$LOADED_FEATURES", .read_only }, .{ "$-a", .read_only },
+    .{ "$-l", .read_only },             .{ "$-p", .read_only },
+    .{ "$-W", .read_only },             .{ "$FILENAME", .read_only },
+    .{ "$*", .read_only },              .{ "$/", .string },
+    .{ "$,", .string },                 .{ "$\\", .string },
+    .{ "$;", .string_or_regexp },       .{ "$stdout", .writer },
+    .{ "$stderr", .writer },            .{ "$0", .program_name },
+    .{ "$-i", .inplace },               .{ "$VERBOSE", .verbose },
+});
+
 pub const Runtime = struct {
     /// One entry of the constant table. Flat rather than a `SymbolId`-keyed map: the
     /// values are roots, so the walk wants a contiguous array, and there is no lookup
@@ -1266,6 +1298,58 @@ pub const Runtime = struct {
             },
         };
         bridge.onGlobalSet(self, id, held.get());
+    }
+
+    /// `Primitive.rb_gvar_check(name, val)`: what assigning `val` to the special
+    /// global `name` stores. Raises the way Ruby's setter for it does.
+    pub fn primitiveGvarCheck(self: *Runtime, name: Value, val: Value) Error!Value {
+        const scope = self.newScope();
+        defer scope.release();
+        const held = scope.holdRef(val);
+        const str = self.shared.symbols.nameOf(name.toSymbolId());
+        const canonical = global_aliases.get(str) orelse str;
+        try self.checkGlobalAccess(try self.intern(canonical));
+        const v = held.get();
+        switch (global_setters.get(canonical).?) {
+            .read_only => return self.raisef(self.eNameError, "{s} is a read-only variable", .{str}),
+            .string => if (!v.isNil() and !v.isString()) {
+                return self.raisef(self.eTypeError, "value of {s} must be String", .{str});
+            },
+            .string_or_regexp => if (!v.isNil() and !v.isString() and !(v.isHeapObject() and v.header().bits.layout == .regexp)) {
+                return self.raisef(self.eTypeError, "value of {s} must be String or Regexp", .{str});
+            },
+            .writer => {
+                const write = Value.fromSymbolId(try self.intern("write"));
+                if (!try RObject.respondTo(self, held.get(), write, false)) {
+                    return self.raisef(self.eTypeError, "{s} must have write method, {s} given", .{ str, self.nameOfClassOf(held.get()) });
+                }
+            },
+            .program_name => {
+                const copy = try RString.initFrom(self, try encoding.REncoding.coerceToStr(self, v), self.cString);
+                copy.freeze();
+                return copy;
+            },
+            .inplace => if (!v.isNil()) return encoding.REncoding.coerceToStr(self, v),
+            .verbose => if (!v.isNil()) return Value.fromBool(v.isTruthy()),
+        }
+        return held.get();
+    }
+
+    /// `Primitive.rb_errat_get(exc)`: `$@`, the backtrace of `$!`.
+    pub fn primitiveErratGet(self: *Runtime, exc: Value) Error!Value {
+        if (exc.isNil()) return Value.qnil;
+        return self.dispatch(try self.intern("backtrace"), exc, &.{});
+    }
+
+    /// `Primitive.rb_errat_set(exc, bt)`: `$@ = bt` sets the backtrace of `$!`.
+    pub fn primitiveErratSet(self: *Runtime, exc: Value, bt: Value) Error!Value {
+        if (exc.isNil()) return self.raiseWith(self.eArgumentError, "$! not set");
+        const scope = self.newScope();
+        defer scope.release();
+        const e = scope.holdRef(exc);
+        const b = scope.holdRef(bt);
+        const set_backtrace = try self.intern("set_backtrace");
+        return self.dispatch(set_backtrace, e.get(), &.{b.get()});
     }
 
     /// Append one command-line argument to `ARGV`, as a String the program is free

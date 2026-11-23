@@ -271,6 +271,9 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_ractor_monitor", @import("ractor.zig").primitiveMonitor, .top).leaf(),
     Builtin.of("rb_ractor_unmonitor", @import("ractor.zig").primitiveUnmonitor, .top).leaf(),
     Builtin.of("rb_exc_rescuable_p", excRescuable, .initMany(&.{ .true_, .false_ })).leaf(),
+    Builtin.of("rb_gvar_check", @import("runtime.zig").Runtime.primitiveGvarCheck, .top),
+    Builtin.of("rb_errat_get", @import("runtime.zig").Runtime.primitiveErratGet, .top),
+    Builtin.of("rb_errat_set", @import("runtime.zig").Runtime.primitiveErratSet, .top),
     Builtin.of("rb_errinfo_visible", errinfoVisible, .top).leaf(),
     Builtin.of("rb_backref_get", regexp.backrefGet, .initMany(&.{ .object, .nil })).leaf(),
     Builtin.of("rb_backref_set", regexp.backrefSet, .initMany(&.{ .object, .nil })),
@@ -508,6 +511,7 @@ fn classSuperclass(_: *Runtime, cls: Value) Error!Value {
 
 /// Resolve a `Primitive.<name>` call to its table index, or null if unknown.
 pub fn indexOf(tbl: []const Builtin, name: []const u8) ?u16 {
+    @setEvalBranchQuota(20_000);
     for (tbl, 0..) |b, i| {
         if (std.mem.eql(u8, b.name, name)) return @intCast(i);
     }

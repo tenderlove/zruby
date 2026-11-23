@@ -774,7 +774,7 @@ const local_globals = std.StaticStringMap(void).initComptime(.{
     .{"$stdin"}, .{"$stdout"}, .{"$>"},  .{"$stderr"}, .{"$VERBOSE"}, .{"$-v"}, .{"$-w"},
     .{"$DEBUG"}, .{"$-d"},     .{"$_"},  .{"$/"},      .{"$-0"},      .{"$-i"}, .{"$-p"},
     .{"$-l"},    .{"$-a"},     .{"$$"},  .{"$?"},      .{"$~"},       .{"$&"},  .{"$`"},
-    .{"$'"},     .{"$+"},      .{"$!"},  .{"$@"},
+    .{"$'"},     .{"$+"},      .{"$!"},  .{"$@"},       .{"$-W"},
 });
 
 pub fn isLocalGlobal(name: []const u8) bool {

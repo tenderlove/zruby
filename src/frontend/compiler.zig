@@ -12,7 +12,8 @@ const Value = @import("../value.zig").Value;
 const vm_interp = @import("../backends/vm/interpreter.zig");
 const RISeq = @import("../iseq.zig").RISeq;
 const lir = @import("../backends/vm/lir.zig");
-const Runtime = @import("../runtime.zig").Runtime;
+const runtime = @import("../runtime.zig");
+const Runtime = runtime.Runtime;
 const Function = function.Function;
 const Layout = @import("../object.zig").Layout;
 const TypeSet = @import("../object.zig").TypeSet;
@@ -3202,21 +3203,8 @@ pub const Compiler = struct {
         return try scope.pushGetBackref(.{ .kind = .group, .n = @intCast(n) });
     }
 
-    const global_aliases = std.StaticStringMap([]const u8).initComptime(.{
-        .{ "$:", "$LOAD_PATH" },
-        .{ "$-I", "$LOAD_PATH" },
-        .{ "$\"", "$LOADED_FEATURES" },
-        .{ "$PROGRAM_NAME", "$0" },
-        .{ "$>", "$stdout" },
-        .{ "$-0", "$/" },
-        .{ "$-F", "$;" },
-        .{ "$-d", "$DEBUG" },
-        .{ "$-v", "$VERBOSE" },
-        .{ "$-w", "$VERBOSE" },
-    });
-
     fn canonicalGlobalName(name: []const u8) []const u8 {
-        return global_aliases.get(name) orelse name;
+        return runtime.global_aliases.get(name) orelse name;
     }
 
     fn readGlobalVariable(scope: *Scope, name_in: []const u8) !*Insn {
@@ -3231,6 +3219,10 @@ pub const Compiler = struct {
             const index = comptime primitive.indexOf(&primitive.table, "rb_backref_get").?;
             return try scope.pushInvokeBuiltin(index, "rb_backref_get", &.{});
         }
+        if (std.mem.eql(u8, name, "$@")) {
+            const index = comptime primitive.indexOf(&primitive.table, "rb_errat_get").?;
+            return try scope.pushInvokeBuiltin(index, "rb_errat_get", &.{try readGlobalVariable(scope, "$!")});
+        }
         return try scope.pushGetGlobalVariable(name);
     }
 
@@ -3240,6 +3232,17 @@ pub const Compiler = struct {
             const index = comptime primitive.indexOf(&primitive.table, "rb_backref_set").?;
             _ = try scope.pushInvokeBuiltin(index, "rb_backref_set", &.{value});
             return;
+        }
+        if (std.mem.eql(u8, name, "$@")) {
+            const index = comptime primitive.indexOf(&primitive.table, "rb_errat_set").?;
+            _ = try scope.pushInvokeBuiltin(index, "rb_errat_set", &.{ try readGlobalVariable(scope, "$!"), value });
+            return;
+        }
+        // Builtins write `$?` and friends directly.
+        if (!scope.trusted and runtime.global_setters.has(name)) {
+            const index = comptime primitive.indexOf(&primitive.table, "rb_gvar_check").?;
+            const checked = try scope.pushInvokeBuiltin(index, "rb_gvar_check", &.{ try scope.pushLoadSymbol(name_in), value });
+            return try scope.pushSetGlobalVariable(name, checked);
         }
         try scope.pushSetGlobalVariable(name, value);
     }

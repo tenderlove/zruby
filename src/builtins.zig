@@ -1024,10 +1024,10 @@ test "global variable aliases resolve to canonical names for read, write, and de
     defer vm.deinit(mem);
 
     try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
-        \\$VERBOSE = :v1
-        \\v_alias = [$-v == :v1, $-w == :v1]
+        \\$VERBOSE = nil
+        \\v_alias = [$-v.nil?, $-w.nil?]
         \\$-v = :v2
-        \\v_write = $VERBOSE == :v2
+        \\v_write = $VERBOSE == true
         \\
         \\$DEBUG = :d1
         \\d_alias = $-d == :d1
@@ -1045,6 +1045,38 @@ test "global variable aliases resolve to canonical names for read, write, and de
         \\v_alias.all? && v_write && d_alias && d_write && p_alias && p_write && out_alias &&
         \\  defined?($-v) == "global-variable" && defined?($PROGRAM_NAME) == "global-variable"
     ));
+}
+
+test "special globals check what they're assigned the way Ruby's setters do" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqualStrings(
+        \\[[TypeError, "value of $-0 must be String"], [TypeError, "value of $; must be String or Regexp"], [TypeError, "$> must have write method, Integer given"], [NameError, "$$ is a read-only variable"], [NameError, "$: is a read-only variable"], [ArgumentError, "$! not set"], [TypeError, "no implicit conversion of Integer into String"], true, ["conv", true], ["a:1"], [Ractor::IsolationError, "can not access global variable $0 from non-main Ractor"], [NameError, "$-a is a read-only variable"]]
+    , (try vm.evalString(mem,
+        \\o = Object.new
+        \\def o.to_str = "conv"
+        \\out = [-> { $-0 = 1 }, -> { $; = 1 }, -> { $> = 1 }, -> { $$ = 1 }, -> { $: = [] }, -> { $@ = [] }, -> { $PROGRAM_NAME = 1 }].map do |f|
+        \\  f.call
+        \\rescue => e
+        \\  [e.class, e.message]
+        \\end
+        \\$VERBOSE = 1
+        \\out << $VERBOSE
+        \\$VERBOSE = false
+        \\$0 = o
+        \\out << [$0, $0.frozen?]
+        \\begin
+        \\  raise "x"
+        \\rescue
+        \\  $@ = ["a:1"]
+        \\  out << $!.backtrace
+        \\end
+        \\out << Ractor.new { begin; $0 = "x"; rescue => e; [e.class, e.message]; end }.value
+        \\out << Ractor.new { begin; $-a = 1; rescue => e; [e.class, e.message]; end }.value
+        \\out.inspect
+    )).cast(RString).slice());
 }
 
 test "top-level constant path definitions, writes, and target assignments" {
