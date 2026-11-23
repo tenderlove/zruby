@@ -529,7 +529,13 @@ pub const Value = enum(u64) {
 
     /// The ivar write Ruby code sees; `writeIvarInternal` skips the Ractor check.
     pub fn writeIvar(self: Value, rt: *Runtime, name: SymbolId, val: Value) runtime.Error!void {
-        if ((self.isClass() or self.isModule()) and !self.isFrozen() and isInstanceVarName(rt, name)) try rt.checkIvarOwner(self, name);
+        if (!self.isFrozen() and isInstanceVarName(rt, name)) {
+            if (self.isClass() or self.isModule()) {
+                try rt.checkIvarOwner(self, name);
+            } else if (object.isMarkedShareable(self)) {
+                return rt.raisef(rt.eRactorIsolationError, "can't modify instance variables of a shareable {s}", .{rt.nameOfClassOf(self)});
+            }
+        }
         return self.writeIvarInternal(rt, name, val);
     }
 

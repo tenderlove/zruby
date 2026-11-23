@@ -92,7 +92,9 @@ pub const RRactor = struct {
         const words = try rt.heap.allocCell(@sizeOf(RRactor));
         const r: *RRactor = @ptrCast(words.ptr);
         r.* = .{ .header = .{ .bits = .{ .layout = .ractor }, .class = rt.cRactor }, .state = state };
-        return Value.fromHeapPtr(r);
+        const v = Value.fromHeapPtr(r);
+        object.markShareable(v);
+        return v;
     }
 };
 
@@ -1680,6 +1682,34 @@ test "a singleton class follows its attached module's owner, or main for a share
             "[Ractor::IsolationError, \"can not modify #<Ractor:0x0> because it is created by another Ractor\"], " ++
             "[Ractor::IsolationError, \"can not modify #<Ractor:0x0> because it is created by another Ractor\"], :own], " ++
             ":main_mod, :main_ractor]",
+        out.cast(RString).slice(),
+    );
+}
+
+test "unfrozen shareable objects refuse instance variable writes from any Ractor" {
+    const mem = testing.allocator;
+    const proc = try @import("process.zig").Process.init(mem);
+    defer proc.deinit(mem);
+    const out = try proc.evalString(mem,
+        \\err = ->(&b) { b.() rescue [$!.class, $!.message] }
+        \\[
+        \\  err.() { ENV.instance_variable_set(:@a, 1) },
+        \\  err.() { Ractor.main.instance_variable_set(:@a, 1) },
+        \\  Ractor.new {
+        \\    [
+        \\      (ENV.instance_variable_set(:@a, [1]) rescue [$!.class, $!.message]),
+        \\      (Ractor.current.instance_variable_set(:@a, 1) rescue [$!.class, $!.message]),
+        \\    ]
+        \\  }.value,
+        \\  ENV.instance_variable_get(:@a),
+        \\  Ractor.main.instance_variable_get(:@a),
+        \\].inspect
+    );
+    try testing.expectEqualStrings(
+        "[[Ractor::IsolationError, \"can't modify instance variables of a shareable Object\"], " ++
+            "[Ractor::IsolationError, \"can't modify instance variables of a shareable Ractor\"], " ++
+            "[[Ractor::IsolationError, \"can't modify instance variables of a shareable Object\"], " ++
+            "[Ractor::IsolationError, \"can't modify instance variables of a shareable Ractor\"]], nil, nil]",
         out.cast(RString).slice(),
     );
 }
