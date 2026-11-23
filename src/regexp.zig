@@ -20,6 +20,7 @@ const handle = @import("handle.zig");
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const Error = runtime.Error;
+const Scheduler = @import("scheduler.zig").Scheduler;
 
 pub const onig = @import("encoding/onig.zig");
 pub const c = onig.c;
@@ -92,6 +93,8 @@ pub const RRegexp = struct {
     src: Value,
     /// `onig_new`'s result. libc memory, freed by `finalize`.
     ptr: c.OnigRegex,
+    /// `Regexp.new`'s `timeout:` in nanoseconds; 0 defers to `Regexp.timeout`.
+    timeout_ns: u64 = 0,
 
     /// Compile `src` and wrap it. Raises `RegexpError` if Onigmo rejects the
     /// pattern.
@@ -187,18 +190,44 @@ pub const RRegexp = struct {
         });
     }
 
-    /// Byte offset of the first match at or after the start of `subject`, or
-    /// null. `region` collects the group offsets.
-    ///
-    /// `subject` must be re-derived from its handle immediately before this
-    /// call. Onigmo allocates with libc, so nothing inside the search can move
-    /// the string, but anything between deriving and calling can.
-    pub fn search(self: *const RRegexp, subject: []const u8, region: ?*c.OnigRegion) ?usize {
-        const start = subject.ptr;
-        const end = subject.ptr + subject.len;
-        const pos = c.onig_search(self.ptr, start, end, start, end, region, c.ONIG_OPTION_NONE);
-        if (pos < 0) return null;
-        return @intCast(pos);
+    /// When a match that starts now has to give up: `timeout_ns` from now, or
+    /// `Regexp.timeout` from now, or never (0).
+    fn deadline(self: *const RRegexp, rt: *const Runtime) u64 {
+        const limit = if (self.timeout_ns != 0) self.timeout_ns else rt.shared.regexp_timeout_ns.load(.monotonic);
+        if (limit == 0) return 0;
+        return Scheduler.monotonicNs() +| limit;
+    }
+
+    /// Search `subject` from byte `at` with `re` and `subject` re-read from their
+    /// handles each try: an interrupted match runs the interrupt, which can move
+    /// both, and goes again. Raises `Regexp::TimeoutError` past `due`.
+    fn searchHeld(rt: *Runtime, re: handle.Ref, subject: handle.Ref, due: u64, at: usize, how: How, region: ?*c.OnigRegion) Error!c.OnigPosition {
+        while (true) {
+            const r = re.get().cast(RRegexp);
+            try r.prepare(rt, subject.get());
+            const bytes = subject.get().cast(RString).slice();
+            if (at > bytes.len) return c.ONIG_MISMATCH;
+            if (try r.exec(rt, due, bytes, at, how, region)) |pos| return pos;
+            try rt.checkInterrupts();
+        }
+    }
+
+    /// One Onigmo call over `bytes` from `at`. Null when an interrupt stopped it.
+    fn exec(self: *const RRegexp, rt: *Runtime, due: u64, bytes: []const u8, at: usize, how: How, region: ?*c.OnigRegion) Error!?c.OnigPosition {
+        var guard: MatchGuard = .{ .rt = rt, .deadline = due };
+        const prev = match_guard;
+        match_guard = &guard;
+        defer match_guard = prev;
+        const str = bytes.ptr;
+        const end = str + bytes.len;
+        const pos = switch (how) {
+            .search => c.onig_search(self.ptr, str, end, str + at, end, region, c.ONIG_OPTION_NONE),
+            .anchored => c.onig_match(self.ptr, str, end, str + at, region, c.ONIG_OPTION_NONE),
+            .gpos => |g| c.onig_search_gpos(self.ptr, str, end, str + @min(g, bytes.len), str + at, end, region, c.ONIG_OPTION_NONE),
+        };
+        if (pos != c.ONIGERR_TIMEOUT) return pos;
+        if (guard.stop == .timeout) return rt.raiseWith(rt.eRegexpTimeoutError, "regexp match timeout");
+        return null;
     }
 
     pub fn finalize(v: Value) void {
@@ -214,23 +243,26 @@ pub const RRegexp = struct {
     /// `anchored` matches only at `from` (`onig_match`), where a search scans on.
     pub fn matchAgainst(rt: *Runtime, re_val: Value, subject: Value, from: usize, anchored: bool) Error!Value {
         const re = try castRegexp(rt, re_val);
-        try re.prepare(rt, subject);
+        const scope = rt.newScope();
+        defer scope.release();
+        const re_h = scope.holdRef(re_val);
+        const sub_h = scope.holdRef(subject);
 
         var region: c.OnigRegion = undefined;
         c.onig_region_init(&region);
         defer c.onig_region_free(&region, 0);
 
-        // Derived last: `prepare` can raise, but nothing it does moves a cell.
-        const bytes = subject.cast(RString).slice();
-        if (from > bytes.len) return try rt.setBackref(Value.qnil);
-        const at = bytes.ptr + from;
-        const end = bytes.ptr + bytes.len;
-        const pos = if (anchored)
-            c.onig_match(re.ptr, bytes.ptr, end, at, &region, c.ONIG_OPTION_NONE)
-        else
-            c.onig_search(re.ptr, bytes.ptr, end, at, end, &region, c.ONIG_OPTION_NONE);
+        const pos = try searchHeld(rt, re_h, sub_h, re.deadline(rt), from, if (anchored) .anchored else .search, &region);
         if (pos < 0) return try rt.setBackref(Value.qnil);
-        return try rt.setBackref(try RMatchData.init(rt, re_val, subject, &region));
+        return try rt.setBackref(try RMatchData.init(rt, re_h.get(), sub_h.get(), &region));
+    }
+
+    /// Whether `re` matches anywhere in `subject`, leaving `$~` alone.
+    fn matches(rt: *Runtime, re_val: Value, subject: Value) Error!bool {
+        const re = try castRegexp(rt, re_val);
+        const scope = rt.newScope();
+        defer scope.release();
+        return try searchHeld(rt, scope.holdRef(re_val), scope.holdRef(subject), re.deadline(rt), 0, .search, null) >= 0;
     }
 
     /// `Primitive.rb_reg_start_with_p(re, str)`: whether `re` matches at the very
@@ -247,17 +279,18 @@ pub const RRegexp = struct {
             return Value.qnil;
         }
         const re = try castRegexp(rt, re_val);
-        try re.prepare(rt, subject);
+        const scope = rt.newScope();
+        defer scope.release();
+        const re_h = scope.holdRef(re_val);
+        const sub_h = scope.holdRef(subject);
 
         var region: c.OnigRegion = undefined;
         c.onig_region_init(&region);
         defer c.onig_region_free(&region, 0);
 
-        const end = bytes.ptr + bytes.len;
-        const start = bytes.ptr + @as(usize, @intCast(pos_i));
-        const pos = c.onig_search(re.ptr, bytes.ptr, end, start, end, &region, c.ONIG_OPTION_NONE);
+        const pos = try searchHeld(rt, re_h, sub_h, re.deadline(rt), @intCast(pos_i), .search, &region);
         if (pos >= 0) {
-            _ = try rt.setBackref(try RMatchData.init(rt, re_val, subject, &region));
+            _ = try rt.setBackref(try RMatchData.init(rt, re_h.get(), sub_h.get(), &region));
             return Value.fromInt(region.beg[0]);
         }
         _ = try rt.setBackref(Value.qnil);
@@ -287,29 +320,33 @@ pub const RRegexp = struct {
 
     fn regRindexAtByte(rt: *Runtime, re_val: Value, subject: Value, from: usize, return_bytes: bool) Error!Value {
         const re = try castRegexp(rt, re_val);
-        try re.prepare(rt, subject);
+        const scope = rt.newScope();
+        defer scope.release();
+        const re_h = scope.holdRef(re_val);
+        const sub_h = scope.holdRef(subject);
+        const due = re.deadline(rt);
 
         var region: c.OnigRegion = undefined;
         c.onig_region_init(&region);
         defer c.onig_region_free(&region, 0);
 
-        const bytes = subject.cast(RString).slice();
-        const w = encoding.chars.Walker.init(subject.encodingIndex(), subject.coderange());
-        var off = @min(from, bytes.len);
-        const gpos = bytes.ptr + off;
-        const end = bytes.ptr + bytes.len;
+        const gpos = @min(from, subject.cast(RString).slice().len);
+        var off = gpos;
         while (true) {
-            const pos = c.onig_search_gpos(re.ptr, bytes.ptr, end, gpos, bytes.ptr + off, end, &region, c.ONIG_OPTION_NONE);
+            const pos = try searchHeld(rt, re_h, sub_h, due, off, .{ .gpos = gpos }, &region);
+            // Re-read: the search can run an interrupt that moves the string.
+            const bytes = sub_h.get().cast(RString).slice();
+            const w = encoding.chars.Walker.init(sub_h.get().encodingIndex(), sub_h.get().coderange());
             if (pos == @as(c.OnigPosition, @intCast(off))) {
-                _ = try rt.setBackref(try RMatchData.init(rt, re_val, subject, &region));
+                _ = try rt.setBackref(try RMatchData.init(rt, re_h.get(), sub_h.get(), &region));
                 const out = if (return_bytes or w.single) off else w.count(bytes[0..off]);
                 return Value.fromInt(@intCast(out));
             }
-            if (off == 0) break;
+            if (off == 0 or off > bytes.len) break;
             if (w.single) {
                 off -= 1;
             } else {
-                const prev = c.onigenc_get_prev_char_head(w.enc, bytes.ptr, bytes.ptr + off, end);
+                const prev = c.onigenc_get_prev_char_head(w.enc, bytes.ptr, bytes.ptr + off, bytes.ptr + bytes.len);
                 if (prev == null) break;
                 off = @intFromPtr(prev) - @intFromPtr(bytes.ptr);
             }
@@ -332,11 +369,10 @@ pub const RRegexp = struct {
         try rt.defineFrozenMethod(rt.cRegexp, "=~", reMatchOp);
         try rt.defineFrozenMethod(rt.cRegexp, "~", reMatchLastLine);
 
-        try rt.defineSingletonFrozenMethod(rt.cRegexp, "new", reNew);
-        try rt.defineSingletonFrozenMethod(rt.cRegexp, "compile", reNew);
         try rt.defineSingletonFrozenMethod(rt.cRegexp, "quote", reQuote);
         try rt.defineSingletonFrozenMethod(rt.cRegexp, "escape", reQuote);
 
+        rt.eRegexpTimeoutError = try rt.defineClassUnder(rt.cRegexp, "TimeoutError", rt.eRegexpError);
         try rt.constSet(rt.cRegexp, try rt.intern("IGNORECASE"), Value.fromInt(1));
         try rt.constSet(rt.cRegexp, try rt.intern("EXTENDED"), Value.fromInt(2));
         try rt.constSet(rt.cRegexp, try rt.intern("MULTILINE"), Value.fromInt(4));
@@ -455,25 +491,21 @@ pub const MatchWant = enum { offset, match_data, boolean };
 /// The `String`-side spelling: the pattern is the argument. A String pattern is
 /// compiled on the spot, which is what makes `"ab".match("a")` work.
 pub fn reverseMatch(rt: *Runtime, pattern: Value, subject: Value, want: MatchWant) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const held = scope.holdRef(subject);
     const re = if (isRegexp(pattern)) pattern else blk: {
         if (!pattern.isString()) {
             return rt.raisef(rt.eTypeError, "wrong argument type {s} (expected Regexp)", .{rt.nameOfClassOf(pattern)});
         }
-        const scope = rt.newScope();
-        defer scope.release();
-        const held = scope.holdRef(subject);
         const src = try rt.dupFrozenString(pattern);
         break :blk try RRegexp.init(rt, src, .{ .fixed_encoding = !held.get().asciiOnly() });
     };
 
     // `match?` is the one that does not touch `$~`, so it takes the short path.
-    if (want == .boolean) {
-        const r = try castRegexp(rt, re);
-        try r.prepare(rt, subject);
-        return if (r.search(subject.cast(RString).slice(), null) != null) Value.qtrue else Value.qfalse;
-    }
+    if (want == .boolean) return Value.fromBool(try RRegexp.matches(rt, re, held.get()));
 
-    const m = try RRegexp.matchAgainst(rt, re, subject, 0, false);
+    const m = try RRegexp.matchAgainst(rt, re, held.get(), 0, false);
     if (want == .match_data or m.isNil()) return m;
     const beg, _ = m.cast(RMatchData).range(0).?;
     return Value.fromInt(@intCast(beg));
@@ -527,24 +559,23 @@ pub fn readBackref(rt: *Runtime, which: Backref) Error!Value {
 /// Where the next match is, for the `sub`/`gsub`/`scan`/`split` family. A
 /// String pattern is a literal substring in Ruby, not a pattern, so the two
 /// cases are different searches over the same loop.
+///
+/// The loops hold raw slices, so an interrupted search can't run the interrupt
+/// in place: `next` returns null with `interrupted` set, and the caller starts
+/// over once it has run.
 const Matcher = union(enum) {
-    re: *RRegexp,
+    re: struct { re: *RRegexp, due: u64, interrupted: bool = false },
     lit: []const u8,
 
     /// Byte range of the match at or after `from`, plus the group offsets when
     /// there are any. `region` is reused across calls.
-    fn next(self: Matcher, hay: []const u8, from: usize, region: *c.OnigRegion) ?struct { usize, usize } {
-        switch (self) {
-            .re => |r| {
-                const pos = c.onig_search(
-                    r.ptr,
-                    hay.ptr,
-                    hay.ptr + hay.len,
-                    hay.ptr + from,
-                    hay.ptr + hay.len,
-                    region,
-                    c.ONIG_OPTION_NONE,
-                );
+    fn next(self: *Matcher, rt: *Runtime, hay: []const u8, from: usize, region: *c.OnigRegion) Error!?struct { usize, usize } {
+        switch (self.*) {
+            .re => |*r| {
+                const pos = try r.re.exec(rt, r.due, hay, from, .search, region) orelse {
+                    r.interrupted = true;
+                    return null;
+                };
                 if (pos < 0) return null;
                 return .{ @intCast(region.beg[0]), @intCast(region.end[0]) };
             },
@@ -555,6 +586,13 @@ const Matcher = union(enum) {
                 return .{ at, at + needle.len };
             },
         }
+    }
+
+    fn interrupted(self: Matcher) bool {
+        return switch (self) {
+            .re => |r| r.interrupted,
+            .lit => false,
+        };
     }
 
     fn groupCount(self: Matcher, region: *const c.OnigRegion) usize {
@@ -585,7 +623,7 @@ fn matcherFor(rt: *Runtime, pattern: Value, subject: Value) Error!Matcher {
     if (isRegexp(pattern)) {
         const r = pattern.cast(RRegexp);
         try r.prepare(rt, subject);
-        return .{ .re = r };
+        return .{ .re = .{ .re = r, .due = r.deadline(rt) } };
     }
     if (pattern.isString()) {
         _ = try encoding.check(rt, subject, pattern);
@@ -608,7 +646,18 @@ pub fn subst(rt: *Runtime, recv: Value, pattern: Value, repl: Value, global: boo
     if (!repl.isString()) {
         return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(repl)});
     }
-    const m = try matcherFor(rt, pattern, recv);
+    const scope = rt.newScope();
+    defer scope.release();
+    const args = [_]handle.Ref{ scope.holdRef(recv), scope.holdRef(pattern), scope.holdRef(repl) };
+    while (true) {
+        if (try substOnce(rt, args[0].get(), args[1].get(), args[2].get(), global)) |v| return v;
+        try rt.checkInterrupts();
+    }
+}
+
+/// `subst`, or null when an interrupt stopped a search.
+fn substOnce(rt: *Runtime, recv: Value, pattern: Value, repl: Value, global: bool) Error!?Value {
+    var m = try matcherFor(rt, pattern, recv);
 
     var region: c.OnigRegion = undefined;
     c.onig_region_init(&region);
@@ -624,7 +673,7 @@ pub fn subst(rt: *Runtime, recv: Value, pattern: Value, repl: Value, global: boo
     var last: ?usize = null;
 
     while (pos <= hay.len) {
-        const beg, const end = m.next(hay, pos, &region) orelse break;
+        const beg, const end = try m.next(rt, hay, pos, &region) orelse break;
         try out.appendSlice(rt.mem, hay[pos..beg]);
         try expand(rt, &out, repl.cast(RString).slice(), hay, m, &region, .{ beg, end });
         last = beg;
@@ -641,6 +690,7 @@ pub fn subst(rt: *Runtime, recv: Value, pattern: Value, repl: Value, global: boo
         }
         if (!global) break;
     }
+    if (m.interrupted()) return null;
     if (pos < hay.len) try out.appendSlice(rt.mem, hay[pos..]);
 
     // `$~` is the last match, which needs a search of its own: the region above
@@ -650,7 +700,7 @@ pub fn subst(rt: *Runtime, recv: Value, pattern: Value, repl: Value, global: boo
     } else {
         _ = try rt.setBackref(Value.qnil);
     }
-    return rt.newStringIn(out.items, idx);
+    return try rt.newStringIn(out.items, idx);
 }
 
 /// Write `repl` into `out`, substituting `\0`-`\9`, `\&` and `\\`. Anything else
@@ -677,7 +727,7 @@ fn expand(
                 // Ruby turns numbered backrefs off in a replacement once the
                 // pattern has named groups: `\1` then expands to nothing.
                 switch (m) {
-                    .re => |r| if (c.onig_noname_group_capture_is_active(r.ptr) == 0) continue,
+                    .re => |r| if (c.onig_noname_group_capture_is_active(r.re.ptr) == 0) continue,
                     .lit => {},
                 }
                 break :blk repl[i] - '0';
@@ -712,7 +762,7 @@ fn expand(
                 i = close;
                 switch (m) {
                     .re => |r| {
-                        const n = c.onig_name_to_backref_number(r.ptr, name.ptr, name.ptr + name.len, null);
+                        const n = c.onig_name_to_backref_number(r.re.ptr, name.ptr, name.ptr + name.len, null);
                         if (n < 1) return rt.raisef(rt.eIndexError, "undefined group name reference: {s}", .{name});
                         break :blk @intCast(n);
                     },
@@ -738,7 +788,19 @@ fn expand(
 /// `String#scan` with no block: every match, as a String when the pattern has no
 /// groups and an Array of them when it does.
 pub fn scan(rt: *Runtime, recv: Value, pattern: Value) Error!Value {
-    const m = try matcherFor(rt, pattern, recv);
+    const scope = rt.newScope();
+    defer scope.release();
+    const recv_h = scope.holdRef(recv);
+    const pattern_h = scope.holdRef(pattern);
+    while (true) {
+        if (try scanOnce(rt, recv_h.get(), pattern_h.get())) |v| return v;
+        try rt.checkInterrupts();
+    }
+}
+
+/// `scan`, or null when an interrupt stopped a search.
+fn scanOnce(rt: *Runtime, recv: Value, pattern: Value) Error!?Value {
+    var m = try matcherFor(rt, pattern, recv);
 
     var region: c.OnigRegion = undefined;
     c.onig_region_init(&region);
@@ -758,7 +820,7 @@ pub fn scan(rt: *Runtime, recv: Value, pattern: Value) Error!Value {
     var ngroups: usize = 1;
 
     while (pos <= hay.len) {
-        const beg, const end = m.next(hay, pos, &region) orelse break;
+        const beg, const end = try m.next(rt, hay, pos, &region) orelse break;
         ngroups = m.groupCount(&region);
         try found.append(rt.mem, .{ beg, end });
         for (1..ngroups) |g| {
@@ -768,6 +830,7 @@ pub fn scan(rt: *Runtime, recv: Value, pattern: Value) Error!Value {
         }
         pos = if (end == beg) end + stepOver(hay, end, idx, cr) else end;
     }
+    if (m.interrupted()) return null;
 
     const scope = rt.newScope();
     defer scope.release();
@@ -793,16 +856,21 @@ pub fn scan(rt: *Runtime, recv: Value, pattern: Value) Error!Value {
 /// `String#split`. `limit` is Ruby's: positive caps the field count and keeps
 /// the remainder whole, zero or absent drops trailing empty fields, negative
 /// keeps them.
-pub fn split(rt: *Runtime, recv: Value, pattern: Value, limit: i64) Error!Value {
-    const hay = recv.cast(RString).slice();
-
+pub fn split(rt: *Runtime, recv_in: Value, pattern_in: Value, limit: i64) Error!Value {
     var found: std.ArrayList([2]usize) = .empty;
     defer found.deinit(rt.mem);
 
-    if (isAwkPattern(pattern)) {
-        try awkSplit(rt, &found, hay, limit);
+    const held = rt.newScope();
+    defer held.release();
+    const recv_h = held.holdRef(recv_in);
+    const pattern_h = held.holdRef(pattern_in);
+    if (isAwkPattern(pattern_in)) {
+        try awkSplit(rt, &found, recv_in.cast(RString).slice(), limit);
     } else {
-        try patternSplit(rt, &found, recv, pattern, limit);
+        while (!try patternSplit(rt, &found, recv_h.get(), pattern_h.get(), limit)) {
+            found.clearRetainingCapacity();
+            try rt.checkInterrupts();
+        }
     }
 
     // A limit of zero (or none) drops the empty fields at the end.
@@ -813,12 +881,9 @@ pub fn split(rt: *Runtime, recv: Value, pattern: Value, limit: i64) Error!Value 
             _ = found.pop();
         }
     }
-    const scope = rt.newScope();
-    defer scope.release();
-    const subject = scope.holdRef(recv);
-    const arr = scope.holdRef(try rt.newArray(found.items.len));
+    const arr = held.holdRef(try rt.newArray(found.items.len));
     for (found.items) |r| {
-        const v = if (r[0] > r[1]) Value.qnil else try RString.substr(rt, subject.get(), r[0], r[1] - r[0]);
+        const v = if (r[0] > r[1]) Value.qnil else try RString.substr(rt, recv_h.get(), r[0], r[1] - r[0]);
         try arr.get().cast(RArray).push(rt, v);
     }
     return arr.get();
@@ -856,9 +921,10 @@ fn awkSplit(rt: *Runtime, out: *std.ArrayList([2]usize), hay: []const u8, limit:
 
 /// The Regexp and literal-String cases, which share `rb_str_split_m`'s handling
 /// of an empty match: it advances one character rather than looping forever, and
-/// an empty pattern therefore splits into characters.
-fn patternSplit(rt: *Runtime, out: *std.ArrayList([2]usize), recv: Value, pattern: Value, limit: i64) !void {
-    const m = try matcherFor(rt, pattern, recv);
+/// an empty pattern therefore splits into characters. False when an interrupt
+/// stopped a search.
+fn patternSplit(rt: *Runtime, out: *std.ArrayList([2]usize), recv: Value, pattern: Value, limit: i64) Error!bool {
+    var m = try matcherFor(rt, pattern, recv);
     var region: c.OnigRegion = undefined;
     c.onig_region_init(&region);
     defer c.onig_region_free(&region, 0);
@@ -873,7 +939,7 @@ fn patternSplit(rt: *Runtime, out: *std.ArrayList([2]usize), recv: Value, patter
 
     while (start <= hay.len) {
         if (limit > 0 and out.items.len + 1 == @as(usize, @intCast(limit))) break;
-        const mb, const me = m.next(hay, start, &region) orelse break;
+        const mb, const me = try m.next(rt, hay, start, &region) orelse break;
 
         if (start == me and mb == me) {
             if (hay.len == 0) {
@@ -902,7 +968,35 @@ fn patternSplit(rt: *Runtime, out: *std.ArrayList([2]usize), recv: Value, patter
             try out.append(rt.mem, r);
         }
     }
+    if (m.interrupted()) return false;
     if (beg <= hay.len) try out.append(rt.mem, .{ beg, hay.len });
+    return true;
+}
+
+const How = union(enum) { search, anchored, gpos: usize };
+
+/// The match running on this thread, for Onigmo's periodic check.
+const MatchGuard = struct {
+    rt: *Runtime,
+    deadline: u64,
+    stop: enum { none, timeout, interrupt } = .none,
+};
+
+threadlocal var match_guard: ?*MatchGuard = null;
+
+/// Onigmo calls this every 128 steps of a match; true stops it with
+/// `ONIGERR_TIMEOUT`. Interrupts stop it too, since they can't run inside one.
+export fn rb_reg_timeout_p(_: ?*anyopaque, _: ?*anyopaque) callconv(.c) bool {
+    const g = match_guard orelse return false;
+    if (g.deadline != 0 and Scheduler.monotonicNs() >= g.deadline) {
+        g.stop = .timeout;
+        return true;
+    }
+    if (g.rt.interruptActionable()) {
+        g.stop = .interrupt;
+        return true;
+    }
+    return false;
 }
 
 fn castRegexp(rt: *Runtime, v: Value) Error!*RRegexp {
@@ -1045,14 +1139,24 @@ fn reOptions(rt: *Runtime, recv: Value) Error!Value {
     return Value.fromInt(o);
 }
 
-fn reNew(rt: *Runtime, _: Value, args: []const Value) Error!Value {
-    if (args.len == 0 or args.len > 3) {
-        return rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 1..3)", .{args.len});
+/// `Primitive.rb_reg_timeout(re)`: `re`'s timeout in seconds, or
+/// `Regexp.timeout`'s when `re` is nil. Nil when there is none.
+pub fn builtinRegTimeout(rt: *Runtime, re: Value) Error!Value {
+    const ns = if (re.isNil()) rt.shared.regexp_timeout_ns.load(.monotonic) else (try castRegexp(rt, re)).timeout_ns;
+    if (ns == 0) return Value.qnil;
+    return @import("numeric.zig").RNumeric.newFloat(rt, @as(f64, @floatFromInt(ns)) / std.time.ns_per_s);
+}
+
+/// `Primitive.rb_reg_set_timeout(re, seconds)`: the other half, `seconds` a
+/// positive Float or nil.
+pub fn builtinRegSetTimeout(rt: *Runtime, re: Value, seconds: Value) Error!Value {
+    const ns: u64 = if (seconds.isNil()) 0 else std.math.lossyCast(u64, seconds.floatValue() * std.time.ns_per_s);
+    if (re.isNil()) {
+        rt.shared.regexp_timeout_ns.store(ns, .monotonic);
+    } else {
+        (try castRegexp(rt, re)).timeout_ns = ns;
     }
-    const pattern = args[0];
-    const options = if (args.len > 1) args[1] else Value.qnil;
-    const kcode = if (args.len > 2) args[2] else Value.qnil;
-    return builtinRegNew(rt, pattern, options, kcode);
+    return Value.qnil;
 }
 
 fn reQuote(rt: *Runtime, _: Value, str: Value) Error!Value {
@@ -1293,10 +1397,7 @@ fn reMatchP(rt: *Runtime, recv: Value, arg: Value) Error!Value {
     defer scope.release();
     const recv_h = scope.holdRef(recv);
     const subject = try matchSubject(rt, arg) orelse return Value.qfalse;
-    const re = try castRegexp(rt, recv_h.get());
-    try re.prepare(rt, subject);
-    // Derived last: `prepare` can raise, but nothing it does moves a cell.
-    return if (re.search(subject.cast(RString).slice(), null) != null) Value.qtrue else Value.qfalse;
+    return Value.fromBool(try RRegexp.matches(rt, recv_h.get(), subject));
 }
 
 /// Test helper: compile `pattern` as UTF-8 outside any `Runtime`.
@@ -1731,4 +1832,36 @@ test "Regexp.union combines strings and regexps into a single pattern" {
         \\  r_two.match?("sledding") &&
         \\  !r_two.match?("snowboard")
     ));
+}
+
+test "a match past Regexp.timeout or the regexp's own timeout raises Regexp::TimeoutError" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+    try testing.expectEqualStrings(
+        \\[nil, 0.5, 1.0, nil, nil, "regexp match timeout", "regexp match timeout", "regexp match timeout", "regexp match timeout", "regexp match timeout", [ArgumentError, "invalid timeout: 0"], [Ractor::IsolationError, "can not access Regexp.timeout from non-main Ractors"], "regexp match timeout"]
+    , (try vm.evalString(mem,
+        \\def t
+        \\  yield
+        \\rescue Regexp::TimeoutError => e
+        \\  e.message
+        \\rescue => e
+        \\  [e.class, e.message]
+        \\end
+        \\out = [Regexp.timeout]
+        \\Regexp.timeout = 0.5
+        \\out << Regexp.timeout << Regexp.new("a", timeout: 1).timeout << /a/.timeout
+        \\Regexp.timeout = nil
+        \\out << Regexp.timeout
+        \\slow = Regexp.new('^(a*)*\1$', timeout: 0.05)
+        \\str = "a" * 30 + "b"
+        \\out << t { slow =~ str } << t { slow.match?(str) } << t { str.gsub(slow, "") } << t { str.split(slow) }
+        \\Regexp.timeout = 0.05
+        \\out << t { /^(a*)*\1$/ =~ str }
+        \\Regexp.timeout = nil
+        \\out << t { Regexp.new("a", timeout: 0) }
+        \\out << Ractor.new { begin; Regexp.timeout = 1; rescue => e; [e.class, e.message]; end }.value
+        \\out << Ractor.new { begin; Regexp.new('^(a*)*\1$', timeout: 0.05) =~ "a" * 30 + "b"; rescue Regexp::TimeoutError => e; e.message; end }.value
+        \\out.inspect
+    )).cast(RString).slice());
 }

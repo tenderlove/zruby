@@ -1,5 +1,39 @@
 class Regexp
   # @frozen
+  #: (Regexp | String, ?untyped, ?untyped, ?timeout: Numeric?) -> Regexp
+  def self.new pattern, options = nil, kcode = nil, timeout: nil
+    re = Primitive.rb_reg_new(pattern, options, kcode)
+    Primitive.rb_reg_set_timeout(re, __timeout(timeout)) unless timeout.nil?
+    re
+  end
+
+  # @frozen
+  #: (Regexp | String, ?untyped, ?untyped, ?timeout: Numeric?) -> Regexp
+  def self.compile(...)
+    new(...)
+  end
+
+  # @frozen
+  #: () -> Float?
+  def self.timeout
+    Primitive.rb_reg_timeout(nil)
+  end
+
+  # @frozen
+  #: (Numeric?) -> Numeric?
+  def self.timeout= timeout
+    raise Ractor::IsolationError, "can not access Regexp.timeout from non-main Ractors" unless Ractor.main?
+    Primitive.rb_reg_set_timeout(nil, __timeout(timeout))
+    timeout
+  end
+
+  # @frozen
+  #: () -> Float?
+  def timeout
+    Primitive.rb_reg_timeout(self)
+  end
+
+  # @frozen
   #: (*(Regexp | String | Array[Regexp | String])) -> Regexp
   def self.union *args
     if args.size == 1
@@ -32,6 +66,24 @@ class Regexp
 
   class << self
     private
+
+    # A timeout in seconds as a positive Float, or nil.
+    # @frozen
+    #: (untyped) -> Float?
+    def __timeout timeout
+      return nil if timeout.nil?
+      f = case timeout
+      when Float then timeout
+      when String, true, false
+        desc = timeout.is_a?(String) ? "String" : timeout.inspect
+        raise TypeError, "no implicit conversion of #{desc} into Float"
+      else
+        raise TypeError, "can't convert #{timeout.class} into Float" unless timeout.respond_to?(:to_f)
+        timeout.to_f
+      end
+      raise ArgumentError, "invalid timeout: #{timeout}" unless f > 0
+      f
+    end
 
     # @frozen
     #: (untyped) -> String

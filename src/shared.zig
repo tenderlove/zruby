@@ -35,6 +35,9 @@ pub const Shared = struct {
     /// `Runtime.lockEnv`.
     env_lock: std.Io.Mutex = .init,
 
+    /// `Regexp.timeout` in nanoseconds, 0 for none. Only main writes it.
+    regexp_timeout_ns: std.atomic.Value(u64) = .init(0),
+
     /// Encoders the transcoders rebuilt on first use.
     transcoders: @import("transcode.zig").Context = .{},
 

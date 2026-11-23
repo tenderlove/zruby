@@ -281,6 +281,7 @@ pub const Runtime = struct {
     eNotImplementedError: Value = Value.absent,
     eEncodingError: Value = Value.absent,
     eRegexpError: Value = Value.absent,
+    eRegexpTimeoutError: Value = Value.absent,
     eIndexError: Value = Value.absent,
     eRangeError: Value = Value.absent,
     eFloatDomainError: Value = Value.absent,
@@ -2653,6 +2654,18 @@ pub const Runtime = struct {
     pub fn requestService(self: *Runtime) void {
         _ = self.interrupt.fetchOr(Interrupt.request, .release);
         self.scheduler.reactor.poke();
+    }
+
+    /// Whether `checkInterrupts` would do something now. A regexp match stops early
+    /// for it, so it must not stay true while the check does nothing.
+    pub fn interruptActionable(self: *const Runtime) bool {
+        const bits = self.interrupt.load(.acquire);
+        if (bits & Interrupt.safepoint != 0) return true;
+        const fatal = Interrupt.fatal | Interrupt.deadlock | Interrupt.terminate;
+        if (bits & (fatal | Interrupt.request | Interrupt.trap) == 0) return false;
+        if (self.scheduler.current != self.scheduler.main or bits & fatal != 0) return true;
+        if (self.scheduler.current.uninterruptible) return false;
+        return bits & Interrupt.request != 0 or (bits & Interrupt.trap != 0 and !self.in_trap);
     }
 
     pub inline fn interruptPending(self: *const Runtime) bool {

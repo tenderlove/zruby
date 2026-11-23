@@ -100,10 +100,6 @@ export fn st_free_table(table: *StTable) callconv(.c) void {
     alloc.destroy(table);
 }
 
-export fn rb_reg_timeout_p(_: ?*anyopaque, _: ?*anyopaque) callconv(.c) bool {
-    return false;
-}
-
 export fn rb_thread_check_ints() callconv(.c) void {}
 
 export fn rb_compile_warn(_: ?[*:0]const u8, _: c_int, _: [*:0]const u8, ...) callconv(.c) void {}
