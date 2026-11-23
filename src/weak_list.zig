@@ -78,6 +78,30 @@ pub const WeakList = struct {
         return grown;
     }
 
+    /// Append `v` at `len` without reusing or compacting nil slots, keeping
+    /// indices aligned with a parallel array.
+    pub fn push(rt: *Runtime, list: Value, v: Value) !Value {
+        std.debug.assert(v.isHeapObject());
+        const self = list.cast(WeakList);
+        if (self.len < self.cap) {
+            rt.heap.writeRef(list, &self.allSlots()[self.len], v);
+            self.len += 1;
+            return list;
+        }
+
+        const scope = rt.newScope();
+        defer scope.release();
+        const old = scope.holdRef(list);
+        const item = scope.holdRef(v);
+        const grown = try init(rt, self.cap * 2);
+        const from = old.get().cast(WeakList);
+        const to = grown.cast(WeakList);
+        @memcpy(to.allSlots()[0..from.len], from.slots());
+        to.allSlots()[from.len] = item.get();
+        to.len = from.len + 1;
+        return grown;
+    }
+
     pub fn forEachWeakRef(self: *WeakList, ctx: anytype, comptime visit: fn (@TypeOf(ctx), *Value) void) void {
         for (self.slots()) |*slot| {
             if (slot.isHeapObject()) visit(ctx, slot);

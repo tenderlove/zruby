@@ -972,6 +972,20 @@ pub const RBlock = struct {
         return Value.fromBool(self.cast(RBlock).isLambda());
     }
 
+    fn procEqual(rt: *Runtime, self: Value, other: Value) Value {
+        if (!other.isLayout(.block)) return Value.qfalse;
+        if (rt.realClassOf(self) != rt.realClassOf(other)) return Value.qfalse;
+        const a = self.cast(RBlock);
+        const b = other.cast(RBlock);
+        return Value.fromBool(
+            a.iseq == b.iseq and
+                a.self == b.self and
+                a.ep == b.ep and
+                a.block == b.block and
+                a.isLambda() == b.isLambda(),
+        );
+    }
+
     pub fn procArity(rt: *Runtime, self: Value) Error!Value {
         const blk = self.cast(RBlock);
         var ar = blk.arity();
@@ -985,6 +999,8 @@ pub const RBlock = struct {
     pub fn initialize(rt: *Runtime) !void {
         rt.cProc = try rt.defineClass("Proc", rt.cObject);
         try rt.defineFrozenMethod(rt.cProc, "lambda?", procLambdaP);
+        try rt.defineFrozenMethod(rt.cProc, "==", procEqual);
+        try rt.defineFrozenMethod(rt.cProc, "eql?", procEqual);
         try rt.undefAllocFunc(rt.cProc);
         // Frame-special, public, variadic (the receiver block's own arity governs;
         // see the `.block_call` arm of the `.call` opcode). Public because a call

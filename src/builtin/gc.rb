@@ -26,3 +26,22 @@ module GC
     Primitive.rb_gc_total_time
   end
 end
+
+module ObjectSpace
+  # @frozen
+  #: (untyped, ?untyped) ?{ () -> untyped } -> Array[untyped]
+  def self.define_finalizer obj, action = nil, &block
+    if action.nil?
+      raise ArgumentError, "wrong number of arguments (given 1, expected 2)" unless block
+      action = block
+    end
+    raise ArgumentError, "wrong type argument #{action.class} (should be callable)" unless action.respond_to?(:call)
+    Primitive.rb_define_finalizer(obj, action)
+  end
+
+  # @frozen
+  #: (untyped) -> untyped
+  def self.undefine_finalizer obj
+    Primitive.rb_undefine_finalizer(obj)
+  end
+end

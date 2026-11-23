@@ -293,6 +293,9 @@ pub const Runtime = struct {
     eInvalidByteSequenceError: Value = Value.absent,
     eUndefinedConversionError: Value = Value.absent,
 
+    finalizer_targets: Value = Value.qnil,
+    finalizer_entries: Value = Value.qnil,
+
     interrupt: std.atomic.Value(u32) = .init(0),
     /// 0 for the main Ractor.
     ractor_id: u32 = 0,
@@ -2959,7 +2962,174 @@ pub const Runtime = struct {
             };
             self.ec().errinfo = saved.get();
         }
+        self.runAllFinalizers();
         return ok;
+    }
+
+    pub fn defineFinalizer(self: *Runtime, obj_in: Value, action_in: Value) Error!Value {
+        if (!obj_in.isHeapObject() or obj_in.isBignum() or obj_in.isFloat()) {
+            return self.raisef(self.eArgumentError, "cannot define finalizer for {s}", .{self.nameOfClassOf(obj_in)});
+        }
+        if (obj_in.isFrozen()) return self.raiseFrozen(obj_in);
+
+        const scope = self.newScope();
+        defer scope.release();
+        const obj = scope.holdRef(obj_in);
+        const action = scope.holdRef(action_in);
+
+        const refs_obj = (action.get().isLayout(.block) and action.get().cast(RBlock).self == obj.get()) or
+            (action.get().isLayout(.bound_method) and action.get().cast(RMethodObj).recv == obj.get());
+        if (refs_obj) {
+            try self.warn(null, null, "finalizer references object to be finalized");
+        }
+
+        if (!self.finalizer_targets.isHeapObject()) {
+            self.finalizer_targets = try WeakList.initDefault(self);
+            self.finalizer_entries = try RArray.init(self, 0, self.cArray);
+        }
+
+        var found_idx: ?usize = null;
+        var free_idx: ?usize = null;
+        for (self.finalizer_targets.cast(WeakList).slots(), 0..) |slot, i| {
+            if (slot == obj.get()) {
+                found_idx = i;
+                break;
+            }
+            if (free_idx == null and slot.isNil() and self.finalizer_entries.cast(RArray).slice()[i].isNil()) {
+                free_idx = i;
+            }
+        }
+
+        const chosen = scope.holdRef(action.get());
+        if (found_idx) |idx| {
+            const entry = self.finalizer_entries.cast(RArray).slice()[idx];
+            const callables = scope.holdRef(entry.cast(RArray).slice()[1]);
+            var dup_found = false;
+            var j: usize = 0;
+            while (j < callables.get().cast(RArray).len()) : (j += 1) {
+                const existing = scope.holdRef(callables.get().cast(RArray).slice()[j]);
+                const eq = try self.dispatch(self.id_eq, existing.get(), &.{action.get()});
+                if (eq.isTruthy()) {
+                    chosen.set(existing.get());
+                    dup_found = true;
+                    break;
+                }
+            }
+            if (!dup_found) {
+                try callables.get().cast(RArray).push(self, action.get());
+            }
+        } else {
+            const obj_id = scope.holdRef(try RObject.objObjectId(self, obj.get()));
+            const callables = scope.hold(RArray, try RArray.init(self, 1, self.cArray));
+            callables.ptr().pushPresized(self.heap, action.get());
+            const entry = scope.hold(RArray, try RArray.init(self, 2, self.cArray));
+            entry.ptr().pushPresized(self.heap, obj_id.get());
+            entry.ptr().pushPresized(self.heap, callables.get());
+
+            if (free_idx) |idx| {
+                self.heap.writeRef(self.finalizer_targets, &self.finalizer_targets.cast(WeakList).slots()[idx], obj.get());
+                _ = try self.finalizer_entries.cast(RArray).put(self, Value.fromInt(@intCast(idx)), entry.get());
+            } else {
+                self.finalizer_targets = try WeakList.push(self, self.finalizer_targets, obj.get());
+                try self.finalizer_entries.cast(RArray).push(self, entry.get());
+            }
+        }
+
+        const ret = scope.hold(RArray, try RArray.init(self, 2, self.cArray));
+        ret.ptr().pushPresized(self.heap, Value.fromInt(0));
+        ret.ptr().pushPresized(self.heap, chosen.get());
+        return ret.get();
+    }
+
+    pub fn undefineFinalizer(self: *Runtime, obj_in: Value) Error!Value {
+        if (!obj_in.isHeapObject() or obj_in.isBignum() or obj_in.isFloat() or obj_in.isFrozen()) {
+            return self.raiseFrozen(obj_in);
+        }
+        if (self.finalizer_targets.isHeapObject()) {
+            for (self.finalizer_targets.cast(WeakList).slots(), 0..) |*slot, i| {
+                if (slot.* == obj_in) {
+                    slot.* = Value.qnil;
+                    _ = try self.finalizer_entries.cast(RArray).put(self, Value.fromInt(@intCast(i)), Value.qnil);
+                    break;
+                }
+            }
+        }
+        return obj_in;
+    }
+
+    fn invokeFinalizerEntry(self: *Runtime, entry_in: Value) void {
+        const scope = self.newScope();
+        defer scope.release();
+        const entry = scope.holdRef(entry_in);
+        const obj_id = scope.holdRef(entry.get().cast(RArray).slice()[0]);
+        const callables = scope.holdRef(entry.get().cast(RArray).slice()[1]);
+        const saved = scope.holdRef(self.ec().errinfo);
+        defer self.ec().errinfo = saved.get();
+
+        var j: usize = 0;
+        while (j < callables.get().cast(RArray).len()) : (j += 1) {
+            const callable = scope.holdRef(callables.get().cast(RArray).slice()[j]);
+            _ = self.callRuby(callable.get(), "call", &.{obj_id.get()}) catch |err| {
+                if (err != error.RubyException) break;
+                const exc = scope.holdRef(self.ec().errinfo);
+                self.ec().errinfo = Value.qnil;
+                if (!self.isKindOf(exc.get(), self.eSystemExit)) {
+                    const insp = self.callRuby(callable.get(), "inspect", &.{}) catch Value.qnil;
+                    const c_str = if (insp.isString()) insp.cast(RString).slice() else "finalizer";
+                    const e_cls = self.nameOfClassOf(exc.get());
+                    const e_msg = if (self.isExceptionInstance(exc.get()) and exc.get().cast(RException).message.isString())
+                        exc.get().cast(RException).message.cast(RString).slice()
+                    else
+                        "";
+                    const warn_msg = std.fmt.allocPrint(self.mem, "Exception in finalizer {s}\n{s}: {s}", .{ c_str, e_cls, e_msg }) catch null;
+                    if (warn_msg) |m| {
+                        defer self.mem.free(m);
+                        self.warn(null, null, m) catch {};
+                    }
+                }
+            };
+        }
+    }
+
+    pub fn runDeadFinalizers(self: *Runtime) void {
+        if (!self.finalizer_targets.isHeapObject()) return;
+        var progress = true;
+        while (progress) {
+            progress = false;
+            var i: usize = 0;
+            while (i < self.finalizer_targets.cast(WeakList).slots().len) : (i += 1) {
+                if (self.finalizer_targets.cast(WeakList).slots()[i].isNil() and
+                    !self.finalizer_entries.cast(RArray).slice()[i].isNil())
+                {
+                    const scope = self.newScope();
+                    defer scope.release();
+                    const entry = scope.holdRef(self.finalizer_entries.cast(RArray).slice()[i]);
+                    _ = self.finalizer_entries.cast(RArray).put(self, Value.fromInt(@intCast(i)), Value.qnil) catch {};
+                    progress = true;
+                    self.invokeFinalizerEntry(entry.get());
+                }
+            }
+        }
+    }
+
+    pub fn runAllFinalizers(self: *Runtime) void {
+        if (!self.finalizer_targets.isHeapObject()) return;
+        var progress = true;
+        while (progress) {
+            progress = false;
+            var i: usize = 0;
+            while (i < self.finalizer_entries.cast(RArray).len()) : (i += 1) {
+                if (!self.finalizer_entries.cast(RArray).slice()[i].isNil()) {
+                    const scope = self.newScope();
+                    defer scope.release();
+                    const entry = scope.holdRef(self.finalizer_entries.cast(RArray).slice()[i]);
+                    self.finalizer_targets.cast(WeakList).slots()[i] = Value.qnil;
+                    _ = self.finalizer_entries.cast(RArray).put(self, Value.fromInt(@intCast(i)), Value.qnil) catch {};
+                    progress = true;
+                    self.invokeFinalizerEntry(entry.get());
+                }
+            }
+        }
     }
 
     pub fn symbolCount(self: *Runtime) usize {

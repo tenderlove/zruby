@@ -111,11 +111,20 @@ pub const Heap = struct {
 pub fn primGcStart(rt: *Runtime) Error!Value {
     @import("sampler.zig").saveGcReason(.requested);
     rt.collectNow();
+    rt.runDeadFinalizers();
     return Value.qnil;
 }
 
 pub fn primGcTotalTime(rt: *Runtime) Error!Value {
     return RNumeric.boxInt(rt, rt.heap.totalGcTimeNs());
+}
+
+pub fn primDefineFinalizer(rt: *Runtime, obj: Value, action: Value) Error!Value {
+    return rt.defineFinalizer(obj, action);
+}
+
+pub fn primUndefineFinalizer(rt: *Runtime, obj: Value) Error!Value {
+    return rt.undefineFinalizer(obj);
 }
 
 const testing = std.testing;
