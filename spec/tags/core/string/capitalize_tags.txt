@@ -10,3 +10,4 @@ fails:String#capitalize! modifies self in place for full Unicode case mapping ad
 fails:String#capitalize! modifies self in place for full Unicode case mapping adapted for Turkic languages allows Lithuanian as an extra option
 fails:String#capitalize! modifies self in place for full Unicode case mapping adapted for Lithuanian currently works the same as full Unicode case mapping
 fails:String#capitalize! modifies self in place for full Unicode case mapping adapted for Lithuanian allows Turkic as an extra option (and applies Turkic semantics)
+incompatible(utf8-only):String#capitalize! full Unicode case mapping works for non-ascii-compatible encodings

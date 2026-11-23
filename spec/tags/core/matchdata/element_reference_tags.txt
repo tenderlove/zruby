@@ -5,3 +5,4 @@ fails:MatchData#[] supports beginningless ranges [..end]
 fails:MatchData#[] supports beginningless endless ranges [nil..nil]
 fails:MatchData#[] returns instances of String when given a String subclass
 fails:MatchData#[Symbol] returns the matching version of multiple corresponding named match
+incompatible(utf8-only):MatchData#[Symbol] returns matches in the String's encoding

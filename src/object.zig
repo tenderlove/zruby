@@ -1772,7 +1772,7 @@ test "freeze makes room for object_id, so a frozen object keeps its layout" {
         \\Two.new
         \\h = {}
         \\h.instance_variable_set(:@a, 1)
-        \\s = "x"
+        \\s = +"x"
         \\s.instance_variable_set(:@a, 1)
         \\objs = [Two.new, h, [1], s, Object.new, Rational(1, 2)].map(&:freeze)
         \\before = objs.map { |o| RubyVM::Shape.of(o).storage }

@@ -1,1 +1,2 @@
 fails:The __ENCODING__ pseudo-variable is the evaluated strings's one inside an eval
+incompatible(utf8-only):The __ENCODING__ pseudo-variable is the encoding specified by a magic comment inside an eval

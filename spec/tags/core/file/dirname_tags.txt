@@ -10,3 +10,4 @@ fails:File.dirname when level is passed returns the same String if the level is 
 fails:File.dirname when level is passed raises ArgumentError if the level is negative
 fails:File.dirname when level is passed returns '/' when level exceeds the number of segments in the path
 fails:File.dirname when level is passed calls #to_int if passed not numeric value
+incompatible(utf8-only):File.dirname handles Shift JIS 0x5C (\) as second byte of a multi-byte sequence

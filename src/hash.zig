@@ -3012,8 +3012,8 @@ test "Set: membership goes through hash and eql?, and compare_by_identity switch
     try testing.expectEqual(Value.fromInt(2), try vm.evalString(mem,
         \\s = Set.new
         \\s.compare_by_identity
-        \\s << "x".to_s
-        \\s << "x".to_s
+        \\s << "x".dup
+        \\s << "x".dup
         \\s.length
     ));
     try testing.expectEqual(Value.qfalse, try vm.evalString(mem, "Set.new.compare_by_identity?"));

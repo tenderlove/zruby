@@ -4,3 +4,83 @@ fails:String#encode when passed to, from, options calls #to_hash to convert the 
 fails:String#encode! when passed options calls #to_hash to convert the object
 fails:String#encode! when passed to, options calls #to_hash to convert the options object
 fails:String#encode! when passed to, from, options calls #to_hash to convert the options object
+incompatible(utf8-only):String#encode when passed no options transcodes to Encoding.default_internal when set
+incompatible(utf8-only):String#encode when passed to encoding accepts a String argument
+incompatible(utf8-only):String#encode when passed to encoding calls #to_str to convert the object to an Encoding
+incompatible(utf8-only):String#encode when passed to encoding transcodes to the passed encoding
+incompatible(utf8-only):String#encode when passed to encoding transcodes Japanese multibyte characters
+incompatible(utf8-only):String#encode when passed options transcodes to Encoding.default_internal when set
+incompatible(utf8-only):String#encode when passed options replaces invalid characters when replacing Emacs-Mule encoded strings
+incompatible(utf8-only):String#encode when passed to, from transcodes between the encodings ignoring the String encoding
+incompatible(utf8-only):String#encode when passed to, from calls #to_str to convert the from object to an Encoding
+incompatible(utf8-only):String#encode when passed to, options replaces undefined characters in the destination encoding
+incompatible(utf8-only):String#encode when passed to, from, options replaces undefined characters in the destination encoding
+incompatible(utf8-only):String#encode given the fallback option given a hash looks up the replacement value from the hash
+incompatible(utf8-only):String#encode given the fallback option given a hash calls to_str on the returned value
+incompatible(utf8-only):String#encode given the fallback option given a hash does not call to_s on the returned value
+incompatible(utf8-only):String#encode given the fallback option given a hash raises an error if the key is not present in the hash
+incompatible(utf8-only):String#encode given the fallback option given a hash raises an error if the value is itself invalid
+incompatible(utf8-only):String#encode given the fallback option given a hash uses the hash's default value if set
+incompatible(utf8-only):String#encode given the fallback option given a hash uses the result of calling default_proc if set
+incompatible(utf8-only):String#encode given the fallback option given an object inheriting from Hash looks up the replacement value from the object
+incompatible(utf8-only):String#encode given the fallback option given an object responding to [] calls [] on the object, passing the invalid character
+incompatible(utf8-only):String#encode given the fallback option given an object not responding to [] raises an error
+incompatible(utf8-only):String#encode given the fallback option given a proc calls the proc to get the replacement value, passing in the invalid character
+incompatible(utf8-only):String#encode given the fallback option given a proc calls to_str on the returned value
+incompatible(utf8-only):String#encode given the fallback option given a proc does not call to_s on the returned value
+incompatible(utf8-only):String#encode given the fallback option given a proc raises an error if the returned value is itself invalid
+incompatible(utf8-only):String#encode given the fallback option given a lambda calls the lambda to get the replacement value, passing in the invalid character
+incompatible(utf8-only):String#encode given the fallback option given a lambda calls to_str on the returned value
+incompatible(utf8-only):String#encode given the fallback option given a lambda does not call to_s on the returned value
+incompatible(utf8-only):String#encode given the fallback option given a lambda raises an error if the returned value is itself invalid
+incompatible(utf8-only):String#encode given the fallback option given a method calls the method to get the replacement value, passing in the invalid character
+incompatible(utf8-only):String#encode given the fallback option given a method calls to_str on the returned value
+incompatible(utf8-only):String#encode given the fallback option given a method does not call to_s on the returned value
+incompatible(utf8-only):String#encode given the fallback option given a method raises an error if the returned value is itself invalid
+incompatible(utf8-only):String#encode given the xml: :text option replaces undefined characters with their upper-case hexadecimal numeric character references
+incompatible(utf8-only):String#encode given the xml: :attr option replaces undefined characters with their upper-case hexadecimal numeric character references
+incompatible(utf8-only):String#encode when passed to encoding round trips a String
+incompatible(utf8-only):String#encode when passed options replaces invalid encoding in source with default replacement
+incompatible(utf8-only):String#encode when passed options replaces invalid encoding in source with a specified replacement
+incompatible(utf8-only):String#encode when passed options replaces invalid encoding in source using a specified replacement even when a fallback is given
+incompatible(utf8-only):String#encode when passed options replaces undefined encoding in destination with default replacement
+incompatible(utf8-only):String#encode when passed options replaces undefined encoding in destination with a specified replacement
+incompatible(utf8-only):String#encode when passed options replaces undefined encoding in destination with a specified replacement even if a fallback is given
+incompatible(utf8-only):String#encode when passed options replaces undefined encoding in destination using a fallback proc
+incompatible(utf8-only):String#encode when passed options replaces invalid encoding in source using replace even when fallback is given as proc
+incompatible(utf8-only):String#encode! when passed no options transcodes to Encoding.default_internal when set
+incompatible(utf8-only):String#encode! when passed to encoding accepts a String argument
+incompatible(utf8-only):String#encode! when passed to encoding calls #to_str to convert the object to an Encoding
+incompatible(utf8-only):String#encode! when passed to encoding transcodes to the passed encoding
+incompatible(utf8-only):String#encode! when passed to encoding transcodes Japanese multibyte characters
+incompatible(utf8-only):String#encode! when passed options transcodes to Encoding.default_internal when set
+incompatible(utf8-only):String#encode! when passed options replaces invalid characters when replacing Emacs-Mule encoded strings
+incompatible(utf8-only):String#encode! when passed to, from transcodes between the encodings ignoring the String encoding
+incompatible(utf8-only):String#encode! when passed to, from calls #to_str to convert the from object to an Encoding
+incompatible(utf8-only):String#encode! when passed to, options replaces undefined characters in the destination encoding
+incompatible(utf8-only):String#encode! when passed to, from, options replaces undefined characters in the destination encoding
+incompatible(utf8-only):String#encode! given the fallback option given a hash looks up the replacement value from the hash
+incompatible(utf8-only):String#encode! given the fallback option given a hash calls to_str on the returned value
+incompatible(utf8-only):String#encode! given the fallback option given a hash does not call to_s on the returned value
+incompatible(utf8-only):String#encode! given the fallback option given a hash raises an error if the key is not present in the hash
+incompatible(utf8-only):String#encode! given the fallback option given a hash raises an error if the value is itself invalid
+incompatible(utf8-only):String#encode! given the fallback option given a hash uses the hash's default value if set
+incompatible(utf8-only):String#encode! given the fallback option given a hash uses the result of calling default_proc if set
+incompatible(utf8-only):String#encode! given the fallback option given an object inheriting from Hash looks up the replacement value from the object
+incompatible(utf8-only):String#encode! given the fallback option given an object responding to [] calls [] on the object, passing the invalid character
+incompatible(utf8-only):String#encode! given the fallback option given an object not responding to [] raises an error
+incompatible(utf8-only):String#encode! given the fallback option given a proc calls the proc to get the replacement value, passing in the invalid character
+incompatible(utf8-only):String#encode! given the fallback option given a proc calls to_str on the returned value
+incompatible(utf8-only):String#encode! given the fallback option given a proc does not call to_s on the returned value
+incompatible(utf8-only):String#encode! given the fallback option given a proc raises an error if the returned value is itself invalid
+incompatible(utf8-only):String#encode! given the fallback option given a lambda calls the lambda to get the replacement value, passing in the invalid character
+incompatible(utf8-only):String#encode! given the fallback option given a lambda calls to_str on the returned value
+incompatible(utf8-only):String#encode! given the fallback option given a lambda does not call to_s on the returned value
+incompatible(utf8-only):String#encode! given the fallback option given a lambda raises an error if the returned value is itself invalid
+incompatible(utf8-only):String#encode! given the fallback option given a method calls the method to get the replacement value, passing in the invalid character
+incompatible(utf8-only):String#encode! given the fallback option given a method calls to_str on the returned value
+incompatible(utf8-only):String#encode! given the fallback option given a method does not call to_s on the returned value
+incompatible(utf8-only):String#encode! given the fallback option given a method raises an error if the returned value is itself invalid
+incompatible(utf8-only):String#encode! given the xml: :text option replaces undefined characters with their upper-case hexadecimal numeric character references
+incompatible(utf8-only):String#encode! given the xml: :attr option replaces undefined characters with their upper-case hexadecimal numeric character references
+incompatible(utf8-only):String#encode! when passed to, from returns self

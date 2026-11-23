@@ -8707,10 +8707,11 @@ test "dup hands out a copy, not the frozen literal in the ISeq's own pool" {
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
-    // Without the magic comment a string literal evaluates to a fresh mutable String every
-    // time control reaches it, so two occurrences of the same literal are distinct objects
-    // even though the pool dedups them to a single entry (see "the pools dedup").
+    // Under `frozen_string_literal: false` a string literal evaluates to a fresh mutable
+    // String every time control reaches it, so two occurrences of the same literal are
+    // distinct objects even though the pool dedups them to a single entry (see "the pools dedup").
     try testing.expectEqual(Value.qfalse, try vm.evalString(mem,
+        \\# frozen_string_literal: false
         \\ a = "hello"
         \\ b = "hello"
         \\ a.equal?(b)
@@ -8719,6 +8720,7 @@ test "dup hands out a copy, not the frozen literal in the ISeq's own pool" {
     // Each materialization is mutable and carries the class, so it is a genuine copy and not
     // the pool's own cell handed straight back.
     try testing.expectEqual(Value.qfalse, try vm.evalString(mem,
+        \\# frozen_string_literal: false
         \\ "hello".frozen?
     ));
     try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
@@ -11443,19 +11445,19 @@ test "the frozen_string_literal comment reaches the objects a program hands out"
     // End to end: prism reads the comment, the compiler picks the emission shape, and
     // publishing decides whether the pool's `RString` is the one the program sees.
     try expectStringEval(mem, "# frozen_string_literal: true\n\"x\".frozen?.to_s", "true");
-    try expectStringEval(mem, "\"x\".frozen?.to_s", "false");
+    try expectStringEval(mem, "\"x\".frozen?.to_s", "true");
     try expectStringEval(mem, "# frozen_string_literal: false\n\"x\".frozen?.to_s", "false");
 
     // Deduped by bytes within one sequence, so two frozen occurrences are one object.
     // Across sequences they are not — the pool is per-ISeq, where CRuby's fstring table
     // is global — which is the one place this diverges from Ruby.
     try expectStringEval(mem, "# frozen_string_literal: true\n\"x\".equal?(\"x\").to_s", "true");
-    try expectStringEval(mem, "\"x\".equal?(\"x\").to_s", "false");
+    try expectStringEval(mem, "# frozen_string_literal: false\n\"x\".equal?(\"x\").to_s", "false");
 
     // Adjacent literals follow the comment because they are joined into one literal;
     // an interpolation never does, because it always allocates.
     try expectStringEval(mem, "# frozen_string_literal: true\nx = \"a\" \"b\"\nx.frozen?.to_s", "true");
-    try expectStringEval(mem, "x = \"a\" \"b\"\nx.frozen?.to_s", "false");
+    try expectStringEval(mem, "# frozen_string_literal: false\nx = \"a\" \"b\"\nx.frozen?.to_s", "false");
     try expectStringEval(mem, "# frozen_string_literal: true\n\"n=#{1 + 1}\".frozen?.to_s", "false");
     try expectStringEval(mem, "# frozen_string_literal: true\ns = \"q\"\n\"#{s}\".equal?(s).to_s", "false");
 }
@@ -11597,7 +11599,7 @@ test "interpolating a String does not consult to_s, whatever the program redefin
     // The type test is on the object's layout, so a singleton `to_s` is skipped too —
     // there is no method lookup for it to be found by.
     try expectStringEvalAllowingRedef(mem,
-        \\s = "plain"
+        \\s = +"plain"
         \\def s.to_s
         \\  "singleton"
         \\end
@@ -12449,7 +12451,7 @@ test "eql answers raw identity, and no Ruby method can move it" {
     // Heap objects compare by pointer, not by contents, which is where this parts ways
     // from `String#eql?`.
     try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "s = \"a\"; RubyVM::TestSupport.eql(s, s)"));
-    try testing.expectEqual(Value.qfalse, try vm.evalString(mem, "RubyVM::TestSupport.eql(\"a\", \"a\")"));
+    try testing.expectEqual(Value.qfalse, try vm.evalString(mem, "RubyVM::TestSupport.eql(\"a\", \"a\".dup)"));
 
     // Nothing dispatches, so redefining every method that means equality cannot reach it.
     try testing.expectEqual(Value.qfalse, try vm.evalString(mem,

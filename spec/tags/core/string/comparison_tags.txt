@@ -2,3 +2,6 @@ fails:String#<=> with String compares the indices of the encodings when the stri
 fails:String#<=> uses the result of calling #to_str for comparison when #to_str is defined
 fails:String#<=> uses the result of calling #<=> on its argument when #<=> is defined but #to_str is not
 fails:String#<=> returns nil if argument also uses an inverse comparison for <=>
+incompatible(utf8-only):String#<=> with String ignores encoding difference
+incompatible(utf8-only):String#<=> with String returns 0 with identical ASCII-compatible bytes of different encodings
+incompatible(utf8-only):String#<=> with String returns 0 when comparing 2 empty strings but one is not ASCII-compatible

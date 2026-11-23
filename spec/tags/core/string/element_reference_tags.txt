@@ -10,3 +10,4 @@ fails:String#[] with Regexp, group raises an IndexError if there is no capture f
 fails:String#[] with Regexp, group raises an IndexError when given the empty String as a group name
 fails:String#[] with Regexp, group returns String instances
 fails:String#[] with Regexp, group sets $~ to MatchData when there is a match and nil when there's none
+incompatible(utf8-only):String#[] with index, length returns a string with the same encoding as self

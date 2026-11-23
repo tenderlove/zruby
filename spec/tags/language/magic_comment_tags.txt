@@ -34,3 +34,15 @@ fails:Magic comments in an eval can take Emacs style
 fails:Magic comments in an eval can take vim style
 fails:Magic comments in an eval determine __ENCODING__
 fails:Magic comments in an eval do not cause bytes to be mangled by passing them through the wrong encoding
+incompatible(utf8-only):Magic comments in a loaded file are case-insensitive
+incompatible(utf8-only):Magic comments in a loaded file can be after the shebang
+incompatible(utf8-only):Magic comments in a loaded file can take Emacs style
+incompatible(utf8-only):Magic comments in a loaded file can take vim style
+incompatible(utf8-only):Magic comments in a loaded file determine __ENCODING__
+incompatible(utf8-only):Magic comments in a loaded file do not cause bytes to be mangled by passing them through the wrong encoding
+incompatible(utf8-only):Magic comments in a required file are case-insensitive
+incompatible(utf8-only):Magic comments in a required file can be after the shebang
+incompatible(utf8-only):Magic comments in a required file can take Emacs style
+incompatible(utf8-only):Magic comments in a required file can take vim style
+incompatible(utf8-only):Magic comments in a required file determine __ENCODING__
+incompatible(utf8-only):Magic comments in a required file do not cause bytes to be mangled by passing them through the wrong encoding

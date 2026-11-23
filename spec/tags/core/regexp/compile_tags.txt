@@ -26,3 +26,4 @@ fails:Regexp.compile given a Regexp sets the encoding to Windows-31J if the Rege
 fails:Regexp.compile given a Regexp sets the encoding to US-ASCII if the Regexp literal has the 'n' option and the source String is ASCII only
 fails:Regexp.compile given a non-String/Regexp calls #to_str method for non-String/Regexp argument
 fails:Regexp.compile given a non-String/Regexp raises TypeError if #to_str returns non-String value
+incompatible(utf8-only):Regexp.compile given a String with escaped characters returns a Regexp with source String having the input String's encoding

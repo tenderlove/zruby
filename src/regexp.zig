@@ -1431,12 +1431,12 @@ test "matching a subject in an incompatible encoding raises" {
     // subject with a high byte shares no encoding with it: a CompatibilityError.
     _ = try vm.evalString(mem, "RE = /é/");
     _ = try vm.expectRaises(mem, vm.eCompatibilityError(),
-        \\RE.match?("\xe9".force_encoding("ASCII-8BIT"))
+        \\RE.match?("\xe9".b)
     );
 
     // A seven-bit subject is compatible with anything, so this one goes through.
     try testing.expectEqual(Value.qfalse, try vm.evalString(mem,
-        \\RE.match?("abc".force_encoding("ASCII-8BIT"))
+        \\RE.match?("abc".b)
     ));
 }
 
@@ -1460,7 +1460,7 @@ test "an unpinned pattern re-reads itself in the subject's encoding" {
     // Read as ASCII-8BIT, that same byte is not alpha — so it re-read itself
     // rather than staying on the UTF-8 it just saw.
     try testing.expectEqual(Value.qfalse, try vm.evalString(mem,
-        \\RE.match?("123\xe9".force_encoding("ASCII-8BIT"))
+        \\RE.match?("123\xe9".b)
     ));
 
     // And back to UTF-8 again, to show it re-reads every time, not once.

@@ -7,3 +7,10 @@ fails:String#concat with Integer concatenates the argument interpreted as a code
 fails:String#concat with Integer returns a BINARY string if self is US-ASCII and the argument is between 128-255 (inclusive)
 fails:String#concat with Integer raises RangeError if the argument is an invalid codepoint for self's encoding
 fails:String#concat with Integer raises RangeError if the argument is negative
+incompatible(utf8-only):String#concat when self is in an ASCII-incompatible encoding incompatible with the argument's encoding uses self's encoding if both are empty
+incompatible(utf8-only):String#concat when self is in an ASCII-incompatible encoding incompatible with the argument's encoding uses self's encoding if the argument is empty
+incompatible(utf8-only):String#concat when self is in an ASCII-incompatible encoding incompatible with the argument's encoding uses the argument's encoding if self is empty
+incompatible(utf8-only):String#concat when self is in an ASCII-incompatible encoding incompatible with the argument's encoding raises Encoding::CompatibilityError if neither are empty
+incompatible(utf8-only):String#concat when the argument is in an ASCII-incompatible encoding incompatible with self's encoding uses the argument's encoding if self is empty
+incompatible(utf8-only):String#concat when the argument is in an ASCII-incompatible encoding incompatible with self's encoding raises Encoding::CompatibilityError if neither are empty
+incompatible(utf8-only):String#concat when self and the argument are in different ASCII-compatible encodings uses the argument's encoding if self is ASCII-only

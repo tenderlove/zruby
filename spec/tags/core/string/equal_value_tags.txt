@@ -1,1 +1,5 @@
 fails:String#== returns obj == self if obj responds to to_str
+incompatible(utf8-only):String#== ignores encoding difference of compatible string
+incompatible(utf8-only):String#== considers encoding difference of incompatible string
+incompatible(utf8-only):String#== considers encoding compatibility
+incompatible(utf8-only):String#== returns true when comparing 2 empty strings but one is not ASCII-compatible

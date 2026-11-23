@@ -11,3 +11,5 @@ fails:String#byteslice with Range raises a RangeError if one of the bound is too
 fails:String#byteslice with Range works with endless ranges
 fails:String#byteslice with Range works with beginless ranges
 fails:String#byteslice on non ASCII strings returns byteslice of unicode strings
+incompatible(utf8-only):String#byteslice with index, length returns a string with the same encoding as self
+incompatible(utf8-only):String#byteslice on non ASCII strings returns a String in the same encoding as self

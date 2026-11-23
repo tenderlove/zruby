@@ -1441,7 +1441,7 @@ test "Marshal round-trips core types, links, and user hooks" {
 
     try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
         \\ a = [nil, true, false, 0, 42, -42, (1 << 30), -(1 << 30) - 1, 1 << 80, -(1 << 80)]
-        \\ b = [1.5, -0.0, 1.0 / 0.0, -1.0 / 0.0, :sym, :"utf8_\u{3042}", "hello", "bin".force_encoding("ASCII-8BIT")]
+        \\ b = [1.5, -0.0, 1.0 / 0.0, -1.0 / 0.0, :sym, :"utf8_\u{3042}", "hello", "bin".b]
         \\ c = [Rational(2, 3), Complex(1, -2), Encoding::UTF_8, Encoding::EUC_JP, String, Comparable]
         \\ Marshal.load(Marshal.dump([a, b, c])) == [a, b, c]
     ));

@@ -165,7 +165,7 @@ pub const Compiler = struct {
         const pathz = try alloc.dupeSentinel(u8, path, 0);
         defer alloc.free(pathz);
         pm_opts.filepath(pathz);
-        if (opts.frozen_string_literal) |frozen| pm_opts.frozenStringLiteral(frozen);
+        pm_opts.frozenStringLiteral(opts.frozen_string_literal orelse true);
 
         const utf8 = prism.sourceAsUtf8(alloc, code) catch |err| switch (err) {
             error.InvalidSourceEncoding => {
@@ -227,7 +227,7 @@ pub const Compiler = struct {
         try pm_opts.scopes(outer.len + 1);
         pm_opts.scope(outer.len, &.{});
         for (outer, 0..) |sc, i| pm_opts.scope(i, sc.locals);
-        if (rt.frozen_string_literal) |frozen| pm_opts.frozenStringLiteral(frozen);
+        pm_opts.frozenStringLiteral(rt.frozen_string_literal orelse true);
         pm_opts.line(line);
         pm_opts.filepath(try alloc.dupeSentinel(u8, path, 0));
         pm_opts.lockUtf8();
@@ -1489,7 +1489,7 @@ pub const Compiler = struct {
         for (chain.items, 0..) |sc, i| opts.scope(chain.items.len - 1 - i, sc.locals);
         opts.line(1);
         opts.filepath(label);
-        if (cc.frozen_string_literal) |frozen| opts.frozenStringLiteral(frozen);
+        opts.frozenStringLiteral(cc.frozen_string_literal orelse true);
         opts.lockUtf8();
 
         const parser = try prism.Prism.init(cc.allocator, code, opts);

@@ -1,1 +1,12 @@
 fails:Encoding::Converter.new calls #to_hash to convert the options argument to a Hash if not an Integer
+incompatible(utf8-only):Encoding::Converter.new accepts a String for the source encoding
+incompatible(utf8-only):Encoding::Converter.new accepts a String for the destination encoding
+incompatible(utf8-only):Encoding::Converter.new accepts an Encoding object for the source encoding
+incompatible(utf8-only):Encoding::Converter.new accepts an Encoding object for the destination encoding
+incompatible(utf8-only):Encoding::Converter.new calls #to_str to convert the source encoding argument to an encoding name
+incompatible(utf8-only):Encoding::Converter.new calls #to_str to convert the destination encoding argument to an encoding name
+incompatible(utf8-only):Encoding::Converter.new sets replacement from the options Hash
+incompatible(utf8-only):Encoding::Converter.new calls #to_str to convert the replacement object to a String
+incompatible(utf8-only):Encoding::Converter.new accepts an empty String for the replacement object
+incompatible(utf8-only):Encoding::Converter.new when passed nil for the replacement object when the destination encoding is not UTF-8 sets the replacement String to '\uFFFD'
+incompatible(utf8-only):Encoding::Converter.new when passed nil for the replacement object when the destination encoding is not UTF-8 sets the replacement String encoding to UTF-8

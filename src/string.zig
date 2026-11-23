@@ -1534,7 +1534,7 @@ test "String#hash reads the bytes it is given" {
     // a difference in any byte — or in how many there are — separates them.
     const bytes = try vm.evalString(mem,
         \\a = "abc"
-        \\b = "abc"
+        \\b = a.dup
         \\[!a.equal?(b), a.hash == b.hash,
         \\ !("abc".hash == "abd".hash),
         \\ !("abc".hash == "ab".hash),
@@ -1639,7 +1639,7 @@ test "String#+@ copies a frozen string and answers a mutable one, or hands back 
         \\frozen = "abc".freeze
         \\thawed = +frozen
         \\thawed << "d"
-        \\mutable = "xyz"
+        \\mutable = "xyz".dup
         \\[thawed, thawed.frozen?, thawed.equal?(frozen), (+mutable).equal?(mutable)]
     )).cast(RArray);
 
@@ -2197,7 +2197,7 @@ test "a string keeps its first ivar in its fields word and spills the second" {
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
     const out = try vm.evalString(mem,
-        \\s = "hello"
+        \\s = +"hello"
         \\s.instance_variable_set(:@a, [1])
         \\one = RubyVM::Shape.of(s)
         \\s.instance_variable_set(:@b, "two")

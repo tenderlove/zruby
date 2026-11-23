@@ -1,1 +1,2 @@
 fails:Struct.new processes passed block with instance_eval
+incompatible(utf8-only):Struct.new allows non-ASCII member name

@@ -1144,8 +1144,8 @@ test "force_encoding accepts only UTF-8 and binary, and US-ASCII means UTF-8" {
     defer vm.deinit(mem);
 
     const out = try vm.evalString(mem,
-        \\named = begin; "a".force_encoding("Shift_JIS"); rescue => e; [e.class, e.message]; end
-        \\[named, "a".force_encoding("US-ASCII").encoding, "a".force_encoding(Encoding::BINARY).encoding, Encoding::US_ASCII.equal?(Encoding::UTF_8), Encoding::Shift_JIS.name].inspect
+        \\named = begin; (+"a").force_encoding("Shift_JIS"); rescue => e; [e.class, e.message]; end
+        \\[named, (+"a").force_encoding("US-ASCII").encoding, (+"a").force_encoding(Encoding::BINARY).encoding, Encoding::US_ASCII.equal?(Encoding::UTF_8), Encoding::Shift_JIS.name].inspect
     );
     try testing.expectEqualStrings(
         \\[[ArgumentError, "a String is UTF-8 or ASCII-8BIT; convert Shift_JIS bytes with encode(\"UTF-8\", \"Shift_JIS\")"], #<Encoding:UTF-8>, #<Encoding:BINARY (ASCII-8BIT)>, true, "Shift_JIS"]

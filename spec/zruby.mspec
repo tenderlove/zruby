@@ -13,6 +13,9 @@ class MSpecScript
     line.split("\t", 2).last
   } : []
 
+  # Deliberate differences from CRuby, tagged `incompatible(reason):`.
+  set :ci_xtags, ['incompatible']
+
   set :ci_files, (
     Dir['spec/ruby/{language,core,library,command_line,security}/**/*_spec.rb'].sort - excluded
   )

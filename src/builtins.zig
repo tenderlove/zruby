@@ -2239,7 +2239,7 @@ test "equal? is identity and ignores ==" {
         \\x.equal?(x)
     ));
     // Two heap objects with equal contents are still two objects.
-    try testing.expectEqual(Value.qfalse, try vm.evalString(mem, "\"a\".equal?(\"a\")"));
+    try testing.expectEqual(Value.qfalse, try vm.evalString(mem, "\"a\".equal?(\"a\".dup)"));
 
     // Immediates are the same word, so identity holds without any allocation.
     try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "5.equal?(5)"));
@@ -2267,8 +2267,8 @@ test "String#hash is over the bytes, not the address" {
 
     // Two distinct objects — `equal?` says so — with one hash between them. Identity
     // hashing cannot produce this, which is the whole point of the change.
-    try testing.expectEqual(Value.qfalse, try vm.evalString(mem, "\"abc\".equal?(\"abc\")"));
-    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "\"abc\".hash == \"abc\".hash"));
+    try testing.expectEqual(Value.qfalse, try vm.evalString(mem, "\"abc\".equal?(\"abc\".dup)"));
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "\"abc\".hash == \"abc\".dup.hash"));
 
     try testing.expectEqual(Value.qfalse, try vm.evalString(mem, "\"abc\".hash == \"abd\".hash"));
     try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "\"\".hash == \"\".hash"));
@@ -4503,7 +4503,7 @@ test "String#strip, lstrip and rstrip drop NUL and ASCII whitespace, the bang fo
         \\err = begin; f.strip!; rescue FrozenError => e; e.class; end
         \\["\0 \t\n\v\f\r a \0\n".strip, "\0 a".lstrip, "a \0".rstrip, "  a ".lstrip, "  a ".rstrip,
         \\ "".strip, " \t".strip, "abc".strip, "a b".strip, "  héllo  ".strip,
-        \\ "abc".strip!, "abc".lstrip!, "abc".rstrip!,
+        \\ (+"abc").strip!, (+"abc").lstrip!, (+"abc").rstrip!,
         \\ s.strip!, s, s.strip!, t.lstrip!, t, t.lstrip!, u.rstrip!, u, u.rstrip!,
         \\ f.strip, err].inspect
     );

@@ -1,2 +1,3 @@
 fails:String#to_sym ignores existing symbols with different encoding
 fails:String#to_sym raises an EncodingError for UTF-8 String containing invalid bytes
+incompatible(utf8-only):String#to_sym returns a UTF-16LE Symbol for a UTF-16LE String containing non US-ASCII characters
