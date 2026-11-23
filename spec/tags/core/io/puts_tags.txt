@@ -1,1 +1,0 @@
-fails:IO#puts returns general object info if :to_s does not return a string

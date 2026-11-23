@@ -748,10 +748,6 @@ no_finish ()	spec/ruby/core/complex/equal_value_spec.rb
 no_finish ()	spec/ruby/core/hash/equal_value_spec.rb
 no_finish ()	spec/ruby/core/integer/left_shift_spec.rb
 no_finish ()	spec/ruby/core/integer/right_shift_spec.rb
-no_finish ()	spec/ruby/core/io/close_spec.rb
-no_finish ()	spec/ruby/core/io/copy_stream_spec.rb
-no_finish ()	spec/ruby/core/io/each_line_spec.rb
-no_finish ()	spec/ruby/core/io/select_spec.rb
 no_finish ()	spec/ruby/core/kernel/exit_spec.rb
 no_finish ()	spec/ruby/core/kernel/printf_spec.rb
 no_finish ()	spec/ruby/core/kernel/require_spec.rb

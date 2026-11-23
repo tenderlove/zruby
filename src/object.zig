@@ -1003,6 +1003,33 @@ pub const RObject = struct {
         return Value.fromBool(obj.get().ivarDefined(rt, id));
     }
 
+    pub fn objInstanceVariables(rt: *Runtime, recv: Value) Error!Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const obj = scope.holdRef(recv);
+        const out = scope.hold(RArray, try RArray.init(rt, 0, rt.cArray));
+        if (!obj.get().isHeapObject()) return out.get();
+
+        const word = obj.get().header().shape();
+        if (word.layout == .none or word.id == .root) return out.get();
+
+        const count = rt.shapes.at(word.id).field_count;
+        var names: [256]SymbolId = undefined;
+        var cur = word.id;
+        while (cur != .root) {
+            const sh = rt.shapes.at(cur);
+            names[sh.field_count - 1] = sh.edge_name;
+            cur = sh.parent;
+        }
+
+        for (0..count) |i| {
+            if (names[i] == rt.id_object_id) continue;
+            if (obj.get().header().fieldsBase()[i] == Value.qundef) continue;
+            try out.ptr().push(rt, Value.fromSymbolId(names[i]));
+        }
+        return out.get();
+    }
+
     fn objMethods(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
         if (args.len > 1) return rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 0..1)", .{args.len});
         if (args.len > 0 and !args[0].isTruthy()) {
@@ -1046,6 +1073,7 @@ pub const RObject = struct {
         try rt.defineFrozenMethod(rt.mKernel, "instance_variable_set", objInstanceVariableSet);
         try rt.defineFrozenMethod(rt.mKernel, "instance_variable_get", objInstanceVariableGet);
         try rt.defineFrozenMethod(rt.mKernel, "instance_variable_defined?", objInstanceVariableDefinedP);
+        try rt.defineFrozenMethod(rt.mKernel, "instance_variables", objInstanceVariables);
         try rt.defineEntry(rt.mKernel, try rt.intern("send"), .{ .frame_special = .{ .kind = .send, .arity = -1, .lock = .frozen } }, .public);
         try rt.defineEntry(rt.mKernel, try rt.intern("public_send"), .{ .frame_special = .{ .kind = .public_send, .arity = -1, .lock = .frozen } }, .public);
         try rt.defineFrameSpecialFrozenMethod(rt.mKernel, "block_given?", .block_given, 0);
@@ -1344,6 +1372,7 @@ pub fn forEachReference(
             if (f.fields.isHeapObject()) visit(ctx, &f.fields);
             if (f.ecopts.isHeapObject()) visit(ctx, &f.ecopts);
             if (f.pushback.isHeapObject()) visit(ctx, &f.pushback);
+            if (f.wbuf.isHeapObject()) visit(ctx, &f.wbuf);
         },
         .bignum => {
             const b = v.cast(RBignum);

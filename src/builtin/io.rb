@@ -1056,6 +1056,7 @@ class IO
   #: (boolish) -> bool
   def sync= val
     raise IOError, "closed stream" if closed?
+    Primitive.rb_builtin_io_set_sync(self, val)
     @sync = !!val
   end
 
@@ -1084,8 +1085,7 @@ class IO
   # @frozen
   #: () -> IO
   def flush
-    raise IOError, "closed stream" if closed?
-    self
+    Primitive.rb_builtin_io_flush(self)
   end
 end
 

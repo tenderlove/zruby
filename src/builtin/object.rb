@@ -61,7 +61,31 @@ module Kernel
   # @frozen
   #: () -> String
   def inspect
-    "#<" + self.class.name + ":0x" + sprintf("%016x", Primitive.address_of(self)) + ">"
+    cls = ::Kernel.instance_method(:class).bind_call(self)
+    cls_name = cls.name || cls.to_s
+    prefix = "#<" + cls_name + ":0x" + ::Kernel.sprintf("%016x", Primitive.address_of(self))
+    all_ivars = Primitive.rb_obj_ivars(self)
+    return prefix + ">" if all_ivars.empty?
+    return prefix + " ...>" unless Primitive.rb_recursion_push(:inspect, self, nil)
+    begin
+      ivars = begin
+        __send__(:instance_variables_to_inspect)
+      rescue NoMethodError
+        nil
+      end
+      if ivars.nil?
+        ivars = all_ivars
+      elsif Primitive.rb_builtin_is_array(ivars)
+        ivars = ivars.select { |iv| iv.is_a?(Symbol) && all_ivars.include?(iv) }
+      else
+        ::Kernel.raise TypeError, "Expected #instance_variables_to_inspect to return an Array or nil, but it returned #{ivars.class}"
+      end
+      return prefix + ">" if ivars.empty?
+      parts = ivars.map { |iv| "#{iv}=#{Primitive.rb_getiv(self, iv).inspect}" }
+      prefix + " " + parts.join(", ") + ">"
+    ensure
+      Primitive.rb_recursion_pop(:inspect, self, nil)
+    end
   end
 
   # @frozen

@@ -1,5 +1,0 @@
-fails:Kernel#inspect returns a String for an object without #class method
-fails:Kernel#inspect calls #instance_variables_to_inspect private method to know which variables to display
-fails:Kernel#inspect displays all instance variables if #instance_variables_to_inspect returns nil
-fails:Kernel#inspect displays all instance variables if #instance_variables_to_inspect is not defined
-fails:Kernel#inspect raises an error if #instance_variables_to_inspect returns an invalid value

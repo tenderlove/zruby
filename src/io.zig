@@ -37,12 +37,18 @@ pub const RIO = struct {
     lineno: i64 = 0,
     binmode: bool = false,
     textmode: bool = false,
+    buf_flags: u8 = 0,
     ext_enc: ?encoding.Index = null,
     int_enc: ?encoding.Index = null,
     ecflags: u32 = 0,
     ecopts: Value = Value.qnil,
     pushback: Value = Value.qnil,
+    wbuf: Value = Value.qnil,
     c_fptr: ?*CRbIoT = null,
+
+    pub const BUF_READ: u8 = 1 << 0;
+    pub const BUF_WRITE: u8 = 1 << 1;
+    pub const EXPLICIT_NOSYNC: u8 = 1 << 2;
 
     pub const CRbIoT = extern struct {
         self: usize,
@@ -329,6 +335,19 @@ pub fn builtinIoWrite(rt: *Runtime, recv: Value, str: Value) Error!Value {
                 str_h.set(try rt.newStringIn(buf, .ascii_8bit));
             }
         }
+    }
+
+    io_h.ptr().buf_flags = (io_h.ptr().buf_flags & ~RIO.BUF_READ) | RIO.BUF_WRITE;
+    if ((io_h.ptr().buf_flags & RIO.EXPLICIT_NOSYNC) != 0 and !io_h.ptr().regular) {
+        const len = str_h.ptr().slice().len;
+        if (!io_h.ptr().wbuf.isString()) {
+            const s = try rt.newStringIn(str_h.ptr().slice(), .ascii_8bit);
+            rt.heap.writeRef(io_h.get(), &io_h.ptr().wbuf, s);
+        } else {
+            const wb = scope.holdRef(io_h.ptr().wbuf);
+            _ = try RString.builtinStrAppendRaw(rt, wb.get(), str_h.get());
+        }
+        return Value.fromInt(@intCast(len));
     }
 
     var off: usize = 0;
@@ -649,6 +668,8 @@ pub fn builtinIoRead(rt: *Runtime, recv: Value, len_arg: Value, outbuf_arg: Valu
     const io_h = scope.hold(RIO, recv);
     const out_h = if (!outbuf_arg.isNil()) scope.holdRef(outbuf_arg) else null;
 
+    io_h.ptr().buf_flags &= ~(RIO.BUF_READ | RIO.BUF_WRITE);
+
     if (want == 0) {
         if (out_h) |oh| return try writeOutbuf(rt, oh, "");
         return rt.newStringIn("", .ascii_8bit);
@@ -738,6 +759,8 @@ pub fn builtinIoGets(rt: *Runtime, recv: Value, sep_val: Value, limit_val: Value
     const io_h = scope.hold(RIO, recv);
     const sep_h = scope.holdRef(sep_val);
 
+    io_h.ptr().buf_flags &= ~RIO.BUF_WRITE;
+
     if (limit == 0) return try decodeIoString(rt, io_h.ptr(), "");
 
     var buf: std.ArrayList(u8) = .empty;
@@ -801,6 +824,7 @@ pub fn builtinIoGets(rt: *Runtime, recv: Value, sep_val: Value, limit_val: Value
         }
     }
     if (buf.items.len == 0) return Value.qnil;
+    io_h.ptr().buf_flags |= RIO.BUF_READ;
     io_h.ptr().lineno += 1;
     try rt.globalSet(try rt.intern("$."), Value.fromInt(io_h.ptr().lineno));
     return try decodeIoString(rt, io_h.ptr(), buf.items);
@@ -870,11 +894,13 @@ pub fn builtinIoReadNonblock(rt: *Runtime, recv: Value, len_arg: Value, outbuf_a
             if (out_h) |oh| try RString.setLen(rt, oh.get(), 0);
             return rt.raiseWith(rt.eIOError, "not opened for reading");
         }
+        cur_io.buf_flags &= ~RIO.BUF_WRITE;
+        if (!allow_pushback and (pushbackLen(cur_io) > 0 or (cur_io.buf_flags & RIO.BUF_READ) != 0)) {
+            if (out_h) |oh| try RString.setLen(rt, oh.get(), 0);
+            return rt.raiseWith(rt.eIOError, "sysread for buffered IO");
+        }
+        cur_io.buf_flags &= ~RIO.BUF_READ;
         if (pushbackLen(cur_io) > 0) {
-            if (!allow_pushback) {
-                if (out_h) |oh| try RString.setLen(rt, oh.get(), 0);
-                return rt.raiseWith(rt.eIOError, "sysread for buffered IO");
-            }
             var pb_count: usize = 0;
             while (pb_count < maxlen) {
                 const b = popPushbackByte(cur_io) orelse break;
@@ -969,10 +995,18 @@ pub fn builtinIoWriteNonblock(rt: *Runtime, recv: Value, str: Value, exception_a
     var str_h = scope.hold(RString, str);
 
     const rio0 = io_h.ptr();
-    if (!rio0.binmode and (rio0.ecflags & (transcode.CRLF_NEWLINE_DECORATOR | transcode.CR_NEWLINE_DECORATOR)) != 0) {
+    rio0.buf_flags &= ~RIO.BUF_READ;
+    if ((rio0.buf_flags & RIO.BUF_WRITE) != 0) {
+        rio0.buf_flags &= ~RIO.BUF_WRITE;
+        if (blocking) {
+            try rt.warn(null, null, "syswrite for buffered IO");
+        }
+    }
+    const rio1 = io_h.ptr();
+    if (!rio1.binmode and (rio1.ecflags & (transcode.CRLF_NEWLINE_DECORATOR | transcode.CR_NEWLINE_DECORATOR)) != 0) {
         const raw = str_h.ptr().slice();
         if (std.mem.indexOfScalar(u8, raw, '\n') != null) {
-            if ((rio0.ecflags & transcode.CRLF_NEWLINE_DECORATOR) != 0) {
+            if ((rio1.ecflags & transcode.CRLF_NEWLINE_DECORATOR) != 0) {
                 var nl_count: usize = 0;
                 for (raw) |c| {
                     if (c == '\n') nl_count += 1;
@@ -1371,11 +1405,63 @@ pub fn builtinIoSelect(rt: *Runtime, reads_arg: Value, writes_arg: Value, except
     }
 }
 
+pub fn builtinIoSetSync(rt: *Runtime, recv: Value, val: Value) Error!Value {
+    const rio = try castIO(rt, recv);
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    if (val.isTruthy()) {
+        rio.buf_flags &= ~RIO.EXPLICIT_NOSYNC;
+        _ = try builtinIoFlush(rt, recv);
+    } else {
+        rio.buf_flags |= RIO.EXPLICIT_NOSYNC;
+    }
+    return Value.fromBool(val.isTruthy());
+}
+
+pub fn builtinIoFlush(rt: *Runtime, recv: Value) Error!Value {
+    const rio0 = try castIO(rt, recv);
+    if (rio0.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    rio0.buf_flags &= ~(RIO.BUF_READ | RIO.BUF_WRITE);
+    if (!rio0.wbuf.isString() or rio0.wbuf.cast(RString).len == 0) return recv;
+
+    const scope = rt.newScope();
+    defer scope.release();
+    const io_h = scope.hold(RIO, recv);
+    const str_h = scope.hold(RString, rio0.wbuf);
+
+    var off: usize = 0;
+    while (true) {
+        const rio = io_h.ptr();
+        if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+        const bytes = str_h.ptr().slice();
+        if (off >= bytes.len) break;
+        switch (writeOnceErrno(rio.fd, bytes[off..])) {
+            .ok => |n| off += n,
+            .again => {
+                try rt.checkThreadInterrupt(true);
+                rt.scheduler.parkOnFd(rio.fd, .write, rio.fifo) catch
+                    return rt.raiseWith(rt.eIOError, "IO write failed");
+                try rt.checkInterruptsBlocking();
+            },
+            .err => |e| return errno.raise(rt, e, null, null),
+        }
+    }
+    io_h.ptr().wbuf = Value.qnil;
+    return io_h.get();
+}
+
 pub fn builtinIoClose(rt: *Runtime, recv: Value) Error!Value {
     const scope = rt.newScope();
     defer scope.release();
     const io_h = scope.hold(RIO, recv);
     _ = try castIO(rt, recv);
+    var flush_err: ?Error = null;
+    if (io_h.ptr().fd >= 0 and io_h.ptr().wbuf.isString() and io_h.ptr().wbuf.cast(RString).len > 0) {
+        _ = builtinIoFlush(rt, io_h.get()) catch |err| {
+            flush_err = err;
+        };
+        io_h.ptr().wbuf = Value.qnil;
+    }
+    io_h.ptr().buf_flags &= ~(RIO.BUF_READ | RIO.BUF_WRITE);
     const fd = io_h.ptr().fd;
     if (io_h.ptr().autoclose) {
         io_h.ptr().closeFd();
@@ -1383,6 +1469,7 @@ pub fn builtinIoClose(rt: *Runtime, recv: Value) Error!Value {
         io_h.ptr().fd = -1;
     }
     if (fd >= 0) rt.scheduler.wakeFd(fd);
+    if (flush_err) |err| return err;
     const pid = io_h.ptr().pid;
     if (pid <= 0) return Value.qnil;
     io_h.ptr().pid = -1;
@@ -1497,6 +1584,7 @@ pub fn builtinIoRewind(rt: *Runtime, recv: Value) Error!Value {
     const rio = try castIO(rt, recv);
     if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
     rio.pushback = Value.qnil;
+    rio.buf_flags &= ~(RIO.BUF_READ | RIO.BUF_WRITE);
     rio.lineno = 0;
     if (rio.regular) {
         rio.offset = 0;
@@ -1511,9 +1599,11 @@ pub fn builtinIoRewind(rt: *Runtime, recv: Value) Error!Value {
 fn seekCommon(rt: *Runtime, recv: Value, amount_arg: Value, whence_arg: Value, is_sysseek: bool) Error!Value {
     const rio = try castIO(rt, recv);
     if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
-    if (is_sysseek and pushbackLen(rio) > 0) {
+    rio.buf_flags &= ~RIO.BUF_WRITE;
+    if (is_sysseek and (pushbackLen(rio) > 0 or (rio.buf_flags & RIO.BUF_READ) != 0)) {
         return rt.raiseWith(rt.eIOError, "sysseek for buffered IO");
     }
+    if (!is_sysseek) rio.buf_flags &= ~RIO.BUF_READ;
     if (!amount_arg.isFixnum()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(amount_arg)});
     const amount: i64 = amount_arg.toInt();
 
