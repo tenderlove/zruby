@@ -1,0 +1,2 @@
+incompatible(utf8-only):MatchData#pre_match sets the encoding to the encoding of the source String
+incompatible(utf8-only):MatchData#pre_match sets an empty result to the encoding of the source String

@@ -1,0 +1,3 @@
+incompatible(utf8-only):Encoding::Converter.search_convpath returns an Array with a single element if there is a direct converter
+incompatible(utf8-only):Encoding::Converter.search_convpath returns multiple encoding pairs when direct conversion is impossible
+incompatible(utf8-only):Encoding::Converter.search_convpath indicates if crlf_newline conversion would occur

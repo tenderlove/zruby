@@ -1,0 +1,1 @@
+incompatible(utf8-only):Dir#to_path returns a String with the same encoding as the argument to .open

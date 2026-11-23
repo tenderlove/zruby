@@ -1,0 +1,1 @@
+incompatible(utf8-only):String#ord raises ArgumentError if the character is broken

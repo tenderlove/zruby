@@ -1,0 +1,3 @@
+incompatible(utf8-only):Encoding::Converter#primitive_convert sets the destination buffer's encoding to the destination encoding if the conversion succeeded
+incompatible(utf8-only):Encoding::Converter#primitive_convert sets the destination buffer's encoding to the destination encoding if the conversion failed
+incompatible(utf8-only):Encoding::Converter#primitive_convert keeps removing invalid bytes from the source buffer

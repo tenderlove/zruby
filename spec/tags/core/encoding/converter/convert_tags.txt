@@ -1,0 +1,5 @@
+incompatible(utf8-only):Encoding::Converter#convert returns a String
+incompatible(utf8-only):Encoding::Converter#convert sets the encoding of the result to the target encoding
+incompatible(utf8-only):Encoding::Converter#convert transcodes the given String to the target encoding
+incompatible(utf8-only):Encoding::Converter#convert allows Strings of different encodings to the source encoding
+incompatible(utf8-only):Encoding::Converter#convert reuses the given encoding pair if called multiple times

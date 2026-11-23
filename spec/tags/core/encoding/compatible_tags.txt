@@ -1,0 +1,296 @@
+incompatible(utf8-only):Encoding.compatible? String, String when the first's Encoding is ASCII compatible and ASCII only returns the first's Encoding if the second is ASCII compatible and ASCII only
+incompatible(utf8-only):Encoding.compatible? String, String when the first's Encoding is ASCII compatible and ASCII only returns the second's Encoding if the second is ASCII compatible but not ASCII only
+incompatible(utf8-only):Encoding.compatible? String, String when the first's Encoding is ASCII compatible and ASCII only returns nil if the second's Encoding is not ASCII compatible
+incompatible(utf8-only):Encoding.compatible? String, String when the first's Encoding is not ASCII compatible returns nil when the second String is US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String when the first's Encoding is not ASCII compatible returns nil when the second String is BINARY and ASCII only
+incompatible(utf8-only):Encoding.compatible? String, String when the first's Encoding is not ASCII compatible returns nil when the second String is BINARY but not ASCII only
+incompatible(utf8-only):Encoding.compatible? String, String when the first's Encoding is not ASCII compatible returns the Encoding when the second's Encoding is not ASCII compatible but the same as the first's Encoding
+incompatible(utf8-only):Encoding.compatible? String, String when the first's Encoding is invalid returns nil when the second's Encoding is invalid and ASCII only
+incompatible(utf8-only):Encoding.compatible? String, String when the first's Encoding is invalid returns nil when the second's Encoding is invalid and not ASCII only
+incompatible(utf8-only):Encoding.compatible? String, String when the first String is empty and the second is not and the first's Encoding is ASCII compatible returns the second's encoding when the second String is not ASCII only
+incompatible(utf8-only):Encoding.compatible? String, String when the first String is empty and the second is not when the first's Encoding is not ASCII compatible returns the second string's encoding
+incompatible(utf8-only):Encoding.compatible? String, String when the second String is empty returns the first Encoding
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "" in US-ASCII and "" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "" in US-ASCII and "\x01\x01" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "" in US-ASCII and "\x01\x81" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "" in US-ASCII and "" in UTF-8
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "" in US-ASCII and "\x01\x01" in UTF-8
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "" in US-ASCII and "" in ASCII-8BIT
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "" in US-ASCII and "\x01\x01" in ASCII-8BIT
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "" in US-ASCII and "" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "" in US-ASCII and "\x01\x01" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "" in US-ASCII and "\x01\x81" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "" in US-ASCII and "" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-16BE for "" in US-ASCII and "ā" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-16BE for "" in US-ASCII and "Ɓ" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "" in US-ASCII and "" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-2022-JP for "" in US-ASCII and "\x01\x01" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-2022-JP for "" in US-ASCII and "\x01\x81" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "\x01\x01" in US-ASCII and "" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "\x01\x01" in US-ASCII and "\x01\x01" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "\x01\x01" in US-ASCII and "\x01\x81" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "\x01\x01" in US-ASCII and "" in UTF-8
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "\x01\x01" in US-ASCII and "\x01\x01" in UTF-8
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "\x01\x01" in US-ASCII and "" in ASCII-8BIT
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "\x01\x01" in US-ASCII and "\x01\x01" in ASCII-8BIT
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "\x01\x01" in US-ASCII and "" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "\x01\x01" in US-ASCII and "\x01\x01" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "\x01\x01" in US-ASCII and "\x01\x81" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "\x01\x01" in US-ASCII and "" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x01" in US-ASCII and "ā" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x01" in US-ASCII and "Ɓ" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "\x01\x01" in US-ASCII and "" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x01" in US-ASCII and "\x01\x01" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x01" in US-ASCII and "\x01\x81" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "\x01\x81" in US-ASCII and "" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "\x01\x81" in US-ASCII and "\x01\x01" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "\x01\x81" in US-ASCII and "\x01\x81" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "\x01\x81" in US-ASCII and "" in UTF-8
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "\x01\x81" in US-ASCII and "\x01\x01" in UTF-8
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x81" in US-ASCII and "\x01\x81" in UTF-8
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "\x01\x81" in US-ASCII and "" in ASCII-8BIT
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "\x01\x81" in US-ASCII and "\x01\x01" in ASCII-8BIT
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "\x01\x81" in US-ASCII and "" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "\x01\x81" in US-ASCII and "\x01\x01" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x81" in US-ASCII and "\x01\x81" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "\x01\x81" in US-ASCII and "" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x81" in US-ASCII and "ā" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x81" in US-ASCII and "Ɓ" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "\x01\x81" in US-ASCII and "" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x81" in US-ASCII and "\x01\x01" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x81" in US-ASCII and "\x01\x81" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "" in UTF-8 and "\x01\x81" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-8 for "" in UTF-8 and "" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-8 for "" in UTF-8 and "\x01\x01" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "" in UTF-8 and "\x01\x81" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-8 for "" in UTF-8 and "" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-16BE for "" in UTF-8 and "ā" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-16BE for "" in UTF-8 and "Ɓ" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-8 for "" in UTF-8 and "" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-2022-JP for "" in UTF-8 and "\x01\x01" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-2022-JP for "" in UTF-8 and "\x01\x81" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "\x01\x01" in UTF-8 and "\x01\x81" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-8 for "\x01\x01" in UTF-8 and "" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-8 for "\x01\x01" in UTF-8 and "\x01\x01" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "\x01\x01" in UTF-8 and "\x01\x81" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-8 for "\x01\x01" in UTF-8 and "" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x01" in UTF-8 and "ā" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x01" in UTF-8 and "Ɓ" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-8 for "\x01\x01" in UTF-8 and "" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x01" in UTF-8 and "\x01\x01" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x01" in UTF-8 and "\x01\x81" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x81" in UTF-8 and "\x01\x81" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-8 for "\x01\x81" in UTF-8 and "" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-8 for "\x01\x81" in UTF-8 and "\x01\x01" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x81" in UTF-8 and "\x01\x81" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-8 for "\x01\x81" in UTF-8 and "" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x81" in UTF-8 and "ā" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x81" in UTF-8 and "Ɓ" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-8 for "\x01\x81" in UTF-8 and "" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x81" in UTF-8 and "\x01\x01" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x81" in UTF-8 and "\x01\x81" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "" in ASCII-8BIT and "\x01\x81" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ASCII-8BIT for "" in ASCII-8BIT and "" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ASCII-8BIT for "" in ASCII-8BIT and "\x01\x01" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "" in ASCII-8BIT and "\x01\x81" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ASCII-8BIT for "" in ASCII-8BIT and "" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-16BE for "" in ASCII-8BIT and "ā" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-16BE for "" in ASCII-8BIT and "Ɓ" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ASCII-8BIT for "" in ASCII-8BIT and "" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-2022-JP for "" in ASCII-8BIT and "\x01\x01" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-2022-JP for "" in ASCII-8BIT and "\x01\x81" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "\x01\x01" in ASCII-8BIT and "\x01\x81" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ASCII-8BIT for "\x01\x01" in ASCII-8BIT and "" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ASCII-8BIT for "\x01\x01" in ASCII-8BIT and "\x01\x01" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "\x01\x01" in ASCII-8BIT and "\x01\x81" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ASCII-8BIT for "\x01\x01" in ASCII-8BIT and "" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x01" in ASCII-8BIT and "ā" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x01" in ASCII-8BIT and "Ɓ" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ASCII-8BIT for "\x01\x01" in ASCII-8BIT and "" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x01" in ASCII-8BIT and "\x01\x01" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x01" in ASCII-8BIT and "\x01\x81" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ASCII-8BIT for "\x01\x81" in ASCII-8BIT and "" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ASCII-8BIT for "\x01\x81" in ASCII-8BIT and "\x01\x01" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x81" in ASCII-8BIT and "\x01\x81" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ASCII-8BIT for "\x01\x81" in ASCII-8BIT and "" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x81" in ASCII-8BIT and "ā" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x81" in ASCII-8BIT and "Ɓ" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ASCII-8BIT for "\x01\x81" in ASCII-8BIT and "" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x81" in ASCII-8BIT and "\x01\x01" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x81" in ASCII-8BIT and "\x01\x81" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "" in ISO-8859-1 and "" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "" in ISO-8859-1 and "\x01\x01" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "" in ISO-8859-1 and "\x01\x81" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "" in ISO-8859-1 and "" in UTF-8
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "" in ISO-8859-1 and "\x01\x01" in UTF-8
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-8 for "" in ISO-8859-1 and "\x01\x81" in UTF-8
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "" in ISO-8859-1 and "" in ASCII-8BIT
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "" in ISO-8859-1 and "\x01\x01" in ASCII-8BIT
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ASCII-8BIT for "" in ISO-8859-1 and "\x01\x81" in ASCII-8BIT
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "" in ISO-8859-1 and "" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "" in ISO-8859-1 and "\x01\x01" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "" in ISO-8859-1 and "\x01\x81" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "" in ISO-8859-1 and "" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-16BE for "" in ISO-8859-1 and "ā" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-16BE for "" in ISO-8859-1 and "Ɓ" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "" in ISO-8859-1 and "" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-2022-JP for "" in ISO-8859-1 and "\x01\x01" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-2022-JP for "" in ISO-8859-1 and "\x01\x81" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "\x01\x01" in ISO-8859-1 and "" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "\x01\x01" in ISO-8859-1 and "\x01\x01" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "\x01\x01" in ISO-8859-1 and "\x01\x81" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "\x01\x01" in ISO-8859-1 and "" in UTF-8
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "\x01\x01" in ISO-8859-1 and "\x01\x01" in UTF-8
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-8 for "\x01\x01" in ISO-8859-1 and "\x01\x81" in UTF-8
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "\x01\x01" in ISO-8859-1 and "" in ASCII-8BIT
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "\x01\x01" in ISO-8859-1 and "\x01\x01" in ASCII-8BIT
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ASCII-8BIT for "\x01\x01" in ISO-8859-1 and "\x01\x81" in ASCII-8BIT
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "\x01\x01" in ISO-8859-1 and "" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "\x01\x01" in ISO-8859-1 and "\x01\x01" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "\x01\x01" in ISO-8859-1 and "\x01\x81" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "\x01\x01" in ISO-8859-1 and "" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x01" in ISO-8859-1 and "ā" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x01" in ISO-8859-1 and "Ɓ" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "\x01\x01" in ISO-8859-1 and "" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x01" in ISO-8859-1 and "\x01\x01" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x01" in ISO-8859-1 and "\x01\x81" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "\x01\x81" in ISO-8859-1 and "" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "\x01\x81" in ISO-8859-1 and "\x01\x01" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x81" in ISO-8859-1 and "\x01\x81" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "\x01\x81" in ISO-8859-1 and "" in UTF-8
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "\x01\x81" in ISO-8859-1 and "\x01\x01" in UTF-8
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x81" in ISO-8859-1 and "\x01\x81" in UTF-8
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "\x01\x81" in ISO-8859-1 and "" in ASCII-8BIT
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "\x01\x81" in ISO-8859-1 and "\x01\x01" in ASCII-8BIT
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x81" in ISO-8859-1 and "\x01\x81" in ASCII-8BIT
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "\x01\x81" in ISO-8859-1 and "" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "\x01\x81" in ISO-8859-1 and "\x01\x01" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "\x01\x81" in ISO-8859-1 and "\x01\x81" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "\x01\x81" in ISO-8859-1 and "" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x81" in ISO-8859-1 and "ā" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x81" in ISO-8859-1 and "Ɓ" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "\x01\x81" in ISO-8859-1 and "" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x81" in ISO-8859-1 and "\x01\x01" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x81" in ISO-8859-1 and "\x01\x81" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-16BE for "" in UTF-16BE and "" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "" in UTF-16BE and "\x01\x01" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "" in UTF-16BE and "\x01\x81" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-16BE for "" in UTF-16BE and "" in UTF-8
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-8 for "" in UTF-16BE and "\x01\x01" in UTF-8
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-8 for "" in UTF-16BE and "\x01\x81" in UTF-8
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-16BE for "" in UTF-16BE and "" in ASCII-8BIT
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ASCII-8BIT for "" in UTF-16BE and "\x01\x01" in ASCII-8BIT
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ASCII-8BIT for "" in UTF-16BE and "\x01\x81" in ASCII-8BIT
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-16BE for "" in UTF-16BE and "" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "" in UTF-16BE and "\x01\x01" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "" in UTF-16BE and "\x01\x81" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-16BE for "" in UTF-16BE and "" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-16BE for "" in UTF-16BE and "ā" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-16BE for "" in UTF-16BE and "Ɓ" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-16BE for "" in UTF-16BE and "" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-2022-JP for "" in UTF-16BE and "\x01\x01" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-2022-JP for "" in UTF-16BE and "\x01\x81" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-16BE for "ā" in UTF-16BE and "" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "ā" in UTF-16BE and "\x01\x01" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "ā" in UTF-16BE and "\x01\x81" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-16BE for "ā" in UTF-16BE and "" in UTF-8
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "ā" in UTF-16BE and "\x01\x01" in UTF-8
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "ā" in UTF-16BE and "\x01\x81" in UTF-8
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-16BE for "ā" in UTF-16BE and "" in ASCII-8BIT
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "ā" in UTF-16BE and "\x01\x01" in ASCII-8BIT
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "ā" in UTF-16BE and "\x01\x81" in ASCII-8BIT
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-16BE for "ā" in UTF-16BE and "" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "ā" in UTF-16BE and "\x01\x01" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "ā" in UTF-16BE and "\x01\x81" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-16BE for "ā" in UTF-16BE and "" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-16BE for "ā" in UTF-16BE and "ā" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-16BE for "ā" in UTF-16BE and "Ɓ" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-16BE for "ā" in UTF-16BE and "" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "ā" in UTF-16BE and "\x01\x01" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "ā" in UTF-16BE and "\x01\x81" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-16BE for "Ɓ" in UTF-16BE and "" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "Ɓ" in UTF-16BE and "\x01\x01" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "Ɓ" in UTF-16BE and "\x01\x81" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-16BE for "Ɓ" in UTF-16BE and "" in UTF-8
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "Ɓ" in UTF-16BE and "\x01\x01" in UTF-8
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "Ɓ" in UTF-16BE and "\x01\x81" in UTF-8
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-16BE for "Ɓ" in UTF-16BE and "" in ASCII-8BIT
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "Ɓ" in UTF-16BE and "\x01\x01" in ASCII-8BIT
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "Ɓ" in UTF-16BE and "\x01\x81" in ASCII-8BIT
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-16BE for "Ɓ" in UTF-16BE and "" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "Ɓ" in UTF-16BE and "\x01\x01" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "Ɓ" in UTF-16BE and "\x01\x81" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-16BE for "Ɓ" in UTF-16BE and "" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-16BE for "Ɓ" in UTF-16BE and "ā" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-16BE for "Ɓ" in UTF-16BE and "Ɓ" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-16BE for "Ɓ" in UTF-16BE and "" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "Ɓ" in UTF-16BE and "\x01\x01" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "Ɓ" in UTF-16BE and "\x01\x81" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-2022-JP for "" in ISO-2022-JP and "" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "" in ISO-2022-JP and "\x01\x01" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns US-ASCII for "" in ISO-2022-JP and "\x01\x81" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-2022-JP for "" in ISO-2022-JP and "" in UTF-8
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-8 for "" in ISO-2022-JP and "\x01\x01" in UTF-8
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-8 for "" in ISO-2022-JP and "\x01\x81" in UTF-8
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-2022-JP for "" in ISO-2022-JP and "" in ASCII-8BIT
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ASCII-8BIT for "" in ISO-2022-JP and "\x01\x01" in ASCII-8BIT
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ASCII-8BIT for "" in ISO-2022-JP and "\x01\x81" in ASCII-8BIT
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-2022-JP for "" in ISO-2022-JP and "" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "" in ISO-2022-JP and "\x01\x01" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-8859-1 for "" in ISO-2022-JP and "\x01\x81" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-2022-JP for "" in ISO-2022-JP and "" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-16BE for "" in ISO-2022-JP and "ā" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns UTF-16BE for "" in ISO-2022-JP and "Ɓ" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-2022-JP for "" in ISO-2022-JP and "" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-2022-JP for "" in ISO-2022-JP and "\x01\x01" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-2022-JP for "" in ISO-2022-JP and "\x01\x81" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-2022-JP for "\x01\x01" in ISO-2022-JP and "" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x01" in ISO-2022-JP and "\x01\x01" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x01" in ISO-2022-JP and "\x01\x81" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-2022-JP for "\x01\x01" in ISO-2022-JP and "" in UTF-8
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x01" in ISO-2022-JP and "\x01\x01" in UTF-8
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x01" in ISO-2022-JP and "\x01\x81" in UTF-8
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-2022-JP for "\x01\x01" in ISO-2022-JP and "" in ASCII-8BIT
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x01" in ISO-2022-JP and "\x01\x01" in ASCII-8BIT
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x01" in ISO-2022-JP and "\x01\x81" in ASCII-8BIT
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-2022-JP for "\x01\x01" in ISO-2022-JP and "" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x01" in ISO-2022-JP and "\x01\x01" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x01" in ISO-2022-JP and "\x01\x81" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-2022-JP for "\x01\x01" in ISO-2022-JP and "" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x01" in ISO-2022-JP and "ā" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x01" in ISO-2022-JP and "Ɓ" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-2022-JP for "\x01\x01" in ISO-2022-JP and "" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-2022-JP for "\x01\x01" in ISO-2022-JP and "\x01\x01" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-2022-JP for "\x01\x01" in ISO-2022-JP and "\x01\x81" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-2022-JP for "\x01\x81" in ISO-2022-JP and "" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x81" in ISO-2022-JP and "\x01\x01" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x81" in ISO-2022-JP and "\x01\x81" in US-ASCII
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-2022-JP for "\x01\x81" in ISO-2022-JP and "" in UTF-8
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x81" in ISO-2022-JP and "\x01\x01" in UTF-8
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x81" in ISO-2022-JP and "\x01\x81" in UTF-8
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-2022-JP for "\x01\x81" in ISO-2022-JP and "" in ASCII-8BIT
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x81" in ISO-2022-JP and "\x01\x01" in ASCII-8BIT
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x81" in ISO-2022-JP and "\x01\x81" in ASCII-8BIT
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-2022-JP for "\x01\x81" in ISO-2022-JP and "" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x81" in ISO-2022-JP and "\x01\x01" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x81" in ISO-2022-JP and "\x01\x81" in ISO-8859-1
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-2022-JP for "\x01\x81" in ISO-2022-JP and "" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x81" in ISO-2022-JP and "ā" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns  for "\x01\x81" in ISO-2022-JP and "Ɓ" in UTF-16BE
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-2022-JP for "\x01\x81" in ISO-2022-JP and "" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-2022-JP for "\x01\x81" in ISO-2022-JP and "\x01\x01" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, String compatibility matrix returns ISO-2022-JP for "\x01\x81" in ISO-2022-JP and "\x01\x81" in ISO-2022-JP
+incompatible(utf8-only):Encoding.compatible? String, Regexp returns the String's Encoding if it is not US-ASCII but both are ASCII only
+incompatible(utf8-only):Encoding.compatible? String, Regexp returns the String's Encoding if the String is not ASCII only
+incompatible(utf8-only):Encoding.compatible? String, Regexp returns the Regexp's Encoding if the String is ASCII only and the Regexp is not
+incompatible(utf8-only):Encoding.compatible? String, Symbol returns the String's Encoding if it is not US-ASCII but both are ASCII only
+incompatible(utf8-only):Encoding.compatible? String, Symbol returns the String's Encoding if the String is not ASCII only
+incompatible(utf8-only):Encoding.compatible? String, Encoding returns nil if the String's encoding is not ASCII compatible
+incompatible(utf8-only):Encoding.compatible? String, Encoding returns the String's encoding if the Encoding is US-ASCII
+incompatible(utf8-only):Encoding.compatible? Regexp, String returns the String's Encoding when the String is ASCII only with a different encoding
+incompatible(utf8-only):Encoding.compatible? Regexp, String returns the Regexp's Encoding if the String has the same non-ASCII encoding
+incompatible(utf8-only):Encoding.compatible? Regexp, Regexp returns the first's Encoding if it is not US-ASCII and not ASCII only
+incompatible(utf8-only):Encoding.compatible? Regexp, Symbol returns the first's Encoding if it is not US-ASCII and not ASCII only
+incompatible(utf8-only):Encoding.compatible? Symbol, Regexp returns the Regexp's Encoding if it is not US-ASCII and not ASCII only
+incompatible(utf8-only):Encoding.compatible? Symbol, Symbol returns the first's Encoding if it is not ASCII only
+incompatible(utf8-only):Encoding.compatible? Encoding, Encoding returns the first if the second is US-ASCII

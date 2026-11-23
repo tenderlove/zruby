@@ -1,0 +1,4 @@
+incompatible(utf8-only):String#each_char returns characters in the same encoding as self
+incompatible(utf8-only):String#each_char returns a different character if the String is transcoded
+incompatible(utf8-only):String#each_char uses the String's encoding to determine what characters it contains
+incompatible(utf8-only):String#each_char returns individual chars for dummy encodings

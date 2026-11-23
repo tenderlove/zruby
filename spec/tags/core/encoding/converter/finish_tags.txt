@@ -1,0 +1,2 @@
+incompatible(utf8-only):Encoding::Converter#finish returns the last part of the converted String if it hasn't already
+incompatible(utf8-only):Encoding::Converter#finish returns a String in the destination encoding

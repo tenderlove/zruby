@@ -1,0 +1,7 @@
+incompatible(utf8-only):String#encoding returns the given encoding if #force_encoding has been called
+incompatible(utf8-only):String#encoding returns the given encoding if #encode!has been called
+incompatible(utf8-only):String#encoding for Strings with \u escapes returns the given encoding if #force_encoding has been called
+incompatible(utf8-only):String#encoding for Strings with \u escapes returns the given encoding if #encode!has been called
+incompatible(utf8-only):String#encoding for Strings with \x escapes returns the source encoding when an escape creates a byte with the 8th bit set if the source encoding isn't US-ASCII
+incompatible(utf8-only):String#encoding for Strings with \x escapes returns the given encoding if #force_encoding has been called
+incompatible(utf8-only):String#encoding for Strings with \x escapes returns the given encoding if #encode!has been called

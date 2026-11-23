@@ -1,0 +1,1 @@
+incompatible(utf8-only):String#codepoints returns individual bytes for dummy encodings UTF-16 and UTF-32

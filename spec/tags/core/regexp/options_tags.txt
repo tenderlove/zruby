@@ -1,0 +1,2 @@
+incompatible(utf8-only):Regexp#options includes Regexp::FIXEDENCODING for a Regexp literal with the 'e' option
+incompatible(utf8-only):Regexp#options includes Regexp::FIXEDENCODING for a Regexp literal with the 's' option

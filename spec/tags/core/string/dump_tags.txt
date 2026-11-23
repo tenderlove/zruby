@@ -1,0 +1,2 @@
+incompatible(utf8-only):String#dump includes .force_encoding(name) if the encoding isn't ASCII compatible
+incompatible(utf8-only):String#dump returns a String in the same encoding as self

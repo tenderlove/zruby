@@ -1,0 +1,2 @@
+incompatible(utf8-only):Encoding::Converter#last_error returns nil when the no conversion has been attempted
+incompatible(utf8-only):Encoding::Converter#last_error returns nil when the last conversion did not produce an error

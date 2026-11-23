@@ -1,0 +1,3 @@
+incompatible(utf8-only):String#length returns the length of a string in different encodings
+incompatible(utf8-only):String#length adds 1 (and not 2) for a incomplete surrogate in UTF-16
+incompatible(utf8-only):String#length adds 1 for a broken sequence in UTF-32

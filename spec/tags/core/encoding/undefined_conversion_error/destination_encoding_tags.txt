@@ -1,0 +1,2 @@
+incompatible(utf8-only):Encoding::UndefinedConversionError#destination_encoding returns an Encoding object
+incompatible(utf8-only):Encoding::UndefinedConversionError#destination_encoding is equal to the destination encoding of the object that raised it

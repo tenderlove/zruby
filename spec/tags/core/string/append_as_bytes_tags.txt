@@ -1,0 +1,1 @@
+incompatible(utf8-only):String#append_bytes allows creating broken strings in UTF_32

@@ -1,0 +1,7 @@
+incompatible(utf8-only):String#+ when self is in an ASCII-incompatible encoding incompatible with the argument's encoding uses self's encoding if both are empty
+incompatible(utf8-only):String#+ when self is in an ASCII-incompatible encoding incompatible with the argument's encoding uses self's encoding if the argument is empty
+incompatible(utf8-only):String#+ when self is in an ASCII-incompatible encoding incompatible with the argument's encoding uses the argument's encoding if self is empty
+incompatible(utf8-only):String#+ when self is in an ASCII-incompatible encoding incompatible with the argument's encoding raises Encoding::CompatibilityError if neither are empty
+incompatible(utf8-only):String#+ when the argument is in an ASCII-incompatible encoding incompatible with self's encoding uses the argument's encoding if self is empty
+incompatible(utf8-only):String#+ when the argument is in an ASCII-incompatible encoding incompatible with self's encoding raises Encoding::CompatibilityError if neither are empty
+incompatible(utf8-only):String#+ when self and the argument are in different ASCII-compatible encodings uses the argument's encoding if self is ASCII-only

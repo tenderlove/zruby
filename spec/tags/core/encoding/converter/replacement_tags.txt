@@ -1,0 +1,9 @@
+incompatible(utf8-only):Encoding::Converter#replacement returns '?' in US-ASCII when the destination encoding is not UTF-8
+incompatible(utf8-only):Encoding::Converter#replacement returns \uFFFD when the destination encoding is UTF-8
+incompatible(utf8-only):Encoding::Converter#replacement= accepts a String argument
+incompatible(utf8-only):Encoding::Converter#replacement= accepts a String argument of arbitrary length
+incompatible(utf8-only):Encoding::Converter#replacement= raises a TypeError if assigned a non-String argument
+incompatible(utf8-only):Encoding::Converter#replacement= sets #replacement
+incompatible(utf8-only):Encoding::Converter#replacement= raises an UndefinedConversionError is the argument cannot be converted into the destination encoding
+incompatible(utf8-only):Encoding::Converter#replacement= does not change the replacement character if the argument cannot be converted into the destination encoding
+incompatible(utf8-only):Encoding::Converter#replacement= uses the replacement character

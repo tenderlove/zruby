@@ -1,0 +1,3 @@
+incompatible(utf8-only):Encoding::UndefinedConversionError#error_char returns a String
+incompatible(utf8-only):Encoding::UndefinedConversionError#error_char returns the one-character String that caused the exception
+incompatible(utf8-only):Encoding::UndefinedConversionError#error_char uses the source encoding

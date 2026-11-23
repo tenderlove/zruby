@@ -1,0 +1,2 @@
+incompatible(utf8-only):Symbol#encoding for ASCII symbols is US-ASCII
+incompatible(utf8-only):Symbol#encoding for ASCII symbols is US-ASCII after converting to string

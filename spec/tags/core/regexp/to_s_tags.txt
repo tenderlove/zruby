@@ -1,0 +1,1 @@
+incompatible(utf8-only):Regexp#to_s returns a string in (?xxx:yyy) notation

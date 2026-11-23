@@ -1,0 +1,4 @@
+incompatible(utf8-only):String#eql? ignores encoding difference of compatible string
+incompatible(utf8-only):String#eql? considers encoding difference of incompatible string
+incompatible(utf8-only):String#eql? considers encoding compatibility
+incompatible(utf8-only):String#eql? returns true when comparing 2 empty strings but one is not ASCII-compatible

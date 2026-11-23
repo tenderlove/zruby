@@ -1,0 +1,2 @@
+incompatible(utf8-only):Encoding::UndefinedConversionError#destination_encoding_name returns a String
+incompatible(utf8-only):Encoding::UndefinedConversionError#destination_encoding_name is equal to the destination encoding name of the object that raised it

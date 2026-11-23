@@ -1,0 +1,6 @@
+incompatible(utf8-only):String#inspect returns a string with special characters replaced with \<char> notation for UTF-16
+incompatible(utf8-only):String#inspect returns a string with non-printing characters replaced by \x notation
+incompatible(utf8-only):String#inspect returns a string with a NUL character replaced by \x notation
+incompatible(utf8-only):String#inspect works for broken US-ASCII strings
+incompatible(utf8-only):String#inspect when the string's encoding is different than the result's encoding and the string's encoding is ASCII-compatible but the characters are non-ASCII returns a string with the non-ASCII characters replaced by \x notation
+incompatible(utf8-only):String#inspect when the string's encoding is different than the result's encoding and the string has both ASCII-compatible and ASCII-incompatible chars returns a string with the non-ASCII characters replaced by \u notation

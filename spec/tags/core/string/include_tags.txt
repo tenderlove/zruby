@@ -1,0 +1,2 @@
+incompatible(utf8-only):String#include? with String returns true if both strings are empty
+incompatible(utf8-only):String#include? with String returns true if the RHS is empty
