@@ -75,6 +75,19 @@ pub fn main(init: std.process.Init) !void {
 
     _ = iter.next();
 
+    var peek = iter;
+    if (peek.next()) |first| {
+        const is_subcommand = std.meta.stringToEnum(SubCommands, first) != null;
+        const is_top_flag = std.mem.eql(u8, first, "-h") or
+            std.mem.eql(u8, first, "--help") or
+            std.mem.eql(u8, first, "--version") or
+            (dump_symbols and std.mem.eql(u8, first, "--dump-symbols")) or
+            (std.mem.eql(u8, first, "-v") and peek.next() == null);
+        if (!is_subcommand and !is_top_flag) {
+            return runMain(init.io, init.gpa, init.minimal.environ, &iter, false);
+        }
+    }
+
     // const allocator = arena.allocator();
 
     var diag = clap.Diagnostic{};

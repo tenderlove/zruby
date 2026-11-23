@@ -363,7 +363,13 @@ pub fn builtinIoWrite(rt: *Runtime, recv: Value, str: Value) Error!Value {
                     return rt.raiseWith(rt.eIOError, "IO write failed");
                 try rt.checkInterruptsBlocking();
             },
-            .err => |e| return errno.raise(rt, e, null, null),
+            .err => |e| {
+                if (e == .PIPE and io_h.ptr().fd == 1) {
+                    rt.errinfo = try rt.callRuby(rt.eSignalException, "new", &.{Value.fromInt(@intCast(@backingInt(std.c.SIG.PIPE)))});
+                    return error.RubyException;
+                }
+                return errno.raise(rt, e, null, null);
+            },
         }
     }
     return Value.fromInt(@intCast(off));
@@ -2519,8 +2525,10 @@ pub fn builtinIoPopen(
     err_to_out_arg: Value,
     unsetenv_arg: Value,
 ) Error!Value {
-    // A nil mode runs the child on our stdio with no pipe and returns its pid.
-    const piped = !mode_arg.isNil();
+    // A nil mode runs the child on our stdio with no pipe and returns its pid;
+    // false replaces the current process image (`Kernel#exec`).
+    const is_exec = mode_arg == Value.qfalse;
+    const piped = !mode_arg.isNil() and !is_exec;
     const oflag: std.c.O = if (piped) try parseModeVal(rt, mode_arg) else .{};
     const readable = piped and oflag.ACCMODE != .WRONLY;
     const writable = piped and oflag.ACCMODE != .RDONLY;
@@ -2608,7 +2616,36 @@ pub fn builtinIoPopen(
     defer if (chdir_copy) |c| rt.mem.free(c);
     const cwd_opt: std.process.Child.Cwd = if (chdir_copy) |dir| .{ .path = dir } else .inherit;
     const child_file: std.Io.File = .{ .handle = child_fd, .flags = .{ .nonblocking = false } };
-    const err_to_out = err_to_out_arg.isTruthy();
+    const err_to_out = err_to_out_arg == Value.qtrue;
+    const err_fd: ?i32 = if (err_to_out_arg.isFixnum()) @intCast(err_to_out_arg.toInt()) else null;
+
+    if (is_exec) {
+        if (chdir_copy) |dir| {
+            var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
+            _ = try cPath(rt, chdir_h.get(), &pathbuf);
+            const rc = std.c.chdir(@ptrCast(&pathbuf));
+            if (rc < 0) return errno.raise(rt, std.c.errno(rc), "chdir", dir);
+        }
+        if (err_to_out) _ = std.c.dup2(1, 2);
+        if (err_fd) |efd| _ = std.c.dup2(efd, 2);
+        rt.lockEnv();
+        defer rt.unlockEnv();
+        // Waiting for the lock may have moved Ruby strings.
+        for (argv_h.ptr().slice(), 0..) |item, i| argv[i] = item.cast(RString).slice();
+        const err = std.process.replace(rt.io, .{
+            .exe = if (exe_h.get().isString())
+                .{ .explicit = .{ .dir = std.Io.Dir.cwd(), .path = exe_h.get().cast(RString).slice() } }
+            else
+                exe_opt,
+            .argv = argv,
+            .environ_map = if (has_custom_env) &env_map else &rt.shared.environ_map,
+        });
+        return switch (err) {
+            error.FileNotFound => errno.raise(rt, .NOENT, null, argv[0]),
+            error.AccessDenied => errno.raise(rt, .ACCES, null, argv[0]),
+            else => rt.raisef(rt.eIOError, "cannot exec {s} ({s})", .{ argv[0], @errorName(err) }),
+        };
+    }
 
     attempt = 0;
     // `ENV`'s map may be passed in, so it is locked across the spawn.
@@ -2630,7 +2667,7 @@ pub fn builtinIoPopen(
                 .environ_map = if (has_custom_env) &env_map else &rt.shared.environ_map,
                 .stdin = if (writable) .{ .file = child_file } else .inherit,
                 .stdout = if (readable) .{ .file = child_file } else .inherit,
-                .stderr = if (err_to_out) .{ .file = if (readable) child_file else std.Io.File.stdout() } else .inherit,
+                .stderr = if (err_fd) |efd| .{ .file = .{ .handle = efd, .flags = .{ .nonblocking = false } } } else if (err_to_out) .{ .file = if (readable) child_file else std.Io.File.stdout() } else .inherit,
             }) catch |err| switch (err) {
                 error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => {
                     if (attempt < 3) {

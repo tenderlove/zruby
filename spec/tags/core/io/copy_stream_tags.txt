@@ -13,4 +13,3 @@ fails:IO.copy_stream from an IO to a Tempfile copies only length bytes from the 
 fails:IO.copy_stream from an IO to a Tempfile calls #to_int to convert the offset
 fails:IO.copy_stream from an IO to a Tempfile raises a TypeError if #to_int does not return an Integer
 fails:IO.copy_stream from an IO to a Tempfile raises a TypeError if passed an object that does not respond to #to_int
-fails:IO.copy_stream does not use buffering when writing to STDOUT

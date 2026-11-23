@@ -414,7 +414,24 @@ class IO
       end
     end
 
-    io = Primitive.rb_builtin_io_popen(self, argv, exe, env_pairs, mode, chdir, err_to_out, unsetenv)
+    err_file = nil
+    err_to_out = if opts[:err] == [:child, :out] || opts[:err] == :out
+      true
+    elsif opts[:err].is_a?(IO)
+      opts[:err].fileno
+    elsif opts[:err].is_a?(Integer)
+      opts[:err]
+    elsif opts[:err]
+      err_file = File.open(File.path(opts[:err]), "w")
+      err_file.fileno
+    else
+      false
+    end
+    begin
+      io = Primitive.rb_builtin_io_popen(self, argv, exe, env_pairs, mode, chdir, err_to_out, unsetenv)
+    ensure
+      err_file.close if err_file && !err_file.closed?
+    end
     Primitive.rb_builtin_io_apply_open_opts(io, mode, opts)
     return io unless block_given?
     begin
@@ -1248,6 +1265,10 @@ module Kernel
   # @frozen
   #: (*untyped, ?exception: bool, **untyped) -> bool?
   def system *args, exception: false, **opts
+    __run_command(args, exception, opts, false)
+  end
+
+  def __run_command args, exception, opts, mode_is_exec
     if args.size >= 2 && (args[0].is_a?(Hash) || Primitive.rb_respond_to(args[0], :to_hash))
       env = args.shift
       env = env.to_hash unless env.is_a?(Hash)
@@ -1320,6 +1341,9 @@ module Kernel
 
     $stdout.flush
     $stderr.flush
+    if mode_is_exec
+      Primitive.rb_builtin_io_popen(IO, argv, exe, env_pairs, false, chdir, err_to_out, unsetenv)
+    end
     begin
       pid = Primitive.rb_builtin_io_popen(IO, argv, exe, env_pairs, nil, chdir, err_to_out, unsetenv)
     rescue SystemCallError
@@ -1337,13 +1361,19 @@ module Kernel
   end
 
   # @frozen
+  #: (*untyped, **untyped) -> bot
+  def exec *args, **opts
+    __run_command(args, true, opts, true)
+  end
+
+  # @frozen
   #: (String, *untyped, **untyped) -> File
   #: (String, *untyped, **untyped) { (File) -> untyped } -> untyped
   def open name, *rest, **opts, &block
     File.open(name, *rest, **opts, &block)
   end
 
-  private :system, :open
+  private :__run_command, :system, :exec, :open
 end
 
 STDERR.sync = true

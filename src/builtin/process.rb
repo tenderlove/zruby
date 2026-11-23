@@ -60,6 +60,12 @@ module Process
   end
 
   # @frozen
+  #: (*untyped, **untyped) -> bot
+  def self.exec *args, **opts
+    Kernel.send(:exec, *args, **opts)
+  end
+
+  # @frozen
   #: (?untyped) -> bot
   def self.exit! status = false
     Kernel.exit!(status)
