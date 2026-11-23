@@ -314,7 +314,7 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
         .loadstr => |i| {
             try printOpnd(insn, w);
             try w.print(" = sconst \"{s}\"", .{i.val});
-            if (i.enc != .utf_8) try w.print(" ({s})", .{encoding.name(i.enc)});
+            if (i.enc != .utf_8) try w.print(" ({s})", .{i.enc.name()});
         },
         .loadbig => |i| {
             try printOpnd(insn, w);
@@ -325,7 +325,7 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
         .loadregexp => |i| {
             try printOpnd(insn, w);
             try w.print(" = reconst \"{s}\"", .{i.val});
-            if (i.enc != .utf_8) try w.print(" ({s})", .{encoding.name(i.enc)});
+            if (i.enc != .utf_8) try w.print(" ({s})", .{i.enc.name()});
         },
         .dup => |i| {
             try printOpnd(insn, w);

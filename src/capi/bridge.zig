@@ -1416,10 +1416,10 @@ pub export fn rb_usascii_str_new(ptr: ?[*]const u8, len: c_long) callconv(.c) us
     if (len < 0) raiseErr(rt, rt.raiseWith(rt.eArgumentError, "negative string size (or size too big)"));
     const ulen: usize = @intCast(len);
     const str = if (ptr) |p|
-        unwrap(rt, rt.newStringIn(p[0..ulen], .us_ascii))
+        unwrap(rt, rt.newStringIn(p[0..ulen], .utf_8))
     else blk: {
         const s = unwrap(rt, RString.initSizedBuffer(rt, ulen, rt.cString));
-        s.setEncodingIndex(.us_ascii);
+        s.setEncodingIndex(.utf_8);
         @memset(s.cast(RString).mutablePtr()[0..ulen], 0);
         s.cast(RString).len = ulen;
         break :blk s;
@@ -1429,7 +1429,7 @@ pub export fn rb_usascii_str_new(ptr: ?[*]const u8, len: c_long) callconv(.c) us
 
 pub export fn rb_usascii_str_new_cstr(ptr: [*:0]const u8) callconv(.c) usize {
     const rt = getActiveRuntime();
-    const str = unwrap(rt, rt.newStringIn(std.mem.span(ptr), .us_ascii));
+    const str = unwrap(rt, rt.newStringIn(std.mem.span(ptr), .utf_8));
     return toC(rt, str);
 }
 
@@ -2557,6 +2557,15 @@ inline fn encPtrOf(idx: encoding.Index) *const anyopaque {
     return @ptrCast(&encoding.index_cells[@backingInt(idx)]);
 }
 
+/// What a String given `enc_ptr` carries: a name-only encoding is binary.
+inline fn strEncOf(enc_ptr: ?*const anyopaque) encoding.Enc {
+    return encoding.Enc.of(encIdxOf(enc_ptr)) orelse .ascii_8bit;
+}
+
+inline fn oencOf(enc_ptr: ?*const anyopaque) *const onig.c.OnigEncodingType {
+    return onig.encodingFor(strEncOf(enc_ptr));
+}
+
 inline fn encIdxOf(enc_ptr: ?*const anyopaque) encoding.Index {
     const p = enc_ptr orelse return .ascii_8bit;
     return @as(*const encoding.Index, @ptrCast(@alignCast(p))).*;
@@ -2597,8 +2606,8 @@ pub export fn rb_enc_str_asciionly_p(c_str: usize) callconv(.c) c_int {
 pub export fn rb_enc_get(c_obj: usize) callconv(.c) *const anyopaque {
     const rt = getActiveRuntime();
     const obj = toVal(rt, c_obj);
-    if (obj.isString()) return encPtrOf(obj.encodingIndex());
-    if (obj.isSymbol()) return encPtrOf(rt.symbolEncoding(obj.toSymbolId()));
+    if (obj.isString()) return encPtrOf(obj.encodingIndex().index());
+    if (obj.isSymbol()) return encPtrOf(rt.symbolEncoding(obj.toSymbolId()).index());
     if (REncoding.indexOf(obj)) |idx| return encPtrOf(idx);
     return encPtrOf(.ascii_8bit);
 }
@@ -2660,7 +2669,7 @@ pub export fn rb_enc_associate_index(c_obj: usize, idx: c_int) callconv(.c) usiz
     const obj = toVal(rt, c_obj);
     if (obj.isFrozen()) raiseErr(rt, rt.raiseFrozen(obj));
     if (obj.isString() and idx >= 0 and idx < encoding.count) {
-        const new_idx: encoding.Index = @fromBackingInt(@intCast(idx));
+        const new_idx = encoding.Enc.of(@fromBackingInt(@intCast(idx))) orelse .ascii_8bit;
         if (obj.encodingIndex() != new_idx) {
             obj.setEncodingIndex(new_idx);
             obj.setCoderange(.unknown);
@@ -2680,14 +2689,14 @@ pub export fn rb_enc_copy(c_dst: usize, c_src: usize) callconv(.c) void {
 
 pub export fn rb_enc_check(c_str1: usize, c_str2: usize) callconv(.c) *const anyopaque {
     const rt = getActiveRuntime();
-    const idx = unwrapEncIndex(rt, encoding.check(rt, toVal(rt, c_str1), toVal(rt, c_str2)));
-    return encPtrOf(idx);
+    const enc = encoding.check(rt, toVal(rt, c_str1), toVal(rt, c_str2)) catch |err| raiseErr(rt, err);
+    return encPtrOf(enc.index());
 }
 
 pub export fn rb_enc_compatible(c_str1: usize, c_str2: usize) callconv(.c) ?*const anyopaque {
     const rt = getActiveRuntime();
-    const idx = encoding.compatible(toVal(rt, c_str1), toVal(rt, c_str2)) orelse return null;
-    return encPtrOf(idx);
+    const enc = encoding.compatible(toVal(rt, c_str1), toVal(rt, c_str2)) orelse return null;
+    return encPtrOf(enc.index());
 }
 
 pub export fn rb_ascii8bit_encoding() callconv(.c) *const anyopaque {
@@ -2707,11 +2716,11 @@ pub export fn rb_utf8_encindex() callconv(.c) c_int {
 }
 
 pub export fn rb_usascii_encoding() callconv(.c) *const anyopaque {
-    return encPtrOf(.us_ascii);
+    return encPtrOf(.utf_8);
 }
 
 pub export fn rb_usascii_encindex() callconv(.c) c_int {
-    return @backingInt(encoding.Index.us_ascii);
+    return @backingInt(encoding.Index.utf_8);
 }
 
 pub export fn rb_locale_encoding() callconv(.c) *const anyopaque {
@@ -2747,12 +2756,12 @@ pub export fn rb_enc_name(enc: ?*const anyopaque) callconv(.c) [*:0]const u8 {
 }
 
 pub export fn rb_enc_mbminlen(enc: ?*const anyopaque) callconv(.c) c_int {
-    const oenc = onig.encodingFor(encIdxOf(enc)) orelse return 1;
+    const oenc = oencOf(enc);
     return oenc.min_enc_len;
 }
 
 pub export fn rb_enc_mbmaxlen(enc: ?*const anyopaque) callconv(.c) c_int {
-    const oenc = onig.encodingFor(encIdxOf(enc)) orelse return 1;
+    const oenc = oencOf(enc);
     return oenc.max_enc_len;
 }
 
@@ -2766,7 +2775,7 @@ pub export fn rb_enc_asciicompat(enc: ?*const anyopaque) callconv(.c) c_int {
 
 pub export fn rb_enc_mbclen(p: [*]const u8, e: [*]const u8, enc: ?*const anyopaque) callconv(.c) c_int {
     if (@intFromPtr(p) >= @intFromPtr(e)) return 1;
-    const oenc = onig.encodingFor(encIdxOf(enc)) orelse return 1;
+    const oenc = oencOf(enc);
     const n = oenc.precise_mbc_enc_len.?(p, e, oenc);
     if (n > 0 and @intFromPtr(p) + @as(usize, @intCast(n)) <= @intFromPtr(e)) return n;
     const min = oenc.min_enc_len;
@@ -2776,12 +2785,12 @@ pub export fn rb_enc_mbclen(p: [*]const u8, e: [*]const u8, enc: ?*const anyopaq
 
 pub export fn rb_enc_precise_mbclen(p: [*]const u8, e: [*]const u8, enc: ?*const anyopaque) callconv(.c) c_int {
     if (@intFromPtr(p) >= @intFromPtr(e)) return -2; // ONIGENC_MBCLEN_NEEDMORE(1)
-    const oenc = onig.encodingFor(encIdxOf(enc)) orelse return 1;
+    const oenc = oencOf(enc);
     return oenc.precise_mbc_enc_len.?(p, e, oenc);
 }
 
 pub export fn rb_enc_code_to_mbclen(code: c_int, enc: ?*const anyopaque) callconv(.c) c_int {
-    const oenc = onig.encodingFor(encIdxOf(enc)) orelse return 0;
+    const oenc = oencOf(enc);
     const len = oenc.code_to_mbclen.?(@bitCast(code), oenc);
     return if (len <= 0) 0 else len;
 }
@@ -2796,14 +2805,14 @@ pub export fn rb_enc_codelen(code: c_int, enc: ?*const anyopaque) callconv(.c) c
 }
 
 pub export fn rb_enc_mbcput(c: c_uint, buf: *anyopaque, enc: ?*const anyopaque) callconv(.c) c_int {
-    const oenc = onig.encodingFor(encIdxOf(enc)) orelse return 0;
+    const oenc = oencOf(enc);
     return oenc.code_to_mbc.?(c, @ptrCast(buf), oenc);
 }
 
 pub export fn rb_enc_codepoint_len(p: [*]const u8, e: [*]const u8, len_p: ?*c_int, enc: ?*const anyopaque) callconv(.c) c_uint {
     const rt = getActiveRuntime();
     const idx = encIdxOf(enc);
-    const oenc = onig.encodingFor(idx) orelse raiseErr(rt, rt.raiseWith(rt.eArgumentError, "unknown encoding"));
+    const oenc = oencOf(enc);
     if (@intFromPtr(p) >= @intFromPtr(e)) raiseErr(rt, rt.raiseWith(rt.eArgumentError, "empty string"));
     const slice = p[0 .. @intFromPtr(e) - @intFromPtr(p)];
     switch (onig.preciseLen(oenc, slice)) {
@@ -2817,13 +2826,13 @@ pub export fn rb_enc_codepoint_len(p: [*]const u8, e: [*]const u8, len_p: ?*c_in
 
 pub export fn rb_enc_left_char_head(s: [*]const u8, p: [*]const u8, e: [*]const u8, enc: ?*const anyopaque) callconv(.c) [*]u8 {
     if (@intFromPtr(p) <= @intFromPtr(s)) return @constCast(s);
-    const oenc = onig.encodingFor(encIdxOf(enc)) orelse return @constCast(p);
+    const oenc = oencOf(enc);
     return @constCast(oenc.left_adjust_char_head.?(s, p, e, oenc));
 }
 
 pub export fn rb_enc_prev_char(s: [*]const u8, p: [*]const u8, e: [*]const u8, enc: ?*const anyopaque) callconv(.c) ?[*]u8 {
     if (@intFromPtr(p) <= @intFromPtr(s)) return null;
-    const oenc = onig.encodingFor(encIdxOf(enc)) orelse return @constCast(p - 1);
+    const oenc = oencOf(enc);
     return @constCast(oenc.left_adjust_char_head.?(s, p - 1, e, oenc));
 }
 
@@ -2836,7 +2845,7 @@ pub export fn rb_enc_right_char_head(s: [*]const u8, p: [*]const u8, e: [*]const
 
 pub export fn rb_enc_uint_chr(code: c_uint, enc: ?*const anyopaque) callconv(.c) usize {
     const rt = getActiveRuntime();
-    const idx = encIdxOf(enc);
+    const idx = strEncOf(enc);
     const n = rb_enc_codelen(@bitCast(code), enc);
     var buf: [16]u8 = undefined;
     _ = rb_enc_mbcput(code, &buf, enc);
@@ -2847,7 +2856,7 @@ pub export fn rb_enc_str_new(ptr: ?[*]const u8, len: c_long, enc: ?*const anyopa
     const rt = getActiveRuntime();
     if (len < 0) raiseErr(rt, rt.raiseWith(rt.eArgumentError, "negative string size (or size too big)"));
     const ulen: usize = @intCast(len);
-    const idx = encIdxOf(enc);
+    const idx = strEncOf(enc);
     const str = if (ptr) |p|
         unwrap(rt, rt.newStringIn(p[0..ulen], idx))
     else blk: {
@@ -2869,7 +2878,7 @@ pub export fn rb_enc_interned_str(ptr: ?[*]const u8, len: c_long, enc: ?*const a
     const rt = getActiveRuntime();
     if (len < 0) raiseErr(rt, rt.raiseWith(rt.eArgumentError, "negative string size (or size too big)"));
     const ulen: usize = @intCast(len);
-    const idx = encIdxOf(enc);
+    const idx = strEncOf(enc);
     const bytes = if (ptr) |p| p[0..ulen] else "";
     return toC(rt, unwrap(rt, rt.newFrozenStringIn(bytes, idx)));
 }
@@ -2900,7 +2909,7 @@ pub export fn rb_str_conv_enc(c_str: usize, from: ?*const anyopaque, to: ?*const
     const rt = getActiveRuntime();
     const str = toVal(rt, c_str);
     const to_idx = encIdxOf(to);
-    if (str.encodingIndex() == to_idx) return c_str;
+    if (str.encodingIndex().index() == to_idx) return c_str;
     const enc_obj = REncoding.of(rt, to_idx);
     const converted = rt.callRuby(str, "encode", &.{enc_obj}) catch {
         rt.errinfo = Value.qnil;
@@ -2915,7 +2924,7 @@ pub export fn rb_str_conv_enc_opts(c_str: usize, from: ?*const anyopaque, to: ?*
 
 pub export fn rb_enc_is_ascii_word(s: [*]const u8, end: [*]const u8, enc: ?*const anyopaque) callconv(.c) c_int {
     if (@intFromPtr(s) >= @intFromPtr(end)) return 0;
-    const oenc = onig.encodingFor(encIdxOf(enc)) orelse return 0;
+    const oenc = oencOf(enc);
     const c = oenc.mbc_to_code.?(s, end, oenc);
     return if (c < 0x80 and (std.ascii.isAlphanumeric(@intCast(c)) or c == '_')) 1 else 0;
 }

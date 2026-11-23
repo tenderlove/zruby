@@ -250,10 +250,10 @@ pub fn builtinAryPack(rt: *Runtime, ary: Value, fmt: Value, buffer: Value) Error
     }
 
     if (buf.get().isNil()) {
-        return RString.initIn(rt, out.items, rt.cString, if (any) .ascii_8bit else .us_ascii);
+        return RString.initIn(rt, out.items, rt.cString, if (any) .ascii_8bit else .utf_8);
     }
     try RString.appendRaw(rt, buf.get(), out.items);
-    if (!any) buf.get().setEncodingIndex(.us_ascii);
+    if (!any) buf.get().setEncodingIndex(.utf_8);
     return buf.get();
 }
 
@@ -496,7 +496,7 @@ test "pack pads strings and x, and unpack trims them by directive" {
         \\ [1].pack("C").encoding, [].pack("").encoding].inspect
     );
     try testing.expectEqualStrings(
-        \\["ab\x00\x00cd  ef\x00", "a", [1, 0, 2], ["ab\x00\x00", "cd", "ef", "gh"], ["ab"], [1, 2], #<Encoding:BINARY (ASCII-8BIT)>, #<Encoding:US-ASCII>]
+        \\["ab\x00\x00cd  ef\x00", "a", [1, 0, 2], ["ab\x00\x00", "cd", "ef", "gh"], ["ab"], [1, 2], #<Encoding:BINARY (ASCII-8BIT)>, #<Encoding:UTF-8>]
     , v.cast(RString).slice());
 }
 

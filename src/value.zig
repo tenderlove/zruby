@@ -256,13 +256,13 @@ pub const Value = enum(u64) {
         return self.raw() == 0;
     }
 
-    pub inline fn encodingIndex(self: Value) encoding.Index {
-        return @fromBackingInt(@intCast(self.header().bits.payload.string.encoding));
+    pub inline fn encodingIndex(self: Value) encoding.Enc {
+        return self.header().bits.payload.string.encoding;
     }
 
-    pub inline fn setEncodingIndex(self: Value, idx: encoding.Index) void {
+    pub inline fn setEncodingIndex(self: Value, enc: encoding.Enc) void {
         const p = &self.header().bits.payload.string;
-        p.encoding = @backingInt(idx);
+        p.encoding = enc;
         p.coderange = .unknown;
     }
 
@@ -287,10 +287,10 @@ pub const Value = enum(u64) {
         return self.coderange() == .seven_bit;
     }
 
-    pub fn forceEncoding(self: Value, idx: encoding.Index) void {
-        if (self.encodingIndex() == idx) return;
-        const keep = self.asciiOnly() and encoding.get(idx).asciiCompatible();
-        self.setEncodingIndex(idx);
+    pub fn forceEncoding(self: Value, enc: encoding.Enc) void {
+        if (self.encodingIndex() == enc) return;
+        const keep = self.asciiOnly();
+        self.setEncodingIndex(enc);
         if (keep) self.setCoderange(.seven_bit);
     }
 
@@ -300,14 +300,7 @@ pub const Value = enum(u64) {
         const ib = other.encodingIndex();
         if (ia == ib) return true;
 
-        const ca = self.coderange();
-        const cb = other.coderange();
-        if (ca == .seven_bit) {
-            if (cb == .seven_bit) return true;
-            if (encoding.get(ib).asciiCompatible()) return true;
-        }
-        if (cb == .seven_bit and encoding.get(ia).asciiCompatible()) return true;
-        return false;
+        return self.coderange() == .seven_bit or other.coderange() == .seven_bit;
     }
 
     pub inline fn resolveIClass(self: Value) Value {

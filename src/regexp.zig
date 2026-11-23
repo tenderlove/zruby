@@ -96,12 +96,10 @@ pub const RRegexp = struct {
     ptr: c.OnigRegex,
 
     /// Compile `src` and wrap it. Raises `RegexpError` if Onigmo rejects the
-    /// pattern or if we have no vtable for the string's encoding.
+    /// pattern.
     pub fn init(rt: *Runtime, src: Value, opts: Options) Error!Value {
         const idx = src.encodingIndex();
-        const enc = encodingFor(idx) orelse {
-            return rt.raisef(rt.eRegexpError, "regexp encoding {s} is not supported yet", .{encoding.name(idx)});
-        };
+        const enc = encodingFor(idx);
         var effective_opts = opts;
         if (src.coderange() != .seven_bit and !effective_opts.encoding_none) {
             effective_opts.fixed_encoding = true;
@@ -127,7 +125,7 @@ pub const RRegexp = struct {
             .header = .{
                 .bits = .{
                     .layout = .regexp,
-                    .payload = .{ .regexp = .{ .options = @bitCast(effective_opts), .enc = @backingInt(idx) } },
+                    .payload = .{ .regexp = .{ .options = @bitCast(effective_opts), .enc = idx } },
                 },
                 .class = rt.cRegexp,
             },
@@ -145,14 +143,12 @@ pub const RRegexp = struct {
 
     /// The encoding the compiled pattern currently reads its subject in. Starts
     /// as `src`'s and follows `prepare` from there.
-    pub fn encIndex(self: *const RRegexp) encoding.Index {
-        return @fromBackingInt(@intCast(self.header.bits.payload.regexp.enc));
+    pub fn encIndex(self: *const RRegexp) encoding.Enc {
+        return self.header.bits.payload.regexp.enc;
     }
 
     /// Point the compiled pattern at the encoding `subject` needs, recompiling
-    /// if it is not already there. This is CRuby's `rb_reg_prepare_re`: a
-    /// pattern written in pure ASCII is US-ASCII until something asks it to read
-    /// UTF-8, and only a `fixed_encoding?` regexp refuses.
+    /// if it is not already there. Only a `fixed_encoding?` regexp refuses.
     ///
     /// Allocates nothing on the Zig heap, so a subject slice taken before the
     /// call is still good after it.
@@ -160,43 +156,35 @@ pub const RRegexp = struct {
         const want = try self.matchEncoding(rt, subject);
         if (want == self.encIndex()) return;
 
-        const enc = encodingFor(want) orelse {
-            return rt.raisef(rt.eRegexpError, "regexp encoding {s} is not supported yet", .{encoding.name(want)});
-        };
+        const enc = encodingFor(want);
         var buf: [c.ONIG_MAX_ERROR_MESSAGE_LEN]u8 = undefined;
         const msg = try compile(self.src.cast(RString).slice(), enc, self.options(), &buf);
         if (msg.len != 0) return raiseBadPattern(rt, msg, self.src, self.options());
 
         if (self.ptr) |old| c.onig_free(old);
         self.ptr = compiled;
-        self.header.bits.payload.regexp.enc = @backingInt(want);
+        self.header.bits.payload.regexp.enc = want;
     }
 
-    /// Which encoding to read `subject` in — `rb_reg_prepare_enc`.
-    fn matchEncoding(self: *const RRegexp, rt: *Runtime, subject: Value) Error!encoding.Index {
+    /// Which encoding to read `subject` in.
+    fn matchEncoding(self: *const RRegexp, rt: *Runtime, subject: Value) Error!encoding.Enc {
         const cr = subject.coderange();
         const sub = subject.encodingIndex();
         if (cr == .broken) {
-            return rt.raisef(rt.eArgumentError, "invalid byte sequence in {s}", .{encoding.name(sub)});
+            return rt.raisef(rt.eArgumentError, "invalid byte sequence in {s}", .{sub.name()});
         }
 
         const mine = self.encIndex();
-        if (sub == mine) return mine;
-        // A seven-bit subject reads the same either way, so a US-ASCII pattern
-        // stays put rather than recompiling once per encoding it meets.
-        if (cr == .seven_bit and mine == .us_ascii) return mine;
-        if (!encoding.get(sub).asciiCompatible()) return self.encError(rt, subject);
-        if (self.options().fixed_encoding) {
-            if (!encoding.get(mine).asciiCompatible() or cr != .seven_bit) return self.encError(rt, subject);
-            return mine;
-        }
+        // A seven-bit subject reads the same either way.
+        if (sub == mine or cr == .seven_bit) return mine;
+        if (self.options().fixed_encoding) return self.encError(rt, subject);
         return sub;
     }
 
     fn encError(self: *const RRegexp, rt: *Runtime, subject: Value) Error {
         return rt.raisef(rt.eCompatibilityError, "incompatible encoding regexp match ({s} regexp with {s} string)", .{
-            encoding.name(self.encIndex()),
-            encoding.name(subject.encodingIndex()),
+            self.encIndex().name(),
+            subject.encodingIndex().name(),
         });
     }
 
@@ -609,7 +597,7 @@ fn matcherFor(rt: *Runtime, pattern: Value, subject: Value) Error!Matcher {
 
 /// How far to step after an empty match, so the loop makes progress without
 /// splitting a character in half.
-fn stepOver(hay: []const u8, at: usize, idx: encoding.Index, cr: encoding.CodeRange) usize {
+fn stepOver(hay: []const u8, at: usize, idx: encoding.Enc, cr: encoding.CodeRange) usize {
     if (at >= hay.len) return 1;
     return encoding.chars.Walker.init(idx, cr).charLen(hay[at..]);
 }
@@ -989,7 +977,7 @@ fn appendEscapedPattern(
     mem: std.mem.Allocator,
     out: *std.ArrayList(u8),
     src: []const u8,
-    enc_idx: encoding.Index,
+    enc_idx: encoding.Enc,
     cr: encoding.CodeRange,
 ) !void {
     var i: usize = 0;
@@ -1028,7 +1016,7 @@ fn reToS(rt: *Runtime, recv: Value) Error!Value {
     const re = try castRegexp(rt, recv);
     const enc_idx = re.src.encodingIndex();
     const cr = re.src.coderange();
-    const enc = encodingFor(enc_idx) orelse utf8_enc;
+    const enc = encodingFor(enc_idx);
     const src, const opts = unwrapOptions(re.src.cast(RString).slice(), re.options(), enc);
 
     var out: std.ArrayList(u8) = .empty;
@@ -1381,27 +1369,6 @@ test "case-insensitive matching folds across the whole equivalence class" {
 test "a bad pattern reports failure rather than crashing" {
     try testing.expectError(error.CompileFailed, compileUtf8("(unclosed"));
     try testing.expectError(error.CompileFailed, compileUtf8("*"));
-}
-
-test "every registered encoding resolves to a vtable that agrees with the table" {
-    for (0..encoding.count) |i| {
-        const idx: encoding.Index = @fromBackingInt(@intCast(i));
-        const enc = encodingFor(idx) orelse {
-            std.debug.print("no vtable for {s}\n", .{encoding.name(idx)});
-            return error.MissingVtable;
-        };
-        // A replica borrows its base's vtable, and so does the second or third
-        // encoding an `enc/*.c` defines, so only a `real` encoding with no base
-        // has to match by name. All of them have to agree on the character
-        // widths, or a Regexp would walk the subject differently than the rest
-        // of zruby.
-        const e = encoding.get(idx);
-        if (e.kind == .real and e.base == null) {
-            try testing.expectEqualStrings(e.name, std.mem.span(enc.name));
-        }
-        try testing.expectEqual(e.min_len, enc.min_enc_len);
-        try testing.expectEqual(e.max_len, enc.max_enc_len);
-    }
 }
 
 test "a Regexp holds its source and can match?" {

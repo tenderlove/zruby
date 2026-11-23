@@ -30,6 +30,7 @@ pub const coderange = @import("encoding/coderange.zig");
 pub const chars = @import("encoding/chars.zig");
 pub const onig = @import("encoding/onig.zig");
 pub const CodeRange = coderange.CodeRange;
+pub const Enc = @import("encoding/enc.zig").Enc;
 pub const Index = table.Index;
 pub const Entry = table.Entry;
 pub const Kind = table.Kind;
@@ -53,6 +54,12 @@ pub fn name(idx: Index) []const u8 {
 
 pub fn inspectName(idx: Index) []const u8 {
     return if (idx == .ascii_8bit) "BINARY (ASCII-8BIT)" else name(idx);
+}
+
+/// The tag for bytes in the encoding called `n`: UTF-8 if that is what they
+/// are, binary for everything else.
+pub fn encOfName(n: []const u8) Enc {
+    return if (fromName(n) == .utf_8) .utf_8 else .ascii_8bit;
 }
 
 fn orderIgnoreCase(a: []const u8, b: []const u8) std.math.Order {
@@ -80,36 +87,26 @@ pub fn fromName(n: []const u8) ?Index {
     return null;
 }
 
-pub fn compatible(a: Value, b: Value) ?Index {
+pub fn compatible(a: Value, b: Value) ?Enc {
     const ia = a.encodingIndex();
     const ib = b.encodingIndex();
     if (ia == ib) return ia;
 
     if (b.cast(RString).byteLen() == 0) return ia;
-    if (a.cast(RString).byteLen() == 0) {
-        return if (get(ia).asciiCompatible() and b.asciiOnly()) ia else ib;
-    }
-    if (!get(ia).asciiCompatible() or !get(ib).asciiCompatible()) return null;
+    if (a.cast(RString).byteLen() == 0) return if (b.asciiOnly()) ia else ib;
 
-    // Whichever side is pure ASCII yields to the other; if neither is, two
-    // different encodings have no common reading.
-    const ca = a.coderange();
-    const cb = b.coderange();
-    if (ca != cb) {
-        if (ca == .seven_bit) return ib;
-        if (cb == .seven_bit) return ia;
-    }
-    if (cb == .seven_bit) return ia;
-    if (ca == .seven_bit) return ib;
+    // Whichever side is pure ASCII yields to the other.
+    if (b.coderange() == .seven_bit) return ia;
+    if (a.coderange() == .seven_bit) return ib;
     return null;
 }
 
-/// `compatible`, raising `Encoding::CompatibilityError` instead of answering null.
-pub fn check(rt: *Runtime, a: Value, b: Value) Error!Index {
+/// `compatible`, raising `Encoding::CompatibilityError` instead of returning null.
+pub fn check(rt: *Runtime, a: Value, b: Value) Error!Enc {
     return compatible(a, b) orelse rt.raisef(
         rt.eCompatibilityError,
         "incompatible character encodings: {s} and {s}",
-        .{ inspectName(a.encodingIndex()), inspectName(b.encodingIndex()) },
+        .{ a.encodingIndex().inspectName(), b.encodingIndex().inspectName() },
     );
 }
 
@@ -148,7 +145,7 @@ pub const REncoding = struct {
         const n = s.cast(RString).slice();
         if (std.ascii.eqlIgnoreCase(n, "locale")) {
             const charmap = rt.locale_charmap_str.cast(RString).slice();
-            return of(rt, fromName(charmap) orelse .us_ascii);
+            return of(rt, fromName(charmap) orelse .utf_8);
         }
         if (std.ascii.eqlIgnoreCase(n, "external") or std.ascii.eqlIgnoreCase(n, "filesystem")) {
             return rt.default_external_encoding;
@@ -186,6 +183,16 @@ pub const REncoding = struct {
         const n = s.cast(RString).slice();
         return fromName(n) orelse
             rt.raisef(rt.eArgumentError, "unknown encoding name - {s}", .{n});
+    }
+
+    /// A String can only be UTF-8 or binary, so any other name is refused.
+    pub fn coerceEnc(rt: *Runtime, arg: Value) Error!Enc {
+        const idx = try coerce(rt, arg);
+        return Enc.of(idx) orelse rt.raisef(
+            rt.eArgumentError,
+            "a String is UTF-8 or ASCII-8BIT; convert {s} bytes with encode(\"UTF-8\", \"{s}\")",
+            .{ name(idx), name(idx) },
+        );
     }
 
     fn localeCharmap(rt: *Runtime, _: Value) Error!Value {
@@ -230,7 +237,7 @@ pub const REncoding = struct {
     fn encInfoOf(rt: *Runtime, v: Value) ?EncInfo {
         if (v.isString()) {
             return .{
-                .idx = v.encodingIndex(),
+                .idx = v.encodingIndex().index(),
                 .empty = v.cast(RString).byteLen() == 0,
                 .seven_bit = v.coderange() == .seven_bit,
                 .is_str = true,
@@ -240,7 +247,7 @@ pub const REncoding = struct {
             const sym_id = v.toSymbolId();
             const bytes = rt.symbols.nameOf(sym_id);
             return .{
-                .idx = rt.symbolEncoding(sym_id),
+                .idx = rt.symbolEncoding(sym_id).index(),
                 .empty = bytes.len == 0,
                 .seven_bit = coderange.searchNonAscii(bytes) == null,
             };
@@ -249,7 +256,7 @@ pub const REncoding = struct {
             const re = v.cast(RRegexp);
             const src = re.src;
             return .{
-                .idx = re.encIndex(),
+                .idx = re.encIndex().index(),
                 .empty = src.cast(RString).byteLen() == 0,
                 .seven_bit = src.coderange() == .seven_bit,
                 .is_regexp = true,
@@ -259,7 +266,7 @@ pub const REncoding = struct {
             return .{
                 .idx = idx,
                 .empty = false,
-                .seven_bit = idx == .us_ascii,
+                .seven_bit = false,
             };
         }
         return null;
@@ -317,7 +324,7 @@ pub const REncoding = struct {
             const v = try rt.newString(name(a.index));
             try h.get().cast(RHash).put(rt, k.get(), v);
         }
-        const locale_idx = fromName(rt.locale_charmap_str.cast(RString).slice()) orelse .us_ascii;
+        const locale_idx = fromName(rt.locale_charmap_str.cast(RString).slice()) orelse .utf_8;
         const ext_name = name(indexOf(rt.default_external_encoding).?);
         const specials = [_]struct { []const u8, []const u8 }{
             .{ "locale", name(locale_idx) },
@@ -382,7 +389,7 @@ pub const REncoding = struct {
 
     /// `String#encoding`.
     fn strEncoding(rt: *Runtime, recv: Value) Error!Value {
-        return of(rt, recv.encodingIndex());
+        return of(rt, recv.encodingIndex().index());
     }
 
     /// `String#force_encoding`
@@ -390,7 +397,7 @@ pub const REncoding = struct {
         if (recv.isFrozen()) {
             return rt.raisef(rt.eFrozenError, "can't modify frozen String: {s}", .{recv.cast(RString).slice()});
         }
-        recv.forceEncoding(try coerce(rt, arg));
+        recv.forceEncoding(try coerceEnc(rt, arg));
         return recv;
     }
 
@@ -515,7 +522,7 @@ pub const REncoding = struct {
                 const dumped = try rt.callRuby(s.get(), "dump", &.{});
                 return rt.raisef(rt.eArgumentError, "replacement string is broken: {s} as {s}", .{
                     dumped.cast(RString).slice(),
-                    name(s.get().encodingIndex()),
+                    s.get().encodingIndex().name(),
                 });
             }
             out.replace = s;
@@ -543,7 +550,7 @@ pub const REncoding = struct {
         const s = try coerceToStr(rt, arg);
         const n = s.cast(RString).slice();
         const idx: ?Index = if (std.ascii.eqlIgnoreCase(n, "locale"))
-            fromName(rt.locale_charmap_str.cast(RString).slice()) orelse .us_ascii
+            fromName(rt.locale_charmap_str.cast(RString).slice()) orelse .utf_8
         else if (std.ascii.eqlIgnoreCase(n, "external") or std.ascii.eqlIgnoreCase(n, "filesystem"))
             indexOf(rt.default_external_encoding)
         else if (std.ascii.eqlIgnoreCase(n, "internal"))
@@ -634,7 +641,7 @@ pub const REncoding = struct {
                         if (!e.tc.tr.isDecorator()) try msg.print(rt.mem, " to {s}", .{e.tc.tr.dst});
                     }
                 }
-                const bytes = scope.holdRef(try RString.initIn(rt, le.error_bytes, rt.cString, fromName(le.source_encoding) orelse .ascii_8bit));
+                const bytes = scope.holdRef(try RString.initIn(rt, le.error_bytes, rt.cString, encOfName(le.source_encoding)));
                 const m = try rt.newString(msg.items);
                 exc = scope.holdRef(try rt.newException(rt.eUndefinedConversionError, m));
                 try setHidden(rt, exc, "error_char", bytes.get());
@@ -666,7 +673,7 @@ pub const REncoding = struct {
             return raiseConverterNotFound(rt, sname, dname, ecflags);
         defer ec.close();
         if (opts.replace) |r| {
-            if (!try ec.setReplacement(r.get().cast(RString).slice(), name(r.get().encodingIndex())))
+            if (!try ec.setReplacement(r.get().cast(RString).slice(), r.get().encodingIndex().name()))
                 return raiseConverterNotFound(rt, sname, dname, ecflags);
         }
         const max_output: usize = if (ec.last_tc) |tc| tc.tr.max_output else 1;
@@ -683,7 +690,7 @@ pub const REncoding = struct {
                 const scope = rt.newScope();
                 defer scope.release();
                 const le = ec.last_error;
-                const c = scope.holdRef(try RString.initIn(rt, le.error_bytes, rt.cString, fromName(le.source_encoding) orelse .ascii_8bit));
+                const c = scope.holdRef(try RString.initIn(rt, le.error_bytes, rt.cString, encOfName(le.source_encoding)));
                 var rep = scope.holdRef(try fallbackCall(rt, opts.fallback.?, c));
                 if (!rep.get().isNil() and rep.get() != Value.absent) rep = scope.holdRef(try coerceToStr(rt, rep.get()));
                 if (source) |src_h| {
@@ -691,7 +698,7 @@ pub const REncoding = struct {
                         return rt.raiseWith(rt.eRuntimeError, "string modified");
                 }
                 if (!rep.get().isNil() and rep.get() != Value.absent) {
-                    if (!try ec.insertOutput(rep.get().cast(RString).slice(), name(rep.get().encodingIndex())))
+                    if (!try ec.insertOutput(rep.get().cast(RString).slice(), rep.get().encodingIndex().name()))
                         return rt.raiseWith(rt.eArgumentError, "too big fallback string");
                     continue;
                 }
@@ -711,22 +718,11 @@ pub const REncoding = struct {
         return out.toOwnedSlice(rt.mem);
     }
 
-    /// The bytes of `str` with invalid sequences replaced, or null when there are
-    /// none. `repl` must already be a valid string compatible with `idx`.
-    fn scrub(rt: *Runtime, bytes: []const u8, idx: Index, repl: ?[]const u8) Error!?[]u8 {
-        const e = get(idx);
-        if (e.kind == .dummy) return null;
-        const enc = onig.encodingFor(idx) orelse return null;
-        const rep: []const u8 = repl orelse if (e.asciiCompatible())
-            (if (idx == .utf_8) "\xEF\xBF\xBD" else "?")
-        else switch (idx) {
-            .utf_16be => "\xFF\xFD",
-            .utf_16le => "\xFD\xFF",
-            .utf_32be => "\x00\x00\xFF\xFD",
-            .utf_32le => "\xFD\xFF\x00\x00",
-            else => "?",
-        };
-        const minlen: usize = e.min_len;
+    /// The bytes of a UTF-8 string with invalid sequences replaced, or null
+    /// when there are none.
+    fn scrub(rt: *Runtime, bytes: []const u8, repl: ?[]const u8) Error!?[]u8 {
+        const enc = onig.encodingFor(.utf_8);
+        const rep: []const u8 = repl orelse "\xEF\xBF\xBD";
         var buf: std.ArrayList(u8) = .empty;
         errdefer buf.deinit(rt.mem);
         var dirty = false;
@@ -739,12 +735,12 @@ pub const REncoding = struct {
                 .invalid => {
                     dirty = true;
                     try buf.appendSlice(rt.mem, bytes[p1..p]);
-                    var clen: usize = @min(e.max_len, bytes.len - p);
-                    if (clen <= minlen * 2) {
-                        clen = minlen;
+                    var clen: usize = @min(4, bytes.len - p);
+                    if (clen <= 2) {
+                        clen = 1;
                     } else {
-                        clen -= minlen;
-                        while (clen > minlen) : (clen -= minlen) {
+                        clen -= 1;
+                        while (clen > 1) : (clen -= 1) {
                             switch (onig.preciseLen(enc, bytes[p .. p + clen])) {
                                 .needmore => break,
                                 .invalid => {},
@@ -767,19 +763,23 @@ pub const REncoding = struct {
         return try buf.toOwnedSlice(rt.mem);
     }
 
-    /// The result of a conversion: the target index, or null when the string
-    /// comes back as it was, and the new bytes when there are any.
-    pub const Transcoded = struct { idx: ?Index, bytes: ?[]u8 = null };
+    /// The result of a conversion: the tag for the result, or null when the
+    /// string comes back as it was, and the new bytes when there are any.
+    pub const Transcoded = struct { enc: ?Enc, bytes: ?[]u8 = null };
 
+    /// Converts between UTF-8 and one named encoding. The result is tagged
+    /// UTF-8 when that is the destination and binary otherwise; a source
+    /// encoding names what the receiver's bytes are, whatever its tag.
     pub fn strTranscode(rt: *Runtime, scope: handle.Scope, self_str: Handle, args: Handle, ecflags0: u32, opts: EcOpts) Error!Transcoded {
         const argc = args.get().cast(RArray).slice().len;
         var ecflags = ecflags0;
         var explicitly_invalid_replace = true;
+        const self_idx = self_str.get().encodingIndex().index();
         const arg1 = scope.holdRef(if (argc == 0) blk: {
             var a = rt.default_internal_encoding;
             if (a.isNil()) {
-                if (ecflags == 0) return .{ .idx = null };
-                a = of(rt, self_str.get().encodingIndex());
+                if (ecflags == 0) return .{ .enc = null };
+                a = of(rt, self_idx);
             }
             if (ecflags & transcode.INVALID_MASK == 0) explicitly_invalid_replace = false;
             ecflags |= transcode.INVALID_REPLACE | transcode.UNDEF_REPLACE;
@@ -788,69 +788,58 @@ pub const REncoding = struct {
         const has_arg2 = argc > 1 and !args.get().cast(RArray).slice()[1].isNil();
         const d = try encArg(rt, arg1.get());
         defer if (d.owned) |o| rt.mem.free(o);
-        const s: EncArg = if (!has_arg2) .{ .idx = self_str.get().encodingIndex(), .name = name(self_str.get().encodingIndex()) } else try encArg(rt, args.get().cast(RArray).slice()[1]);
+        const s: EncArg = if (!has_arg2) .{ .idx = self_idx, .name = name(self_idx) } else try encArg(rt, args.get().cast(RArray).slice()[1]);
         defer if (s.owned) |o| rt.mem.free(o);
         var sname = s.name;
         var dname = d.name;
-        const target: Index = d.idx orelse .ascii_8bit;
-        const keep: ?Index = if (!has_arg2) null else target;
+        const target: Enc = if (d.idx == .utf_8) .utf_8 else .ascii_8bit;
+        const keep: ?Enc = if (!has_arg2) null else target;
 
         const src = try rt.mem.dupe(u8, self_str.get().cast(RString).slice());
         defer rt.mem.free(src);
-        var converted: ?[]u8 = null;
-        defer if (converted) |c| rt.mem.free(c);
-        var input: []const u8 = src;
 
         const decorators = transcode.NEWLINE_DECORATOR_MASK | transcode.XML_TEXT_DECORATOR |
             transcode.XML_ATTR_CONTENT_DECORATOR | transcode.XML_ATTR_QUOTE_DECORATOR;
+        const same = (s.idx != null and s.idx == d.idx) or std.ascii.eqlIgnoreCase(sname, dname);
         if (ecflags & decorators == 0) {
-            if (s.idx != null and s.idx == d.idx) {
-                if (ecflags & transcode.INVALID_MASK != 0 and explicitly_invalid_replace) {
+            if (same) {
+                if (s.idx == .utf_8 and ecflags & transcode.INVALID_MASK != 0 and explicitly_invalid_replace) {
                     var rep: ?[]const u8 = null;
                     if (opts.replace) |r| {
-                        try checkReplacement(rt, r.get(), s.idx.?);
+                        try checkReplacement(rt, r.get());
                         rep = r.get().cast(RString).slice();
                     }
-                    const fixed = try scrub(rt, src, s.idx.?, rep);
-                    return .{ .idx = target, .bytes = fixed };
+                    const fixed = try scrub(rt, src, rep);
+                    return .{ .enc = target, .bytes = fixed };
                 }
-                return .{ .idx = keep };
+                return .{ .enc = keep };
             }
             if (s.idx != null and d.idx != null and get(s.idx.?).asciiCompatible() and get(d.idx.?).asciiCompatible() and
-                self_str.get().coderange() == .seven_bit)
+                coderange.searchNonAscii(src) == null)
             {
-                return .{ .idx = target };
+                return .{ .enc = target };
             }
-            if (std.ascii.eqlIgnoreCase(sname, dname)) return .{ .idx = keep };
-        } else {
-            if (s.idx != null and d.idx != null and !get(s.idx.?).asciiCompatible() and !get(d.idx.?).asciiCompatible()) {
-                converted = transcode.allocateConvertedString(rt.mem, &rt.transcoders, sname, "UTF-8", src) catch |err| return err;
-                if (converted) |c| {
-                    input = c;
-                    sname = "UTF-8";
-                }
-            }
-            if (std.ascii.eqlIgnoreCase(sname, dname)) {
-                sname = "";
-                dname = "";
-            }
+        } else if (same) {
+            sname = "";
+            dname = "";
         }
+        if (!same and s.idx != null and d.idx != null and s.idx != .utf_8 and d.idx != .utf_8)
+            return raiseConverterNotFound(rt, sname, dname, ecflags);
 
-        const out = try transcodeLoop(rt, self_str, input, sname, dname, ecflags, opts);
-        return .{ .idx = target, .bytes = out };
+        const out = try transcodeLoop(rt, self_str, src, sname, dname, ecflags, opts);
+        return .{ .enc = target, .bytes = out };
     }
 
-    /// A `replace:` string must be valid and readable in `idx`.
-    fn checkReplacement(rt: *Runtime, r: Value, idx: Index) Error!void {
+    /// A `replace:` string for a UTF-8 scrub must be valid UTF-8.
+    fn checkReplacement(rt: *Runtime, r: Value) Error!void {
         const cr = r.coderange();
         if (cr == .broken) {
             const shown = try rt.callRuby(r, "inspect", &.{});
             return rt.raisef(rt.eArgumentError, "replacement must be valid byte sequence '{s}'", .{shown.cast(RString).slice()});
         }
-        const ok = if (cr == .seven_bit) get(idx).min_len == 1 else r.encodingIndex() == idx;
-        if (!ok) return rt.raisef(rt.eCompatibilityError, "incompatible character encodings: {s} and {s}", .{
-            inspectName(idx),
-            inspectName(r.encodingIndex()),
+        if (cr != .seven_bit and r.encodingIndex() != .utf_8) return rt.raisef(rt.eCompatibilityError, "incompatible character encodings: {s} and {s}", .{
+            Enc.utf_8.inspectName(),
+            r.encodingIndex().inspectName(),
         });
     }
 
@@ -881,7 +870,7 @@ pub const REncoding = struct {
         defer if (t.bytes) |b| rt.mem.free(b);
 
         if (in_place) {
-            const idx = t.idx orelse return held.get();
+            const idx = t.enc orelse return held.get();
             if (t.bytes) |b| {
                 _ = try RString.builtinStrSetLen(rt, held.get(), Value.fromInt(0));
                 try RString.appendRaw(rt, held.get(), b);
@@ -889,7 +878,7 @@ pub const REncoding = struct {
             held.get().forceEncoding(idx);
             return held.get();
         }
-        const idx = t.idx orelse return RString.initFrom(rt, held.get(), rt.realClassOf(held.get()));
+        const idx = t.enc orelse return RString.initFrom(rt, held.get(), rt.realClassOf(held.get()));
         if (t.bytes) |b| return RString.initIn(rt, b, rt.realClassOf(held.get()), idx);
         const copy = try RString.initFrom(rt, held.get(), rt.realClassOf(held.get()));
         copy.forceEncoding(idx);
@@ -946,7 +935,7 @@ pub const REncoding = struct {
         const codeset = if (codeset_z) |p| std.mem.span(p) else "US-ASCII";
         const charmap = if (codeset.len == 0) "US-ASCII" else codeset;
         rt.locale_charmap_str = try rt.newString(charmap);
-        const locale_idx = fromName(charmap) orelse .us_ascii;
+        const locale_idx = fromName(charmap) orelse .utf_8;
         rt.default_external_encoding = of(rt, locale_idx);
         rt.default_internal_encoding = Value.qnil;
 
@@ -995,11 +984,10 @@ const testing = std.testing;
 const Gc = @import("gc.zig").Gc;
 const Process = @import("process.zig").Process;
 
-/// A string on a bare heap, tagged `idx`. No runtime: nothing below `check`
-/// needs one, and these are pure functions of two `Value`s.
-fn str(vm: *Process, bytes: []const u8, idx: Index) !Value {
+/// A string on a bare heap, tagged `enc`.
+fn str(vm: *Process, bytes: []const u8, enc: Enc) !Value {
     const v = try vm.newString(bytes);
-    v.setEncodingIndex(idx);
+    v.setEncodingIndex(enc);
     return v;
 }
 
@@ -1017,25 +1005,11 @@ test "the code range is scanned once and cached in the header" {
     v.forceEncoding(.ascii_8bit);
     try testing.expectEqual(CodeRange.unknown, v.cachedCoderange());
 
-    // Except when the string is ASCII-only, which no ASCII-compatible encoding
-    // can change, so that one answer survives.
+    // Except when the string is ASCII-only, which retagging cannot change.
     const a = try str(vm, "abc", .utf_8);
     try testing.expectEqual(CodeRange.seven_bit, a.coderange());
-    a.forceEncoding(.iso_8859_1);
+    a.forceEncoding(.ascii_8bit);
     try testing.expectEqual(CodeRange.seven_bit, a.cachedCoderange());
-}
-
-test "a multi-byte encoding scans and caches like any other" {
-    const mem = testing.allocator;
-    const vm = try Process.init(mem);
-    defer vm.deinit(mem);
-
-    const v = try str(vm, "\xa4\xa2", .euc_jp);
-    try testing.expectEqual(CodeRange.valid, v.coderange());
-    try testing.expectEqual(CodeRange.valid, v.cachedCoderange());
-
-    const bad = try str(vm, "\xa4\x20", .euc_jp);
-    try testing.expectEqual(CodeRange.broken, bad.coderange());
 }
 
 test "compatible: whichever side is pure ASCII yields to the other" {
@@ -1043,8 +1017,6 @@ test "compatible: whichever side is pure ASCII yields to the other" {
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
-    // Held: every `str` after the first allocates, and a moving collector relocates (or,
-    // for an unrooted value, reclaims) the ones made before it.
     const scope = vm.newScope();
     defer scope.release();
 
@@ -1052,23 +1024,15 @@ test "compatible: whichever side is pure ASCII yields to the other" {
     const utf8 = scope.holdRef(try str(vm, "caf\xc3\xa9", .utf_8));
     const bin = scope.holdRef(try str(vm, "\xff\xfe", .ascii_8bit));
     const empty = scope.holdRef(try str(vm, "", .ascii_8bit));
-    const latin = scope.holdRef(try str(vm, "\xe9", .iso_8859_1));
 
-    try testing.expectEqual(Index.utf_8, compatible(ascii.get(), utf8.get()).?);
-    // 7-bit on the left, so the binary side wins even though it is the operand.
-    try testing.expectEqual(Index.ascii_8bit, compatible(ascii.get(), bin.get()).?);
-    try testing.expectEqual(Index.ascii_8bit, compatible(bin.get(), ascii.get()).?);
+    try testing.expectEqual(Enc.utf_8, compatible(ascii.get(), utf8.get()).?);
+    try testing.expectEqual(Enc.ascii_8bit, compatible(ascii.get(), bin.get()).?);
+    try testing.expectEqual(Enc.ascii_8bit, compatible(bin.get(), ascii.get()).?);
     // An empty right operand never forces anything...
-    try testing.expectEqual(Index.utf_8, compatible(utf8.get(), empty.get()).?);
-    // ...but an empty *left* one still wins when the right side is ASCII-only,
-    // which is the asymmetry in `enc_compatible_latter`, not a slip here.
-    try testing.expectEqual(Index.ascii_8bit, compatible(empty.get(), ascii.get()).?);
-    // Two non-ASCII strings in different encodings have no common reading.
+    try testing.expectEqual(Enc.utf_8, compatible(utf8.get(), empty.get()).?);
+    // ...but an empty left one still wins when the right side is ASCII-only.
+    try testing.expectEqual(Enc.ascii_8bit, compatible(empty.get(), ascii.get()).?);
     try testing.expectEqual(null, compatible(utf8.get(), bin.get()));
-    try testing.expectEqual(null, compatible(utf8.get(), latin.get()));
-    // Neither does anything at all with a non-ASCII-compatible encoding.
-    const be = scope.holdRef(try str(vm, "\x00a", .utf_16be));
-    try testing.expectEqual(null, compatible(ascii.get(), be.get()));
 }
 
 test "comparable is weaker than compatible" {
@@ -1076,35 +1040,33 @@ test "comparable is weaker than compatible" {
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
-    // Held: each `str` allocates, and under a moving collector that relocates (or, for
-    // an unrooted value, reclaims) the strings made before it. The handles follow.
     const scope = vm.newScope();
     defer scope.release();
 
-    const bin = scope.holdRef(try str(vm, "\xff", .ascii_8bit));
-    const latin = scope.holdRef(try str(vm, "\xff", .iso_8859_1));
+    const bin = scope.holdRef(try str(vm, "\xc3\xa9", .ascii_8bit));
+    const utf8 = scope.holdRef(try str(vm, "\xc3\xa9", .utf_8));
     const ascii = scope.holdRef(try str(vm, "a", .utf_8));
     const binascii = scope.holdRef(try str(vm, "a", .ascii_8bit));
 
     // Same bytes, two encodings, neither 7-bit: not the same string.
-    try testing.expect(!bin.get().comparableTo(latin.get()));
-    // Same bytes, one of them 7-bit and both encodings ASCII-compatible: equal,
-    // even though `compatible` would still have to pick a side.
+    try testing.expect(!bin.get().comparableTo(utf8.get()));
     try testing.expect(ascii.get().comparableTo(binascii.get()));
-    // An empty operand compares with anything, including an incompatible encoding.
-    const be = scope.holdRef(try str(vm, "", .utf_16be));
-    try testing.expect(be.get().comparableTo(bin.get()));
 }
 
-test "built-in indices match CRuby and round-trip through names" {
+test "the two String encodings sit at indices 0 and 1, and US-ASCII is a name for UTF-8" {
     try testing.expectEqual(0, @backingInt(Index.ascii_8bit));
     try testing.expectEqual(1, @backingInt(Index.utf_8));
-    try testing.expectEqual(2, @backingInt(Index.us_ascii));
 
     try testing.expectEqualStrings("UTF-8", name(.utf_8));
     try testing.expectEqual(Index.utf_8, fromName("UTF-8").?);
+    try testing.expectEqual(Index.utf_8, fromName("US-ASCII").?);
+    try testing.expectEqual(Index.utf_8, fromName("ASCII").?);
     try testing.expectEqual(Index.euc_jp, fromName("EUC-JP").?);
     try testing.expectEqual(null, fromName("No-Such-Encoding"));
+
+    try testing.expectEqual(Enc.utf_8, Enc.of(.utf_8).?);
+    try testing.expectEqual(null, Enc.of(.euc_jp));
+    try testing.expectEqual(Enc.ascii_8bit, encOfName("Shift_JIS"));
 }
 
 test "name lookup is case-insensitive and resolves aliases" {
@@ -1126,7 +1088,7 @@ test "every generated name resolves, and to an in-range index" {
         try testing.expectEqual(n.index, idx);
         try testing.expect(isValid(idx));
     }
-    try testing.expectEqual(103, count);
+    try testing.expectEqual(102, count);
     try testing.expectEqual(171, table.names.len);
 }
 
@@ -1141,20 +1103,52 @@ test "ascii compatibility is derived, not a stored flag" {
     }
 }
 
-test "encode converts through the generated tables and reports what stopped it" {
+test "encode converts named bytes to UTF-8 and UTF-8 to binary bytes in a named encoding" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const out = try vm.evalString(mem,
         \\sjis = "aあ亜".encode("Windows-31J")
-        \\back = sjis.encode("UTF-8")
+        \\back = sjis.encode("UTF-8", "Windows-31J")
         \\undefined = begin; "あ".encode("ISO-8859-1"); rescue => e; [e.class, e.message, e.error_char]; end
-        \\bad = begin; "\x82\x20".force_encoding("Shift_JIS").encode("UTF-8"); rescue => e; [e.message, e.error_bytes, e.readagain_bytes]; end
-        \\[sjis.bytes, back == "aあ亜", undefined, bad, "あ".encode("ISO-8859-1", undef: :replace)].inspect
+        \\bad = begin; "\x82\x20".b.encode("UTF-8", "Shift_JIS"); rescue => e; [e.message, e.error_bytes, e.readagain_bytes]; end
+        \\[sjis.bytes, sjis.encoding, back, back.encoding, undefined, bad, "あ".encode("ISO-8859-1", undef: :replace)].inspect
     );
     try testing.expectEqualStrings(
-        \\[[97, 130, 160, 136, 159], true, [Encoding::UndefinedConversionError, "U+3042 from UTF-8 to ISO-8859-1", "あ"], ["\"\\x82\" followed by \" \" on Shift_JIS", "\x82", " "], "?"]
+        \\[[97, 130, 160, 136, 159], #<Encoding:BINARY (ASCII-8BIT)>, "aあ亜", #<Encoding:UTF-8>, [Encoding::UndefinedConversionError, "U+3042 from UTF-8 to ISO-8859-1", "あ"], ["\"\\x82\" followed by \" \" on Shift_JIS", "\x82", " "], "?"]
+    , out.cast(RString).slice());
+}
+
+test "encode raises when neither end is UTF-8 or the source encoding of binary bytes is not named" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\sjis = "あ".encode("Shift_JIS")
+        \\pair = begin; sjis.encode("EUC-JP", "Shift_JIS"); rescue => e; [e.class, e.message]; end
+        \\unnamed = begin; sjis.encode("UTF-8"); rescue => e; e.class; end
+        \\s = sjis.dup
+        \\s.encode!("UTF-8", "Shift_JIS")
+        \\[pair, unnamed, s, "abc".b.encode("UTF-8").encoding].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[[Encoding::ConverterNotFoundError, "code converter not found (Shift_JIS to EUC-JP)"], Encoding::UndefinedConversionError, "あ", #<Encoding:UTF-8>]
+    , out.cast(RString).slice());
+}
+
+test "force_encoding accepts only UTF-8 and binary, and US-ASCII means UTF-8" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\named = begin; "a".force_encoding("Shift_JIS"); rescue => e; [e.class, e.message]; end
+        \\[named, "a".force_encoding("US-ASCII").encoding, "a".force_encoding(Encoding::BINARY).encoding, Encoding::US_ASCII.equal?(Encoding::UTF_8), Encoding::Shift_JIS.name].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[[ArgumentError, "a String is UTF-8 or ASCII-8BIT; convert Shift_JIS bytes with encode(\"UTF-8\", \"Shift_JIS\")"], #<Encoding:UTF-8>, #<Encoding:BINARY (ASCII-8BIT)>, true, "Shift_JIS"]
     , out.cast(RString).slice());
 }
 
@@ -1166,8 +1160,8 @@ test "encode handles the stateful encodings: ISO-2022-JP, CESU-8 and UTF8-MAC" {
     const out = try vm.evalString(mem,
         \\jis = "aあb".encode("ISO-2022-JP")
         \\cesu = "\u{1F600}".encode("CESU-8")
-        \\mac = "é".encode("UTF-8", "UTF8-MAC")
-        \\[jis.bytes, jis.encode("UTF-8") == "aあb", cesu.bytesize, cesu.encode("UTF-8", "CESU-8") == "\u{1F600}", mac == "é"].inspect
+        \\mac = "é".encode("UTF-8", "UTF8-MAC")
+        \\[jis.bytes, jis.encode("UTF-8", "ISO-2022-JP") == "aあb", cesu.bytesize, cesu.encode("UTF-8", "CESU-8") == "\u{1F600}", mac == "é"].inspect
     );
     try testing.expectEqualStrings("[[97, 27, 36, 66, 36, 34, 27, 40, 66, 98], true, 6, true, true]", out.cast(RString).slice());
 }

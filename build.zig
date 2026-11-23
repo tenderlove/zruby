@@ -336,17 +336,10 @@ pub fn addPrismSource(b: *std.Build, mod: *std.Build.Module, prism_path: []const
     }
 }
 
-/// The vendored Onigmo sources: every `.c` sitting directly in `onigmo/` and
-/// `onigmo/enc/`. Scanned rather than listed, so re-vendoring is a copy and no
-/// build edit; `onigmo/PATCHES.md` is the record of what was copied. The scan
-/// stops at one level and filters on the extension because
-/// `onigmo/enc/unicode/17.0.0/` holds two generated headers and no sources.
-///
-/// Every `enc/*.c` CRuby ships is vendored except `encdb.c` (its own registry,
-/// and the only one that calls `rb_*`) and `mktable.c` (a generator, not a
-/// library). That is what lets the Zig side hand case mapping and character
-/// walking to the vtables rather than keeping a second copy of the Unicode
-/// tables.
+/// The vendored Onigmo sources: every `.c` sitting directly in `onigmo/`
+/// (scanned, so re-vendoring is a copy and no build edit; `onigmo/PATCHES.md`
+/// records what was copied) and, from `onigmo/enc/`, only the encodings a
+/// String can carry plus the Unicode tables they share.
 ///
 /// `-fno-sanitize=undefined` is not optional. `PLATFORM_GET_INC` (regint.h:333)
 /// reads the compiled bytecode's operands through unaligned pointer casts, which
@@ -356,7 +349,12 @@ pub fn addOnigmoSource(b: *std.Build, mod: *std.Build.Module) void {
     mod.addIncludePath(b.path("onigmo"));
     mod.addIncludePath(b.path("onigmo/enc/unicode/" ++ unicode_version));
     addOnigmoDir(b, mod, "onigmo");
-    addOnigmoDir(b, mod, "onigmo/enc");
+    for ([_][]const u8{ "ascii.c", "unicode.c", "utf_8.c" }) |name| {
+        mod.addCSourceFile(.{
+            .file = b.path(b.pathJoin(&.{ "onigmo/enc", name })),
+            .flags = &onigmo_cflags,
+        });
+    }
 }
 
 /// Every `.c` directly in `dir`, in name order so the link inputs do not
@@ -921,28 +919,6 @@ pub fn build(b: *std.Build) void {
 
     const genenc_step = b.step("gen-encodings", "Regenerate src/encoding/table.zig");
     genenc_step.dependOn(&write_enc.step);
-
-    // The encoding differential check. Also off the default step: running it
-    // needs a CRuby on `PATH` for the other half. See `tool/encdiff/dump.zig`.
-    const encdiff_enc = b.createModule(.{
-        .root_source_file = b.path("src/encoding/onig.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{.{ .name = "onigmo_c", .module = onigmo_c }},
-    });
-    const encdiff_mod = b.createModule(.{
-        .root_source_file = b.path("tool/encdiff/dump.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{.{ .name = "enc", .module = encdiff_enc }},
-    });
-    addOnigmoSource(b, encdiff_mod);
-    const encdiff = b.addExecutable(.{ .name = "encdiff", .root_module = encdiff_mod });
-
-    const encdiff_step = b.step("encdiff", "Build tool/encdiff (see its header comment)");
-    encdiff_step.dependOn(&b.addInstallArtifact(encdiff, .{}).step);
 
     // Under `-Dgc=mmtk`, build the Rust binding staticlib and link it (plus the
     // macOS system libs MMTk pulls in) into both the executable and the test

@@ -1,29 +1,17 @@
 const std = @import("std");
-const table = @import("table.zig");
+const Enc = @import("enc.zig").Enc;
 const onig = @import("onig.zig");
 const coderange = @import("coderange.zig");
 const CodeRange = coderange.CodeRange;
-const Index = table.Index;
 
 pub const Walker = struct {
     enc: *const onig.c.OnigEncodingType,
-    min_len: u8,
     single: bool,
-    fixed: bool,
-    ascii_compatible: bool,
 
-    pub fn init(idx: Index, cr: CodeRange) Walker {
-        // A replica has no tables of its own, so `encodingFor` hands back its
-        // base's vtable — however deep the chain.
-        const enc = onig.encodingFor(idx).?;
+    pub fn init(enc: Enc, cr: CodeRange) Walker {
         return .{
-            .enc = enc,
-            .min_len = @intCast(enc.min_enc_len),
-            .single = cr == .seven_bit or enc.max_enc_len == 1,
-            .fixed = enc.min_enc_len == enc.max_enc_len,
-            // Onigmo has no notion of a dummy encoding, so this one stays with
-            // zruby's registry.
-            .ascii_compatible = table.entries[@backingInt(idx)].asciiCompatible(),
+            .enc = onig.encodingFor(enc),
+            .single = cr == .seven_bit or enc == .ascii_8bit,
         };
     }
 
@@ -34,20 +22,18 @@ pub const Walker = struct {
         if (self.single) return 1;
         return switch (onig.preciseLen(self.enc, bytes)) {
             .char => |n| n,
-            else => @min(self.min_len, bytes.len),
+            else => 1,
         };
     }
 
     /// How many characters `bytes` holds.
     pub fn count(self: Walker, bytes: []const u8) usize {
         if (self.single) return bytes.len;
-        // A trailing partial unit still counts as a character.
-        if (self.fixed) return (bytes.len + self.min_len - 1) / self.min_len;
 
         var i: usize = 0;
         var n: usize = 0;
         while (i < bytes.len) {
-            if (self.ascii_compatible and bytes[i] < 0x80) {
+            if (bytes[i] < 0x80) {
                 const j = coderange.searchNonAscii(bytes[i..]) orelse return n + (bytes.len - i);
                 i += j;
                 n += j;
@@ -62,12 +48,11 @@ pub const Walker = struct {
     /// fewer than `n` characters.
     pub fn offsetOf(self: Walker, bytes: []const u8, n: usize) usize {
         if (self.single) return @min(n, bytes.len);
-        if (self.fixed) return @min(n *| self.min_len, bytes.len);
 
         var i: usize = 0;
         var left = n;
         while (left > 0 and i < bytes.len) {
-            if (self.ascii_compatible and bytes[i] < 0x80) {
+            if (bytes[i] < 0x80) {
                 // At most `left` characters are still wanted, so the search can
                 // stop there rather than at the end of the string.
                 const limit = @min(bytes.len, i + left);
@@ -85,8 +70,8 @@ pub const Walker = struct {
 
 const testing = std.testing;
 
-fn walk(idx: Index, cr: CodeRange) Walker {
-    return Walker.init(idx, cr);
+fn walk(enc: Enc, cr: CodeRange) Walker {
+    return Walker.init(enc, cr);
 }
 
 test "a 7-bit string is one byte per character" {
@@ -131,20 +116,8 @@ test "a broken string counts each bad byte as a character" {
     try testing.expectEqual(2, w.offsetOf("a\x80\xc3", 2));
 }
 
-test "a fixed-width encoding is arithmetic, and rounds a partial unit up" {
-    const w = walk(.utf_32be, .valid);
-    try testing.expectEqual(2, w.count("\x00\x00\x00a\x00\x00\x00b"));
-    try testing.expectEqual(4, w.offsetOf("\x00\x00\x00a\x00\x00\x00b", 1));
-    // Three bytes is still one character, the way `String#length` reports it.
-    try testing.expectEqual(1, w.count("\x00\x00\x00"));
-
-    // UTF-16 is not fixed width: a surrogate pair is one character of four bytes.
-    const u = walk(.utf_16be, .valid);
-    try testing.expectEqual(1, u.count("\xd8\x00\xdc\x00"));
-    try testing.expectEqual(2, u.count("\x00a\x00b"));
-}
-
-test "a dummy encoding is single-byte, however wide its base looks" {
-    const w = walk(.iso_2022_jp, .valid);
-    try testing.expectEqual(5, w.count("\x1b$B$\""));
+test "binary is one byte per character whatever the bytes" {
+    const w = walk(.ascii_8bit, .valid);
+    try testing.expectEqual(3, w.count("\xe6\xbc\xa2"));
+    try testing.expectEqual(2, w.offsetOf("\xe6\xbc\xa2", 2));
 }

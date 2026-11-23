@@ -1,6 +1,7 @@
 const std = @import("std");
 const c = @import("prism_c");
 const encoding = @import("../encoding.zig");
+const transcode = @import("../transcode.zig");
 
 pub const pm_scope_node_t = extern struct {
     base: c.pm_node_t,
@@ -98,6 +99,12 @@ pub const Options = struct {
     /// Give every comment an owning node, which `pm_node_comment` then reports.
     pub fn attachComments(self: Options, attach: bool) void {
         c.pm_options_attach_comments_set(self.raw, attach);
+    }
+
+    /// Read the source as UTF-8 whatever its magic comment says.
+    pub fn lockUtf8(self: Options) void {
+        c.pm_options_encoding_set(self.raw, "UTF-8");
+        c.pm_options_encoding_locked_set(self.raw, true);
     }
 
     /// The name syntax errors are reported under.
@@ -218,6 +225,32 @@ pub fn encodingIndexOf(parser: *const c.pm_parser_t) encoding.Index {
     return encoding.fromName(std.mem.span(c.pm_parser_encoding_name(parser))) orelse .utf_8;
 }
 
+/// What a literal in a parsed source carries.
+pub fn encOf(parser: *const c.pm_parser_t) encoding.Enc {
+    return if (encodingIndexOf(parser) == .ascii_8bit) .ascii_8bit else .utf_8;
+}
+
+/// `code` converted to UTF-8 when its magic comment names anything but UTF-8
+/// or binary, null when it parses as it is. Parse the result with
+/// `Options.lockUtf8`, since the comment is still in it.
+pub fn sourceAsUtf8(alloc: std.mem.Allocator, code: []const u8) error{ OutOfMemory, InvalidSourceEncoding }!?[]u8 {
+    // The comment only counts on the first line, or the second after a shebang.
+    var end: usize = 0;
+    for (0..2) |_| {
+        end = if (std.mem.indexOfScalarPos(u8, code, end, '\n')) |nl| nl + 1 else code.len;
+    }
+    const probe = try Prism.init(alloc, code[0..end], null);
+    defer probe.deinit();
+    _ = probe.parse();
+    const idx = encodingIndexOf(probe.parser);
+    if (idx == .utf_8 or idx == .ascii_8bit) return null;
+
+    var ctx: transcode.Context = .{};
+    defer ctx.deinit(alloc);
+    return try transcode.allocateConvertedString(alloc, &ctx, encoding.name(idx), "UTF-8", code) orelse
+        error.InvalidSourceEncoding;
+}
+
 pub fn pmNewScopeNode(node: *const c.pm_node_t) !pm_scope_node_t {
     var scope_node: pm_scope_node_t = .{ .base = .{
         .type = c.PM_SCOPE_NODE,
@@ -249,11 +282,32 @@ test "every encoding prism can parse in is one we know" {
     }
 }
 
-test "a magic comment sets the source encoding" {
-    const parser = try Prism.init(std.testing.allocator, "# encoding: iso-8859-1\nx = 1\n", null);
+test "a source in a legacy encoding is converted to UTF-8 and parsed locked" {
+    const mem = std.testing.allocator;
+    const utf8 = (try sourceAsUtf8(mem, "#!ruby\n# encoding: iso-8859-1\nx = '\xe9'\n")).?;
+    defer mem.free(utf8);
+    try std.testing.expectEqualStrings("#!ruby\n# encoding: iso-8859-1\nx = '\xc3\xa9'\n", utf8);
+
+    const opts = try Options.init();
+    defer opts.deinit();
+    opts.lockUtf8();
+    const parser = try Prism.init(mem, utf8, opts);
     defer parser.deinit();
     _ = parser.parse();
-    try std.testing.expectEqual(encoding.Index.iso_8859_1, parser.encodingIndex());
+    try std.testing.expectEqual(encoding.Index.utf_8, parser.encodingIndex());
+}
+
+test "a magic comment past the second line, or naming UTF-8 or binary, converts nothing" {
+    const mem = std.testing.allocator;
+    try std.testing.expectEqual(null, try sourceAsUtf8(mem, "x = 1\ny = 2\n# encoding: iso-8859-1\n"));
+    try std.testing.expectEqual(null, try sourceAsUtf8(mem, "# encoding: utf-8\nx = 1\n"));
+    try std.testing.expectEqual(null, try sourceAsUtf8(mem, "# encoding: us-ascii\nx = 1\n"));
+    try std.testing.expectEqual(null, try sourceAsUtf8(mem, "# encoding: binary\nx = '\xff'\n"));
+    try std.testing.expectEqual(null, try sourceAsUtf8(mem, ""));
+}
+
+test "a source that is not valid in the encoding it names is refused" {
+    try std.testing.expectError(error.InvalidSourceEncoding, sourceAsUtf8(std.testing.allocator, "# encoding: shift_jis\nx = '\x82'\n"));
 }
 
 test "a source with no magic comment is UTF-8" {

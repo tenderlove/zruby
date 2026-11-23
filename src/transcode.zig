@@ -14,9 +14,8 @@ const escape = @import("transcode/escape.zig");
 const iso2022 = @import("transcode/iso2022.zig");
 const emoji_iso2022_kddi = @import("transcode/emoji_iso2022_kddi.zig");
 const cesu_8 = @import("transcode/cesu_8.zig");
-const japanese = @import("transcode/japanese.zig");
 
-const hand_written = .{ utf_16_32, newline, gb18030, utf8_mac, escape, iso2022, emoji_iso2022_kddi, cesu_8, japanese };
+const hand_written = .{ utf_16_32, newline, gb18030, utf8_mac, escape, iso2022, emoji_iso2022_kddi, cesu_8 };
 
 pub const Word = u32;
 

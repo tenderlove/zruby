@@ -424,11 +424,11 @@ pub const ObjectHeader = extern struct {
 
     pub const Payload = bitpack union {
         raw: u16,
-        string: bitpack struct(u16) { encoding: u8, coderange: CodeRange = .unknown, evacuated: u1 = 0, user_flags: u5 = 0 },
+        string: bitpack struct(u16) { encoding: encoding.Enc, coderange: CodeRange = .unknown, evacuated: u1 = 0, user_flags: u5 = 0 },
         fields: bitpack struct(u16) { cap: u8, _rest: u8 = 0 },
         /// `enc` is what the compiled pattern was built for, which `prepare` can
         /// change; the source string keeps the literal's own encoding.
-        regexp: bitpack struct(u16) { options: u8, enc: u8 },
+        regexp: bitpack struct(u16) { options: u8, enc: encoding.Enc },
         bignum: bitpack struct(u16) { negative: u1, _rest: u15 = 0 },
         block: bitpack struct(u16) { lambda: u1 = 0, proc: u1 = 0, _rest: u14 = 0 },
         data: bitpack struct(u16) { cext: u1 = 0, user_flags: u15 = 0 },

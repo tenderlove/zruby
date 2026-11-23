@@ -105,7 +105,6 @@ const Dumper = struct {
     buf: std.ArrayList(u8) = .empty,
     symbols: std.AutoHashMapUnmanaged(SymbolId, usize) = .empty,
     data: handle.Local(IdentityHash),
-    enc_strs: handle.Local(RArray),
     next_obj_id: usize = 0,
 
     fn deinit(self: *Dumper) void {
@@ -251,25 +250,17 @@ const Dumper = struct {
     }
 
     fn encodingValue(self: *Dumper, obj: Value) Error!Value {
-        const enc_idx: encoding.Index = if (obj.isString())
+        _ = self;
+        const enc: encoding.Enc = if (obj.isString())
             obj.encodingIndex()
         else if (obj.isLayout(.regexp))
             obj.cast(RRegexp).src.encodingIndex()
         else
             return Value.qnil;
 
-        return switch (enc_idx) {
+        return switch (enc) {
             .ascii_8bit => Value.qnil,
-            .us_ascii => Value.qfalse,
             .utf_8 => Value.qtrue,
-            else => blk: {
-                const idx: usize = @backingInt(enc_idx);
-                const existing = self.enc_strs.ptr().slice()[idx];
-                if (!existing.isNil()) break :blk existing;
-                const str = try RString.initIn(self.rt, encoding.name(enc_idx), self.rt.cString, .ascii_8bit);
-                self.rt.heap.writeRef(self.enc_strs.get().cast(RArray).buf, &self.enc_strs.ptr().slice()[idx], str);
-                break :blk str;
-            },
         };
     }
 
@@ -852,21 +843,17 @@ const Loader = struct {
         }
     }
 
-    fn applyEncodingIvar(self: *Loader, obj: Value, val: Value) Error!?encoding.Index {
-        const idx: encoding.Index = if (val == Value.qfalse)
-            .us_ascii
-        else if (val == Value.qtrue)
+    /// A string dumped in any other encoding loads as binary: its bytes are kept.
+    fn applyEncodingIvar(self: *Loader, obj: Value, val: Value) Error!void {
+        const enc: encoding.Enc = if (val == Value.qfalse or val == Value.qtrue)
             .utf_8
         else if (val.isString())
-            encoding.fromName(val.cast(RString).slice()) orelse
-                return self.rt.raisef(self.rt.eArgumentError, "encoding {s} is not registered", .{val.cast(RString).slice()})
+            encoding.Enc.of(encoding.fromName(val.cast(RString).slice()) orelse
+                return self.rt.raisef(self.rt.eArgumentError, "encoding {s} is not registered", .{val.cast(RString).slice()})) orelse .ascii_8bit
         else
             return self.rt.raisef(self.rt.eArgumentError, "dump format error (bad encoding)", .{});
 
-        if (obj.isString()) {
-            obj.forceEncoding(idx);
-        }
-        return idx;
+        if (obj.isString()) obj.forceEncoding(enc);
     }
 
     fn readIvars(self: *Loader, obj_arg: Value, has_encoding: ?*bool) Error!void {
@@ -891,7 +878,7 @@ const Loader = struct {
                 if (has_encoding != null and has_encoding.?.*) {
                     return self.rt.raiseWith(self.rt.eArgumentError, "encoding specified twice");
                 }
-                _ = try self.applyEncodingIvar(obj.get(), val.get());
+                try self.applyEncodingIvar(obj.get(), val.get());
                 if (has_encoding) |p| p.* = true;
             } else if (obj.get().isLayout(.range)) {
                 if (sym == id_begin) {
@@ -1221,7 +1208,7 @@ const Loader = struct {
             }
         }
         var opts: regexp_mod.Options = @bitCast(options_byte & 0x07);
-        if (has_enc and src_str.get().encodingIndex() != .ascii_8bit and src_str.get().encodingIndex() != .us_ascii) {
+        if (has_enc and src_str.get().encodingIndex() != .ascii_8bit and src_str.get().encodingIndex() != .utf_8) {
             opts.fixed_encoding = true;
         }
         const v = scope.holdRef(try RRegexp.init(self.rt, src_str.get(), opts));
@@ -1347,15 +1334,10 @@ pub fn primitiveDump(rt: *Runtime, args_arr: Value) Error!Value {
     }
 
     const data = scope.hold(IdentityHash, try IdentityHash.init(rt, 8, Value.absent));
-    const enc_strs = scope.hold(RArray, try RArray.init(rt, encoding.count, rt.cArray));
-    for (0..encoding.count) |_| {
-        enc_strs.ptr().pushPresized(rt.heap, Value.qnil);
-    }
 
     var dumper: Dumper = .{
         .rt = rt,
         .data = data,
-        .enc_strs = enc_strs,
     };
     defer dumper.deinit();
 
@@ -1435,6 +1417,22 @@ pub fn primitiveLoad(rt: *Runtime, source_arg: Value, proc_arg: Value, freeze_ar
 
 const testing = std.testing;
 const Process = @import("process.zig").Process;
+
+test "Marshal loads a string in any other encoding as binary" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\sjis = Marshal.load("\x04\bI\"\a\x82\xA0\x06:\rencoding\"\x0EShift_JIS".b)
+        \\ascii = Marshal.load("\x04\bI\"\x06a\x06:\x06EF".b)
+        \\[sjis.bytes, sjis.encoding, ascii.encoding, Marshal.load(Marshal.dump("あ")).encoding, Marshal.load(Marshal.dump("\xff".b)).encoding].inspect
+    );
+    try testing.expectEqualStrings(
+        "[[130, 160], #<Encoding:BINARY (ASCII-8BIT)>, #<Encoding:UTF-8>, #<Encoding:UTF-8>, #<Encoding:BINARY (ASCII-8BIT)>]",
+        out.cast(RString).slice(),
+    );
+}
 
 test "Marshal round-trips core types, links, and user hooks" {
     const mem = testing.allocator;

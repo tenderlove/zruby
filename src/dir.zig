@@ -51,9 +51,7 @@ pub fn builtinDirEntries(rt: *Runtime, path_arg: Value, quiet: Value) Error!Valu
     try names.append(rt.mem, try rt.mem.dupe(u8, ".."));
 
     {
-        var converted: ?[]u8 = null;
-        defer if (converted) |c| rt.mem.free(c);
-        const path = try io.osPath(rt, path_arg, &converted);
+        const path = path_arg.cast(RString).slice();
         var dir = std.Io.Dir.cwd().openDir(rt.io, path, .{ .iterate = true }) catch |err| {
             if (quiet.isTruthy()) return Value.qnil;
             return errno.raise(rt, openErrno(err), "dir_initialize", path);

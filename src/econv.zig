@@ -181,7 +181,7 @@ fn initialize(rt: *Runtime, self: Value, args: []const Value) Error!Value {
             return REncoding.raiseConverterNotFound(rt, a.s.name, a.d.name, flags);
         errdefer ec.close();
         if (a.opts.replace) |r| {
-            if (!try ec.setReplacement(r.get().cast(RString).slice(), encoding.name(r.get().encodingIndex())))
+            if (!try ec.setReplacement(r.get().cast(RString).slice(), r.get().encodingIndex().name()))
                 return REncoding.raiseConverterNotFound(rt, a.s.name, a.d.name, flags);
         }
         break :blk ec;
@@ -274,12 +274,12 @@ fn insertOutput(rt: *Runtime, self: Value, string: Value) Error!Value {
     const c = try get(rt, held_self.get());
     const insert_enc = c.ec.encodingToInsertOutput();
     if (encoding.fromName(insert_enc)) |idx| {
-        if (str.get().encodingIndex() != idx) {
+        if (str.get().encodingIndex().index() != idx) {
             const args = scope.holdRef(try rt.newArray(1));
             try args.get().cast(RArray).push(rt, REncoding.of(rt, idx));
             const t = try REncoding.strTranscode(rt, scope, str, args, 0, .{});
             defer if (t.bytes) |b| rt.mem.free(b);
-            if (t.bytes) |b| str = scope.holdRef(try RString.initIn(rt, b, rt.cString, idx));
+            if (t.bytes) |b| str = scope.holdRef(try RString.initIn(rt, b, rt.cString, t.enc orelse .ascii_8bit));
         }
     }
     const c2 = try get(rt, held_self.get());
@@ -296,7 +296,7 @@ fn lastError(rt: *Runtime, self: Value) Error!Value {
 fn replacement(rt: *Runtime, self: Value) Error!Value {
     const c = try get(rt, self);
     const bytes = c.ec.replacementString();
-    return RString.initIn(rt, bytes, rt.cString, encoding.fromName(c.ec.replacement_enc) orelse .ascii_8bit);
+    return RString.initIn(rt, bytes, rt.cString, encoding.encOfName(c.ec.replacement_enc));
 }
 
 fn setReplacement(rt: *Runtime, self: Value, arg: Value) Error!Value {
@@ -306,7 +306,7 @@ fn setReplacement(rt: *Runtime, self: Value, arg: Value) Error!Value {
     const held_arg = scope.holdRef(arg);
     const str = try REncoding.coerceToStr(rt, arg);
     const c = try get(rt, held_self.get());
-    if (!try c.ec.setReplacement(str.cast(RString).slice(), encoding.name(str.encodingIndex())))
+    if (!try c.ec.setReplacement(str.cast(RString).slice(), str.encodingIndex().name()))
         return rt.raiseWith(rt.eUndefinedConversionError, "replacement character setup failed");
     return held_arg.get();
 }
@@ -425,7 +425,7 @@ pub fn primConvert(rt: *Runtime, self: Value, input: Value, output: Value, offse
         try RString.appendRaw(rt, held_in.get(), rest);
     }
     const c2 = try get(rt, held_self.get());
-    if (c2.denc) |idx| held_out.get().forceEncoding(idx);
+    held_out.get().forceEncoding(if (c2.denc == .utf_8) .utf_8 else .ascii_8bit);
     return resultSymbol(rt, res);
 }
 
@@ -437,7 +437,7 @@ pub fn primPutback(rt: *Runtime, self: Value, max: Value) Error!Value {
     if (!max.isNil()) n = @min(n, @as(usize, @intCast(@max(max.toInt(), 0))));
     var buf: [64]u8 = undefined;
     c.ec.putback(buf[0..n]);
-    return RString.initIn(rt, buf[0..n], rt.cString, c.senc orelse .ascii_8bit);
+    return RString.initIn(rt, buf[0..n], rt.cString, if (c.senc == .utf_8) .utf_8 else .ascii_8bit);
 }
 
 /// `Primitive.rb_econv_raise(ec)`: raises the error the last conversion stopped on.
@@ -491,6 +491,21 @@ pub fn initialize_class(rt: *Runtime) !void {
 
 const testing = std.testing;
 const Process = @import("process.zig").Process;
+
+test "Encoding::Converter output is UTF-8 when that is the destination and binary otherwise" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\to = Encoding::Converter.new("Shift_JIS", "UTF-8").convert("\x82\xA0".b)
+        \\from = Encoding::Converter.new("UTF-8", "EUC-JP").convert("あ")
+        \\[to, to.encoding, from.bytes, from.encoding].inspect
+    );
+    try testing.expectEqualStrings(
+        \\["あ", #<Encoding:UTF-8>, [164, 162], #<Encoding:BINARY (ASCII-8BIT)>]
+    , out.cast(RString).slice());
+}
 
 test "Encoding::Converter converts in pieces and reports where it stopped" {
     const mem = testing.allocator;

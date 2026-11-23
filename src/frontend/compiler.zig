@@ -167,7 +167,17 @@ pub const Compiler = struct {
         pm_opts.filepath(pathz);
         if (opts.frozen_string_literal) |frozen| pm_opts.frozenStringLiteral(frozen);
 
-        const parser = try prism.Prism.init(alloc, code, pm_opts);
+        const utf8 = prism.sourceAsUtf8(alloc, code) catch |err| switch (err) {
+            error.InvalidSourceEncoding => {
+                message.* = try std.fmt.allocPrint(alloc, "{s}: invalid byte sequence for the encoding its magic comment names", .{path});
+                return error.SyntaxError;
+            },
+            else => |e| return e,
+        };
+        defer if (utf8) |u| alloc.free(u);
+        if (utf8 != null) pm_opts.lockUtf8();
+
+        const parser = try prism.Prism.init(alloc, utf8 orelse code, pm_opts);
         defer parser.deinit();
 
         const root_node = parser.parse();
@@ -220,6 +230,7 @@ pub const Compiler = struct {
         if (rt.frozen_string_literal) |frozen| pm_opts.frozenStringLiteral(frozen);
         pm_opts.line(line);
         pm_opts.filepath(try alloc.dupeSentinel(u8, path, 0));
+        pm_opts.lockUtf8();
 
         const parser = try prism.Prism.init(alloc, code, pm_opts);
         defer parser.deinit();
@@ -1479,6 +1490,7 @@ pub const Compiler = struct {
         opts.line(1);
         opts.filepath(label);
         if (cc.frozen_string_literal) |frozen| opts.frozenStringLiteral(frozen);
+        opts.lockUtf8();
 
         const parser = try prism.Prism.init(cc.allocator, code, opts);
         defer parser.deinit();
@@ -2279,7 +2291,7 @@ pub const Compiler = struct {
     }
 
     fn compileDefinedExpr(cc: *Compiler, scope: *Scope, value: *const c.pm_node_t, exits: *DefinedExits) !*Insn {
-        if (staticDefined(value)) |answer| return try scope.pushLoadString(answer, .us_ascii);
+        if (staticDefined(value)) |answer| return try scope.pushLoadString(answer, .utf_8);
         return switch (value.*.type) {
             c.PM_CONSTANT_PATH_NODE => blk: {
                 const read: *const c.pm_constant_path_node_t = @ptrCast(@alignCast(value));
@@ -2333,12 +2345,12 @@ pub const Compiler = struct {
             // A literal is an expression once everything in it is defined.
             c.PM_ARRAY_NODE, c.PM_HASH_NODE, c.PM_KEYWORD_HASH_NODE => blk: {
                 try cc.definedPrecheckElements(scope, value, exits);
-                break :blk try scope.pushLoadString("expression", .us_ascii);
+                break :blk try scope.pushLoadString("expression", .utf_8);
             },
             // `$1`, `$&` and the rest are defined while the frame's match has them.
             c.PM_NUMBERED_REFERENCE_READ_NODE, c.PM_BACK_REFERENCE_READ_NODE => blk: {
                 try cc.definedPrecheckValue(scope, try cc.compileNode(scope, value), exits);
-                break :blk try scope.pushLoadString("global-variable", .us_ascii);
+                break :blk try scope.pushLoadString("global-variable", .utf_8);
             },
             else => return cc.notImplemented(@ptrCast(value), null),
         };
@@ -4372,7 +4384,7 @@ pub const Compiler = struct {
 
         // `""` parses as a plain string node, so an empty parts list only turns up
         // for shapes the parser builds oddly; an empty String is still the answer.
-        return acc orelse try scope.pushLoadString("", prism.encodingIndexOf(cc.parser));
+        return acc orelse try scope.pushLoadString("", prism.encOf(cc.parser));
     }
 
     fn compileInterpolatedSymbolNode(self: *Compiler, scope: *Scope, node: *const c.pm_interpolated_symbol_node_t) !*Insn {
@@ -4450,10 +4462,10 @@ pub const Compiler = struct {
     /// What a string literal is written in: the file's encoding, unless an
     /// escape in it forced another. `\u` forces UTF-8; a high `\x` byte forces
     /// binary, but only where the source could not hold the byte itself.
-    fn literalEncoding(cc: *Compiler, flags: c.pm_node_flags_t) encoding.Index {
+    fn literalEncoding(cc: *Compiler, flags: c.pm_node_flags_t) encoding.Enc {
         if (flags & c.PM_STRING_FLAGS_FORCED_UTF8_ENCODING != 0) return .utf_8;
         if (flags & c.PM_STRING_FLAGS_FORCED_BINARY_ENCODING != 0) return .ascii_8bit;
-        return prism.encodingIndexOf(cc.parser);
+        return prism.encOf(cc.parser);
     }
 
     fn compileStringNode(cc: *Compiler, scope: *Scope, node: *const c.pm_string_node_t) !*Insn {
@@ -4475,20 +4487,18 @@ pub const Compiler = struct {
     /// A regexp literal's encoding, and whether it is pinned to it
     /// (`Regexp#fixed_encoding?`). An unpinned regexp re-reads itself in the
     /// subject's encoding at match time; a pinned one refuses.
-    fn regexpEncoding(cc: *Compiler, flags: c.pm_node_flags_t, src: []const u8) struct { encoding.Index, bool } {
-        // `/u /e /s` name an encoding outright and pin the regexp to it.
+    fn regexpEncoding(cc: *Compiler, flags: c.pm_node_flags_t, src: []const u8) struct { encoding.Enc, bool } {
+        // `/u` names an encoding outright and pins the regexp to it.
         if (flags & c.PM_REGULAR_EXPRESSION_FLAGS_UTF_8 != 0) return .{ .utf_8, true };
-        if (flags & c.PM_REGULAR_EXPRESSION_FLAGS_EUC_JP != 0) return .{ .euc_jp, true };
-        if (flags & c.PM_REGULAR_EXPRESSION_FLAGS_WINDOWS_31J != 0) return .{ .windows_31j, true };
         // `/n` reads as ASCII-8BIT but is only pinned if the pattern itself pins it.
         if (flags & c.PM_REGULAR_EXPRESSION_FLAGS_ASCII_8BIT != 0) return .{ .ascii_8bit, pinsEncoding(src) };
         if (flags & c.PM_REGULAR_EXPRESSION_FLAGS_FORCED_BINARY_ENCODING != 0) return .{ .ascii_8bit, true };
         if (flags & c.PM_REGULAR_EXPRESSION_FLAGS_FORCED_UTF8_ENCODING != 0) return .{ .utf_8, true };
         // Whatever the flags say, a pattern that names a character above ASCII
         // has settled its own encoding.
-        if (pinsEncoding(src)) return .{ prism.encodingIndexOf(cc.parser), true };
-        if (flags & c.PM_REGULAR_EXPRESSION_FLAGS_FORCED_US_ASCII_ENCODING != 0) return .{ .us_ascii, false };
-        return .{ prism.encodingIndexOf(cc.parser), false };
+        if (pinsEncoding(src)) return .{ prism.encOf(cc.parser), true };
+        if (flags & c.PM_REGULAR_EXPRESSION_FLAGS_FORCED_US_ASCII_ENCODING != 0) return .{ .utf_8, false };
+        return .{ prism.encOf(cc.parser), false };
     }
 
     /// Whether the pattern names anything outside ASCII: a raw byte, an escape
@@ -4519,8 +4529,12 @@ pub const Compiler = struct {
         return false;
     }
 
+    const legacy_regexp_flags = c.PM_REGULAR_EXPRESSION_FLAGS_EUC_JP | c.PM_REGULAR_EXPRESSION_FLAGS_WINDOWS_31J;
+    const legacy_regexp_message = "/e and /s regexps are not supported: a String is UTF-8 or ASCII-8BIT";
+
     fn compileRegularExpressionNode(cc: *Compiler, scope: *Scope, node: *const c.pm_regular_expression_node_t) !*Insn {
         const flags = node.*.base.flags;
+        if (flags & legacy_regexp_flags != 0) return raiseSyntaxError(scope, legacy_regexp_message);
         const src = prism.Prism.unwrapString(@ptrCast(node));
         const enc, const fixed = cc.regexpEncoding(flags, src);
         return scope.pushLoadRegexp(src, enc, .{
@@ -4538,6 +4552,7 @@ pub const Compiler = struct {
         node: *const c.pm_interpolated_regular_expression_node_t,
     ) !*Insn {
         const flags = node.*.base.flags;
+        if (flags & legacy_regexp_flags != 0) return raiseSyntaxError(scope, legacy_regexp_message);
         const parts = node.*.parts.nodes[0..node.*.parts.size];
 
         // The literal halves, which is what settles `fixed_encoding?` at compile
@@ -4565,14 +4580,7 @@ pub const Compiler = struct {
         }
 
         // `/o` (`ONCE`) is ignored.
-        const forced_enc: ?encoding.Index = if (flags & c.PM_REGULAR_EXPRESSION_FLAGS_UTF_8 != 0)
-            .utf_8
-        else if (flags & c.PM_REGULAR_EXPRESSION_FLAGS_EUC_JP != 0)
-            .euc_jp
-        else if (flags & c.PM_REGULAR_EXPRESSION_FLAGS_WINDOWS_31J != 0)
-            .windows_31j
-        else
-            null;
+        const forced_enc: ?encoding.Enc = if (flags & c.PM_REGULAR_EXPRESSION_FLAGS_UTF_8 != 0) .utf_8 else null;
         // The joined string's own encoding decides, so the compile-time guess is
         // only good for the pinning bit.
         options.fixed_encoding = fixed and (flags & c.PM_REGULAR_EXPRESSION_FLAGS_FORCED_US_ASCII_ENCODING == 0);
@@ -4585,7 +4593,7 @@ pub const Compiler = struct {
                 try cc.compileObjToString(scope, try cc.compileNode(scope, part));
             acc = if (acc) |a| try scope.pushConcatString(a, str) else str;
         }
-        const joined = acc orelse try scope.pushLoadString("", prism.encodingIndexOf(cc.parser));
+        const joined = acc orelse try scope.pushLoadString("", prism.encOf(cc.parser));
         return scope.pushToRegexp(joined, options, forced_enc);
     }
 
@@ -6150,66 +6158,42 @@ test "adjacent literals are joined at compile time, so the frozen one is shareab
     try testing.expectEqualStrings("ab", findInsn(mutable, .loadstr).?.data.loadstr.val);
 }
 
-test "a literal is written in the encoding its source file was read in" {
-    const latin = try compileString(testing.allocator,
-        \\# encoding: iso-8859-1
-        \\"abc"
-    );
+test "a literal in a source with a legacy magic comment is transcoded to UTF-8" {
+    const latin = try Compiler.compileCFG(testing.allocator, "# encoding: iso-8859-1\n\"caf\xe9\"", "(test)", .{});
     defer latin.deinit();
-    try testing.expectEqual(encoding.Index.iso_8859_1, findInsn(latin, .loadstr).?.data.loadstr.enc);
+    const insn = findInsn(latin, .loadstr).?;
+    try testing.expectEqual(encoding.Enc.utf_8, insn.data.loadstr.enc);
+    try testing.expectEqualStrings("caf\u{00e9}", insn.data.loadstr.val);
 
-    // No magic comment is UTF-8, which prism settles rather than us.
     const default = try compileString(testing.allocator, "\"abc\"");
     defer default.deinit();
-    try testing.expectEqual(encoding.Index.utf_8, findInsn(default, .loadstr).?.data.loadstr.enc);
+    try testing.expectEqual(encoding.Enc.utf_8, findInsn(default, .loadstr).?.data.loadstr.enc);
 }
 
-test "an escape can force a literal out of its source's encoding" {
-    // `\u` is UTF-8 whatever the file is.
-    const forced_utf8 = try compileString(testing.allocator,
+test "a literal is UTF-8 whatever its escapes or the magic comment say" {
+    const unicode = try Compiler.compileCFG(testing.allocator,
         \\# encoding: us-ascii
         \\"\u00e9"
-    );
-    defer forced_utf8.deinit();
-    try testing.expectEqual(encoding.Index.utf_8, findInsn(forced_utf8, .loadstr).?.data.loadstr.enc);
+    , "(test)", .{});
+    defer unicode.deinit();
+    try testing.expectEqual(encoding.Enc.utf_8, findInsn(unicode, .loadstr).?.data.loadstr.enc);
 
-    // A high `\x` byte forces binary only where the source could not have held the
-    // byte itself; in Latin-1 it is just a character, so the literal stays Latin-1.
-    const forced_binary = try compileString(testing.allocator,
-        \\# encoding: us-ascii
-        \\"\xff"
-    );
-    defer forced_binary.deinit();
-    try testing.expectEqual(encoding.Index.ascii_8bit, findInsn(forced_binary, .loadstr).?.data.loadstr.enc);
-
-    const kept = try compileString(testing.allocator,
+    const high = try Compiler.compileCFG(testing.allocator,
         \\# encoding: iso-8859-1
         \\"\xff"
-    );
-    defer kept.deinit();
-    try testing.expectEqual(encoding.Index.iso_8859_1, findInsn(kept, .loadstr).?.data.loadstr.enc);
+    , "(test)", .{});
+    defer high.deinit();
+    try testing.expectEqual(encoding.Enc.utf_8, findInsn(high, .loadstr).?.data.loadstr.enc);
+    try testing.expectEqualStrings("\xff", findInsn(high, .loadstr).?.data.loadstr.val);
 }
 
-test "a joined literal takes the encoding either half was forced into" {
-    // The parts are folded into one `loadstr` here, so the flags have to be folded too
-    // — the escape is on the second half and the result is still UTF-8.
-    const cfg = try compileString(testing.allocator,
-        \\# encoding: us-ascii
-        \\"a" "\u00e9"
-    );
-    defer cfg.deinit();
-    const insn = findInsn(cfg, .loadstr).?;
-    try testing.expectEqual(encoding.Index.utf_8, insn.data.loadstr.enc);
-    try testing.expectEqualStrings("a\u{00e9}", insn.data.loadstr.val);
-}
-
-test "__ENCODING__ is the source's encoding, resolved at compile time" {
-    const cfg = try compileString(testing.allocator,
+test "__ENCODING__ is UTF-8 even under a legacy magic comment" {
+    const cfg = try Compiler.compileCFG(testing.allocator,
         \\# encoding: koi8-r
         \\__ENCODING__
-    );
+    , "(test)", .{});
     defer cfg.deinit();
-    try testing.expectEqual(encoding.Index.koi8_r, findInsn(cfg, .loadencoding).?.data.loadencoding.enc);
+    try testing.expectEqual(encoding.Index.utf_8, findInsn(cfg, .loadencoding).?.data.loadencoding.enc);
 }
 
 test "an interpolation allocates whatever the comment says" {

@@ -233,7 +233,11 @@ pub fn builtinIoWrite(rt: *Runtime, recv: Value, str: Value) Error!Value {
     const scope = rt.newScope();
     defer scope.release();
     const io_h = scope.hold(RIO, recv);
-    const str_h = scope.hold(RString, str);
+    var str_h = scope.hold(RString, str);
+    if (try encodeForWrite(rt, io_h.ptr(), str)) |converted| {
+        defer rt.mem.free(converted);
+        str_h = scope.hold(RString, try rt.newStringIn(converted, .ascii_8bit));
+    }
 
     var off: usize = 0;
     while (true) {
@@ -481,13 +485,16 @@ pub fn builtinIoCopyStream(rt: *Runtime, _: Value, src_val: Value, dst_val: Valu
     return Value.fromInt(@intCast(total));
 }
 
+/// What a read hands back: UTF-8 unless the external encoding is binary. An
+/// external encoding that is only a name is converted from; an internal one
+/// that is only a name is converted to, and comes back as binary.
 fn decodeIoString(rt: *Runtime, rio: *const RIO, bytes: []const u8) Error!Value {
     const ext = rio.ext_enc orelse encoding.REncoding.indexOf(rt.default_external_encoding) orelse .ascii_8bit;
-    const int = rio.int_enc;
+    const dest_enc = rio.int_enc orelse if (encoding.Enc.of(ext) == null) .utf_8 else ext;
+    const tag: encoding.Enc = encoding.Enc.of(dest_enc) orelse .ascii_8bit;
     const ecflags: u32 = if (rio.binmode) (rio.ecflags & ~transcode.NEWLINE_DECORATOR_MASK) else rio.ecflags;
     const has_newline = (ecflags & transcode.NEWLINE_DECORATOR_MASK) != 0;
-    if (int != null or has_newline) {
-        const dest_enc = int orelse ext;
+    if (dest_enc != ext or has_newline) {
         const ecopts_v = rio.ecopts;
         const scope = rt.newScope();
         defer scope.release();
@@ -504,9 +511,20 @@ fn decodeIoString(rt: *Runtime, rio: *const RIO, bytes: []const u8) Error!Value 
             ec_opts,
         );
         defer rt.mem.free(converted);
-        return try rt.newStringIn(converted, dest_enc);
+        return try rt.newStringIn(converted, tag);
     }
-    return try rt.newStringIn(bytes, ext);
+    return try rt.newStringIn(bytes, tag);
+}
+
+/// The bytes a UTF-8 string is written as when the external encoding is only
+/// a name, or null when it goes out as it is. Caller frees.
+fn encodeForWrite(rt: *Runtime, rio: *const RIO, str: Value) Error!?[]u8 {
+    const ext = rio.ext_enc orelse return null;
+    if (encoding.Enc.of(ext) != null) return null;
+    if (str.encodingIndex() != .utf_8 or str.asciiOnly()) return null;
+    const src = try rt.mem.dupe(u8, str.cast(RString).slice());
+    defer rt.mem.free(src);
+    return try encoding.REncoding.convertBytes(rt, src, "UTF-8", encoding.name(ext), 0, .{});
 }
 
 /// `read` with no length takes everything to EOF as text. With one it takes up to
@@ -1206,6 +1224,16 @@ pub fn builtinIoGetc(rt: *Runtime, recv: Value) Error!Value {
             buf[len] = b;
             len += 1;
         }
+    } else if (encoding.Enc.of(ext) == null and (first >= 0x80 or !encoding.get(ext).asciiCompatible())) {
+        // The transcoder is what knows where a character in `ext` ends.
+        while (len < buf.len) {
+            if (try transcode.allocateConvertedString(rt.mem, &rt.transcoders, encoding.name(ext), "UTF-8", buf[0..len])) |one| {
+                rt.mem.free(one);
+                break;
+            }
+            buf[len] = (try readOneByte(rt, io_h)) orelse break;
+            len += 1;
+        }
     }
     return try decodeIoString(rt, io_h.ptr(), buf[0..len]);
 }
@@ -1405,29 +1433,11 @@ fn setNonblockUnlessRegular(fd: i32) enum { regular, fifo, other } {
     return if (st.mode & std.c.S.IFMT == std.c.S.IFIFO) .fifo else .other;
 }
 
-const os_path_is_utf8 = builtin.os.tag.isDarwin() or builtin.os.tag == .windows;
-
-/// The bytes a syscall should see for path string `v`. macOS and Windows name
-/// files in UTF-8, so a path in another encoding is converted there; one that
-/// won't convert is passed through as it is. A conversion lands in `converted`,
-/// which the caller frees.
-pub fn osPath(rt: *Runtime, v: Value, converted: *?[]u8) Error![]const u8 {
-    const bytes = v.cast(RString).slice();
-    if (!os_path_is_utf8) return bytes;
-    const idx = v.encodingIndex();
-    if (idx == .ascii_8bit or idx == .utf_8) return bytes;
-    if (encoding.get(idx).asciiCompatible() and v.coderange() == .seven_bit) return bytes;
-    converted.* = try transcode.allocateConvertedString(rt.mem, &rt.transcoders, encoding.name(idx), "UTF-8", v.cast(RString).slice());
-    return converted.* orelse v.cast(RString).slice();
-}
-
 /// A path argument copied into `buf` with the NUL a syscall needs. Answers the slice
 /// for the message an error carries; the syscall takes `@ptrCast(buf)`.
 pub fn cPath(rt: *Runtime, v: Value, buf: *[std.fs.max_path_bytes]u8) Error![]const u8 {
     if (!v.isString()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(v)});
-    var converted: ?[]u8 = null;
-    defer if (converted) |c| rt.mem.free(c);
-    const path = try osPath(rt, v, &converted);
+    const path = v.cast(RString).slice();
     if (path.len >= buf.len) return rt.raiseWith(rt.eArgumentError, "path too long");
     @memcpy(buf[0..path.len], path);
     buf[path.len] = 0;
@@ -1722,9 +1732,7 @@ pub fn builtinFileStatMode(rt: *Runtime, file: Value, follow: Value) Error!Value
     // The type check is `cPath`'s, but not its length check: a path too long to hold
     // is a path that cannot exist, so it answers false rather than raising.
     if (!file.isString()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(file)});
-    var converted: ?[]u8 = null;
-    defer if (converted) |c| rt.mem.free(c);
-    const path = try osPath(rt, file, &converted);
+    const path = file.cast(RString).slice();
     var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
     if (path.len >= pathbuf.len) return Value.qnil;
     @memcpy(pathbuf[0..path.len], path);
@@ -1773,13 +1781,9 @@ pub fn builtinFileRealpath(rt: *Runtime, path_arg: Value, dir_arg: Value) Error!
     // Both arguments are copied into the buffer before anything allocates, so the
     // result String cannot move what is still being read.
     var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
-    var path_conv: ?[]u8 = null;
-    defer if (path_conv) |c| rt.mem.free(c);
-    var dir_conv: ?[]u8 = null;
-    defer if (dir_conv) |c| rt.mem.free(c);
-    const path = try osPath(rt, path_arg, &path_conv);
+    const path = path_arg.cast(RString).slice();
     const base: ?[]const u8 = if (dir_arg.isString() and !std.fs.path.isAbsolute(path))
-        try osPath(rt, dir_arg, &dir_conv)
+        dir_arg.cast(RString).slice()
     else
         null;
 
@@ -2073,13 +2077,9 @@ pub fn builtinIoPopen(
     else
         .detect;
     // Copied, so it survives `gcForFd` below without being re-derived.
-    var chdir_conv: ?[]u8 = null;
-    defer if (chdir_conv) |c| rt.mem.free(c);
-    if (chdir_h.get().isString()) {
-        const p = try osPath(rt, chdir_h.get(), &chdir_conv);
-        if (chdir_conv == null) chdir_conv = try rt.mem.dupe(u8, p);
-    }
-    const cwd_opt: std.process.Child.Cwd = if (chdir_conv) |dir| .{ .path = dir } else .inherit;
+    const chdir_copy: ?[]u8 = if (chdir_h.get().isString()) try rt.mem.dupe(u8, chdir_h.get().cast(RString).slice()) else null;
+    defer if (chdir_copy) |c| rt.mem.free(c);
+    const cwd_opt: std.process.Child.Cwd = if (chdir_copy) |dir| .{ .path = dir } else .inherit;
     const child_file: std.Io.File = .{ .handle = child_fd, .flags = .{ .nonblocking = false } };
     const err_to_out = err_to_out_arg.isTruthy();
 
@@ -2260,7 +2260,7 @@ fn resolveEncodingName(rt: *Runtime, n: []const u8) Error!?encoding.Index {
     }
     if (std.ascii.eqlIgnoreCase(n, "locale")) {
         const charmap = rt.locale_charmap_str.cast(RString).slice();
-        return encoding.fromName(charmap) orelse .us_ascii;
+        return encoding.fromName(charmap) orelse .utf_8;
     }
     if (std.ascii.eqlIgnoreCase(n, "external") or std.ascii.eqlIgnoreCase(n, "filesystem")) {
         return encoding.REncoding.indexOf(rt.default_external_encoding);
@@ -2275,9 +2275,6 @@ fn resolveEncodingName(rt: *Runtime, n: []const u8) Error!?encoding.Index {
 fn resolveEncodingArg(rt: *Runtime, v: Value) Error!?encoding.Index {
     if (encoding.REncoding.indexOf(v)) |idx| return idx;
     const s = try encoding.REncoding.coerceToStr(rt, v);
-    if (!encoding.get(s.encodingIndex()).asciiCompatible()) {
-        return rt.raiseWith(rt.eArgumentError, "ASCII incompatible encoding");
-    }
     return try resolveEncodingName(rt, s.cast(RString).slice());
 }
 
@@ -2437,9 +2434,6 @@ pub fn builtinIoSetEncoding(rt: *Runtime, recv: Value, v1: Value, has_v2: Value,
                     spec.int = idx;
                 } else {
                     const s2 = try encoding.REncoding.coerceToStr(rt, v2_h.get());
-                    if (!encoding.get(s2.encodingIndex()).asciiCompatible()) {
-                        return rt.raiseWith(rt.eArgumentError, "ASCII incompatible encoding");
-                    }
                     const slice2 = s2.cast(RString).slice();
                     if (std.mem.eql(u8, slice2, "-")) {
                         spec.explicit_no_int = true;
@@ -2454,9 +2448,6 @@ pub fn builtinIoSetEncoding(rt: *Runtime, recv: Value, v1: Value, has_v2: Value,
             spec.ext = idx;
         } else {
             const s1 = try encoding.REncoding.coerceToStr(rt, v1_h.get());
-            if (!encoding.get(s1.encodingIndex()).asciiCompatible()) {
-                return rt.raiseWith(rt.eArgumentError, "ASCII incompatible encoding");
-            }
             const slice1 = s1.cast(RString).slice();
             if (std.mem.indexOfScalar(u8, slice1, ':') != null) {
                 spec = try parseEncSpecSlice(rt, slice1);
@@ -3300,6 +3291,33 @@ test "File.open takes File::Constants flags and a perm, and File.unlink removes 
     );
 }
 
+test "an IO with a named external encoding reads UTF-8 and writes that encoding" {
+    const mem = testing.allocator;
+    var scratch = try Scratch.init(mem);
+    defer scratch.deinit();
+
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const path = try scratch.lit("sjis");
+    defer mem.free(path);
+    const src = try std.fmt.allocPrint(mem,
+        \\File.open({0s}, "w:Shift_JIS") {{ |f| f.write "あ\n"; f.puts "い" }}
+        \\raw = File.open({0s}, "rb") {{ |f| f.read }}
+        \\line = File.open({0s}, "r:Shift_JIS") {{ |f| f.gets }}
+        \\chars = File.open({0s}, "r:Shift_JIS") {{ |f| [f.getc, f.ungetc("う"), f.read] }}
+        \\set = File.open({0s}) {{ |f| f.set_encoding("Shift_JIS"); [f.external_encoding, f.read] }}
+        \\[raw.bytes, raw.encoding, line, line.encoding, chars, set].inspect
+    , .{path});
+    defer mem.free(src);
+
+    const out = try vm.evalString(mem, src);
+    try testing.expectEqualStrings(
+        "[[130, 160, 10, 130, 162, 10], #<Encoding:BINARY (ASCII-8BIT)>, \"あ\\n\", #<Encoding:UTF-8>, [\"あ\", nil, \"う\\nい\\n\"], [#<Encoding:Shift_JIS>, \"あ\\nい\\n\"]]",
+        out.cast(RString).slice(),
+    );
+}
+
 test "File.readable?, writable? and executable? ask access(2) about the path" {
     const mem = testing.allocator;
     var scratch = try Scratch.init(mem);
@@ -3442,44 +3460,4 @@ test "system returns true, false, or nil and sets $?" {
         \\[ok, bad, code, missing, pair, shell, raised].inspect
     );
     try testing.expectEqualStrings("[true, false, 3, nil, true, true, \"Command failed with exit 1: false\"]", out.cast(RString).slice());
-}
-
-test "a path in another encoding names the same file where paths are UTF-8" {
-    if (!os_path_is_utf8) return error.SkipZigTest;
-    const mem = testing.allocator;
-    var scratch = try Scratch.init(mem);
-    defer scratch.deinit();
-    try scratch.write("\u{3042}.txt", "hi");
-
-    const vm = try Process.init(mem);
-    defer vm.deinit(mem);
-
-    const path = try scratch.lit("\u{3042}.txt");
-    defer mem.free(path);
-    const src = try std.fmt.allocPrint(mem,
-        \\s = {s}.encode("Windows-31J")
-        \\[File.exist?(s), File.size(s), File.chmod(0600, s)].inspect
-    , .{path});
-    defer mem.free(src);
-    const out = try vm.evalString(mem, src);
-    try testing.expectEqualStrings("[true, 2, 1]", out.cast(RString).slice());
-}
-
-test "a chdir: in another encoding finds the directory where paths are UTF-8" {
-    if (!os_path_is_utf8) return error.SkipZigTest;
-    const mem = testing.allocator;
-    var scratch = try Scratch.init(mem);
-    defer scratch.deinit();
-    try scratch.makeDir("\u{3042}");
-
-    const vm = try Process.init(mem);
-    defer vm.deinit(mem);
-
-    const path = try scratch.lit("\u{3042}");
-    defer mem.free(path);
-    const src = try std.fmt.allocPrint(mem,
-        \\IO.popen(["pwd"], chdir: {s}.encode("EUC-JP"), &:read).chomp.end_with?("あ")
-    , .{path});
-    defer mem.free(src);
-    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, src));
 }

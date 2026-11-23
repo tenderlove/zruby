@@ -948,7 +948,7 @@ pub const Scope = struct {
         } });
     }
 
-    pub fn pushLoadString(self: *Scope, val: []const u8, enc: encoding.Index) !*Insn {
+    pub fn pushLoadString(self: *Scope, val: []const u8, enc: encoding.Enc) !*Insn {
         return try self.pushInsn(.{ .loadstr = .{
             .val = try self.arena.allocator().dupe(u8, val),
             .enc = enc,
@@ -963,7 +963,7 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .loadencoding = .{ .enc = enc } });
     }
 
-    pub fn pushLoadRegexp(self: *Scope, val: []const u8, enc: encoding.Index, options: regexp.Options) !*Insn {
+    pub fn pushLoadRegexp(self: *Scope, val: []const u8, enc: encoding.Enc, options: regexp.Options) !*Insn {
         return try self.pushInsn(.{ .loadregexp = .{
             .val = try self.arena.allocator().dupe(u8, val),
             .enc = enc,
@@ -975,7 +975,7 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .getbackref = .{ .which = which } });
     }
 
-    pub fn pushToRegexp(self: *Scope, val: *Insn, options: regexp.Options, enc: ?encoding.Index) !*Insn {
+    pub fn pushToRegexp(self: *Scope, val: *Insn, options: regexp.Options, enc: ?encoding.Enc) !*Insn {
         return try self.pushInsn(.{ .toregexp = .{ .val = val, .options = options, .enc = enc } });
     }
 

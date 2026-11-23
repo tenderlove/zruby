@@ -79,9 +79,9 @@ pub const Immediate = union(enum) {
     class: []const u8,
     method: []const u8,
 
-    pub const Str = struct { bytes: []const u8, enc: encoding.Index };
+    pub const Str = struct { bytes: []const u8, enc: encoding.Enc };
     pub const Big = struct { digits: []const u64, negative: bool };
-    pub const Re = struct { bytes: []const u8, enc: encoding.Index, options: regexp.Options };
+    pub const Re = struct { bytes: []const u8, enc: encoding.Enc, options: regexp.Options };
 
     pub fn eql(self: Immediate, other: Immediate) bool {
         return switch (self) {
@@ -114,7 +114,7 @@ pub const LirInsn = union(enum) {
 
     ldrimm: struct { dst: Reg, val: Immediate },
     dup: struct { dst: Reg, src: Reg, layout: object.Layout },
-    toregexp: struct { dst: Reg, src: Reg, options: regexp.Options, enc: ?encoding.Index = null },
+    toregexp: struct { dst: Reg, src: Reg, options: regexp.Options, enc: ?encoding.Enc = null },
     getbackref: struct { dst: Reg, which: regexp.Backref },
     anytostring: struct { dst: Reg, recv: Reg, str: Reg },
     concatstring: struct { dst: Reg, lhs: Reg, rhs: Reg },

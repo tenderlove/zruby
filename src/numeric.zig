@@ -855,33 +855,27 @@ fn intChr(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
             return rt.raisef(rt.eRangeError, "{d} out of char range", .{n});
         }
         const b = [1]u8{@intCast(n)};
-        const enc_idx: encoding.Index = if (n <= 0x7f) .us_ascii else .ascii_8bit;
+        const enc_idx: encoding.Enc = if (n <= 0x7f) .utf_8 else .ascii_8bit;
         return rt.newStringIn(&b, enc_idx);
     }
 
-    const enc_idx = try encoding.REncoding.coerce(rt, args[0]);
+    const enc_idx = try encoding.REncoding.coerceEnc(rt, args[0]);
     if (n < 0 or n > std.math.maxInt(u32)) {
         return rt.raisef(rt.eRangeError, "{d} out of char range", .{n});
     }
     const code: u32 = @intCast(n);
-    const is_unicode = switch (enc_idx) {
-        .utf_8, .utf_16be, .utf_16le, .utf_32be, .utf_32le => true,
-        else => false,
-    };
-    if (is_unicode and code >= 0xd800 and code <= 0xdfff) {
-        return rt.raisef(rt.eRangeError, "invalid codepoint 0x{x} in {s}", .{ code, encoding.name(enc_idx) });
+    if (enc_idx == .utf_8 and code >= 0xd800 and code <= 0xdfff) {
+        return rt.raisef(rt.eRangeError, "invalid codepoint 0x{x} in {s}", .{ code, enc_idx.name() });
     }
-    const enc = encoding.onig.encodingFor(enc_idx) orelse {
-        return rt.raisef(rt.eRangeError, "{d} out of char range", .{n});
-    };
+    const enc = encoding.onig.encodingFor(enc_idx);
     const len = enc.code_to_mbclen.?(code, enc);
     if (len <= 0) {
-        return rt.raisef(rt.eRangeError, "invalid codepoint 0x{x} in {s}", .{ code, encoding.name(enc_idx) });
+        return rt.raisef(rt.eRangeError, "invalid codepoint 0x{x} in {s}", .{ code, enc_idx.name() });
     }
     var buf: [16]u8 = undefined;
     const written = enc.code_to_mbc.?(code, &buf, enc);
     if (written <= 0) {
-        return rt.raisef(rt.eRangeError, "invalid codepoint 0x{x} in {s}", .{ code, encoding.name(enc_idx) });
+        return rt.raisef(rt.eRangeError, "invalid codepoint 0x{x} in {s}", .{ code, enc_idx.name() });
     }
     return rt.newStringIn(buf[0..@intCast(written)], enc_idx);
 }
@@ -894,6 +888,6 @@ test "Integer#chr returns a single-character string in the default or requested 
         \\ (begin; (-1).chr("UTF-8"); rescue RangeError => e; e.class; end),
         \\ (begin; 0xD800.chr("UTF-8"); rescue RangeError => e; e.class; end)].inspect
     ,
-        "[\"A\", \"US-ASCII\", \"ASCII-8BIT\", \"あ\", \"UTF-8\", RangeError, RangeError, RangeError]",
+        "[\"A\", \"UTF-8\", \"ASCII-8BIT\", \"あ\", \"UTF-8\", RangeError, RangeError, RangeError]",
     );
 }

@@ -65,7 +65,7 @@ pub const RString = extern struct {
         const words = try rt.heap.allocCell(RString.cellSize(cap));
         const obj: *RString = @ptrCast(words.ptr);
         obj.* = .{
-            .header = .{ .bits = .{ .layout = .string, .payload = .{ .string = .{ .encoding = @backingInt(enc) } } }, .class = Value.absent },
+            .header = .{ .bits = .{ .layout = .string, .payload = .{ .string = .{ .encoding = enc } } }, .class = Value.absent },
             .len = len,
             .capa = cap,
         };
@@ -717,18 +717,17 @@ pub const RString = extern struct {
         @memcpy(dst[0..len], bytes);
         out.cast(RString).len = len;
         out.setEncodingIndex(idx);
-        out.setCoderange(substrCoderange(cr, idx, bytes));
+        out.setCoderange(substrCoderange(cr, bytes));
         return out;
     }
 
     /// What a substring inherits. Cutting on character boundaries cannot break
     /// a valid string, but it can leave one with no high bytes at all.
-    fn substrCoderange(src: encoding.CodeRange, idx: encoding.Index, bytes: []const u8) encoding.CodeRange {
-        const compatible = encoding.get(idx).asciiCompatible();
-        if (bytes.len == 0) return if (compatible) .seven_bit else .valid;
+    fn substrCoderange(src: encoding.CodeRange, bytes: []const u8) encoding.CodeRange {
+        if (bytes.len == 0) return .seven_bit;
         return switch (src) {
             .seven_bit => .seven_bit,
-            .valid => if (compatible and encoding.coderange.searchNonAscii(bytes) == null) .seven_bit else .valid,
+            .valid => if (encoding.coderange.searchNonAscii(bytes) == null) .seven_bit else .valid,
             else => .unknown,
         };
     }
@@ -1073,22 +1072,22 @@ pub const RString = extern struct {
     /// `String#succ`, CRuby's `str_succ`.
     fn strSucc(rt: *Runtime, recv: Value) Error!Value {
         const idx = recv.encodingIndex();
-        const enc = encoding.onig.encodingFor(idx).?;
+        const enc = encoding.onig.encodingFor(idx);
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(rt.mem);
         try buf.appendSlice(rt.mem, recv.cast(RString).slice());
-        try succInPlace(rt.mem, &buf, enc, encoding.get(idx).asciiCompatible());
+        try succInPlace(rt.mem, &buf, enc);
         return rt.newStringIn(buf.items, idx);
     }
 
     fn strSuccBang(rt: *Runtime, recv: Value) Error!Value {
         if (recv.isFrozen()) return rt.raiseFrozen(recv);
         const idx = recv.encodingIndex();
-        const enc = encoding.onig.encodingFor(idx).?;
+        const enc = encoding.onig.encodingFor(idx);
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(rt.mem);
         try buf.appendSlice(rt.mem, recv.cast(RString).slice());
-        try succInPlace(rt.mem, &buf, enc, encoding.get(idx).asciiCompatible());
+        try succInPlace(rt.mem, &buf, enc);
 
         const scope = rt.newScope();
         defer scope.release();
@@ -1162,8 +1161,7 @@ pub const RString = extern struct {
         if (bytes.len == 0) return rt.raiseWith(rt.eArgumentError, "empty string");
         const idx = recv.encodingIndex();
         const cp = encoding.onig.mbcToCode(bytes, idx) catch |err| switch (err) {
-            error.InvalidByteSequence => return rt.raisef(rt.eArgumentError, "invalid byte sequence in {s}", .{encoding.name(idx)}),
-            error.UnknownEncoding => return rt.raisef(rt.eArgumentError, "unknown encoding", .{}),
+            error.InvalidByteSequence => return rt.raisef(rt.eArgumentError, "invalid byte sequence in {s}", .{idx.name()}),
             else => |e| return e,
         };
         return Value.fromInt(@intCast(cp));
@@ -1175,7 +1173,7 @@ pub const RString = extern struct {
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(rt.mem);
         const changed = encoding.onig.caseMap(rt.mem, &out, s.cast(RString).slice(), idx, .downcase_fold) catch |err| switch (err) {
-            error.InvalidByteSequence, error.UnknownEncoding => return s,
+            error.InvalidByteSequence => return s,
             else => |e| return e,
         };
         if (!changed) return s;
@@ -1191,7 +1189,6 @@ pub const RString = extern struct {
         defer out.deinit(rt.mem);
         const changed = encoding.onig.caseMap(rt.mem, &out, recv.cast(RString).slice(), idx, op) catch |err| switch (err) {
             error.InvalidByteSequence => return rt.raisef(rt.eArgumentError, "input string invalid", .{}),
-            error.UnknownEncoding => return rt.raisef(rt.eArgumentError, "unknown encoding", .{}),
             else => |e| return e,
         };
         if (!changed) return if (bang) Value.qnil else initFrom(rt, recv, rt.cString);
@@ -1219,18 +1216,14 @@ pub const RString = extern struct {
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(rt.mem);
         try dumpInto(rt.mem, &out, recv.cast(RString).slice(), idx);
-        if (encoding.get(idx).asciiCompatible()) return rt.newStringIn(out.items, idx);
-        try out.appendSlice(rt.mem, ".dup.force_encoding(\"");
-        try out.appendSlice(rt.mem, encoding.name(idx));
-        try out.appendSlice(rt.mem, "\")");
-        return rt.newStringIn(out.items, .ascii_8bit);
+        return rt.newStringIn(out.items, idx);
     }
 
     /// `rb_str_dump` walks bytes, not characters: everything outside printable
     /// ASCII is `\xNN`, except a well-formed UTF-8 character, which is `\u`.
-    fn dumpInto(mem: std.mem.Allocator, out: *std.ArrayList(u8), bytes: []const u8, idx: encoding.Index) error{OutOfMemory}!void {
+    fn dumpInto(mem: std.mem.Allocator, out: *std.ArrayList(u8), bytes: []const u8, idx: encoding.Enc) error{OutOfMemory}!void {
         const onig = encoding.onig;
-        const enc = onig.encodingFor(idx).?;
+        const enc = onig.encodingFor(idx);
         var buf: [16]u8 = undefined;
 
         try out.append(mem, '"');
@@ -1291,12 +1284,10 @@ pub const RString = extern struct {
         return Value.fromInt(byte);
     }
 
-    pub fn inspectInto(mem: std.mem.Allocator, out: *std.ArrayList(u8), bytes: []const u8, idx: encoding.Index) error{OutOfMemory}!void {
+    pub fn inspectInto(mem: std.mem.Allocator, out: *std.ArrayList(u8), bytes: []const u8, idx: encoding.Enc) error{OutOfMemory}!void {
         const onig = encoding.onig;
-        const enc = onig.encodingFor(idx).?;
-        const same_as_result = idx == .utf_8;
-        const unicode = enc.flags & onig.c.ONIGENC_FLAG_UNICODE != 0;
-        const ascii_compatible = encoding.table.entries[@backingInt(idx)].asciiCompatible();
+        const enc = onig.encodingFor(idx);
+        const unicode = idx == .utf_8;
 
         try out.append(mem, '"');
         var p: usize = 0;
@@ -1323,13 +1314,11 @@ pub const RString = extern struct {
             p += n;
 
             // `"` and `\` always, and `#` where it would start an interpolation.
-            if ((ascii_compatible or unicode) and (c == '"' or c == '\\' or (c == '#' and startsInterpolation(enc, bytes[p..])))) {
+            if ((c == '"' or c == '\\' or (c == '#' and startsInterpolation(enc, bytes[p..])))) {
                 try out.appendSlice(mem, bytes[prev .. p - n]);
                 try out.append(mem, '\\');
-                if (ascii_compatible or same_as_result) {
-                    prev = p - n;
-                    continue;
-                }
+                prev = p - n;
+                continue;
             }
 
             const short: u8 = switch (c) {
@@ -1352,8 +1341,8 @@ pub const RString = extern struct {
 
             // U+0085 (NEXT LINE) is printable to Onigmo but not to `[[:print:]]`,
             // so CRuby escapes it (Bug #16842).
-            const printable = (same_as_result and c != 0x85 and enc.is_code_ctype.?(c, onig.c.ONIGENC_CTYPE_PRINT, enc) != 0) or
-                (ascii_compatible and c < 0x80 and std.ascii.isPrint(@intCast(c)));
+            const printable = (unicode and c != 0x85 and enc.is_code_ctype.?(c, onig.c.ONIGENC_CTYPE_PRINT, enc) != 0) or
+                (c < 0x80 and std.ascii.isPrint(@intCast(c)));
             if (printable) continue;
 
             try out.appendSlice(mem, bytes[prev .. p - n]);
@@ -1403,16 +1392,16 @@ pub const RString = extern struct {
         return initWith(rt, bytes, class, true, .utf_8);
     }
 
-    pub fn initIn(rt: *Runtime, bytes: []const u8, class: Value, enc: encoding.Index) !Value {
+    pub fn initIn(rt: *Runtime, bytes: []const u8, class: Value, enc: encoding.Enc) !Value {
         return initWith(rt, bytes, class, false, enc);
     }
 
     /// A frozen literal in the encoding its source file was written in.
-    pub fn initFrozenIn(rt: *Runtime, bytes: []const u8, class: Value, enc: encoding.Index) !Value {
+    pub fn initFrozenIn(rt: *Runtime, bytes: []const u8, class: Value, enc: encoding.Enc) !Value {
         return initWith(rt, bytes, class, true, enc);
     }
 
-    fn initWith(rt: *Runtime, bytes: []const u8, class: Value, frozen: bool, enc: encoding.Index) !Value {
+    fn initWith(rt: *Runtime, bytes: []const u8, class: Value, frozen: bool, enc: encoding.Enc) !Value {
         const scope = rt.newScope();
         defer scope.release();
         const cls = scope.holdRef(class);
@@ -1421,7 +1410,7 @@ pub const RString = extern struct {
         const words = try rt.heap.allocCell(RString.cellSize(bytes.len));
         const obj: *RString = @ptrCast(words.ptr);
         obj.* = .{
-            .header = .{ .bits = .{ .layout = .string, .payload = .{ .string = .{ .encoding = @backingInt(enc) } } }, .class = cls.get() },
+            .header = .{ .bits = .{ .layout = .string, .payload = .{ .string = .{ .encoding = enc } } }, .class = cls.get() },
             .len = bytes.len,
             .capa = bytes.len,
         };
@@ -1440,7 +1429,7 @@ pub const RString = extern struct {
         const words = try rt.heap.allocCell(RString.cellSize(size));
         const obj: *RString = @ptrCast(words.ptr);
         obj.* = .{
-            .header = .{ .bits = .{ .layout = .string, .payload = .{ .string = .{ .encoding = @backingInt(encoding.Index.utf_8) } } }, .class = cls.get() },
+            .header = .{ .bits = .{ .layout = .string, .payload = .{ .string = .{ .encoding = .utf_8 } } }, .class = cls.get() },
             .len = 0,
             .capa = size,
         };
@@ -1474,7 +1463,7 @@ pub const RString = extern struct {
         const words = try rt.heap.allocCell(RString.cellSize(len));
         const obj: *RString = @ptrCast(words.ptr);
         obj.* = .{
-            .header = .{ .bits = .{ .layout = .string, .payload = .{ .string = .{ .encoding = @backingInt(enc) } } }, .class = cls.get() },
+            .header = .{ .bits = .{ .layout = .string, .payload = .{ .string = .{ .encoding = enc } } }, .class = cls.get() },
             .len = len,
             .capa = len,
         };
@@ -1527,12 +1516,12 @@ test "== and hash agree about which encodings make two strings different" {
     // Two contracts, checked together the way a `Hash` relies on them:
     //   * Identical ASCII bytes are equal whatever they are tagged, and so must
     //     hash alike or a `Hash` keyed on one would miss the other.
-    //   * Identical high bytes in different non-ASCII encodings are two different
-    //     strings, and the hash has to separate them or the `Hash` collapses two
-    //     live keys into one.
-    const agree = try vm.evalString(mem, "a = 'a'; a_bin = 'a'.dup.force_encoding('BINARY');" ++
-        " hi = \"\\xff\".dup.force_encoding('BINARY'); hi_latin = \"\\xff\".dup.force_encoding('ISO-8859-1');" ++
-        " [a == a_bin, a.hash == a_bin.hash, !(hi == hi_latin), !(hi.hash == hi_latin.hash)]");
+    //   * Identical high bytes tagged UTF-8 and binary are two different strings,
+    //     and the hash has to separate them or the `Hash` collapses two live keys
+    //     into one.
+    const agree = try vm.evalString(mem, "a = 'a'; a_bin = 'a'.b;" ++
+        " hi = \"\\xc3\\xa9\".b; hi_utf8 = \"\\xc3\\xa9\";" ++
+        " [a == a_bin, a.hash == a_bin.hash, !(hi == hi_utf8), !(hi.hash == hi_utf8.hash)]");
     for (agree.cast(RArray).slice()) |v| try testing.expectEqual(Value.qtrue, v);
 }
 
@@ -1803,23 +1792,21 @@ test "String#[] and Array#[] take a Range, counted in characters for a String" {
     , v.cast(RString).slice());
 }
 
-test "String#inspect escapes what CRuby's rb_str_inspect does, per encoding" {
+test "String#inspect escapes controls, quotes and broken or binary bytes" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // Quotes, backslashes and the `#` that would start an interpolation; the short
     // escapes; other controls as \u; printable Unicode as is, U+0085 not; broken
-    // bytes as \x; a binary or US-ASCII high byte as \x; a non-Unicode encoding's
-    // character as \x{...}; UTF-16 read by code point.
+    // bytes as \x; a binary high byte as \x.
     const v = try vm.evalString(mem,
         \\["say \"hi\"", "back\\slash", "\#{x}", "\#$x", "\#@x", "#x", "a#", "\n\r\t\f\v\b\a\e", "\0\x01\x7f",
         \\ "héllo 日本 😀", "\u0085", "\xff", "ab\xe3\x81", "\xff\x00a".dup.force_encoding("ASCII-8BIT"),
-        \\ "a\xffb".dup.force_encoding("US-ASCII"), "a\xa4\xa2".dup.force_encoding("EUC-JP"),
-        \\ "a\x00\"\x00".dup.force_encoding("UTF-16LE")].map { |s| s.inspect }.join(" ")
+        \\ "a\xffb".dup.force_encoding("US-ASCII")].map { |s| s.inspect }.join(" ")
     );
     try testing.expectEqualStrings(
-        \\"say \"hi\"" "back\\slash" "\#{x}" "\#$x" "\#@x" "#x" "a#" "\n\r\t\f\v\b\a\e" "\u0000\u0001\u007F" "héllo 日本 😀" "\u0085" "\xFF" "ab\xE3\x81" "\xFF\x00a" "a\xFFb" "a\x{A4A2}" "a\""
+        \\"say \"hi\"" "back\\slash" "\#{x}" "\#$x" "\#@x" "#x" "a#" "\n\r\t\f\v\b\a\e" "\u0000\u0001\u007F" "héllo 日本 😀" "\u0085" "\xFF" "ab\xE3\x81" "\xFF\x00a" "a\xFFb"
     , v.cast(RString).slice());
 }
 
@@ -1829,13 +1816,12 @@ test "String#dump escapes every byte outside printable ASCII, UTF-8 characters a
     defer vm.deinit(mem);
 
     const v = try vm.evalString(mem,
-        \\u16 = "a\x00b\x00".dup.force_encoding("UTF-16LE")
         \\["say \"hi\"", "back\\slash", "\#{x}", "\#$x", "\#@x", "#x", "a#", "\n\r\t\f\v\b\a\e", "\0\x01\x7f",
-        \\ "héllo 日本 😀", "\u0085", "\xff", "ab\xe3\x81", "\xff\x00a".b, "caf\xe9".dup.force_encoding("ISO-8859-1"),
-        \\ u16, "".b].map { |s| s.dump }.join(" ") + " " + [u16.dump.encoding, "é".dump.encoding, "é".b.dump.encoding].inspect
+        \\ "héllo 日本 😀", "\u0085", "\xff", "ab\xe3\x81", "\xff\x00a".b, "caf\xe9".b,
+        \\ "".b].map { |s| s.dump }.join(" ") + " " + ["é".dump.encoding, "é".b.dump.encoding].inspect
     );
     try testing.expectEqualStrings(
-        \\"say \"hi\"" "back\\slash" "\#{x}" "\#$x" "\#@x" "#x" "a#" "\n\r\t\f\v\b\a\e" "\x00\x01\x7F" "h\u00E9llo \u65E5\u672C \u{1F600}" "\u0085" "\xFF" "ab\xE3\x81" "\xFF\x00a" "caf\xE9" "a\x00b\x00".dup.force_encoding("UTF-16LE") "" [#<Encoding:BINARY (ASCII-8BIT)>, #<Encoding:UTF-8>, #<Encoding:BINARY (ASCII-8BIT)>]
+        \\"say \"hi\"" "back\\slash" "\#{x}" "\#$x" "\#@x" "#x" "a#" "\n\r\t\f\v\b\a\e" "\x00\x01\x7F" "h\u00E9llo \u65E5\u672C \u{1F600}" "\u0085" "\xFF" "ab\xE3\x81" "\xFF\x00a" "caf\xE9" "" [#<Encoding:UTF-8>, #<Encoding:BINARY (ASCII-8BIT)>]
     , v.cast(RString).slice());
 }
 
@@ -2019,7 +2005,7 @@ fn succAlnumChar(enc: OnigEnc, p: []u8, carry: *[mbc_maxlen]u8) Neighbor {
     return .wrapped;
 }
 
-fn succInPlace(mem: std.mem.Allocator, buf: *std.ArrayList(u8), enc: OnigEnc, ascii_compatible: bool) !void {
+fn succInPlace(mem: std.mem.Allocator, buf: *std.ArrayList(u8), enc: OnigEnc) !void {
     if (buf.items.len == 0) return;
     var carry: [mbc_maxlen]u8 = undefined;
     carry[0] = 1;
@@ -2071,10 +2057,6 @@ fn succInPlace(mem: std.mem.Allocator, buf: *std.ArrayList(u8), enc: OnigEnc, as
             }
             // Wrapped to all zeroes: on to the next valid character.
             if (charLenAt(enc, bytes[s..][0..l]) != l) _ = stepChar(enc, bytes[s..][0..l], true);
-            if (!ascii_compatible) {
-                @memcpy(carry[0..l], bytes[s..][0..l]);
-                carry_len = l;
-            }
             carry_pos = s;
         }
     }

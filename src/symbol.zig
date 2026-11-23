@@ -409,12 +409,12 @@ test "Symbol#name and #to_s return the symbol's frozen String, in its encoding" 
     const out = try vm.evalString(mem,
         \\a = :plain.name
         \\GC.start
-        \\l = "caf\xE9".force_encoding("ISO-8859-1").to_sym
+        \\l = "caf\xE9".b.to_sym
         \\[a.frozen?, a.equal?(:plain.to_s), a.encoding, :"é".encoding, l.encoding, l.name.encoding,
-        \\ "abc".force_encoding("ISO-8859-1").to_sym.encoding].inspect
+        \\ "abc".b.to_sym.encoding].inspect
     );
     try testing.expectEqualStrings(
-        "[true, true, #<Encoding:US-ASCII>, #<Encoding:UTF-8>, #<Encoding:ISO-8859-1>, #<Encoding:ISO-8859-1>, #<Encoding:US-ASCII>]",
+        "[true, true, #<Encoding:UTF-8>, #<Encoding:UTF-8>, #<Encoding:BINARY (ASCII-8BIT)>, #<Encoding:BINARY (ASCII-8BIT)>, #<Encoding:UTF-8>]",
         out.cast(RString).slice(),
     );
 }

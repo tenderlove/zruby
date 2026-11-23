@@ -652,8 +652,8 @@ pub const Runtime = struct {
     }
 
     /// `enc` matters only for a name with non-ASCII bytes; an ASCII name's symbol is
-    /// US-ASCII. Allocates; `string` may point into the heap.
-    pub fn internWithEncoding(self: *Runtime, string: []const u8, enc: encoding.Index) !SymbolId {
+    /// UTF-8. Allocates; `string` may point into the heap.
+    pub fn internWithEncoding(self: *Runtime, string: []const u8, enc: encoding.Enc) !SymbolId {
         const syms = &self.symbols;
         if (syms.lookup(string)) |id| return id;
         // Copied first: making the String can move a heap `string`.
@@ -672,12 +672,12 @@ pub const Runtime = struct {
         const syms = &self.symbols;
         if (syms.stringOf(id)) |s| return s;
         // Only ASCII names get here; the rest have one from the start.
-        const str = try self.newFrozenStringIn(syms.nameOf(id), .us_ascii);
+        const str = try self.newFrozenStringIn(syms.nameOf(id), .utf_8);
         return syms.publishString(self.mem, id, str);
     }
 
-    pub fn symbolEncoding(self: *Runtime, id: SymbolId) encoding.Index {
-        const s = self.symbols.stringOf(id) orelse return .us_ascii;
+    pub fn symbolEncoding(self: *Runtime, id: SymbolId) encoding.Enc {
+        const s = self.symbols.stringOf(id) orelse return .utf_8;
         return s.encodingIndex();
     }
 
@@ -2587,7 +2587,7 @@ pub const Runtime = struct {
         return RString.init(self, bytes, self.cString);
     }
 
-    pub fn newStringIn(self: *Runtime, bytes: []const u8, enc: encoding.Index) !Value {
+    pub fn newStringIn(self: *Runtime, bytes: []const u8, enc: encoding.Enc) !Value {
         return RString.initIn(self, bytes, self.cString, enc);
     }
 
@@ -2596,7 +2596,7 @@ pub const Runtime = struct {
         return RString.initFrozen(self, bytes, self.cString);
     }
 
-    pub fn newFrozenStringIn(self: *Runtime, bytes: []const u8, enc: encoding.Index) !Value {
+    pub fn newFrozenStringIn(self: *Runtime, bytes: []const u8, enc: encoding.Enc) !Value {
         return RString.initFrozenIn(self, bytes, self.cString, enc);
     }
 

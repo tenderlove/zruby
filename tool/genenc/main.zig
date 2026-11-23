@@ -228,9 +228,8 @@ fn emit(g: *Gen, w: *std.Io.Writer) !void {
         \\//! Source: tool/genenc/encodings.txt
         \\//!
         \\//! Indices are assigned by declaration order and are baked into this file.
-        \\//! 0, 1 and 2 match CRuby's; the rest deliberately do not — CRuby
-        \\//! reserves 3..11 for a bootstrap ordering problem we do not have,
-        \\//! and the numbering is not observable from Ruby.
+        \\//! Only 0 and 1 are String encodings (`encoding.Enc`); the rest are names
+        \\//! for `Encoding` constants and transcoder endpoints.
         \\
         \\/// Every encoding, by index. Open: `@fromBackingInt` on an out-of-range
         \\/// value is caught by `encoding.get`, not by the type.
@@ -336,13 +335,11 @@ fn emit(g: *Gen, w: *std.Io.Writer) !void {
     try w.print(
         \\}};
         \\
-        \\// Indices 0, 1 and 2 cannot move: `RString` tags new strings with them, and
-        \\// they are the three CRuby fixes too.
+        \\// Indices 0 and 1 cannot move: they are the two a String can carry.
         \\comptime {{
         \\    if (entries.len != {d}) @compileError("entry count changed");
         \\    if (!@import("std").mem.eql(u8, entries[0].name, "ASCII-8BIT")) @compileError("index 0 moved");
         \\    if (!@import("std").mem.eql(u8, entries[1].name, "UTF-8")) @compileError("index 1 moved");
-        \\    if (!@import("std").mem.eql(u8, entries[2].name, "US-ASCII")) @compileError("index 2 moved");
         \\}}
         \\
     , .{g.encs.items.len});

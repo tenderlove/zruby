@@ -76,6 +76,73 @@ If you're me (@tenderlove), or you like Seattle style:
 $ zruby fmt --tlo .
 ```
 
+## Incompatibilities with CRuby
+
+ZRuby is meant to be "mostly compatible" with CRuby.
+The idea is to maximize "bang for your buck" changes.
+Any incompatibilities will be justified by improvements to performance or security, and will hopefully be small enough as to not impact "normal" code.
+Below is a non-exhaustive list of incompatibilities.
+
+### No calling aliases of eval / binding
+
+ZRuby doesn't allow you to call aliases of `eval` or `binding`.
+For example the following code gives you an error:
+
+```ruby
+class Foo
+  alias my_eval eval
+
+  def hi
+    my_eval("puts :hi") # boom
+  end
+end
+
+Foo.new.hi
+```
+
+Since users aren't allowed to call aliases of `eval`, ZRuby can make optimizations on local variables that CRuby cannot.
+
+### Only Binary / UTF-8 strings
+
+ZRuby only allows user code to have references to binary or UTF-8 encoded strings.
+If you have a binary string that contains Shift_JIS encoded data, you must transcode it to UTF-8 before using it.
+
+For example:
+
+```ruby
+data = socket.read(123) # read binary data from the socket
+
+# We somehow know the data is encoded as Shift_JIS, so we'll decode it to UTF-8
+string = data.encode("UTF-8", "Shift_JIS")
+```
+
+You can't tag a string with any other encoding, so `force_encoding` only accepts UTF-8 and binary:
+
+```ruby
+data.force_encoding("Shift_JIS") # boom, use data.encode("UTF-8", "Shift_JIS")
+```
+
+If you open a file with an external encoding, reads are transcoded to UTF-8 and writes are transcoded from it:
+
+```ruby
+File.open("sjis.txt", "r:Shift_JIS") do |f|
+  f.read.encoding # => #<Encoding:UTF-8>
+end
+
+File.open("sjis.txt", "w:Shift_JIS") do |f|
+  f.write "こんにちは" # written to the file as Shift_JIS
+end
+```
+
+### Frozen strings by default
+
+String literals default to frozen.
+If you want them to not be frozen, you need to opt in by adding `# frozen_string_literal: false` to the top of your scripts.
+
+### Removing deprecations
+
+ZRuby doesn't support `ruby2_keywords`.  You can call `ruby2_keywords`, but it doesn't do anything.
+
 ## Architecture
 
 ### Interpreter

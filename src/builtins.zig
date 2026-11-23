@@ -1652,18 +1652,15 @@ test "symbol literals are interned immediates that carry their name" {
     ));
 }
 
-test "a literal reaches the runtime in its source file's encoding" {
+test "a literal reaches the runtime as UTF-8 whatever the magic comment names" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
-    // A plain literal takes the file's encoding.
     try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
-        \\# encoding: iso-8859-1
-        \\"abc".encoding.name == "ISO-8859-1"
+        "# encoding: iso-8859-1\ns = \"caf\xe9\"\ns.encoding.name == \"UTF-8\" && s == \"caf\\u00e9\"",
     ));
 
-    // Escapes override the file, each in its own direction.
     try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
         \\# encoding: iso-8859-1
         \\"\u00e9".encoding.name == "UTF-8"
@@ -1676,28 +1673,21 @@ test "a literal reaches the runtime in its source file's encoding" {
     // `__ENCODING__` is the same shared object `Encoding.find` hands back.
     try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
         \\# encoding: koi8-r
-        \\__ENCODING__.equal?(Encoding.find("KOI8-R"))
+        \\__ENCODING__.equal?(Encoding.find("UTF-8"))
     ));
 }
 
-test "a symbol's string is US-ASCII when its name is" {
+test "a symbol's string is UTF-8 when its name is ASCII" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
-    // CRuby gives a 7-bit symbol US-ASCII whatever the file was written in, so this
-    // does not follow the source the way a string literal does.
-    const s = try vm.evalString(mem,
-        \\# encoding: iso-8859-1
-        \\:abc.to_s
-    );
-    try testing.expectEqual(encoding.Index.us_ascii, s.encodingIndex());
+    const s = try vm.evalString(mem, ":abc.to_s");
+    try testing.expectEqual(encoding.Enc.utf_8, s.encodingIndex());
     try testing.expectEqualStrings("abc", s.cast(RString).slice());
 
-    // `Symbol#inspect` is `":" + to_s` in Ruby, so it only stays US-ASCII because
-    // `builtin/symbol.rb` says its own encoding is.
     const i = try vm.evalString(mem, ":abc.inspect");
-    try testing.expectEqual(encoding.Index.us_ascii, i.encodingIndex());
+    try testing.expectEqual(encoding.Enc.utf_8, i.encodingIndex());
     try testing.expectEqualStrings(":abc", i.cast(RString).slice());
 }
 
@@ -1706,12 +1696,9 @@ test "case mapping keeps the receiver's encoding and leaves it alone" {
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
-    const up = try vm.evalString(mem,
-        \\# encoding: iso-8859-1
-        \\"\xe9abc".upcase
-    );
-    try testing.expectEqual(encoding.Index.iso_8859_1, up.encodingIndex());
-    try testing.expectEqualStrings("\xc9ABC", up.cast(RString).slice());
+    const up = try vm.evalString(mem, "\"\\xe9abc\".b.upcase");
+    try testing.expectEqual(encoding.Enc.ascii_8bit, up.encodingIndex());
+    try testing.expectEqualStrings("\xe9ABC", up.cast(RString).slice());
 
     // A frozen literal that maps to itself still has to come back as a new
     // mutable String, not the literal.
@@ -1721,13 +1708,9 @@ test "case mapping keeps the receiver's encoding and leaves it alone" {
     ));
     try testing.expectEqual(Value.qfalse, try vm.evalString(mem, "\"ABC\".upcase.frozen?"));
 
-    // A lone Shift_JIS lead byte. Written in a Shift_JIS source because a `\x`
-    // escape only forces binary where the source encoding could not hold the
-    // byte, and Shift_JIS can.
     const raised = try vm.evalString(mem,
-        \\# encoding: shift_jis
         \\begin
-        \\  "\x82".upcase
+        \\  "\xe3\x81".upcase
         \\rescue ArgumentError => e
         \\  e.message
         \\end

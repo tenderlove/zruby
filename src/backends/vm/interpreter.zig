@@ -2601,7 +2601,7 @@ pub const VM = struct {
                 self.ec.sp = sp;
                 // Through `intoHandler`: a pattern Onigmo rejects is a `RegexpError`
                 // a `rescue` around the literal can catch.
-                const enc: ?encoding.Index = if (x.enc == 0) null else @enumFromInt(x.enc - 1);
+                const enc: ?encoding.Enc = if (x.enc == 0) null else @enumFromInt(x.enc - 1);
                 regs[x.dst] = buildRegexp(self.rt, regs[x.src], x.options, enc) catch |err| {
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.step(publish, pc);
@@ -4250,14 +4250,13 @@ fn definedValue(rt: *Runtime, kind: ir.DefinedKind, on: Value, caller: Value, id
 
 /// `/#{...}/` at run time. The source is copied and frozen because the `Regexp`
 /// keeps it, and the register holds whatever `concatstring` just built.
-fn buildRegexp(rt: *Runtime, joined: Value, options: regexp.Options, enc: ?encoding.Index) RtError!Value {
+fn buildRegexp(rt: *Runtime, joined: Value, options: regexp.Options, enc: ?encoding.Enc) RtError!Value {
     const scope = rt.newScope();
     defer scope.release();
     const held = scope.holdRef(joined);
     var opts = options;
     var src = held.get();
-    const is_seven_bit = encoding.get(src.encodingIndex()).asciiCompatible() and
-        encoding.coderange.searchNonAscii(src.cast(RString).slice()) == null;
+    const is_seven_bit = encoding.coderange.searchNonAscii(src.cast(RString).slice()) == null;
     if (enc) |target_idx| {
         if (src.encodingIndex() != target_idx) {
             if (!is_seven_bit) {
@@ -4267,8 +4266,8 @@ fn buildRegexp(rt: *Runtime, joined: Value, options: regexp.Options, enc: ?encod
         }
     } else if (opts.encoding_none) {
         if (is_seven_bit) {
-            if (src.encodingIndex() != .us_ascii) {
-                src = try rt.newStringIn(src.cast(RString).slice(), .us_ascii);
+            if (src.encodingIndex() != .utf_8) {
+                src = try rt.newStringIn(src.cast(RString).slice(), .utf_8);
             }
         } else if (src.encodingIndex() != .ascii_8bit) {
             return rt.raiseWith(rt.eRegexpError, "ASCII-8BIT regexp with non-ASCII pattern");
@@ -6302,11 +6301,11 @@ test "every instruction survives a trip through the ISeq" {
         .{ .ldrblock = .{ .dst = 3 } },
         .{ .ldrblock = .{ .dst = 3, .maybe_bmethod = true } },
         .{ .ldrimm = .{ .dst = 4, .val = .{ .imm = Value.fromInt(42) } } },
-        .{ .ldrimm = .{ .dst = 4, .val = .{ .str = .{ .bytes = "hello", .enc = encoding.Index.utf_8 } } } },
-        .{ .ldrimm = .{ .dst = 4, .val = .{ .encoding = encoding.Index.us_ascii } } },
+        .{ .ldrimm = .{ .dst = 4, .val = .{ .str = .{ .bytes = "hello", .enc = .utf_8 } } } },
+        .{ .ldrimm = .{ .dst = 4, .val = .{ .encoding = encoding.Index.utf_8 } } },
         .{ .ldrimm = .{ .dst = 4, .val = .{ .regexp = .{
             .bytes = "a+b",
-            .enc = encoding.Index.utf_8,
+            .enc = encoding.Enc.utf_8,
             .options = .{ .ignorecase = true },
         } } } },
         .{ .dup = .{ .dst = 1, .src = 2, .layout = .array } },

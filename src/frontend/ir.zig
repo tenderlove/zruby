@@ -502,7 +502,7 @@ pub const Instruction = union(InstructionName) {
     /// file's encoding, or what a `FORCED_*_ENCODING` flag made of it.
     loadstr: struct {
         val: []const u8,
-        enc: encoding.Index,
+        enc: encoding.Enc,
     },
 
     loadbig: struct {
@@ -521,7 +521,7 @@ pub const Instruction = union(InstructionName) {
     /// literal is evaluated, as in CRuby.
     loadregexp: struct {
         val: []const u8,
-        enc: encoding.Index,
+        enc: encoding.Enc,
         options: regexp.Options,
     },
 
@@ -531,7 +531,7 @@ pub const Instruction = union(InstructionName) {
     toregexp: struct {
         val: *Insn,
         options: regexp.Options,
-        enc: ?encoding.Index = null,
+        enc: ?encoding.Enc = null,
     },
 
     /// `$1`, `$&`, `` $` ``, `$'`, `$+` — a piece of the last match. Reads `$~`,

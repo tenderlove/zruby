@@ -545,11 +545,15 @@ class IO
   #: (String | Integer) -> nil
   def ungetc arg
     raise TypeError, "no implicit conversion of nil into String" if arg.nil?
+    ext = external_encoding || Encoding.default_external
+    # Reads from a named external encoding are UTF-8, so that is what comes back.
+    named = !ext.equal?(Encoding::UTF_8) && !ext.equal?(Encoding::BINARY)
     str = if arg.is_a?(Integer)
-      arg.chr(external_encoding || Encoding.default_external)
+      arg.chr(named ? Encoding::UTF_8 : ext)
     else
       Primitive.coerce_to(arg, :str)
     end
+    str = str.encode(ext) if named && str.encoding.equal?(Encoding::UTF_8)
     Primitive.rb_builtin_io_ungetbyte(self, str)
   end
 

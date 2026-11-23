@@ -4,9 +4,10 @@
 # they are called, and how they relate. No character data — that comes from
 # the UCD and MAPPINGS files, which this generator does not read yet.
 #
-# Transcribed from CRuby's own registry, in its order, so the indices match.
-# Keep it in that order: indices are assigned by position and are baked into
-# `src/encoding/table.zig`.
+# A String is only ever ASCII-8BIT or UTF-8. Every other entry is a name: an
+# `Encoding` constant and a transcoder endpoint. US-ASCII is an alias of UTF-8.
+#
+# Indices are assigned by position and are baked into `src/encoding/table.zig`.
 #
 # Directives:
 #
@@ -22,7 +23,7 @@
 
 define    ASCII-8BIT               1 1
 define    UTF-8                    1 4
-define    US-ASCII                 1 1
+alias     US-ASCII                 UTF-8
 define    Big5                     1 2
 define    Big5-HKSCS               1 2
 define    Big5-UAO                 1 2
@@ -161,9 +162,9 @@ alias     ISO8859-16               ISO-8859-16
 alias     CP878                    KOI8-R
 replicate MacJapanese              Shift_JIS
 alias     MacJapan                 MacJapanese
-alias     ASCII                    US-ASCII
-alias     ANSI_X3.4-1968           US-ASCII
-alias     646                      US-ASCII
+alias     ASCII                    UTF-8
+alias     ANSI_X3.4-1968           UTF-8
+alias     646                      UTF-8
 dummy     UTF-7
 alias     CP65000                  UTF-7
 alias     CP65001                  UTF-8

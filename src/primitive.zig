@@ -436,7 +436,7 @@ fn symbolKeyNeedsQuote(name: []const u8) bool {
     const onig = encoding.onig;
     if (name.len == 0) return true;
     if (!(std.ascii.isAlphabetic(name[0]) or name[0] == '_' or name[0] >= 0x80)) return true;
-    const enc = onig.encodingFor(.utf_8).?;
+    const enc = onig.encodingFor(.utf_8);
     var p: usize = 0;
     while (p < name.len) {
         const b = name[p];

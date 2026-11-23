@@ -1262,9 +1262,6 @@ pub const RClass = struct {
             return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(args[0])});
         }
         const path = scope.hold(RString, args[0]);
-        if (!encoding.get(args[0].encodingIndex()).asciiCompatible()) {
-            return rt.raiseWith(rt.eArgumentError, "invalid class path encoding (non ASCII)");
-        }
 
         const pend = path.ptr().slice().len;
         var p: usize = 0;
