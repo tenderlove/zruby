@@ -1021,6 +1021,7 @@ class IO
   def dup
     copy = Primitive.rb_builtin_io_dup self
     copy.sync = sync
+    copy.instance_variable_set(:@path, @path) if @path
     copy
   end
 
@@ -1036,7 +1037,7 @@ class IO
       end
       Primitive.rb_io_reopen(self, other, true)
       @sync = other.sync
-      @path = other.path if other.is_a?(File)
+      @path = other.path
       return self
     end
     path = File.path(other)
@@ -1044,7 +1045,7 @@ class IO
     begin
       Primitive.rb_io_reopen(self, file, false)
       @sync = file.sync
-      @path = path if is_a?(File)
+      @path = path
     ensure
       file.close
     end
