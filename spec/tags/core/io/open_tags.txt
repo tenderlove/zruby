@@ -1,2 +1,0 @@
-fails:IO.open coerces options as third argument with #to_hash
-fails:IO.open coerces options as second argument with #to_hash

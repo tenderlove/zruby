@@ -1,1 +1,0 @@
-fails:IO.pipe calls #to_hash to convert an options argument

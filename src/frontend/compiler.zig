@@ -1901,7 +1901,8 @@ pub const Compiler = struct {
         if (elements.len == 1 and c.PM_NODE_TYPE(elements[0]) == c.PM_ASSOC_SPLAT_NODE) {
             const splat: *const c.pm_assoc_splat_node_t = @ptrCast(@alignCast(elements[0]));
             // A bare `**` passes on the method's anonymous keyword rest.
-            const kw = if (splat.*.value) |value| try cc.compileNode(scope, value) else try cc.anonymousParam(scope, elements[0], "**");
+            const raw_kw = if (splat.*.value) |value| try cc.compileNode(scope, value) else try cc.anonymousParam(scope, elements[0], "**");
+            const kw = if (splat.*.value != null) try cc.coerceVia(scope, raw_kw, .hash, "coerce_to_kwsplat") else raw_kw;
             try params.append(cc.allocator, kw);
             flags.has_kwsplat = true;
             return &.{};
@@ -1934,7 +1935,8 @@ pub const Compiler = struct {
                     },
                     c.PM_ASSOC_SPLAT_NODE => {
                         const splat: *const c.pm_assoc_splat_node_t = @ptrCast(@alignCast(e));
-                        const other = if (splat.*.value) |value| try cc.compileNode(scope, value) else try cc.anonymousParam(scope, e, "**");
+                        const raw_other = if (splat.*.value) |value| try cc.compileNode(scope, value) else try cc.anonymousParam(scope, e, "**");
+                        const other = if (splat.*.value != null) try cc.coerceVia(scope, raw_other, .hash, "coerce_to_kwsplat") else raw_other;
                         const idx = comptime primitive.indexOf(&primitive.table, "rb_builtin_kwsplat_merge").?;
                         built = try scope.pushInvokeBuiltin(idx, "rb_builtin_kwsplat_merge", &.{ built, other });
                     },

@@ -10879,11 +10879,13 @@ test "the `**` shapes the calling convention cannot place yet are rejected" {
 
     // Refused at the boundary, where the callee is known.
     for ([_][]const u8{
-        // A non-Hash needs `to_hash`, and naming a non-Symbol key in the error needs
-        // `inspect`. Both dispatch, which would run Ruby on the staged arguments.
         "def foo(a:); a; end; foo(**5)",
-        "def foo(a: 1); a; end; foo(**{'x' => 1})",
         "def foo(a:, b:); end; foo(a: 1, **5)",
+    }) |src| {
+        _ = try vm.expectRaises(mem, vm.eTypeError(), src);
+    }
+    for ([_][]const u8{
+        "def foo(a: 1); a; end; foo(**{'x' => 1})",
         "def foo(a:, b:); end; foo(a: 1, **{'x' => 2})",
     }) |src| {
         _ = try vm.expectRaises(mem, vm.eNotImplementedError(), src);

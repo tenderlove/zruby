@@ -78,6 +78,13 @@ class RubyVM::FrozenCore
     res
   end
 
+  # @frozen
+  #: (untyped) -> Hash
+  def coerce_to_kwsplat obj
+    return {} if nil.equal?(obj)
+    coerce_to_hash(obj)
+  end
+
   # A named capture's value for `/(?<name>...)/ =~ s`, nil when nothing matched.
   # @frozen
   #: (MatchData?, Symbol) -> String?

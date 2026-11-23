@@ -276,8 +276,8 @@ pub fn builtinIoWrite(rt: *Runtime, recv: Value, str: Value) Error!Value {
     if (!rio0.writable) return rt.raiseWith(rt.eIOError, "not opened for writing");
 
     const src_enc = str_h.get().encodingIndex();
-    if (rio0.ext_enc) |ext_enc| {
-        if (ext_enc != .ascii_8bit and src_enc != ext_enc) {
+    if (rio0.ext_enc != null and rio0.ext_enc.? != .ascii_8bit and src_enc != rio0.ext_enc.?) {
+        const ext_enc = rio0.ext_enc.?;
             const write_mask = transcode.CRLF_NEWLINE_DECORATOR | transcode.CR_NEWLINE_DECORATOR |
                 transcode.INVALID_MASK | transcode.UNDEF_MASK | transcode.XML_TEXT_DECORATOR |
                 transcode.XML_ATTR_CONTENT_DECORATOR | transcode.XML_ATTR_QUOTE_DECORATOR;
@@ -298,7 +298,6 @@ pub fn builtinIoWrite(rt: *Runtime, recv: Value, str: Value) Error!Value {
             );
             defer rt.mem.free(converted);
             str_h.set(try rt.newStringIn(converted, ext_enc));
-        }
     } else if (!rio0.binmode and (rio0.ecflags & (transcode.CRLF_NEWLINE_DECORATOR | transcode.CR_NEWLINE_DECORATOR)) != 0) {
         const raw = str_h.ptr().slice();
         if (std.mem.indexOfScalar(u8, raw, '\n') != null) {
