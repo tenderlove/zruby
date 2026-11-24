@@ -1668,6 +1668,15 @@ test "teardown terminates a Ractor that is still running, running its ensure" {
     );
 }
 
+test "teardown re-signals a Ractor whose ensure block parks" {
+    const mem = testing.allocator;
+    const proc = try @import("process.zig").Process.init(mem);
+    defer proc.deinit(mem);
+    _ = try proc.evalString(mem,
+        \\$r = Ractor.new { begin; sleep; ensure; Ractor.receive; end }
+    );
+}
+
 test "require and autoload from another Ractor run on a new thread of the main Ractor" {
     const mem = testing.allocator;
     var tmp = testing.tmpDir(.{});

@@ -180,6 +180,13 @@ pub const Shared = struct {
         self.barrier.cond.broadcast(rt.io);
     }
 
+    fn isLiveRactor(self: *const Shared, rt: *const Runtime) bool {
+        for (self.ractors.items) |r| {
+            if (r == rt) return true;
+        }
+        return false;
+    }
+
     /// Terminate the Ractors still running and wait for them, with `main` parked so
     /// they can collect on the way out.
     fn joinRactors(self: *Shared, main: *Runtime) void {
@@ -196,6 +203,21 @@ pub const Shared = struct {
             };
             if (state.thread) |t| {
                 state.rt.requestTerminate();
+                while (true) {
+                    const timed_out = blk: {
+                        self.barrier.mutex.lockUncancelable(main.io);
+                        defer self.barrier.mutex.unlock(main.io);
+                        if (!self.isLiveRactor(state.rt)) break;
+                        self.barrier.cond.waitTimeout(main.io, &self.barrier.mutex, .{
+                            .duration = .{ .raw = .fromMilliseconds(20), .clock = .awake },
+                        }) catch |err| switch (err) {
+                            error.Timeout => break :blk true,
+                            error.Canceled => break :blk false,
+                        };
+                        break :blk false;
+                    };
+                    if (timed_out) state.rt.requestTerminate();
+                }
                 t.join();
             }
         }
