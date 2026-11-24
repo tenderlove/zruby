@@ -1,5 +1,4 @@
 NotImplemented	spec/ruby/core/array/element_set_spec.rb
-timeout	spec/ruby/core/array/product_spec.rb
 load_error	spec/ruby/core/binding/implicit_parameter_defined_spec.rb
 load_error	spec/ruby/core/binding/implicit_parameter_get_spec.rb
 load_error	spec/ruby/core/binding/implicit_parameters_spec.rb
@@ -742,7 +741,6 @@ load_error	spec/ruby/library/zlib/zstream/data_type_spec.rb
 load_error	spec/ruby/library/zlib/zstream/flush_next_out_spec.rb
 load_error	spec/ruby/security/cve_2013_4164_spec.rb
 load_error	spec/ruby/security/cve_2019_8323_spec.rb
-no_finish ()	spec/ruby/core/array/product_spec.rb
 no_finish ()	spec/ruby/core/comparable/equal_value_spec.rb
 no_finish ()	spec/ruby/core/complex/equal_value_spec.rb
 no_finish ()	spec/ruby/core/hash/equal_value_spec.rb

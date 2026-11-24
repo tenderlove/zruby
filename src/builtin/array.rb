@@ -855,12 +855,18 @@ class Array
 
     has_block = block_given?
     out = has_block ? nil : []
+    total = 1
     j = 0
     until j >= arys.length
       if arys[j].length.equal?(0)
         return has_block ? self : []
       end
+      total *= arys[j].length
       j = j.saturating_succ
+    end
+    unless has_block
+      raise RangeError, "too big to product" if total > LONG_MAX
+      raise ArgumentError, "array size too big" if total > ARY_MAX_SIZE
     end
 
     indices = Array.new(arys.length, 0)
@@ -1307,10 +1313,211 @@ class Array
     [min(&block), max(&block)]
   end
 
+  # Each of these walks index tuples over a copy of self, so the block changing
+  # self doesn't change what gets yielded. Tuples come out in lexicographic order.
+  # @frozen
+  #: (?Integer?) ?{ (Array[untyped]) -> void } -> (self | Enumerator)
+  def permutation r = nil
+    unless block_given?
+      return to_enum(:permutation, r) do
+        k = r.nil? ? length : Primitive.coerce_to(r, :long)
+        descending_factorial(length, k)
+      end
+    end
+    n = length
+    r = r.nil? ? n : Primitive.coerce_to(r, :long)
+    if r < 0 || r > n
+      # nothing to yield
+    elsif r == 0
+      yield []
+    elsif r == 1
+      i = 0
+      while i < length
+        yield [self[i]]
+        i = i.saturating_succ
+      end
+    else
+      items = self[0, n]
+      used = Array.new(n, false)
+      picks = Array.new(r, -1)
+      d = 0
+      while d >= 0
+        used[picks[d]] = false if picks[d] >= 0
+        j = picks[d] + 1
+        j = j.saturating_succ while j < n && used[j]
+        if j >= n
+          picks[d] = -1
+          d -= 1
+          next
+        end
+        picks[d] = j
+        used[j] = true
+        if d == r - 1
+          yield picks_of(items, picks)
+        else
+          d = d.saturating_succ
+        end
+      end
+    end
+    self
+  end
+
+  # @frozen
+  #: (Integer) ?{ (Array[untyped]) -> void } -> (self | Enumerator)
+  def combination k
+    unless block_given?
+      return to_enum(:combination, k) { binomial(length, Primitive.coerce_to(k, :long)) }
+    end
+    k = Primitive.coerce_to(k, :long)
+    n = length
+    if k == 0
+      yield []
+    elsif k == 1
+      i = 0
+      while i < length
+        yield [self[i]]
+        i = i.saturating_succ
+      end
+    elsif k > 1 && k <= n
+      items = self[0, n]
+      picks = Array.new(k) { |i| i }
+      while true
+        yield picks_of(items, picks)
+        i = k - 1
+        i -= 1 while i >= 0 && picks[i] == n - k + i
+        break if i < 0
+        picks[i] += 1
+        j = i + 1
+        while j < k
+          picks[j] = picks[j - 1] + 1
+          j = j.saturating_succ
+        end
+      end
+    end
+    self
+  end
+
+  # @frozen
+  #: (Integer) ?{ (Array[untyped]) -> void } -> (self | Enumerator)
+  def repeated_permutation r
+    unless block_given?
+      return to_enum(:repeated_permutation, r) do
+        k = Primitive.coerce_to(r, :long)
+        k < 0 ? 0 : length**k
+      end
+    end
+    r = Primitive.coerce_to(r, :long)
+    n = length
+    if r == 0
+      yield []
+    elsif r == 1
+      i = 0
+      while i < length
+        yield [self[i]]
+        i = i.saturating_succ
+      end
+    elsif r > 1 && n > 0
+      items = self[0, n]
+      picks = Array.new(r, 0)
+      while true
+        yield picks_of(items, picks)
+        i = r - 1
+        i -= 1 while i >= 0 && picks[i] == n - 1
+        break if i < 0
+        picks[i] += 1
+        j = i + 1
+        while j < r
+          picks[j] = 0
+          j = j.saturating_succ
+        end
+      end
+    end
+    self
+  end
+
+  # @frozen
+  #: (Integer) ?{ (Array[untyped]) -> void } -> (self | Enumerator)
+  def repeated_combination k
+    unless block_given?
+      return to_enum(:repeated_combination, k) do
+        m = Primitive.coerce_to(k, :long)
+        m == 0 ? 1 : binomial(length + m - 1, m)
+      end
+    end
+    k = Primitive.coerce_to(k, :long)
+    n = length
+    if k == 0
+      yield []
+    elsif k == 1
+      i = 0
+      while i < length
+        yield [self[i]]
+        i = i.saturating_succ
+      end
+    elsif k > 1 && n > 0
+      items = self[0, n]
+      picks = Array.new(k, 0)
+      while true
+        yield picks_of(items, picks)
+        i = k - 1
+        i -= 1 while i >= 0 && picks[i] == n - 1
+        break if i < 0
+        picks[i] += 1
+        j = i + 1
+        while j < k
+          picks[j] = picks[i]
+          j = j.saturating_succ
+        end
+      end
+    end
+    self
+  end
+
   private
 
   ARY_MAX_SIZE = (1 << 60) - 1
-  private_constant :ARY_MAX_SIZE
+  LONG_MAX = (1 << 63) - 1
+  private_constant :ARY_MAX_SIZE, :LONG_MAX
+
+  # @frozen
+  #: (Array, Array[Integer]) -> Array
+  def picks_of items, picks
+    out = []
+    i = 0
+    while i < picks.length
+      out << items[picks[i]]
+      i = i.saturating_succ
+    end
+    out
+  end
+
+  # n * (n - 1) * ... for k factors: how many k-permutations n elements have.
+  # @frozen
+  #: (Integer, Integer) -> Integer
+  def descending_factorial n, k
+    return 0 if k < 0 || k > n
+    out = 1
+    while k > 0
+      out *= n
+      n -= 1
+      k -= 1
+    end
+    out
+  end
+
+  # @frozen
+  #: (Integer, Integer) -> Integer
+  def binomial n, k
+    k = n - k if k * 2 > n
+    return 0 if k < 0
+    out = 1
+    i = 1
+    while i <= k
+      out = out * (n - k + i) / i
+      i = i.saturating_succ
+    end
+    out
+  end
 
   # `[start, length]` for `range` over `len` elements, or nil when it starts out of
   # bounds. `fill` passes `grow`: out of bounds raises, and the end is not clipped.
