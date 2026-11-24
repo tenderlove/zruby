@@ -1013,11 +1013,11 @@ pub const RObject = struct {
         const word = obj.get().header().shape();
         if (word.layout == .none or word.id == .root) return out.get();
 
-        const count = rt.shapes.at(word.id).field_count;
+        const count = rt.shared.shapes.at(word.id).field_count;
         var names: [256]SymbolId = undefined;
         var cur = word.id;
         while (cur != .root) {
-            const sh = rt.shapes.at(cur);
+            const sh = rt.shared.shapes.at(cur);
             names[sh.field_count - 1] = sh.edge_name;
             cur = sh.parent;
         }

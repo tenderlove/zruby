@@ -275,7 +275,7 @@ pub fn builtinAryPack(rt: *Runtime, ary: Value, fmt: Value, buffer: Value) Error
         }
     }
 
-    const enc: @import("encoding.zig").Index = if (any and !is_utf8) .ascii_8bit else .utf_8;
+    const enc: @import("encoding.zig").Enc = if (any and !is_utf8) .ascii_8bit else .utf_8;
     if (buf.get().isNil()) {
         return RString.initIn(rt, out.items, rt.cString, enc);
     }

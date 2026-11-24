@@ -271,10 +271,6 @@ pub fn builtinIoWrite(rt: *Runtime, recv: Value, str: Value) Error!Value {
     defer scope.release();
     const io_h = scope.hold(RIO, recv);
     var str_h = scope.hold(RString, str);
-    if (try encodeForWrite(rt, io_h.ptr(), str)) |converted| {
-        defer rt.mem.free(converted);
-        str_h = scope.hold(RString, try rt.newStringIn(converted, .ascii_8bit));
-    }
 
     const rio0 = io_h.ptr();
     if (rio0.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
@@ -282,7 +278,8 @@ pub fn builtinIoWrite(rt: *Runtime, recv: Value, str: Value) Error!Value {
     if (!rio0.writable) return rt.raiseWith(rt.eIOError, "not opened for writing");
 
     const src_enc = str_h.get().encodingIndex();
-    if (rio0.ext_enc != null and rio0.ext_enc.? != .ascii_8bit and src_enc != rio0.ext_enc.?) {
+    // Only UTF-8 text is transcoded; binary bytes are written as they are.
+    if (rio0.ext_enc != null and encoding.Enc.of(rio0.ext_enc.?) == null and src_enc == .utf_8) {
         const ext_enc = rio0.ext_enc.?;
             const write_mask = transcode.CRLF_NEWLINE_DECORATOR | transcode.CR_NEWLINE_DECORATOR |
                 transcode.INVALID_MASK | transcode.UNDEF_MASK | transcode.XML_TEXT_DECORATOR |
@@ -297,13 +294,13 @@ pub fn builtinIoWrite(rt: *Runtime, recv: Value, str: Value) Error!Value {
             const converted = try encoding.REncoding.convertBytes(
                 rt,
                 str_h.ptr().slice(),
-                encoding.name(src_enc),
+                src_enc.name(),
                 encoding.name(ext_enc),
                 ec_opts.flags & (write_mask | transcode.XML_ATTR_QUOTE_DECORATOR),
                 ec_opts,
             );
             defer rt.mem.free(converted);
-            str_h.set(try rt.newStringIn(converted, ext_enc));
+            str_h.set(try rt.newStringIn(converted, .ascii_8bit));
     } else if (!rio0.binmode and (rio0.ecflags & (transcode.CRLF_NEWLINE_DECORATOR | transcode.CR_NEWLINE_DECORATOR)) != 0) {
         const raw = str_h.ptr().slice();
         if (std.mem.indexOfScalar(u8, raw, '\n') != null) {
@@ -384,7 +381,7 @@ pub fn builtinIoWrite(rt: *Runtime, recv: Value, str: Value) Error!Value {
             },
             .err => |e| {
                 if (e == .PIPE and io_h.ptr().fd == 1) {
-                    rt.errinfo = try rt.callRuby(rt.eSignalException, "new", &.{Value.fromInt(@intCast(@backingInt(std.c.SIG.PIPE)))});
+                    rt.ec().errinfo = try rt.callRuby(rt.eSignalException, "new", &.{Value.fromInt(@intCast(@backingInt(std.c.SIG.PIPE)))});
                     return error.RubyException;
                 }
                 return errno.raise(rt, e, null, null);
@@ -636,17 +633,6 @@ fn decodeIoString(rt: *Runtime, rio: *const RIO, bytes: []const u8) Error!Value 
     return try rt.newStringIn(bytes, tag);
 }
 
-/// The bytes a UTF-8 string is written as when the external encoding is only
-/// a name, or null when it goes out as it is. Caller frees.
-fn encodeForWrite(rt: *Runtime, rio: *const RIO, str: Value) Error!?[]u8 {
-    const ext = rio.ext_enc orelse return null;
-    if (encoding.Enc.of(ext) != null) return null;
-    if (str.encodingIndex() != .utf_8 or str.asciiOnly()) return null;
-    const src = try rt.mem.dupe(u8, str.cast(RString).slice());
-    defer rt.mem.free(src);
-    return try encoding.REncoding.convertBytes(rt, src, "UTF-8", encoding.name(ext), 0, .{});
-}
-
 /// `read` with no length takes everything to EOF as text. With one it takes up to
 /// that many bytes as binary, and is nil at EOF.
 pub fn builtinIoRead(rt: *Runtime, recv: Value, len_arg: Value, outbuf_arg: Value) Error!Value {
@@ -766,8 +752,8 @@ pub fn builtinIoGets(rt: *Runtime, recv: Value, sep_val: Value, limit_val: Value
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(rt.mem);
 
-    const ext_idx = io_h.ptr().ext_enc orelse encoding.REncoding.indexOf(rt.default_external_encoding) orelse .ascii_8bit;
-    const onig_enc = if (encoding.get(ext_idx).max_len > 1) encoding.onig.encodingFor(ext_idx) else null;
+    const ext_idx = io_h.ptr().ext_enc orelse encoding.REncoding.indexOf(rt.shared.default_external_encoding) orelse .ascii_8bit;
+    const onig_enc = if (ext_idx == .utf_8) encoding.onig.encodingFor(.utf_8) else null;
     var char_pos: usize = 0;
 
     while (true) {
@@ -1670,7 +1656,7 @@ pub fn builtinIoAdvise(rt: *Runtime, recv: Value, advice_v: Value, offset_v: Val
         const LinuxAdvise = struct {
             extern "c" fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice: c_int) c_int;
         };
-        const sym_name = rt.symbols.nameOf(advice_v.toSymbolId());
+        const sym_name = rt.shared.symbols.nameOf(advice_v.toSymbolId());
         const advice: c_int = if (std.mem.eql(u8, sym_name, "normal"))
             0
         else if (std.mem.eql(u8, sym_name, "random"))
@@ -1815,17 +1801,12 @@ pub fn builtinIoGetc(rt: *Runtime, recv: Value) Error!Value {
                 len = 2;
             }
         }
-    } else if (@import("encoding/onig.zig").encodingFor(ext)) |oenc| {
-        const onig = @import("encoding/onig.zig");
-        while (len < buf.len) {
-            switch (onig.preciseLen(oenc, buf[0..len])) {
-                .char, .invalid => break,
-                .needmore => {
-                    const b = (try readOneByte(rt, io_h)) orelse break;
-                    buf[len] = b;
-                    len += 1;
-                },
-            }
+    } else if (ext == .utf_8 and first >= 0xC0) {
+        const expected: usize = if (first < 0xE0) 2 else if (first < 0xF0) 3 else if (first < 0xF8) 4 else 1;
+        while (len < expected) {
+            const b = (try readOneByte(rt, io_h)) orelse break;
+            buf[len] = b;
+            len += 1;
         }
     } else if (encoding.Enc.of(ext) == null and (first >= 0x80 or !encoding.get(ext).asciiCompatible())) {
         // The transcoder is what knows where a character in `ext` ends.
