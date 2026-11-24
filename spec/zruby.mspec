@@ -1,5 +1,18 @@
 # -*- ruby -*-
 
+# mspec's fixnum_max/fixnum_min raise for an engine it doesn't know. This file
+# loads before mspec's helpers, so load the numeric ones now and override them.
+require 'mspec/helpers/numeric'
+require 'rbconfig/sizeof'
+
+def fixnum_max
+  RbConfig::LIMITS['FIXNUM_MAX']
+end
+
+def fixnum_min
+  RbConfig::LIMITS['FIXNUM_MIN']
+end
+
 class MSpecScript
   set :tags_patterns, [
     [%r(^.*/spec/ruby/), 'spec/tags/'],

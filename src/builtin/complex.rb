@@ -393,6 +393,12 @@ class Numeric
   end
 
   # @frozen
+  #: () -> self
+  def +@
+    self
+  end
+
+  # @frozen
   #: () -> Integer
   def imaginary
     0

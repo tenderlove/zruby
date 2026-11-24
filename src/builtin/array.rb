@@ -816,7 +816,210 @@ class Array
     has_block ? self : out
   end
 
+  alias slice []
+
+  # @frozen
+  #: (Integer) -> untyped
+  def at index
+    self[Primitive.coerce_to(index, :long)]
+  end
+
+  # @frozen
+  #: (Integer) -> untyped
+  def delete_at index
+    pos = Primitive.coerce_to(index, :long)
+    len = length
+    pos += len if pos < 0
+    return nil if pos < 0 || pos >= len
+    raise FrozenError, "can't modify frozen #{self.class}: #{inspect}" if frozen?
+    item = self[pos]
+    self[pos, 1] = []
+    item
+  end
+
+  # @frozen
+  #: (Integer | Range[Integer], ?Integer) -> untyped
+  def slice! *args
+    raise FrozenError, "can't modify frozen #{self.class}: #{inspect}" if frozen?
+    unless args.size == 1 || args.size == 2
+      raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 1..2)"
+    end
+    if args.size == 2
+      pos = Primitive.coerce_to(args[0], :long)
+      count = Primitive.coerce_to(args[1], :long)
+    elsif args[0].is_a?(Range)
+      bl = range_beg_len(args[0], length, false)
+      return nil if bl.nil?
+      pos = bl[0]
+      count = bl[1]
+    else
+      return delete_at(args[0])
+    end
+
+    len = length
+    return nil if count < 0 || pos < -len
+    if pos < 0
+      pos += len
+    elsif pos > len
+      return nil
+    end
+    count = len - pos if pos + count > len
+    out = self[pos, count]
+    self[pos, count] = [] if count > 0
+    out
+  end
+
+  # @frozen
+  #: (Integer, *untyped) -> self
+  def insert index, *items
+    raise FrozenError, "can't modify frozen #{self.class}: #{inspect}" if frozen?
+    pos = Primitive.coerce_to(index, :long)
+    return self if items.empty?
+    len = length
+    if pos == -1
+      pos = len
+    elsif pos < 0
+      raise IndexError, "index #{pos} too small for array; minimum: #{-len - 1}" if pos < -len - 1
+      pos += len + 1
+    end
+    self[pos, 0] = items
+    self
+  end
+
+  # `fill(obj, start = nil, length = nil)`, or `fill(start = nil, length = nil) { |i| ... }`.
+  # A range or length past the end grows the array.
+  # @frozen
+  #: (untyped, ?Integer?, ?Integer?) -> self
+  #: (untyped, Range[Integer]) -> self
+  #: (?Integer?, ?Integer?) { (Integer) -> untyped } -> self
+  #: (Range[Integer]) { (Integer) -> untyped } -> self
+  def fill *args
+    has_block = block_given?
+    if has_block
+      raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..2)" if args.size > 2
+    else
+      raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 1..3)" if args.empty? || args.size > 3
+      item = args.shift
+    end
+
+    len = length
+    if args.empty?
+      beg = 0
+      count = len
+    elsif args.size == 1 && args[0].is_a?(Range)
+      beg, count = range_beg_len(args[0], len, true)
+    else
+      beg = args[0].nil? ? 0 : Primitive.coerce_to(args[0], :long)
+      if beg < 0
+        beg += len
+        beg = 0 if beg < 0
+      end
+      count = args[1].nil? ? len - beg : Primitive.coerce_to(args[1], :long)
+    end
+
+    raise FrozenError, "can't modify frozen #{self.class}: #{inspect}" if frozen?
+    return self if count < 0
+    raise ArgumentError, "argument too big" if beg >= ARY_MAX_SIZE || count > ARY_MAX_SIZE - beg
+    fin = beg + count
+    self[fin - 1] = nil if fin > len
+
+    i = beg
+    if has_block
+      while i < fin
+        value = yield i
+        break if i >= length
+        self[i] = value
+        i = i.saturating_succ
+      end
+    else
+      while i < fin
+        self[i] = item
+        i = i.saturating_succ
+      end
+    end
+    self
+  end
+
+  # @frozen
+  #: (?Integer) -> Array
+  def rotate count = 1
+    count = Primitive.coerce_to(count, :long)
+    out = []
+    len = length
+    return out if len == 0
+    start = count % len
+    i = start
+    while i < len
+      out << self[i]
+      i = i.saturating_succ
+    end
+    i = 0
+    while i < start
+      out << self[i]
+      i = i.saturating_succ
+    end
+    out
+  end
+
+  # @frozen
+  #: (?Integer) -> self
+  def rotate! count = 1
+    count = Primitive.coerce_to(count, :long)
+    raise FrozenError, "can't modify frozen #{self.class}: #{inspect}" if frozen?
+    replace rotate(count)
+  end
+
+  # @frozen
+  #: (Integer, *untyped) -> untyped
+  def dig index, *rest
+    item = self[index]
+    return item if rest.empty? || item.nil?
+    raise TypeError, "#{item.class} does not have #dig method" unless Primitive.rb_respond_to(item, :dig)
+    item.dig(*rest)
+  end
+
+  # @frozen
+  #: (*Integer) ?{ (Integer) -> untyped } -> Array
+  def fetch_values *indexes, &block
+    out = []
+    i = 0
+    while i < indexes.length
+      out << fetch(indexes[i], &block)
+      i = i.saturating_succ
+    end
+    out
+  end
+
   private
+
+  ARY_MAX_SIZE = (1 << 60) - 1
+  private_constant :ARY_MAX_SIZE
+
+  # `[start, length]` for `range` over `len` elements, or nil when it starts out of
+  # bounds. `fill` passes `grow`: out of bounds raises, and the end is not clipped.
+  # @frozen
+  #: (Range[Integer], Integer, bool) -> Array[Integer]?
+  def range_beg_len range, len, grow
+    first = range.begin
+    last = range.end
+    beg = first.nil? ? 0 : Primitive.coerce_to(first, :long)
+    fin = last.nil? ? -1 : Primitive.coerce_to(last, :long)
+    if beg < 0
+      beg += len
+      if beg < 0
+        raise RangeError, "#{range.inspect} out of range" if grow
+        return nil
+      end
+    end
+    fin += len if fin < 0
+    fin = fin.saturating_succ if last.nil? || !range.exclude_end?
+    unless grow
+      return nil if beg > len
+      fin = len if fin > len
+    end
+    count = fin - beg
+    [beg, count < 0 ? 0 : count]
+  end
 
   # @frozen
   #: (Array) -> self

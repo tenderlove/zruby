@@ -1,4 +1,3 @@
-fails:String#byteslice with index, length returns nil if the offset falls outside of self
 fails:String#byteslice with Range returns the substring given by the offsets of the range
 fails:String#byteslice with Range returns a String in the same encoding as self
 fails:String#byteslice with Range returns nil if the beginning of the range falls outside of self

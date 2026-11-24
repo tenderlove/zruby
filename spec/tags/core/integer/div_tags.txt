@@ -1,3 +1,2 @@
 fails:Integer#div fixnum calls #coerce and #div if argument responds to #coerce
-fails:Integer#div bignum handles fixnum_min / -1
 fails:Integer#div bignum calls #coerce and #div if argument responds to #coerce

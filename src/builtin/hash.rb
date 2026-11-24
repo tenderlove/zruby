@@ -122,6 +122,15 @@ class Hash
   end
 
   # @frozen
+  #: (untyped, *untyped) -> untyped
+  def dig key, *rest
+    value = self[key]
+    return value if rest.empty? || value.nil?
+    raise TypeError, "#{value.class} does not have #dig method" unless Primitive.rb_respond_to(value, :dig)
+    value.dig(*rest)
+  end
+
+  # @frozen
   #: (untyped key, ?untyped default) ?{ (untyped) -> untyped } -> untyped
   def fetch key, *default
     if default.length > 1
