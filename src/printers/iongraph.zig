@@ -65,6 +65,35 @@ const LIRInstruction = struct {
     defs: []const u32,
 };
 
+/// The graph after each pass that changed it, which `--cfg iongraph` shows one pass
+/// at a time. Owned by the `Function` it describes.
+pub const PassLog = struct {
+    arena: std.heap.ArenaAllocator,
+    passes: std.ArrayList(Pass) = .empty,
+
+    pub fn create(mem: std.mem.Allocator) !*PassLog {
+        const log = try mem.create(PassLog);
+        log.* = .{ .arena = .init(mem) };
+        return log;
+    }
+
+    pub fn destroy(log: *PassLog, mem: std.mem.Allocator) void {
+        log.arena.deinit();
+        mem.destroy(log);
+    }
+
+    /// `blocks` in reverse postorder, entry first.
+    pub fn record(log: *PassLog, comptime fmt: []const u8, args: anytype, blocks: []const *BasicBlock) error{OutOfMemory}!void {
+        const a = log.arena.allocator();
+        // The opcodes are written into growing buffers, which fail only for memory.
+        const mir = IonGraph.buildMIRBlocks(blocks, a) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+            else => |e| return e,
+        };
+        try log.passes.append(a, .{ .name = try std.fmt.allocPrint(a, fmt, args), .mir = .{ .blocks = mir } });
+    }
+};
+
 pub const IonGraph = struct {
     const BlockSet = std.AutoHashMapUnmanaged(*BasicBlock, void);
     const DepthMap = std.AutoHashMapUnmanaged(*BasicBlock, u32);
@@ -81,13 +110,13 @@ pub const IonGraph = struct {
     // DFS from entry, marking blocks whose successor is currently on the
     // DFS stack (== a back-edge in classical graph-theory sense). Also
     // records each back-edge's target as a loop header.
-    fn analyzeLoops(cfg: *Function, a: std.mem.Allocator) !LoopInfo {
+    fn analyzeLoops(head: *BasicBlock, a: std.mem.Allocator) !LoopInfo {
         var info: LoopInfo = .{ .backedges = .empty, .headers = .empty, .depth = .empty };
         var visited: BlockSet = .empty;
         defer visited.deinit(a);
         var on_stack: BlockSet = .empty;
         defer on_stack.deinit(a);
-        try dfsBackedges(cfg.head, a, &visited, &on_stack, &info);
+        try dfsBackedges(head, a, &visited, &on_stack, &info);
 
         // Compute per-block loop depth: for each back-edge B→H, every block
         // reachable backward from B through preds (stopping at H) is in H's
@@ -150,70 +179,76 @@ pub const IonGraph = struct {
         _ = on_stack.remove(block);
     }
 
-    fn buildMIRBlocks(cfg: *Function, a: std.mem.Allocator) ![]MIRBlock {
-        var info = try analyzeLoops(cfg, a);
+    const Ids = std.AutoHashMapUnmanaged(*const ir.InstructionListNode, u32);
+
+    fn buildMIRBlocks(blocks: []const *BasicBlock, a: std.mem.Allocator) ![]MIRBlock {
+        var info = try analyzeLoops(blocks[0], a);
         defer {
             info.backedges.deinit(a);
             info.headers.deinit(a);
             info.depth.deinit(a);
         }
 
-        // IDs are assigned at push time on InstructionListNode.id. Find the
-        // max id in this function so we can size the inputs/uses arrays.
-        var max_id: usize = 0;
-        for (cfg.blocks) |bb| {
-            var it = bb.insns.first;
-            while (it) |raw| {
-                const node: *ir.InstructionListNode = @fieldParentPtr("node", raw);
-                if (node.id > max_id) max_id = node.id;
-                it = raw.next;
+        var members: BlockSet = .empty;
+        for (blocks) |bb| try members.put(a, bb, {});
+
+        // An instruction's own id, unless a pass added it since the last numbering
+        // and it still shares one: those get ids past the rest.
+        var max_id: u32 = 0;
+        var count: usize = 0;
+        for (blocks) |bb| {
+            var it = bb.instructionIter(.{});
+            while (it.next()) |insn| {
+                max_id = @max(max_id, @as(u32, @intCast(insn.id)));
+                count += 1;
             }
         }
-        const n_slots = max_id + 1;
+        var ids: Ids = .empty;
+        var taken: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        var next_id = max_id + 1;
+        for (blocks) |bb| {
+            var it = bb.instructionIter(.{});
+            while (it.next()) |insn| {
+                const id: u32 = @intCast(insn.id);
+                const gop = try taken.getOrPut(a, id);
+                const display = if (gop.found_existing) blk: {
+                    next_id += 1;
+                    break :blk next_id - 1;
+                } else id;
+                try ids.put(a, insn, display);
+            }
+        }
 
-        // Pass 1: per-instruction inputs. Walk operand fields per variant.
+        const n_slots = next_id;
         const inputs = try a.alloc(std.ArrayList(u32), n_slots);
         for (inputs) |*x| x.* = .empty;
         const uses = try a.alloc(std.ArrayList(u32), n_slots);
         for (uses) |*x| x.* = .empty;
 
-        for (cfg.blocks) |bb| {
-            var it = bb.insns.first;
-            while (it) |raw| {
-                const node: *ir.InstructionListNode = @fieldParentPtr("node", raw);
-                try appendOperandIds(node.data, &inputs[node.id], a);
-                it = raw.next;
+        for (blocks) |bb| {
+            var it = bb.instructionIter(.{});
+            while (it.next()) |insn| {
+                const mine = ids.get(insn).?;
+                // Same operand set and order as `inputIter`, which is exactly what the
+                // edge list wants.
+                var ops = insn.data.inputIter();
+                while (ops.next()) |op| {
+                    const theirs = ids.get(op.resolve()) orelse continue;
+                    try inputs[mine].append(a, theirs);
+                    try uses[theirs].append(a, mine);
+                }
             }
         }
 
-        // Pass 2: invert inputs → uses.
-        for (inputs, 0..) |ins, my_id_usize| {
-            for (ins.items) |input_id| {
-                try uses[input_id].append(a, @intCast(my_id_usize));
-            }
-        }
-
-        const out = try a.alloc(MIRBlock, cfg.blocks.len);
-        for (cfg.blocks, 0..) |block, i| {
+        const out = try a.alloc(MIRBlock, blocks.len);
+        for (blocks, 0..) |block, i| {
             out[i] = try buildMIRBlock(block, .{
                 .is_backedge = info.backedges.contains(block),
                 .is_header = info.headers.contains(block),
                 .loop_depth = info.depth.get(block) orelse 0,
-            }, inputs, uses, a);
+            }, &members, &ids, inputs, uses, a);
         }
         return out;
-    }
-
-    fn appendOperandIds(
-        insn: ir.Instruction,
-        out: *std.ArrayList(u32),
-        a: std.mem.Allocator,
-    ) !void {
-        // Same operand set and order as `inputIter`, which is exactly what the edge
-        // list wants; reflecting it keeps this from being one more switch to extend
-        // per instruction.
-        var it = insn.inputIter();
-        while (it.next()) |op| try out.append(a, @intCast(op.id));
     }
 
     const BlockKind = struct {
@@ -225,13 +260,17 @@ pub const IonGraph = struct {
     fn buildMIRBlock(
         block: *BasicBlock,
         kind: BlockKind,
+        members: *const BlockSet,
+        ids: *const Ids,
         inputs: []std.ArrayList(u32),
         uses: []std.ArrayList(u32),
         a: std.mem.Allocator,
     ) !MIRBlock {
-        // predecessors — map each pred's stable name to u32.
-        const preds = try a.alloc(u32, block.predecessors.items.len);
-        for (block.predecessors.items, 0..) |p, i| preds[i] = @intCast(p.name);
+        // predecessors — map each pred's stable name to u32. Before the first sweep
+        // a block can still list an unreachable one.
+        var pred_list: std.ArrayList(u32) = .empty;
+        for (block.predecessors.items) |p| if (members.contains(p)) try pred_list.append(a, @intCast(p.name));
+        const preds = pred_list.items;
 
         // successors — taken/jump target first, not-taken second. iongraph
         // relies on positional order for edge labeling.
@@ -260,30 +299,30 @@ pub const IonGraph = struct {
             .attributes = attrs,
             .predecessors = preds,
             .successors = succs,
-            .instructions = try buildMIRInsns(block, inputs, uses, a),
+            .instructions = try buildMIRInsns(block, ids, inputs, uses, a),
         };
     }
 
     fn buildMIRInsns(
         block: *BasicBlock,
+        ids: *const Ids,
         inputs: []std.ArrayList(u32),
         uses: []std.ArrayList(u32),
         a: std.mem.Allocator,
     ) ![]MIRInstruction {
         var list: std.ArrayList(MIRInstruction) = .empty;
-        var iter: ?*std.DoublyLinkedList.Node = block.insns.first;
-        while (iter) |raw| {
-            const node: *ir.InstructionListNode = @fieldParentPtr("node", raw);
+        var it = block.instructionIter(.{});
+        while (it.next()) |node| {
+            const id = ids.get(node).?;
             try list.append(a, .{
                 .ptr = @intFromPtr(node),
-                .id = @intCast(node.id),
-                .opcode = try formatOpcode(node.data, a),
+                .id = id,
+                .opcode = try formatOpcode(node.data, ids, a),
                 .attributes = &.{},
-                .inputs = inputs[node.id].items,
-                .uses = uses[node.id].items,
+                .inputs = inputs[id].items,
+                .uses = uses[id].items,
                 .type = "None",
             });
-            iter = raw.next;
         }
         return list.toOwnedSlice(a);
     }
@@ -300,12 +339,13 @@ pub const IonGraph = struct {
     /// Renders `<mnemonic>#<id>` for an SSA operand reference. Matches the
     /// convention Ion's own dumps use (e.g. `Add#12` refers to the Add
     /// instruction with id 12).
-    fn writeRef(w: *std.Io.Writer, insn: *ir.InstructionListNode) !void {
-        try w.print("{s}#{d}", .{ mnemonic(insn.data), insn.id });
+    fn writeRef(w: *std.Io.Writer, ids: *const Ids, insn: *ir.InstructionListNode) !void {
+        const target = insn.resolve();
+        try w.print("{s}#{d}", .{ mnemonic(target.data), ids.get(target) orelse @as(u32, @intCast(target.id)) });
     }
 
     /// Renders the opcode + operand references into a display string.
-    fn formatOpcode(insn: ir.Instruction, a: std.mem.Allocator) ![]const u8 {
+    fn formatOpcode(insn: ir.Instruction, ids: *const Ids, a: std.mem.Allocator) ![]const u8 {
         var buf: std.Io.Writer.Allocating = .init(a);
         const w = &buf.writer;
         try w.print("{s}", .{mnemonic(insn)});
@@ -322,52 +362,52 @@ pub const IonGraph = struct {
             .getparam => |i| try w.print(" {d}", .{i.index}),
             .param_given => |i| {
                 try w.print(" ", .{});
-                try writeRef(w, i.raw);
+                try writeRef(w, ids, i.raw);
             },
             .get_constant => |i| {
                 try w.print(" ", .{});
-                try writeRef(w, i.owner);
+                try writeRef(w, ids, i.owner);
                 try w.print(", %{s}", .{i.name});
             },
             .anytostring => |i| {
                 try w.print(" ", .{});
-                try writeRef(w, i.recv);
+                try writeRef(w, ids, i.recv);
                 try w.print(", ", .{});
-                try writeRef(w, i.str);
+                try writeRef(w, ids, i.str);
             },
             .concatstring => |i| {
                 try w.print(" ", .{});
-                try writeRef(w, i.lhs);
+                try writeRef(w, ids, i.lhs);
                 try w.print(", ", .{});
-                try writeRef(w, i.rhs);
+                try writeRef(w, ids, i.rhs);
             },
             .eql => |i| {
                 try w.print(" ", .{});
-                try writeRef(w, i.lhs);
+                try writeRef(w, ids, i.lhs);
                 try w.print(", ", .{});
-                try writeRef(w, i.rhs);
+                try writeRef(w, ids, i.rhs);
             },
             .set_constant => |i| {
                 try w.print(" ", .{});
-                try writeRef(w, i.owner);
+                try writeRef(w, ids, i.owner);
                 try w.print(", %{s}, ", .{i.name});
-                try writeRef(w, i.value);
+                try writeRef(w, ids, i.value);
             },
 
             inline .call, .callself => |i, tag| {
                 try w.print(" ", .{});
                 if (tag == .call) {
-                    try writeRef(w, i.recv);
+                    try writeRef(w, ids, i.recv);
                     try w.print(", ", .{});
                 }
                 if (i.flags.static) |class| try w.print("%{s}#{s}", .{ class, i.name }) else if (i.flags.final) |class| try w.print("%{s}#{s} final", .{ class, i.name }) else try w.print("%{s}", .{i.name});
                 for (i.params) |p| {
                     try w.print(", ", .{});
-                    try writeRef(w, p);
+                    try writeRef(w, ids, p);
                 }
                 if (i.block) |b| {
                     try w.print(", &", .{});
-                    try writeRef(w, b);
+                    try writeRef(w, ids, b);
                 }
             },
 
@@ -379,36 +419,36 @@ pub const IonGraph = struct {
                 try w.print(" %{s}", .{i.name});
                 for (i.params) |p| {
                     try w.print(", ", .{});
-                    try writeRef(w, p);
+                    try writeRef(w, ids, p);
                 }
             },
             .saturating_add => |i| {
                 try w.print(" ", .{});
-                try writeRef(w, i.src);
+                try writeRef(w, ids, i.src);
                 try w.print(", {d}", .{i.imm});
             },
             .jump => |i| try w.print(" block{d}", .{i.target.name}),
             .cond => |i| {
                 try w.print(" ", .{});
-                try writeRef(w, i.condition);
+                try writeRef(w, ids, i.condition);
                 try w.print(", block{d}, block{d}", .{ i.truthy.name, i.falsy.name });
             },
             .get_ep => |i| try w.print(" depth={d}", .{i.depth}),
             .getlocal => |i| {
                 try w.print(" ", .{});
-                try writeRef(w, i.ep);
+                try writeRef(w, ids, i.ep);
                 try w.print(", {d}", .{i.offset});
             },
             .setlocal => |i| {
                 try w.print(" ", .{});
-                try writeRef(w, i.ep);
+                try writeRef(w, ids, i.ep);
                 try w.print(", {d}, ", .{i.offset});
-                try writeRef(w, i.value);
+                try writeRef(w, ids, i.value);
             },
             .get_global => |i| try w.print(" {s}", .{i.name}),
             .set_global => |i| {
                 try w.print(" {s}, ", .{i.name});
-                try writeRef(w, i.value);
+                try writeRef(w, ids, i.value);
             },
             // Operand-only instructions render as their value inputs in order,
             // reflected off `inputIter` — same `<mnemonic>#<id>` refs, no per-op arm.
@@ -418,7 +458,7 @@ pub const IonGraph = struct {
                 while (it.next()) |op| {
                     try w.print("{s}", .{if (first) " " else ", "});
                     first = false;
-                    try writeRef(w, op);
+                    try writeRef(w, ids, op);
                 }
             },
         }
@@ -447,12 +487,31 @@ pub const IonGraph = struct {
     fn collectFunctions(cfg: *Function, a: std.mem.Allocator, out: *std.ArrayList(Func)) !void {
         try out.append(a, .{
             .name = cfg.name,
-            .passes = try a.dupe(Pass, &.{.{
+            .passes = if (cfg.pass_log) |log| log.passes.items else try a.dupe(Pass, &.{.{
                 .name = "CFG built",
-                .mir = .{ .blocks = try buildMIRBlocks(cfg, a) },
+                .mir = .{ .blocks = try buildMIRBlocks(cfg.blocks, a) },
             }}),
         });
 
         for (cfg.children) |child| try collectFunctions(child, a, out);
     }
 };
+
+test "a compile that records passes keeps the graph after each pass that changed it" {
+    const Compiler = @import("../frontend/compiler.zig").Compiler;
+    const mem = std.testing.allocator;
+    const cfg = try Compiler.compileCFG(mem,
+        \\ def f x
+        \\   1 ? x : 2
+        \\ end
+    , "t.rb", .{ .record_passes = true });
+    defer cfg.deinit();
+
+    const passes = cfg.children[0].pass_log.?.passes.items;
+    try std.testing.expectEqualStrings("built", passes[0].name);
+    try std.testing.expectEqualStrings("0: fold types", passes[3].name);
+    try std.testing.expectEqualStrings("0: clean", passes[4].name);
+    // The fold leaves the dead arm for the clean to drop.
+    try std.testing.expect(passes[4].mir.blocks.len < passes[3].mir.blocks.len);
+    try std.testing.expect(cfg.pass_log != null);
+}

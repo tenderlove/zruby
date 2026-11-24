@@ -48,6 +48,7 @@ pub const Compiler = struct {
     builtin_table: ?[]const primitive.Builtin = null,
     sealed: bool = false,
     frozen_string_literal: ?bool = null,
+    record_passes: bool = false,
     eval_binding: bool = false,
 
     origins: *source.OriginTable,
@@ -147,6 +148,8 @@ pub const Compiler = struct {
     pub const Options = struct {
         sealed: bool = false,
         frozen_string_literal: ?bool = null,
+        /// Keep each function's graph after every pass, for `--cfg iongraph`.
+        record_passes: bool = false,
     };
 
     pub fn compileCFG(alloc: std.mem.Allocator, code: []const u8, path: []const u8, opts: Options) !*Function {
@@ -193,6 +196,7 @@ pub const Compiler = struct {
         defer cc.deinit(alloc);
         cc.sealed = opts.sealed;
         cc.frozen_string_literal = opts.frozen_string_literal;
+        cc.record_passes = opts.record_passes;
 
         const res = cc.compile(&scope_node, null) catch |err| {
             if (err == error.SyntaxError) message.* = cc.syntax_error;
@@ -2617,6 +2621,7 @@ pub const Compiler = struct {
         scope.arity.lambda = scope.is_lambda;
         scope.trusted = cc.builtin_table != null;
         scope.sealed = cc.sealed;
+        scope.record_passes = cc.record_passes;
         if (cc.builtin_table == null) scope.self_class = switch (c.PM_NODE_TYPE(ast_node)) {
             c.PM_PROGRAM_NODE => if (eval_body) null else "Object",
             c.PM_DEF_NODE => self_class,

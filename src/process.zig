@@ -218,8 +218,9 @@ pub const Process = struct {
         return try Compiler.compileCFG(mem, code, path, .{ .sealed = !self.vm.rt.allow_redef, .frozen_string_literal = self.vm.rt.frozen_string_literal });
     }
 
-    pub fn compileCFGReporting(self: *Process, mem: std.mem.Allocator, code: []const u8, path: []const u8, message: *?[]const u8) !*Function {
-        return try Compiler.compileCFGReporting(mem, code, path, .{ .sealed = !self.vm.rt.allow_redef, .frozen_string_literal = self.vm.rt.frozen_string_literal }, message);
+    /// With `record_passes`, each function keeps its graph after every pass.
+    pub fn compileCFGReporting(self: *Process, mem: std.mem.Allocator, code: []const u8, path: []const u8, message: *?[]const u8, record_passes: bool) !*Function {
+        return try Compiler.compileCFGReporting(mem, code, path, .{ .sealed = !self.vm.rt.allow_redef, .frozen_string_literal = self.vm.rt.frozen_string_literal, .record_passes = record_passes }, message);
     }
 
     pub fn compileStringWithPath(self: *Process, mem: std.mem.Allocator, path: []const u8, code: []const u8) !Value {

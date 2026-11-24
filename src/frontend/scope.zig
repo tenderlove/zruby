@@ -17,6 +17,7 @@ const TypeSet = objm.TypeSet;
 const Atom = objm.Atom;
 const assert = @import("std").debug.assert;
 const rbs = @import("rbs.zig");
+const PassLog = @import("../printers/iongraph.zig").PassLog;
 
 const prism_c = @import("prism_c");
 
@@ -149,6 +150,8 @@ pub const Scope = struct {
     self_class: ?[]const u8 = null,
     trusted: bool = false,
     sealed: bool = false,
+    /// Keep the graph after each pass, for `--cfg iongraph`.
+    record_passes: bool = false,
     is_lambda: bool = false,
     /// The body of a `for` loop: a block, but one Prism doesn't count as a scope, so
     /// its local depths are one short. See `Compiler.realDepth`.
@@ -396,7 +399,13 @@ pub const Scope = struct {
         errdefer if (owns_order) order.deinit(mem);
         const blocks = order.numbered.blocks;
 
+        const pass_log: ?*PassLog = if (self.record_passes) try PassLog.create(mem) else null;
+        var owns_log = true;
+        errdefer if (owns_log) if (pass_log) |log| log.destroy(mem);
+        if (pass_log) |log| try log.record("built", .{}, blocks);
+
         try spill_captured.run(self, order.numbered);
+        if (pass_log) |log| try log.record("spill captured locals", .{}, blocks);
         for (self.blocks.items) |block| block.defs.clearAndFree(self.allocator);
 
         // Drop blocks unreachable from the entry, detaching each dead block from
@@ -412,6 +421,7 @@ pub const Scope = struct {
         try simplifyPhis(blocks);
         resolveAllOperands(blocks);
         const insn_count = try Function.numberInsns(blocks);
+        if (pass_log) |log| try log.record("sweep unreachable, simplify phis", .{}, blocks);
 
         const reassigned = self.lifted_reassigned orelse try self.reassignedLocals();
 
@@ -423,6 +433,7 @@ pub const Scope = struct {
         // toOwnedSlice on children leaves it an empty ArrayList, so deinit's
         // loop walks zero elements.
         owns_order = false;
+        owns_log = false;
         const cfg_ptr = try Function.init(
             mem,
             self.name,
@@ -437,6 +448,7 @@ pub const Scope = struct {
             self.sealed,
             self.self_guard orelse .top,
             self.type_error_out,
+            pass_log,
         );
 
         cfg_ptr.origins = self.origins;

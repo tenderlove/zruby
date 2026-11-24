@@ -15,6 +15,7 @@ const type_lattice = @import("type_lattice.zig");
 const TypeSet = type_lattice.TypeSet;
 const dominators = @import("dominators.zig");
 const primitive = @import("../primitive.zig");
+const PassLog = @import("../printers/iongraph.zig").PassLog;
 const BitMap = std.DynamicBitSetUnmanaged;
 
 pub const Interval = struct {
@@ -275,6 +276,9 @@ pub const Function = struct {
     owns_origins: bool = false,
 
     pooled_names: []const []const u8 = &.{},
+
+    /// The graph after each pass, when the compile asked for it.
+    pass_log: ?*PassLog = null,
 
     pub fn build(mem: std.mem.Allocator, scope: *Scope) !*Function {
         return try scope.cfg(mem);
@@ -584,13 +588,15 @@ pub const Function = struct {
     }
 
     /// Renumbers when it adds instructions, updating `insn_count`.
-    fn foldTypeTests(mem: std.mem.Allocator, arena: std.mem.Allocator, rpo: []const *BasicBlock, insn_count: *u64, bind: type_lattice.Binding, dom: *const dominators.DominatorTree, err_out: ?*?type_lattice.TypeError) !usize {
+    fn foldTypeTests(mem: std.mem.Allocator, arena: std.mem.Allocator, rpo: []const *BasicBlock, insn_count: *u64, bind: type_lattice.Binding, dom: *const dominators.DominatorTree, err_out: ?*?type_lattice.TypeError, log: Log) !usize {
         const types = try type_lattice.analyze(mem, rpo, insn_count.*, type_lattice.builtin_return_types, bind);
         defer mem.free(types);
         const folded = try type_lattice.fold(arena, rpo, types, bind);
         if (folded > 0) Scope.resolveAllOperands(rpo);
+        if (folded > 0) try log.record("fold types", rpo);
         // After the fold, which reads `types` by id and would miss a new guard's.
         const narrowed = try type_lattice.narrowBranches(arena, rpo, types, dom);
+        if (narrowed > 0) try log.record("narrow branches", rpo);
         if (folded + narrowed > 0) {
             insn_count.* = try numberInsns(rpo);
         } else if (bind.trusted or bind.sealed) {
@@ -609,12 +615,24 @@ pub const Function = struct {
     /// `arena` is the function's instruction arena, for the instructions a pass adds.
     /// Takes ownership of `start`, and answers the order of the graph it leaves.
     /// `insn_count` bounds the ids `start`'s instructions are numbered with.
-    fn simplify(mem: std.mem.Allocator, arena: std.mem.Allocator, start: RPO, start_insn_count: u64, bind: type_lattice.Binding, err_out: ?*?type_lattice.TypeError) !RPO {
+    /// Records the graph after a pass in `simplify`'s round `round`, when there's a log.
+    const Log = struct {
+        log: ?*PassLog = null,
+        round: usize = 0,
+
+        fn record(l: Log, pass: []const u8, rpo: []const *BasicBlock) !void {
+            const log = l.log orelse return;
+            try log.record("{d}: {s}", .{ l.round, pass }, rpo);
+        }
+    };
+
+    fn simplify(mem: std.mem.Allocator, arena: std.mem.Allocator, start: RPO, start_insn_count: u64, bind: type_lattice.Binding, err_out: ?*?type_lattice.TypeError, pass_log: ?*PassLog) !RPO {
         const head = start.numbered.blocks[0];
         var insn_count = start_insn_count;
         var current = start;
         errdefer current.deinit(mem);
-        while (true) {
+        var log: Log = .{ .log = pass_log };
+        while (true) : (log.round += 1) {
             const order = current.numbered;
             const rpo = order.blocks;
 
@@ -629,16 +647,20 @@ pub const Function = struct {
                 break :blk try memory_ssa.eliminateRedundantLoads(mem, rpo, &mssa.table, &dom);
             } else 0;
             if (forwarded > 0) Scope.resolveAllOperands(rpo);
+            if (forwarded > 0) try log.record("forward loads", rpo);
 
             // After forwarding, which is what puts two reads' guards on one load.
             const deduped = try type_lattice.dedupeGuards(mem, rpo, &dom);
             if (deduped > 0) Scope.resolveAllOperands(rpo);
+            if (deduped > 0) try log.record("dedupe guards", rpo);
 
             const stores_removed = try heap_ssa.eliminateDeadStores(mem, rpo, insn_count);
+            if (stores_removed > 0) try log.record("dead heap stores", rpo);
 
             const mem_stores_removed = try memory_ssa.DSE.run(mem, rpo);
+            if (mem_stores_removed > 0) try log.record("dead memory stores", rpo);
 
-            const folded = try foldTypeTests(mem, arena, rpo, &insn_count, bind, &dom, err_out);
+            const folded = try foldTypeTests(mem, arena, rpo, &insn_count, bind, &dom, err_out, log);
 
             const changed = try cleanPass(mem, rpo, insn_count, false);
             if (!changed and forwarded == 0 and deduped == 0 and stores_removed == 0 and folded == 0 and mem_stores_removed == 0) {
@@ -648,6 +670,8 @@ pub const Function = struct {
             // Rounds only drop blocks, and names are below the old length.
             current.deinit(mem);
             current = try reversePostOrder(mem, head, rpo.len);
+            // The clean can free blocks, so it's recorded from the new order.
+            if (changed) try log.record("clean", current.numbered.blocks);
         }
     }
 
@@ -665,8 +689,10 @@ pub const Function = struct {
         sealed: bool,
         self_guard: TypeSet,
         err_out: ?*?type_lattice.TypeError,
+        pass_log: ?*PassLog,
     ) !*Function {
-        // Owns `start`, `arena_in`, and `children` from here on.
+        // Owns `start`, `arena_in`, `children`, and `pass_log` from here on.
+        errdefer if (pass_log) |log| log.destroy(mem);
         var arena = arena_in;
         errdefer arena.deinit();
         errdefer {
@@ -681,7 +707,7 @@ pub const Function = struct {
 
         // Copied out after `simplify`, which may allocate from it.
         const head = start.numbered.blocks[0];
-        const rpo = (try simplify(mem, arena.allocator(), start, insn_count, .{ .trusted = trusted, .sealed = sealed, .self = self_guard }, err_out)).numbered.blocks;
+        const rpo = (try simplify(mem, arena.allocator(), start, insn_count, .{ .trusted = trusted, .sealed = sealed, .self = self_guard }, err_out, pass_log)).numbered.blocks;
         errdefer mem.free(rpo);
         if (std.debug.runtime_safety) try verifyHir(mem, name, rpo, locals);
 
@@ -700,6 +726,7 @@ pub const Function = struct {
             .trusted = trusted,
             .sealed = sealed,
             .self_guard = self_guard,
+            .pass_log = pass_log,
         };
 
         return cfg;
@@ -1312,7 +1339,7 @@ pub const Function = struct {
 
     /// Re-run the pipeline after a splice and adopt the new block order.
     fn resimplify(self: *Function) !void {
-        const rpo = (try simplify(self.mem, self.arena.allocator(), try reversePostOrder(self.mem, self.head, self.block_names), self.insn_count, self.binding(), null)).numbered.blocks;
+        const rpo = (try simplify(self.mem, self.arena.allocator(), try reversePostOrder(self.mem, self.head, self.block_names), self.insn_count, self.binding(), null, null)).numbered.blocks;
         self.mem.free(self.blocks);
         self.blocks = rpo;
         self.block_names = rpo.len;
@@ -1885,6 +1912,7 @@ pub const Function = struct {
             blk.deinit(self.mem);
         }
         self.mem.free(self.blocks);
+        if (self.pass_log) |log| log.destroy(self.mem);
         self.arena.deinit();
         self.mem.destroy(self);
     }
@@ -4087,7 +4115,7 @@ fn expectFullySimplified(cfg: *Function) !void {
     // `cond` on a determined operand means the fold missed a round.
     var dom = try dominators.build(cfg.mem, .number(cfg.blocks));
     defer dom.deinit(cfg.mem);
-    try std.testing.expectEqual(0, try Function.foldTypeTests(cfg.mem, cfg.arena.allocator(), cfg.blocks, &cfg.insn_count, cfg.binding(), &dom, null));
+    try std.testing.expectEqual(0, try Function.foldTypeTests(cfg.mem, cfg.arena.allocator(), cfg.blocks, &cfg.insn_count, cfg.binding(), &dom, null, .{}));
     try std.testing.expect(!try Function.cleanPass(cfg.mem, cfg.blocks, cfg.insn_count, false));
 }
 

@@ -361,7 +361,7 @@ fn runCompile(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, 
     const ascii_opts = ascii_printer.Options{ .origins = origins, .memory_ssa = memory_ssa, .types = types };
 
     if (res.args.hir != 0 or res.args.@"live-ranges" != 0 or res.args.regalloc != 0) {
-        const cfg = try compileCFGOrExit(io, proc, alloc, src, path);
+        const cfg = try compileCFGOrExit(io, proc, alloc, src, path, false);
 
         if (res.args.hir != 0) try emit(io, ascii_printer.printHir, .{ cfg, gpa, ascii_opts });
         if (res.args.@"live-ranges" != 0) try emit(io, live_ranges_printer.print, .{ cfg, gpa });
@@ -390,7 +390,8 @@ fn runCompile(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, 
     }
 
     if (res.args.cfg) |format| {
-        const cfg = try compileCFGOrExit(io, proc, alloc, src, path);
+        // iongraph steps through the passes; the ascii view is the finished graph.
+        const cfg = try compileCFGOrExit(io, proc, alloc, src, path, format == .iongraph);
         switch (format) {
             .iongraph => try emit(io, IonGraph.print, .{ cfg, gpa }),
             // The same printer `--hir` uses, so it takes the same modifiers.
@@ -399,9 +400,9 @@ fn runCompile(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, 
     }
 }
 
-fn compileCFGOrExit(io: std.Io, proc: *Process, alloc: std.mem.Allocator, src: []const u8, path: []const u8) !*Function {
+fn compileCFGOrExit(io: std.Io, proc: *Process, alloc: std.mem.Allocator, src: []const u8, path: []const u8, record_passes: bool) !*Function {
     var message: ?[]const u8 = null;
-    return proc.compileCFGReporting(alloc, src, path, &message) catch |err| switch (err) {
+    return proc.compileCFGReporting(alloc, src, path, &message, record_passes) catch |err| switch (err) {
         error.SyntaxError, error.TypeError => {
             var ebuf: [512]u8 = undefined;
             var efw = std.Io.File.stderr().writerStreaming(io, &ebuf);
@@ -860,6 +861,7 @@ test {
     _ = @import("frontend/type_lattice.zig");
     _ = @import("frontend/dominators.zig");
     _ = @import("printers/ascii.zig");
+    _ = @import("printers/iongraph.zig");
     _ = @import("frontend/rbs.zig");
     _ = @import("sprintf.zig");
     _ = @import("io.zig");
