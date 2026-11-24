@@ -19,7 +19,10 @@ pub const Lock = enum(u2) { none, frozen, final };
 
 pub const Annotations = struct {
     params: []const Param = &.{},
+    /// With overloads, what every one of them could return.
     ret: ?Check = null,
+    /// With overloads, one entry per call shape the method accepts.
+    shapes: []const ShapeCheck = &.{},
     lock: Lock = .none,
     warnings: []const []const u8 = &.{},
 };
@@ -51,7 +54,195 @@ pub const Shape = struct {
     optionals: []const []const u8,
     posts: []const []const u8,
     keywords: []const []const u8,
+    /// The ones among `keywords` with a default.
+    optional_keywords: []const []const u8 = &.{},
+    /// A `*rest`, `**rest` or `...`: overloads aren't checked against these.
+    variadic: bool = false,
 };
+
+/// A call that filled the first `given` optional positionals, and the optional
+/// keywords whose bits are set in `kw_given` (in `Shape.optional_keywords` order), is
+/// checked against what every overload accepting that call says.
+pub const ShapeCheck = struct {
+    given: usize,
+    kw_given: u64,
+    params: []const Param,
+    ret: ?Check,
+
+    pub fn sameChecks(a: ShapeCheck, b: ShapeCheck) bool {
+        if (!sameCheck(a.ret, b.ret) or a.params.len != b.params.len) return false;
+        for (a.params, b.params) |x, y| {
+            if (!std.mem.eql(u8, x.name, y.name) or !sameCheck(x.check, y.check)) return false;
+        }
+        return true;
+    }
+};
+
+pub fn sameCheck(a: ?Check, b: ?Check) bool {
+    const x = a orelse return b == null;
+    const y = b orelse return false;
+    if (!x.atoms.eql(y.atoms)) return false;
+    const xc = x.class orelse return y.class == null;
+    const yc = y.class orelse return false;
+    return std.mem.eql(u8, xc, yc);
+}
+
+/// What passes either check, or null when one check can't say it.
+fn unionCheck(a: Check, b: Check) ?Check {
+    const class = if (a.class) |x| (if (b.class) |y| (if (std.mem.eql(u8, x, y)) x else return null) else x) else b.class;
+    return .{ .atoms = a.atoms.meet(b.atoms), .class = class };
+}
+
+/// A check being widened over several overloads: nothing yet, a check, or a type no
+/// check can test, which no later overload can narrow back.
+const Merge = union(enum) {
+    none,
+    check: Check,
+    unchecked,
+
+    fn add(self: *Merge, ck: ?Check) void {
+        const next = ck orelse {
+            self.* = .unchecked;
+            return;
+        };
+        self.* = switch (self.*) {
+            .none => .{ .check = next },
+            .check => |cur| if (unionCheck(cur, next)) |u| .{ .check = u } else .unchecked,
+            .unchecked => .unchecked,
+        };
+    }
+
+    fn get(self: Merge) ?Check {
+        return switch (self) {
+            .check => |ck| ck,
+            .none, .unchecked => null,
+        };
+    }
+};
+
+const KwCheck = struct { name: []const u8, check: ?Check };
+
+/// One of several `#:` lines. A null check is a type that can't be tested.
+const Overload = struct {
+    /// `(?) -> T`, which takes anything.
+    any: bool = false,
+    req: []const ?Check = &.{},
+    opt: []const ?Check = &.{},
+    rest: ?Rest = null,
+    trail: []const ?Check = &.{},
+    req_kw: []const KwCheck = &.{},
+    opt_kw: []const KwCheck = &.{},
+    kw_rest: ?Rest = null,
+    ret: ?Check = null,
+
+    const Rest = struct { check: ?Check };
+
+    fn kw(list: []const KwCheck, name: []const u8) ?KwCheck {
+        for (list) |k| if (std.mem.eql(u8, k.name, name)) return k;
+        return null;
+    }
+
+    fn accepts(self: Overload, n: usize, shape: Shape, kw_given: u64) bool {
+        if (self.any) return true;
+        const fixed = self.req.len + self.trail.len;
+        if (n < fixed or (self.rest == null and n > fixed + self.opt.len)) return false;
+        for (shape.keywords) |name| {
+            const given = keywordGiven(shape, name, kw_given);
+            const listed = kw(self.req_kw, name) != null;
+            if (given and !listed and kw(self.opt_kw, name) == null and self.kw_rest == null) return false;
+            if (!given and listed) return false;
+        }
+        return true;
+    }
+
+    /// The type the caller's `i`th of `n` positionals has to be.
+    fn positional(self: Overload, i: usize, n: usize) ?Check {
+        if (self.any) return null;
+        if (i < self.req.len) return self.req[i];
+        if (i >= n - self.trail.len) return self.trail[i - (n - self.trail.len)];
+        const j = i - self.req.len;
+        if (j < self.opt.len) return self.opt[j];
+        return self.rest.?.check;
+    }
+
+    fn keyword(self: Overload, name: []const u8) ?Check {
+        if (self.any) return null;
+        if (kw(self.req_kw, name) orelse kw(self.opt_kw, name)) |k| return k.check;
+        return self.kw_rest.?.check;
+    }
+};
+
+fn keywordGiven(shape: Shape, name: []const u8, kw_given: u64) bool {
+    for (shape.optional_keywords, 0..) |o, i| {
+        if (std.mem.eql(u8, o, name)) return kw_given & (@as(u64, 1) << @intCast(i)) != 0;
+    }
+    return true;
+}
+
+/// The checks for each call shape `shape` accepts, or none (with a warning) when a
+/// shape is one no overload accepts.
+fn shapeChecks(arena: std.mem.Allocator, overloads: []const Overload, shape: Shape, warnings: *std.ArrayList([]const u8)) Error![]const ShapeCheck {
+    if (shape.variadic) return &.{};
+    // Every combination of optional keywords is a shape of its own.
+    const max_optional_keywords = 6;
+    if (shape.optional_keywords.len > max_optional_keywords) {
+        try warnings.append(arena, try std.fmt.allocPrint(arena, "overloads are not checked on a method with more than {d} optional keywords", .{max_optional_keywords}));
+        return &.{};
+    }
+    for (overloads) |o| for ([_][]const KwCheck{ o.req_kw, o.opt_kw }) |list| for (list) |k| {
+        if (!declares(.{ .requireds = &.{}, .optionals = &.{}, .posts = &.{}, .keywords = shape.keywords }, k.name)) {
+            try warnings.append(arena, try std.fmt.allocPrint(arena, "the method type has a keyword `{s}` the method does not", .{k.name}));
+            return &.{};
+        }
+    };
+
+    const r = shape.requireds.len;
+    const p = shape.posts.len;
+    var out: std.ArrayList(ShapeCheck) = .empty;
+    const slots = try arena.alloc(Merge, r + shape.optionals.len + p + shape.keywords.len);
+    for (0..shape.optionals.len + 1) |given| {
+        const n = r + given + p;
+        for (0..@as(u64, 1) << @intCast(shape.optional_keywords.len)) |kw_given| {
+            @memset(slots, .none);
+            var ret: Merge = .none;
+            var matched = false;
+            for (overloads) |o| {
+                if (!o.accepts(n, shape, kw_given)) continue;
+                matched = true;
+                for (0..n) |i| slots[i].add(o.positional(i, n));
+                for (shape.keywords, n..) |name, i| {
+                    if (keywordGiven(shape, name, kw_given)) slots[i].add(o.keyword(name));
+                }
+                ret.add(o.ret);
+            }
+            if (!matched) {
+                try warnings.append(arena, try noOverloadMessage(arena, shape, n, kw_given));
+                return &.{};
+            }
+
+            var params: std.ArrayList(Param) = .empty;
+            for (0..n) |i| if (slots[i].get()) |ck| {
+                const name = if (i < r) shape.requireds[i] else if (i < r + given) shape.optionals[i - r] else shape.posts[i - r - given];
+                try params.append(arena, .{ .name = name, .check = ck });
+            };
+            for (shape.keywords, n..) |name, i| if (slots[i].get()) |ck| try params.append(arena, .{ .name = name, .check = ck });
+            try out.append(arena, .{ .given = given, .kw_given = kw_given, .params = params.items, .ret = ret.get() });
+        }
+    }
+    return out.items;
+}
+
+fn noOverloadMessage(arena: std.mem.Allocator, shape: Shape, n: usize, kw_given: u64) Error![]const u8 {
+    var w: std.Io.Writer.Allocating = .init(arena);
+    w.writer.print("no method type accepts {d} positional argument{s}", .{ n, if (n == 1) "" else "s" }) catch return error.OutOfMemory;
+    var first = true;
+    for (shape.keywords) |name| {
+        if (!keywordGiven(shape, name, kw_given)) continue;
+        w.writer.print("{s}{s}:", .{ if (first) " and " else ", ", name }) catch return error.OutOfMemory;
+        first = false;
+    }
+    return w.written();
+}
 
 pub const Error = error{OutOfMemory};
 
@@ -62,6 +253,10 @@ pub fn read(arena: std.mem.Allocator, comments: []const []const u8, shape: Shape
     var ret: ?Check = null;
     var lock: Lock = .none;
     var method_types: usize = 0;
+    var overloads: std.ArrayList(Overload) = .empty;
+    // Held back until it's clear there's one method type: any one of several may
+    // disagree with the method's shape.
+    var first_warnings: std.ArrayList([]const u8) = .empty;
 
     for (comments) |text| {
         const body = if (text.len > 0 and text[0] == '#') text[1..] else continue;
@@ -95,7 +290,11 @@ pub fn read(arena: std.mem.Allocator, comments: []const []const u8, shape: Shape
             c.RBS_AST_RUBY_ANNOTATIONS_COLON_METHOD_TYPE_ANNOTATION => {
                 method_types += 1;
                 const a = as(c.rbs_ast_ruby_annotations_colon_method_type_annotation_t, node);
-                if (method_types == 1) try r.methodType(a.method_type, shape, &params, &ret);
+                if (method_types == 1) {
+                    const first: Reader = .{ .arena = arena, .src = src, .warnings = &first_warnings };
+                    try first.methodType(a.method_type, shape, &params, &ret);
+                }
+                try overloads.append(arena, try r.overload(a.method_type));
             },
             c.RBS_AST_RUBY_ANNOTATIONS_PARAM_TYPE_ANNOTATION => {
                 const a = as(c.rbs_ast_ruby_annotations_param_type_annotation_t, node);
@@ -114,12 +313,17 @@ pub fn read(arena: std.mem.Allocator, comments: []const []const u8, shape: Shape
         }
     }
 
-    // Overloads are alternatives, and which one a call matched is not known at entry.
+    // Overloads are told apart by the shape of the call, which entry knows.
+    var shapes: []const ShapeCheck = &.{};
     if (method_types > 1) {
         params.clearRetainingCapacity();
         ret = null;
-    }
-    return .{ .params = params.items, .ret = ret, .lock = lock, .warnings = warnings.items };
+        shapes = try shapeChecks(arena, overloads.items, shape, &warnings);
+        var all: Merge = .none;
+        for (shapes) |sc| all.add(sc.ret);
+        ret = all.get();
+    } else try warnings.appendSlice(arena, first_warnings.items);
+    return .{ .params = params.items, .ret = ret, .shapes = shapes, .lock = lock, .warnings = warnings.items };
 }
 
 pub fn readIvars(arena: std.mem.Allocator, comments: []const CommentLine) Error!IvarAnnotations {
@@ -266,6 +470,53 @@ const Reader = struct {
         ret.* = try self.check(func.return_type);
     }
 
+    fn overload(self: Reader, node: *c.rbs_node_t) Error!Overload {
+        const method_type = as(c.rbs_method_type_t, node);
+        if (method_type.type.*.type != c.RBS_TYPES_FUNCTION) return .{
+            .any = true,
+            .ret = try self.check(as(c.rbs_types_untyped_function_t, method_type.type).return_type),
+        };
+        const func = as(c.rbs_types_function_t, method_type.type);
+        return .{
+            .req = try self.positionals(func.required_positionals),
+            .opt = try self.positionals(func.optional_positionals),
+            .rest = try self.rest(func.rest_positionals),
+            .trail = try self.positionals(func.trailing_positionals),
+            .req_kw = try self.keywords(func.required_keywords),
+            .opt_kw = try self.keywords(func.optional_keywords),
+            .kw_rest = try self.rest(func.rest_keywords),
+            .ret = try self.check(func.return_type),
+        };
+    }
+
+    fn positionals(self: Reader, list: *c.rbs_node_list_t) Error![]const ?Check {
+        const out = try self.arena.alloc(?Check, list.length);
+        var it = list.head;
+        var i: usize = 0;
+        while (it) |n| : ({
+            it = n.*.next;
+            i += 1;
+        }) out[i] = try self.check(as(c.rbs_types_function_param_t, n.*.node).type);
+        return out;
+    }
+
+    fn rest(self: Reader, node: ?*c.rbs_node_t) Error!?Overload.Rest {
+        const n = node orelse return null;
+        return .{ .check = try self.check(as(c.rbs_types_function_param_t, n).type) };
+    }
+
+    fn keywords(self: Reader, hash: *c.rbs_hash_t) Error![]const KwCheck {
+        var out: std.ArrayList(KwCheck) = .empty;
+        var it = hash.head;
+        while (it) |kv| : (it = kv.*.next) {
+            try out.append(self.arena, .{
+                .name = self.text(kv.*.key.*.location),
+                .check = try self.check(as(c.rbs_types_function_param_t, kv.*.value).type),
+            });
+        }
+        return out.items;
+    }
+
     /// The check for a type, or null when it can't be tested.
     fn check(self: Reader, ty: *c.rbs_node_t) Error!?Check {
         var ck: Check = .{};
@@ -394,6 +645,66 @@ test "an annotation that disagrees with the method or has a syntax error is igno
     try testing.expectEqual(0, a3.params.len);
     try testing.expectEqual(1, a3.warnings.len);
     try testing.expectEqualStrings("bad RBS annotation `: (Integer -> void`: unexpected token for function parameter name", a3.warnings[0]);
+}
+
+test "overloads check each call shape against the overloads that accept it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const int: TypeSet = .initMany(&.{ .fixnum, .bignum });
+
+    const by_count = try read(arena.allocator(), &.{ "#: () -> Integer", "#: (Integer) -> Array[Integer]" }, .{
+        .requireds = &.{},
+        .optionals = &.{"n"},
+        .posts = &.{},
+        .keywords = &.{},
+    });
+    try testing.expectEqual(0, by_count.warnings.len);
+    try testing.expectEqual(2, by_count.shapes.len);
+    try testing.expectEqual(0, by_count.shapes[0].params.len);
+    try testing.expect(by_count.shapes[0].ret.?.atoms.eql(int));
+    try testing.expectEqualStrings("n", by_count.shapes[1].params[0].name);
+    try testing.expect(by_count.shapes[1].ret.?.atoms.isOnly(.array));
+    try testing.expect(by_count.ret.?.atoms.eql(int.meet(.initOne(.array))));
+
+    // Two overloads taking the same call: either one's types pass.
+    const by_type = try read(arena.allocator(), &.{ "#: (Integer) -> Integer", "#: (String) -> String" }, .{
+        .requireds = &.{"x"},
+        .optionals = &.{},
+        .posts = &.{},
+        .keywords = &.{},
+    });
+    try testing.expectEqual(1, by_type.shapes.len);
+    try testing.expect(by_type.shapes[0].params[0].check.atoms.eql(int.meet(.initOne(.string))));
+    try testing.expect(by_type.shapes[0].ret.?.atoms.eql(int.meet(.initOne(.string))));
+
+    const by_keyword = try read(arena.allocator(), &.{ "#: (Integer) -> Integer", "#: (Integer, key: String) -> String" }, .{
+        .requireds = &.{"a"},
+        .optionals = &.{},
+        .posts = &.{},
+        .keywords = &.{"key"},
+        .optional_keywords = &.{"key"},
+    });
+    try testing.expectEqual(2, by_keyword.shapes.len);
+    try testing.expectEqual(1, by_keyword.shapes[0].params.len);
+    try testing.expect(by_keyword.shapes[0].ret.?.atoms.eql(int));
+    try testing.expectEqual(1, by_keyword.shapes[1].kw_given);
+    try testing.expectEqualStrings("key", by_keyword.shapes[1].params[1].name);
+    try testing.expect(by_keyword.shapes[1].ret.?.atoms.isOnly(.string));
+}
+
+test "overloads that leave a call shape uncovered are ignored with a warning" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = try read(arena.allocator(), &.{ "#: (Integer) -> Integer", "#: (String) -> String" }, .{
+        .requireds = &.{},
+        .optionals = &.{"n"},
+        .posts = &.{},
+        .keywords = &.{},
+    });
+    try testing.expectEqual(0, a.shapes.len);
+    try testing.expect(a.ret == null);
+    try testing.expectEqual(1, a.warnings.len);
+    try testing.expectEqualStrings("no method type accepts 0 positional arguments", a.warnings[0]);
 }
 
 test "@frozen and @final lines lock a method, and annotations don't" {

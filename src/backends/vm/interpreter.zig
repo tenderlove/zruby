@@ -8175,6 +8175,61 @@ test "a method's RBS annotations are checked on entry and on return" {
     for (cases) |case| try testing.expectEqualStrings(case[1], try declFailure(vm, mem, case[0]));
 }
 
+test "overloaded RBS annotations check the overload the call's shape picks" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    _ = try vm.evalString(mem,
+        \\ class Foo
+        \\   #: () -> Integer
+        \\   #: (Integer) -> Array[Integer]
+        \\   def first n = nil
+        \\     n ? [n] : 1
+        \\   end
+        \\
+        \\   #: () -> Integer
+        \\   #: (Integer) -> Array[Integer]
+        \\   def swapped n = nil
+        \\     n ? 1 : [n]
+        \\   end
+        \\
+        \\   #: (Integer) -> Integer
+        \\   #: (String) -> String
+        \\   def same x
+        \\     x
+        \\   end
+        \\
+        \\   #: (Integer) -> Integer
+        \\   #: (Integer, key: String) -> String
+        \\   def kw a, key: nil
+        \\     key ? a : a.to_s
+        \\   end
+        \\
+        \\   #: () -> Integer
+        \\   #: (Integer) -> String
+        \\   def blk n = nil
+        \\     [1].each { return(n ? n.to_s.to_sym : 1) }
+        \\   end
+        \\ end
+    );
+    try testing.expectEqualStrings("[1, [2], 3, \"s\", 1]", (try vm.evalString(mem, "[Foo.new.first, Foo.new.first(2), Foo.new.same(3), Foo.new.same('s'), Foo.new.blk].inspect")).cast(RString).slice());
+
+    const cases = [_][2][]const u8{
+        .{ "Foo.new.first('2')", "expected Integer, got String" },
+        .{ "Foo.new.swapped", "expected Integer, got Array" },
+        .{ "Foo.new.swapped(1)", "expected Array, got Integer" },
+        .{ "Foo.new.same(:x)", "expected Integer | String, got Symbol" },
+        .{ "Foo.new.kw(1)", "expected Integer, got String" },
+        .{ "Foo.new.kw(1, key: 2)", "expected String, got Integer" },
+        .{ "Foo.new.kw(1, key: 'k')", "expected String, got Integer" },
+        // A block can't tell which overload its method's call took, so its return
+        // passes for any of them.
+        .{ "Foo.new.blk(1)", "expected Integer | String, got Symbol" },
+    };
+    for (cases) |case| try testing.expectEqualStrings(case[1], try declFailure(vm, mem, case[0]));
+}
+
 test "a failed declared-type check can't be rescued, but every ensure runs" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);

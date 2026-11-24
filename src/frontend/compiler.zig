@@ -331,7 +331,10 @@ pub const Compiler = struct {
         var finals = self.finals.keyIterator();
         while (finals.next()) |key| allocator.free(key.*);
         self.finals.deinit(allocator);
-        for (self.warnings.items) |w| allocator.free(w.message);
+        for (self.warnings.items) |w| {
+            allocator.free(w.path);
+            allocator.free(w.message);
+        }
         self.warnings.deinit(allocator);
         if (self.raw_type_error) |e| allocator.free(e.message);
         allocator.destroy(self);
@@ -3023,7 +3026,13 @@ pub const Compiler = struct {
 
         // Every parameter has its value by now, a default's included.
         if (c.PM_NODE_TYPE(ast_node) == c.PM_DEF_NODE) {
-            try cc.declaredTypes(scope, @ptrCast(@alignCast(ast_node)));
+            const opt_kw_names = try scope.arena.allocator().alloc([]const u8, opt_kws.len);
+            const opt_kw_raws = try scope.arena.allocator().alloc(*Insn, opt_kws.len);
+            for (opt_kws, opt_kw_names, opt_kw_raws) |ok, *name, *raw| {
+                name.* = cc.stringFromId(ok.node.*.name);
+                raw.* = ok.raw;
+            }
+            try cc.declaredTypes(scope, @ptrCast(@alignCast(ast_node)), opt_slots, opt_kw_names, opt_kw_raws);
             // Before the body, whose own calls on `self` are what most often reach it.
             if (scope.lock == .final) if (scope.self_class) |class| {
                 const key = try std.fmt.allocPrint(cc.allocator, "{s}#{s}", .{ class, scope_name });
@@ -3074,7 +3083,16 @@ pub const Compiler = struct {
 
     /// The rbs-inline annotations on a user method, as checks: each annotated
     /// parameter's here at entry, and the return type's wherever the method returns.
-    fn declaredTypes(cc: *Compiler, scope: *Scope, def: *const c.pm_def_node_t) !void {
+    /// `opt_raws` and `opt_kw_raws` are the incoming values of the optional
+    /// positionals and keywords, which say whether the caller passed each one.
+    fn declaredTypes(
+        cc: *Compiler,
+        scope: *Scope,
+        def: *const c.pm_def_node_t,
+        opt_raws: []const *Insn,
+        opt_kw_names: []const []const u8,
+        opt_kw_raws: []const *Insn,
+    ) !void {
         var comments: std.ArrayList([]const u8) = .empty;
         defer comments.deinit(cc.allocator);
         var it = prism.leadingComments(cc.parser, @ptrCast(def));
@@ -3088,32 +3106,132 @@ pub const Compiler = struct {
             .optionals = scope.optional_names,
             .posts = scope.post_names,
             .keywords = scope.kw_names,
+            .optional_keywords = opt_kw_names,
+            .variadic = scope.arity.has_rest or scope.arity.kw_rest or scope.arity.forwards,
         });
 
         if (cc.builtin_table == null) {
-            for (declared.params) |p| {
-                const v = scope.paramVar(p.name).?;
-                const val = try scope.readVariable(v, scope.currentBlock());
-                try scope.writeVariable(v, scope.currentBlock(), try cc.checkDeclared(scope, val, p.check));
+            try cc.checkParams(scope, declared.params);
+            if (declared.shapes.len > 0) {
+                var rets: std.ArrayList(?rbs.Check) = .empty;
+                for (declared.shapes) |sc| {
+                    for (rets.items) |r| {
+                        if (rbs.sameCheck(r, sc.ret)) break;
+                    } else try rets.append(arena, sc.ret);
+                }
+                if (rets.items.len > 1) {
+                    scope.return_checks = rets.items;
+                    scope.return_choice = try scope.freshVar();
+                }
+                const done = try scope.newBlock();
+                try cc.checkShapes(scope, declared.shapes, .{ .opt_raws = opt_raws, .opt_kw_raws = opt_kw_raws, .done = done });
+                try scope.sealBlock(done);
+                scope.setCurrentBlock(done);
             }
-            for (declared.warnings) |w| {
-                const line = prism.lineAt(cc.parser, def.*.base.location.start);
-                try cc.warnings.append(cc.allocator, .{
-                    .path = cc.origins.sources.file(cc.file).path,
-                    .line = line,
-                    .message = try cc.allocator.dupe(u8, w),
-                });
-            }
+            for (declared.warnings) |w| try cc.addWarning(prism.lineAt(cc.parser, def.*.base.location.start), w);
             scope.param_checks = declared.params;
             scope.return_check = declared.ret;
         }
         scope.lock = declared.lock;
     }
 
+    fn checkParams(cc: *Compiler, scope: *Scope, params: []const rbs.Param) !void {
+        for (params) |p| {
+            // A destructured parameter has no variable of its own.
+            const v = scope.paramVar(p.name) orelse continue;
+            const val = try scope.readVariable(v, scope.currentBlock());
+            try scope.writeVariable(v, scope.currentBlock(), try cc.checkDeclared(scope, val, p.check));
+        }
+    }
+
+    const ShapeTree = struct {
+        opt_raws: []const *Insn,
+        opt_kw_raws: []const *Insn,
+        done: *BasicBlock,
+    };
+
+    /// Branches on which optionals the caller passed until the shapes left all check
+    /// the same, then checks them. `shapes` share the prefix the branches so far took:
+    /// first the count of optional positionals, then one optional keyword at a time.
+    fn checkShapes(cc: *Compiler, scope: *Scope, shapes: []const rbs.ShapeCheck, tree: ShapeTree) !void {
+        for (shapes[1..]) |sc| {
+            if (!sc.sameChecks(shapes[0])) break;
+        } else {
+            try cc.checkParams(scope, shapes[0].params);
+            if (scope.return_choice) |v| {
+                const which = for (scope.return_checks, 0..) |r, i| {
+                    if (rbs.sameCheck(r, shapes[0].ret)) break i;
+                } else unreachable;
+                try scope.writeVariable(v, scope.currentBlock(), try scope.pushLoadi(which));
+            }
+            try scope.pushJump(tree.done);
+            return;
+        }
+
+        // Shapes come grouped by positional count, keyword combinations within.
+        const passed, const split = if (shapes[0].given != shapes[shapes.len - 1].given) blk: {
+            const given = shapes[0].given;
+            var i: usize = 0;
+            while (shapes[i].given == given) i += 1;
+            break :blk .{ tree.opt_raws[given], i };
+        } else blk: {
+            // The run is ordered by `kw_given`, so its highest differing bit splits it in two.
+            var differ: u64 = 0;
+            for (shapes) |sc| differ |= sc.kw_given ^ shapes[0].kw_given;
+            const bit: u6 = @intCast(63 - @clz(differ));
+            var i: usize = 0;
+            while ((shapes[i].kw_given >> bit) & 1 == 0) i += 1;
+            break :blk .{ tree.opt_kw_raws[bit], i };
+        };
+
+        const absent = try scope.newBlock();
+        const present = try scope.newBlock();
+        try scope.pushCond(try scope.pushParamGiven(passed), present, absent);
+        try scope.sealBlock(absent);
+        try scope.sealBlock(present);
+        scope.setCurrentBlock(absent);
+        try cc.checkShapes(scope, shapes[0..split], tree);
+        scope.setCurrentBlock(present);
+        try cc.checkShapes(scope, shapes[split..], tree);
+    }
+
     /// `val`, checked against the return type `target` declares, from a return in `scope`.
+    /// A block returning from its method can't see which shape the call was, so it
+    /// checks what any of them returns.
     fn checkReturn(cc: *Compiler, scope: *Scope, target: *Scope, val: *Insn) !*Insn {
-        const check = target.return_check orelse return val;
-        return cc.checkDeclared(scope, val, check);
+        const choice = target.return_choice orelse {
+            const check = target.return_check orelse return val;
+            return cc.checkDeclared(scope, val, check);
+        };
+        if (target != scope) {
+            const check = target.return_check orelse return val;
+            return cc.checkDeclared(scope, val, check);
+        }
+
+        const which = try scope.readVariable(choice, scope.currentBlock());
+        const out = try scope.freshVar();
+        const done = try scope.newBlock();
+        for (scope.return_checks, 0..) |check, i| {
+            if (i + 1 < scope.return_checks.len) {
+                const yes = try scope.newBlock();
+                const no = try scope.newBlock();
+                try scope.pushCond(try scope.pushEql(which, try scope.pushLoadi(i)), yes, no);
+                try scope.sealBlock(yes);
+                try scope.sealBlock(no);
+                scope.setCurrentBlock(yes);
+                try scope.writeVariable(out, yes, if (check) |ck| try cc.checkDeclared(scope, val, ck) else val);
+                try scope.pushJump(done);
+                scope.setCurrentBlock(no);
+            } else {
+                try scope.writeVariable(out, scope.currentBlock(), if (check) |ck| try cc.checkDeclared(scope, val, ck) else val);
+                try scope.pushJump(done);
+            }
+        }
+        try scope.sealBlock(done);
+        scope.setCurrentBlock(done);
+        const result = try scope.readVariable(out, done);
+        scope.retireVar(out);
+        return result;
     }
 
     fn collectIvarDecls(cc: *Compiler, arena: std.mem.Allocator, body: ?*const c.pm_node_t, start: u32, end: u32) ![]const rbs.IvarDecl {
@@ -3129,14 +3247,17 @@ pub const Compiler = struct {
         }
 
         const parsed = try rbs.readIvars(arena, lines);
-        for (parsed.warnings) |w| {
-            try cc.warnings.append(cc.allocator, .{
-                .path = cc.origins.sources.file(cc.file).path,
-                .line = w.line,
-                .message = try cc.allocator.dupe(u8, w.message),
-            });
-        }
+        for (parsed.warnings) |w| try cc.addWarning(w.line, w.message);
         return parsed.decls;
+    }
+
+    /// The warning outlives the compile, and the source table holding the path does not.
+    fn addWarning(cc: *Compiler, line: i32, message: []const u8) !void {
+        try cc.warnings.append(cc.allocator, .{
+            .path = try cc.allocator.dupe(u8, cc.origins.sources.file(cc.file).path),
+            .line = line,
+            .message = try cc.allocator.dupe(u8, message),
+        });
     }
 
     fn declaredIvarCheck(cc: *Compiler, name: []const u8) ?rbs.Check {

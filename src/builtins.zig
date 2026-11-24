@@ -3973,7 +3973,7 @@ test "RBS annotation warnings route through Warning.warn" {
         \\end
         \\code = "class WarnTest\n#: (Integer, Integer) -> void\ndef f x; end\nend"
         \\eval code
-        \\$w.size == 1 && $w[0].include?("the method type has 2 required positionals and the method 1")
+        \\$w.size == 1 && $w[0].start_with?("(eval at ") && $w[0].include?("the method type has 2 required positionals and the method 1")
     ));
 }
 
