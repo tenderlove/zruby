@@ -63,12 +63,21 @@ pub const RUBY_T_MASK: usize = 0x1f;
 
 pub const HandlePool = struct {
     allocator: std.mem.Allocator,
+    lock: std.atomic.Mutex = .unlocked,
     slabs: std.ArrayList([]HandleSlot) = .empty,
     by_value: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     registered_addrs: std.AutoHashMapUnmanaged(*usize, void) = .empty,
     freelist_head: u32 = FREE_END,
     active_count: usize = 0,
     rstring_ptr_count: u32 = 0,
+
+    fn acquireLock(self: *HandlePool) void {
+        while (!self.lock.tryLock()) std.Thread.yield() catch {};
+    }
+
+    fn releaseLock(self: *HandlePool) void {
+        self.lock.unlock();
+    }
 
     pub const SLAB_SHIFT: u5 = 11;
     pub const SLAB_CAPACITY: usize = @as(usize, 1) << SLAB_SHIFT; // 2048 slots (48KB per slab)
@@ -121,7 +130,9 @@ pub const HandlePool = struct {
         return slot;
     }
 
-    pub fn isHandleSlot(self: *const HandlePool, c_val: usize) bool {
+    pub fn isHandleSlot(self: *HandlePool, c_val: usize) bool {
+        self.acquireLock();
+        defer self.releaseLock();
         return self.getSlot(c_val) != null;
     }
 
@@ -140,6 +151,8 @@ pub const HandlePool = struct {
     }
 
     pub fn syncStringPtrs(self: *HandlePool) void {
+        self.acquireLock();
+        defer self.releaseLock();
         if (self.rstring_ptr_count == 0) return;
         for (self.slabs.items) |slab| {
             for (slab) |*slot| {
@@ -156,6 +169,52 @@ pub const HandlePool = struct {
                 if (self.rstring_ptr_count == 0) return;
             }
         }
+    }
+
+    pub fn flushStringPtr(self: *HandlePool, c_str: usize, val: Value, ulen: usize) void {
+        self.acquireLock();
+        defer self.releaseLock();
+        const slot = self.getSlot(c_str) orelse return;
+        if (slot.slot_flags & FLAG_RSTRING_PTR != 0 and slot.cstr_buf != 0 and val.isString() and !val.isFrozen()) {
+            const copy_len = @min(ulen, @as(usize, slot.cstr_len));
+            if (copy_len > 0) {
+                @memcpy(val.cast(RString).mutablePtr()[0..copy_len], @as([*]const u8, @ptrFromInt(slot.cstr_buf))[0..copy_len]);
+            }
+            slot.slot_flags &= ~FLAG_RSTRING_PTR;
+            self.rstring_ptr_count -= 1;
+        }
+    }
+
+    pub fn rstringPtr(self: *HandlePool, c_val: usize, val: Value) !?[*]u8 {
+        self.acquireLock();
+        defer self.releaseLock();
+        const slot = self.getSlot(c_val) orelse return val.cast(RString).mutablePtr();
+        if (slot.slot_flags & FLAG_RSTRING_PTR != 0 and slot.cstr_buf != 0) {
+            return @ptrFromInt(slot.cstr_buf);
+        }
+        const slice = val.cast(RString).slice();
+        const cstr = try self.setOwnedCStr(slot, slice);
+        slot.slot_flags |= FLAG_RSTRING_PTR;
+        self.rstring_ptr_count += 1;
+        return @constCast(cstr);
+    }
+
+    pub fn setSlotCStr(self: *HandlePool, c_val: usize, bytes: []const u8) !?[*:0]const u8 {
+        self.acquireLock();
+        defer self.releaseLock();
+        const slot = self.getSlot(c_val) orelse return null;
+        return try self.setOwnedCStr(slot, bytes);
+    }
+
+    pub fn attachOwnedBuf(self: *HandlePool, c_val: usize, buf: []u8, byte_len: usize) bool {
+        self.acquireLock();
+        defer self.releaseLock();
+        const slot = self.getSlot(c_val) orelse return false;
+        self.freeOwnedBuf(slot);
+        slot.cstr_buf = @intFromPtr(buf.ptr);
+        slot.cstr_len = @intCast(byte_len);
+        slot.slot_flags |= FLAG_OWN_BUF;
+        return true;
     }
 
     pub fn setOwnedCStr(self: *HandlePool, slot: *HandleSlot, bytes: []const u8) ![*:0]const u8 {
@@ -190,6 +249,20 @@ pub const HandlePool = struct {
     }
 
     pub fn acquireIndex(self: *HandlePool, rt: *Runtime, val: Value) !u32 {
+        self.acquireLock();
+        defer self.releaseLock();
+        return self.acquireIndexUnlocked(rt, val);
+    }
+
+    pub fn acquireGlobalIndex(self: *HandlePool, rt: *Runtime, val: Value) !u32 {
+        self.acquireLock();
+        defer self.releaseLock();
+        const idx = try self.acquireIndexUnlocked(rt, val);
+        self.slotAt(idx).slot_flags |= FLAG_GLOBAL | FLAG_MARKED;
+        return idx;
+    }
+
+    fn acquireIndexUnlocked(self: *HandlePool, rt: *Runtime, val: Value) !u32 {
         std.debug.assert(val.isHeapObject());
         if (self.by_value.get(val.raw())) |existing_idx| {
             const slot = self.slotAt(existing_idx);
@@ -216,7 +289,9 @@ pub const HandlePool = struct {
     }
 
     pub fn acquire(self: *HandlePool, rt: *Runtime, val: Value) !*HandleSlot {
-        const idx = try self.acquireIndex(rt, val);
+        self.acquireLock();
+        defer self.releaseLock();
+        const idx = try self.acquireIndexUnlocked(rt, val);
         return self.slotAt(idx);
     }
 
@@ -235,25 +310,42 @@ pub const HandlePool = struct {
         return (c_val & Value.TAG_MASK) != 0;
     }
 
-    pub inline fn toValue(self: *const HandlePool, c_val: usize) Value {
+    pub inline fn toValue(self: *HandlePool, c_val: usize) Value {
         if (c_val == 0) return .qfalse;
         if ((c_val & Value.TAG_MASK) != 0) return Value.fromRaw(c_val);
+        self.acquireLock();
+        defer self.releaseLock();
         const slot = self.getSlot(c_val) orelse @panic("invalid or freed C VALUE handle");
         return slot.value;
     }
 
     pub fn toCValue(self: *HandlePool, rt: *Runtime, val: Value) !usize {
         if (!val.isHeapObject()) return val.raw();
-        const idx = try self.acquireIndex(rt, val);
+        self.acquireLock();
+        defer self.releaseLock();
+        const idx = try self.acquireIndexUnlocked(rt, val);
+        return encodeHandle(idx);
+    }
+
+    pub fn toGlobalCValue(self: *HandlePool, rt: *Runtime, val: Value) !usize {
+        if (!val.isHeapObject()) return val.raw();
+        self.acquireLock();
+        defer self.releaseLock();
+        const idx = try self.acquireIndexUnlocked(rt, val);
+        self.slotAt(idx).slot_flags |= FLAG_GLOBAL | FLAG_MARKED;
         return encodeHandle(idx);
     }
 
     pub fn registerAddress(self: *HandlePool, addr: *usize) !void {
+        self.acquireLock();
+        defer self.releaseLock();
         try self.registered_addrs.put(self.allocator, addr, {});
-        self.markHandleValue(addr.*);
+        self.markHandleValueUnlocked(addr.*);
     }
 
     pub fn unregisterAddress(self: *HandlePool, addr: *usize) void {
+        self.acquireLock();
+        defer self.releaseLock();
         _ = self.registered_addrs.remove(addr);
     }
 
@@ -270,7 +362,7 @@ pub const HandlePool = struct {
         }
         var it = self.registered_addrs.keyIterator();
         while (it.next()) |addr| {
-            self.markHandleValue(addr.*.*);
+            self.markHandleValueUnlocked(addr.*.*);
         }
     }
 
@@ -280,6 +372,22 @@ pub const HandlePool = struct {
     }
 
     pub fn markHandleValue(self: *HandlePool, c_val: usize) void {
+        if ((c_val & HANDLE_TAG) == 0 or (c_val & Value.TAG_MASK) != 0) return;
+        self.acquireLock();
+        defer self.releaseLock();
+        self.markHandleValueUnlocked(c_val);
+    }
+
+    pub fn markGlobalValue(self: *HandlePool, c_val: usize) void {
+        if ((c_val & HANDLE_TAG) == 0 or (c_val & Value.TAG_MASK) != 0) return;
+        self.acquireLock();
+        defer self.releaseLock();
+        if (self.getSlot(c_val)) |slot| {
+            slot.slot_flags |= FLAG_GLOBAL | FLAG_MARKED;
+        }
+    }
+
+    fn markHandleValueUnlocked(self: *HandlePool, c_val: usize) void {
         if (self.getSlot(c_val)) |slot| {
             slot.slot_flags |= FLAG_MARKED;
         }
@@ -383,4 +491,43 @@ test "handle pool keeps registered addresses alive even when assigned after regi
     pool.clearMarks();
     pool.sweep();
     try testing.expect(!pool.isHandleSlot(global_var));
+}
+
+test "handle pool allows concurrent handle acquisition across OS threads" {
+    const mem = testing.allocator;
+    const proc = try Process.init(mem);
+    defer proc.deinit(mem);
+    const rt = proc.runtime();
+
+    var pool = HandlePool.init(mem);
+    defer pool.deinit();
+
+    const str = try rt.newString("shared_handle");
+    const Worker = struct {
+        pool: *HandlePool,
+        rt: *Runtime,
+        val: Value,
+        results: [64]usize = undefined,
+
+        fn run(self: *@This()) void {
+            for (&self.results) |*dst| {
+                dst.* = self.pool.toCValue(self.rt, self.val) catch unreachable;
+            }
+        }
+    };
+
+    var w1 = Worker{ .pool = &pool, .rt = rt, .val = str };
+    var w2 = Worker{ .pool = &pool, .rt = rt, .val = str };
+    const t1 = try std.Thread.spawn(.{}, Worker.run, .{&w1});
+    const t2 = try std.Thread.spawn(.{}, Worker.run, .{&w2});
+    t1.join();
+    t2.join();
+
+    const expected = w1.results[0];
+    try testing.expect(pool.isHandleSlot(expected));
+    try testing.expectEqual(str, pool.toValue(expected));
+    for (w1.results, w2.results) |a, b| {
+        try testing.expectEqual(expected, a);
+        try testing.expectEqual(expected, b);
+    }
 }

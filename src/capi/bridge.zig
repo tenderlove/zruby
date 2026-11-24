@@ -100,11 +100,7 @@ inline fn toC(rt: *Runtime, val: Value) usize {
 }
 
 inline fn toGlobalC(rt: *Runtime, val: Value) usize {
-    const c_val = toC(rt, val);
-    if (rt.shared.c_handles.getSlot(c_val)) |slot| {
-        slot.slot_flags |= hp.FLAG_GLOBAL;
-    }
-    return c_val;
+    return rt.shared.c_handles.toGlobalCValue(rt, val) catch raiseErr(rt, error.OutOfMemory);
 }
 
 // Exported global variables for C extensions
@@ -254,22 +250,19 @@ pub fn onGlobalSet(rt: *Runtime, id: SymbolId, val: Value) void {
     if (std.mem.eql(u8, name, "$/")) {
         if (!val.isHeapObject()) {
             rb_rs = val.raw();
-        } else if (rt.shared.c_handles.acquireIndex(rt, val)) |idx| {
-            rt.shared.c_handles.slotAt(idx).slot_flags |= hp.FLAG_GLOBAL | hp.FLAG_MARKED;
+        } else if (rt.shared.c_handles.acquireGlobalIndex(rt, val)) |idx| {
             rb_rs = HandlePool.encodeHandle(idx);
         } else |_| {}
     } else if (std.mem.eql(u8, name, "$\\")) {
         if (!val.isHeapObject()) {
             rb_output_rs = val.raw();
-        } else if (rt.shared.c_handles.acquireIndex(rt, val)) |idx| {
-            rt.shared.c_handles.slotAt(idx).slot_flags |= hp.FLAG_GLOBAL | hp.FLAG_MARKED;
+        } else if (rt.shared.c_handles.acquireGlobalIndex(rt, val)) |idx| {
             rb_output_rs = HandlePool.encodeHandle(idx);
         } else |_| {}
     } else if (std.mem.eql(u8, name, "$,")) {
         if (!val.isHeapObject()) {
             rb_output_fs = val.raw();
-        } else if (rt.shared.c_handles.acquireIndex(rt, val)) |idx| {
-            rt.shared.c_handles.slotAt(idx).slot_flags |= hp.FLAG_GLOBAL | hp.FLAG_MARKED;
+        } else if (rt.shared.c_handles.acquireGlobalIndex(rt, val)) |idx| {
             rb_output_fs = HandlePool.encodeHandle(idx);
         } else |_| {}
     }
@@ -289,7 +282,7 @@ pub fn callCExt(vm: *VM, def: *RMethodDef, recv: Value, args: []const Value) Err
     };
     vm.ec.c_call_frame = &c_frame;
     defer vm.ec.c_call_frame = c_frame.prev;
-    defer if (rt.shared.c_handles.rstring_ptr_count > 0) rt.shared.c_handles.syncStringPtrs();
+    defer rt.shared.c_handles.syncStringPtrs();
 
     var c_args_buf: [16]usize = undefined;
     var c_args_heap: ?[]usize = null;
@@ -567,17 +560,13 @@ pub export fn rb_error_frozen(what: [*:0]const u8) callconv(.c) void {
 pub export fn rb_obj_write(c_a: usize, slot: *usize, c_b: usize) callconv(.c) usize {
     const rt = getActiveRuntime();
     slot.* = c_b;
-    if (rt.shared.c_handles.getSlot(c_b)) |s| {
-        s.slot_flags |= hp.FLAG_MARKED;
-    }
+    rt.shared.c_handles.markHandleValue(c_b);
     return c_a;
 }
 
 pub export fn rb_obj_written(c_a: usize, _: usize, c_b: usize) callconv(.c) usize {
     const rt = getActiveRuntime();
-    if (rt.shared.c_handles.getSlot(c_b)) |s| {
-        s.slot_flags |= hp.FLAG_MARKED;
-    }
+    rt.shared.c_handles.markHandleValue(c_b);
     return c_a;
 }
 
@@ -638,9 +627,7 @@ pub export fn rb_gc_unregister_address(addr: *usize) callconv(.c) void {
 
 pub export fn rb_gc_register_mark_object(c_val: usize) callconv(.c) void {
     const rt = getActiveRuntime();
-    if (rt.shared.c_handles.getSlot(c_val)) |slot| {
-        slot.slot_flags |= hp.FLAG_GLOBAL | hp.FLAG_MARKED;
-    }
+    rt.shared.c_handles.markGlobalValue(c_val);
 }
 
 // ============================================================================
@@ -1598,16 +1585,7 @@ pub export fn rb_str_set_len(c_str: usize, len: c_long) callconv(.c) void {
     if (len < 0) raiseErr(rt, rt.raiseWith(rt.eArgumentError, "negative string size (or size too big)"));
     const ulen: usize = @intCast(len);
     const val = toVal(rt, c_str);
-    if (rt.shared.c_handles.getSlot(c_str)) |slot| {
-        if (slot.slot_flags & hp.FLAG_RSTRING_PTR != 0 and slot.cstr_buf != 0 and val.isString() and !val.isFrozen()) {
-            const copy_len = @min(ulen, @as(usize, slot.cstr_len));
-            if (copy_len > 0) {
-                @memcpy(val.cast(RString).mutablePtr()[0..copy_len], @as([*]const u8, @ptrFromInt(slot.cstr_buf))[0..copy_len]);
-            }
-            slot.slot_flags &= ~hp.FLAG_RSTRING_PTR;
-            rt.shared.c_handles.rstring_ptr_count -= 1;
-        }
-    }
+    rt.shared.c_handles.flushStringPtr(c_str, val, ulen);
     unwrapVoid(rt, RString.setLen(rt, val, ulen));
 }
 
@@ -1650,15 +1628,7 @@ pub export fn rb_rstring_ptr(c_val: usize) callconv(.c) ?[*]u8 {
     const rt = getActiveRuntime();
     const val = toVal(rt, c_val);
     if (!val.isString()) return null;
-    const slot = rt.shared.c_handles.getSlot(c_val) orelse return val.cast(RString).mutablePtr();
-    if (slot.slot_flags & hp.FLAG_RSTRING_PTR != 0 and slot.cstr_buf != 0) {
-        return @ptrFromInt(slot.cstr_buf);
-    }
-    const slice = val.cast(RString).slice();
-    const cstr = rt.shared.c_handles.setOwnedCStr(slot, slice) catch raiseErr(rt, error.OutOfMemory);
-    slot.slot_flags |= hp.FLAG_RSTRING_PTR;
-    rt.shared.c_handles.rstring_ptr_count += 1;
-    return @constCast(cstr);
+    return rt.shared.c_handles.rstringPtr(c_val, val) catch raiseErr(rt, error.OutOfMemory);
 }
 
 pub export fn rb_rstring_len(c_val: usize) callconv(.c) c_long {
@@ -1690,8 +1660,7 @@ pub export fn rb_string_value_cstr(ptr: *usize) callconv(.c) ?[*:0]u8 {
     if (std.mem.indexOfScalar(u8, slice, 0) != null) {
         raiseErr(rt, rt.raiseWith(rt.eArgumentError, "string contains null byte"));
     }
-    const slot = rt.shared.c_handles.getSlot(c_val) orelse return null;
-    const cstr = rt.shared.c_handles.setOwnedCStr(slot, slice) catch raiseErr(rt, error.OutOfMemory);
+    const cstr = (rt.shared.c_handles.setSlotCStr(c_val, slice) catch raiseErr(rt, error.OutOfMemory)) orelse return null;
     return @constCast(cstr);
 }
 
@@ -1836,8 +1805,7 @@ pub export fn rb_class2name(c_klass: usize) callconv(.c) [*:0]const u8 {
     const klass = toVal(rt, c_klass);
     var buf: [128]u8 = undefined;
     const name = klass.cast(RClass).class2name(&buf);
-    const slot = rt.shared.c_handles.getSlot(c_klass) orelse return "Object";
-    return rt.shared.c_handles.setOwnedCStr(slot, name) catch "Object";
+    return (rt.shared.c_handles.setSlotCStr(c_klass, name) catch "Object") orelse "Object";
 }
 
 inline fn cBool(b: bool) usize {
@@ -2294,19 +2262,18 @@ pub export fn rb_rarray_const_ptr(c_ary: usize) callconv(.c) ?[*]const usize {
     const rt = getActiveRuntime();
     const ary = toVal(rt, c_ary);
     if (!ary.isArray()) return null;
-    const slot = rt.shared.c_handles.getSlot(c_ary) orelse return null;
     const items = ary.cast(RArray).slice();
     const byte_len = items.len * @sizeOf(usize);
-    rt.shared.c_handles.freeOwnedBuf(slot);
     const buf = rt.shared.c_handles.allocator.alloc(u8, byte_len + 1) catch return null;
     const out: [*]usize = @ptrCast(@alignCast(buf.ptr));
     for (items, 0..) |v, i| {
         out[i] = toC(rt, v);
     }
     buf[byte_len] = 0;
-    slot.cstr_buf = @intFromPtr(buf.ptr);
-    slot.cstr_len = @intCast(byte_len);
-    slot.slot_flags |= hp.FLAG_OWN_BUF;
+    if (!rt.shared.c_handles.attachOwnedBuf(c_ary, buf, byte_len)) {
+        rt.shared.c_handles.allocator.free(buf);
+        return null;
+    }
     return out;
 }
 
