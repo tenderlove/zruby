@@ -37,6 +37,38 @@ class Binding
   end
 
   # @frozen
+  #: () -> Array
+  def implicit_parameters
+    Primitive.rb_binding_implicit_parameters(self)
+  end
+
+  # @frozen
+  #: (Symbol | String) -> untyped
+  def implicit_parameter_get name
+    unless name.is_a?(Symbol) || Primitive.rb_builtin_is_string(name)
+      if Primitive.rb_respond_to(name, :to_str)
+        name = Primitive.coerce_to(name, :str)
+      else
+        raise TypeError, "#{name.inspect} is not a symbol nor a string"
+      end
+    end
+    Primitive.rb_binding_implicit_parameter_get(self, name)
+  end
+
+  # @frozen
+  #: (Symbol | String) -> bool
+  def implicit_parameter_defined? name
+    unless name.is_a?(Symbol) || Primitive.rb_builtin_is_string(name)
+      if Primitive.rb_respond_to(name, :to_str)
+        name = Primitive.coerce_to(name, :str)
+      else
+        raise TypeError, "#{name.inspect} is not a symbol nor a string"
+      end
+    end
+    Primitive.rb_binding_implicit_parameter_defined(self, name)
+  end
+
+  # @frozen
   #: () -> untyped
   def receiver
     Primitive.rb_binding_receiver(self)

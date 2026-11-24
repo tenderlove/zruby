@@ -85,11 +85,14 @@ fn scopeChain(rt: *Runtime, alloc: std.mem.Allocator, code_in: Value) Error!std.
     // Nothing below allocates on the object heap, so `at` stays put.
     while (at) |c| {
         const iseq = method_mod.codeIseq(c).cast(RISeq);
-        const names = try alloc.alloc([]const u8, iseq.local_len);
-        for (iseq.localIds(), names) |id, *name| name.* = rt.id2name(id);
+        var names: std.ArrayList([]const u8) = .empty;
+        for (iseq.localIds()) |id| {
+            const name = rt.id2name(id);
+            if (!Compiler.isNumberedParam(name)) try names.append(alloc, name);
+        }
         const is_block = c.isLayout(.block);
         try outer.append(alloc, .{
-            .locals = names,
+            .locals = names.items,
             .kind = if (is_block)
                 (if (c.cast(RBlock).isLambda()) .lambda else .block)
             else if (iseq.is_method) .method else .other,
@@ -221,6 +224,8 @@ fn localName(rt: *Runtime, name: Value) Error!SymbolId {
     else
         return rt.raisef(rt.eTypeError, "{s} is not a symbol nor a string", .{rt.nameOfClassOf(name)});
     const text = rt.id2name(id);
+    if (Compiler.isNumberedParam(text))
+        return rt.raisef(rt.eNameError, "numbered parameter '{s}' is not a local variable", .{text});
     const ok = text.len > 0 and (std.ascii.isLower(text[0]) or text[0] == '_' or text[0] >= 0x80) and
         for (text) |ch| {
             if (!(std.ascii.isAlphanumeric(ch) or ch == '_' or ch >= 0x80)) break false;
@@ -268,6 +273,7 @@ pub fn primitiveLocalVariables(rt: *Runtime, b_in: Value) Error!Value {
             const text = rt.id2name(id);
             // Hidden locals the compiler adds aren't Ruby's to see.
             if (text.len == 0 or !(std.ascii.isLower(text[0]) or text[0] == '_' or text[0] >= 0x80)) continue;
+            if (Compiler.isNumberedParam(text)) continue;
             _ = try RArray.arrayPush(rt, ary.get(), Value.fromSymbolId(id));
         }
         if (!code.get().isLayout(.block)) break;
@@ -280,4 +286,63 @@ pub fn primitiveLocalVariables(rt: *Runtime, b_in: Value) Error!Value {
 /// `Primitive.rb_binding_receiver(binding)`
 pub fn primitiveReceiver(rt: *Runtime, b: Value) Error!Value {
     return field(rt, b, .self);
+}
+
+fn implicitParamName(rt: *Runtime, name: Value) Error!SymbolId {
+    const id = if (name.isSymbol())
+        name.toSymbolId()
+    else if (name.isString())
+        try rt.intern(name.cast(RString).slice())
+    else
+        return rt.raisef(rt.eTypeError, "{s} is not a symbol nor a string", .{rt.nameOfClassOf(name)});
+    const text = rt.id2name(id);
+    if (!Compiler.isNumberedParam(text) and !std.mem.eql(u8, text, "it"))
+        return rt.raisef(rt.eNameError, "'{s}' is not an implicit parameter", .{text});
+    return id;
+}
+
+fn findImplicitLocal(rt: *Runtime, b: Value, name: SymbolId) Error!?Slot {
+    const code = try field(rt, b, .code);
+    const env = try field(rt, b, .env);
+    if (code.isNil()) return null;
+    const iseq = method_mod.codeIseq(code).cast(RISeq);
+    for (iseq.localIds(), 0..) |id, i| if (id == name) return .{ .env = env, .offset = i };
+    return null;
+}
+
+pub fn primitiveImplicitParameters(rt: *Runtime, b_in: Value) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const b = scope.holdRef(b_in);
+    const ary = scope.holdRef(try RArray.init(rt, 0, rt.cArray));
+    const code = scope.holdRef(try field(rt, b.get(), .code));
+    if (code.get().isNil()) return ary.get();
+    const local_len = method_mod.codeIseq(code.get()).cast(RISeq).local_len;
+    var i: usize = 0;
+    while (i < local_len) : (i += 1) {
+        const id = method_mod.codeIseq(code.get()).cast(RISeq).localIds()[i];
+        const text = rt.id2name(id);
+        if (!Compiler.isNumberedParam(text)) continue;
+        _ = try RArray.arrayPush(rt, ary.get(), Value.fromSymbolId(id));
+    }
+    return ary.get();
+}
+
+pub fn primitiveImplicitParameterGet(rt: *Runtime, b: Value, name: Value) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const held_b = scope.holdRef(b);
+    const id = try implicitParamName(rt, name);
+    const slot = try findImplicitLocal(rt, held_b.get(), id) orelse
+        return rt.raisef(rt.eNameError, "implicit parameter '{s}' is not defined for {s}", .{ rt.id2name(id), "binding" });
+    const v = rt.vm.envGet(slot.env, slot.offset);
+    return if (v == Value.qundef or v == Value.absent) .qnil else v;
+}
+
+pub fn primitiveImplicitParameterDefined(rt: *Runtime, b: Value, name: Value) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const held_b = scope.holdRef(b);
+    const id = try implicitParamName(rt, name);
+    return if (try findImplicitLocal(rt, held_b.get(), id) != null) .qtrue else .qfalse;
 }

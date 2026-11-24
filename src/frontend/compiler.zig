@@ -1095,11 +1095,14 @@ pub const Compiler = struct {
             c.PM_BLOCK_NODE => blk: {
                 literal.* = true;
                 const bn: *const c.pm_block_node_t = @ptrCast(@alignCast(blk_node));
-                const requireds: usize = if (bn.*.parameters) |bp| req: {
-                    if (c.PM_NODE_TYPE(bp) != c.PM_BLOCK_PARAMETERS_NODE) return cc.notImplemented(bp, "block parameters of this kind");
-                    const cast: *const c.pm_block_parameters_node_t = @ptrCast(@alignCast(bp));
-                    const inner: ?*const c.pm_parameters_node_t = @ptrCast(@alignCast(cast.*.parameters));
-                    break :req if (inner) |p| p.*.requireds.size else 0;
+                const requireds: usize = if (bn.*.parameters) |bp| switch (c.PM_NODE_TYPE(bp)) {
+                    c.PM_BLOCK_PARAMETERS_NODE => blk_req: {
+                        const cast: *const c.pm_block_parameters_node_t = @ptrCast(@alignCast(bp));
+                        const inner: ?*const c.pm_parameters_node_t = @ptrCast(@alignCast(cast.*.parameters));
+                        break :blk_req if (inner) |p| p.*.requireds.size else 0;
+                    },
+                    c.PM_NUMBERED_PARAMETERS_NODE => @as(*const c.pm_numbered_parameters_node_t, @ptrCast(@alignCast(bp))).*.maximum,
+                    else => return cc.notImplemented(bp, "block parameters of this kind"),
                 } else 0;
                 if (requireds > std.math.maxInt(u8)) return cc.notImplemented(blk_node, "more than 255 required block parameters");
 
@@ -1266,6 +1269,12 @@ pub const Compiler = struct {
 
     /// The rest `|a,|` implies, which `parameters` and `arity` leave out.
     pub const implicit_rest = "%*";
+
+    pub const numbered_param_names = [9][]const u8{ "_1", "_2", "_3", "_4", "_5", "_6", "_7", "_8", "_9" };
+
+    pub fn isNumberedParam(name: []const u8) bool {
+        return name.len == 2 and name[0] == '_' and name[1] >= '1' and name[1] <= '9';
+    }
 
     /// Binds a positional parameter, unless an earlier one of the same name
     /// (`|_, _|`) already did.
@@ -1494,7 +1503,14 @@ pub const Compiler = struct {
         defer opts.deinit();
         try opts.scopes(chain.items.len + 1);
         opts.scope(chain.items.len, &.{});
-        for (chain.items, 0..) |sc, i| opts.scope(chain.items.len - 1 - i, sc.locals);
+        for (chain.items, 0..) |sc, i| {
+            var filtered: std.ArrayList([]const u8) = .empty;
+            defer filtered.deinit(cc.allocator);
+            for (sc.locals) |name| {
+                if (!isNumberedParam(name)) try filtered.append(cc.allocator, name);
+            }
+            opts.scope(chain.items.len - 1 - i, filtered.items);
+        }
         opts.line(1);
         opts.filepath(label);
         opts.frozenStringLiteral(cc.frozen_string_literal orelse true);
@@ -2503,10 +2519,18 @@ pub const Compiler = struct {
                     const cast: *const c.pm_block_parameters_node_t = @ptrCast(@alignCast(params));
                     break :blk @ptrCast(cast.*.parameters);
                 },
+                c.PM_NUMBERED_PARAMETERS_NODE => null,
                 else => return cc.notImplemented(params, "parameters of this kind"),
             }
         else
             null;
+        const numbered_max: u8 = if (node.*.parameters) |params|
+            (if (c.PM_NODE_TYPE(params) == c.PM_NUMBERED_PARAMETERS_NODE)
+                @as(*const c.pm_numbered_parameters_node_t, @ptrCast(@alignCast(params))).*.maximum
+            else
+                0)
+        else
+            0;
 
         const ast_node = node.*.ast_node;
 
@@ -2601,6 +2625,13 @@ pub const Compiler = struct {
         var local_list: std.ArrayList(Local) = .empty;
         defer local_list.deinit(cc.allocator);
         if (parameters_node) |params| try cc.appendParamLocals(&local_list, params);
+        if (numbered_max > 0) {
+            for (0..numbered_max) |i| {
+                const name = numbered_param_names[i];
+                const id = c.pm_parser_constant_find(cc.parser, name.ptr, name.len);
+                try local_list.append(cc.allocator, .{ .name = name, .id = id });
+            }
+        }
         const param_locals = local_list.items.len;
         if (node.*.locals.size > 0) {
             ids: for (node.*.locals.ids[0..node.*.locals.size]) |id| {
@@ -2653,6 +2684,23 @@ pub const Compiler = struct {
         defer destructures.deinit(cc.allocator);
         var bound: std.ArrayList(Var) = .empty;
         defer bound.deinit(cc.allocator);
+
+        if (numbered_max > 0) {
+            scope.arity = .{
+                .required = numbered_max,
+                .lambda = scope.is_lambda,
+            };
+            const req_names = try scope.arena.allocator().alloc([]const u8, numbered_max);
+            const req_vars = try scope.arena.allocator().alloc(Var, numbered_max);
+            for (0..numbered_max) |i| {
+                const value = try scope.pushGetParam(i + param_base);
+                req_names[i] = scope.locals[i];
+                req_vars[i] = scope.local_vars[i];
+                try cc.bindParam(scope, &bound, req_vars[i], value);
+            }
+            scope.required_names = req_names;
+            scope.required_vars = req_vars;
+        }
 
         if (parameters_node) |params| {
             requireds_list = &params.*.requireds;
@@ -7185,6 +7233,61 @@ test "call target node in multiple write and for loop" {
     );
     try testing.expectEqualStrings("[99, 20, :xval, :yval]", v.cast(RString).slice());
 }
+
+test "numbered parameters bind _1.._9 in blocks and lambdas" {
+    const Process = @import("../process.zig").Process;
+    const RString = @import("../string.zig").RString;
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\def catch_err
+        \\  yield
+        \\rescue Exception => e
+        \\  e.message
+        \\end
+        \\def syntax_err(code)
+        \\  eval(code)
+        \\  false
+        \\rescue SyntaxError
+        \\  true
+        \\end
+        \\b9 = proc { [_1, _2, _3, _4, _5, _6, _7, _8, _9] }
+        \\[
+        \\  [-> { _1 }.parameters, -> { _2 }.parameters, proc { _1 }.parameters, proc { _2 }.parameters, proc { _1 }.parameters(lambda: true), -> { _1 }.parameters(lambda: false)],
+        \\  [-> { _1 }.arity, -> { _2 }.arity, proc { _9 }.arity],
+        \\  [-> { _1 }.call("a"), proc { [_1, _2] }.call("a"), proc { [_1, _2] }.call("a", "b"), proc { [_1, _2] }.call([1, 2]), [[10, 20]].map { _1 + _2 }.first],
+        \\  b9.call(1, 2, 3, 4, 5, 6, 7, 8, 9),
+        \\  -> { _2; binding.local_variables }.call(1, 2),
+        \\  proc { _2; binding.implicit_parameters }.call(1, 2),
+        \\  proc { _2; [binding.implicit_parameter_defined?(:_1), binding.implicit_parameter_defined?("_2"), binding.implicit_parameter_defined?(:_3)] }.call(1, 2),
+        \\  proc { _2; [binding.implicit_parameter_get(:_1), binding.implicit_parameter_get("_2")] }.call(10, 20),
+        \\  [
+        \\    catch_err { proc { _1; binding.local_variable_get(:_1) }.call(1) },
+        \\    catch_err { proc { _1; binding.local_variable_set(:_1, 2) }.call(1) },
+        \\    catch_err { proc { _1; binding.local_variable_defined?(:_1) }.call(1) },
+        \\    catch_err { proc { _2; binding.implicit_parameter_get(:_3) }.call(1, 2) },
+        \\    catch_err { proc { _1; binding.implicit_parameter_get(:a) }.call(1) },
+        \\    catch_err { proc { _1; binding.implicit_parameter_get(1) }.call(1) },
+        \\  ],
+        \\  [
+        \\    syntax_err("-> { _1; -> { _2 } }"),
+        \\    syntax_err("_1 = 0"),
+        \\    syntax_err("-> () { _1 }"),
+        \\    syntax_err("-> (x) { _1 }"),
+        \\    syntax_err("proc { || _1 }"),
+        \\    syntax_err("proc { |x| _1 }"),
+        \\  ],
+        \\  proc { _1; eval("-> { _1 }.call(99)") }.call(1),
+        \\  -> { defined?(_1) }.call(1),
+        \\].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[[[[:req, :_1]], [[:req, :_1], [:req, :_2]], [[:opt, :_1]], [[:opt, :_1], [:opt, :_2]], [[:req, :_1]], [[:opt, :_1]]], [1, 2, 9], ["a", ["a", nil], ["a", "b"], [1, 2], 30], [1, 2, 3, 4, 5, 6, 7, 8, 9], [:b9], [:_1, :_2], [true, true, false], [10, 20], ["numbered parameter '_1' is not a local variable", "numbered parameter '_1' is not a local variable", "numbered parameter '_1' is not a local variable", "implicit parameter '_3' is not defined for binding", "'a' is not an implicit parameter", "1 is not a symbol nor a string"], [true, true, true, true, true, true], 99, "local-variable"]
+    , v.cast(RString).slice());
+}
+
 
 test "begin-while with unconditionally terminating body returns cleanly" {
     const Process = @import("../process.zig").Process;
