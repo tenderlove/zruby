@@ -12537,6 +12537,24 @@ test "two flip-flops in one scope keep independent state" {
     try testing.expectEqual(Value.fromInt(24), result);
 }
 
+test "a flip-flop in an eval keeps its state in the eval's own frame" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const result = try vm.evalString(mem,
+        \\out = []
+        \\src = "proc { |i| out << i if (i == 4)..(i == 7) }"
+        \\a = eval src
+        \\b = eval src
+        \\6.times(&a)
+        \\6.times(&b)
+        \\eval "3.times { |i| out << i if (i == 1)..(i == 1) }", binding
+        \\out.inspect
+    );
+    try testing.expectEqualStrings("[4, 5, 4, 5, 1]", result.cast(RString).slice());
+}
+
 test "local variable ||=" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);

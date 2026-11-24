@@ -4350,10 +4350,11 @@ pub const Compiler = struct {
         // (exclusive-end flag) waits at least one more pass.
         const two_dot = (node.*.base.flags & c.PM_RANGE_FLAGS_EXCLUDE_END) == 0;
 
-        // The owning non-block scope and the env depth out to it.
+        // The owning non-block scope and the env depth out to it. An `eval` owns its
+        // own: the scopes past it are frames that already exist, with no slot to add.
         var owning = scope;
         var depth: u16 = 0;
-        while (owning.is_block) : (depth += 1) owning = owning.parent orelse return cc.notImplemented(@ptrCast(node), "a flip-flop in a block with no enclosing method");
+        while (owning.is_block and !owning.is_eval) : (depth += 1) owning = owning.parent orelse return cc.notImplemented(@ptrCast(node), "a flip-flop in a block with no enclosing method");
 
         const gop = try owning.flip_flops.getOrPut(owning.arena.allocator(), @intFromPtr(node));
         if (!gop.found_existing) {
