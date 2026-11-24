@@ -924,8 +924,8 @@ pub const Scope = struct {
 
     /// `pushIsType` for a caller that already has the whole set — a reader
     /// rebuilding an `istype` gets one, since that is what the instruction stores.
-    pub fn pushIsTypeSet(self: *Scope, in: *Insn, types: TypeSet) !*Insn {
-        return try self.pushInsn(.{ .istype = .{ .in = in, .types = types } });
+    pub fn pushIsTypeSet(self: *Scope, in: *Insn, types: TypeSet, class: ?*Insn) !*Insn {
+        return try self.pushInsn(.{ .istype = .{ .in = in, .types = types, .class = class } });
     }
 
     pub fn pushNot(self: *Scope, in: *Insn) !*Insn {

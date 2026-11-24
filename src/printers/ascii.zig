@@ -516,9 +516,9 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
             try w.print(", ", .{});
             try printOpnd(i.value, w);
         },
-        .checkdecl => |i| {
+        inline .checkdecl, .istype => |i, tag| {
             try printOpnd(insn, w);
-            try w.print(" = checkdecl ", .{});
+            try w.print(" = {s} ", .{@tagName(tag)});
             try printOpnd(i.in, w);
             if (i.class) |k| {
                 try w.print(", ", .{});

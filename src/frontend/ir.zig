@@ -613,9 +613,12 @@ pub const Instruction = union(InstructionName) {
         in: *Insn,
     },
 
+    /// Whether `in` has one of `types`' atoms or is a kind of `class`: `checkdecl`'s
+    /// test, without the raise.
     istype: struct {
         in: *Insn,
         types: TypeSet,
+        class: ?*Insn = null,
     },
 
     /// Asserts `in` is one of `types`'s atoms. A builtin method's `self` guard also
@@ -806,7 +809,6 @@ pub const Instruction = union(InstructionName) {
             .lte,
             .lt,
             .not,
-            .istype,
             .guardtype,
             .demote,
             .fixsign,
@@ -881,6 +883,7 @@ pub const Instruction = union(InstructionName) {
             .checktype, .checkcmp => Effect.writeOnly(.Raise),
             // The same, and `kind_of?` reads the class's ancestry.
             .checkdecl => .{ .read = .{ .b = effect.bits.Heap }, .write = .{ .b = effect.bits.Raise } },
+            .istype => |x| if (x.class == null) .Empty else Effect.readOnly(.Heap),
 
             // Defining a method allocates the entry and can `Raise` — FrozenError
             // on a frozen class, and the `method_added` hook is arbitrary Ruby, so

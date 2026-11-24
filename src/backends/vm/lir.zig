@@ -133,7 +133,7 @@ pub const LirInsn = union(enum) {
     not: struct { dst: Reg, src: Reg },
     intern: struct { dst: Reg, src: Reg },
     eql: struct { dst: Reg, lhs: Reg, rhs: Reg },
-    istype: struct { dst: Reg, src: Reg, types: object.TypeSet },
+    istype: struct { dst: Reg, src: Reg, class: ?Reg = null, types: object.TypeSet },
     checktype: struct { dst: Reg, src: Reg, types: object.TypeSet },
     checkcmp: struct { dst: Reg, src: Reg, lhs: Reg, rhs: Reg },
     checkdecl: struct { dst: Reg, src: Reg, class: ?Reg, types: object.TypeSet },
@@ -327,6 +327,7 @@ pub const LirInsn = union(enum) {
             },
             .istype => |x| {
                 op.read(x.src);
+                if (x.class) |k| op.read(k);
                 op.writes(x.dst);
             },
             .checktype => |x| {
@@ -1096,11 +1097,16 @@ const LirAssembler = struct {
                 .lhs = try site.read(x.lhs),
                 .rhs = try site.read(x.rhs),
             } }),
-            .istype => |x| try self.append(mem, insn, .{ .istype = .{
-                .dst = site.write(insn),
-                .src = try site.read(x.in),
-                .types = x.types,
-            } }),
+            .istype => |x| {
+                const dst = site.write(insn);
+                const src = try site.read(x.in);
+                try self.append(mem, insn, .{ .istype = .{
+                    .dst = dst,
+                    .src = src,
+                    .class = if (x.class) |k| try site.read(k) else null,
+                    .types = x.types,
+                } });
+            },
             // `dropGuards` took every one out before register allocation.
             .guardtype, .demote => unreachable,
             .checktype => |x| try self.append(mem, insn, .{ .checktype = .{
@@ -2733,6 +2739,10 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try w.print(", ", .{});
             try writeReg(x.src, w);
             try w.print(", {f}", .{x.types});
+            if (x.class) |k| {
+                try w.print(" or kind of ", .{});
+                try writeReg(k, w);
+            }
         },
         .checktype => |x| {
             try writeReg(x.dst, w);

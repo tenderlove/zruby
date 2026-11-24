@@ -611,7 +611,7 @@ const Lifter = struct {
             .gt => try scope.pushGt(args[0], args[1]),
             .lte => try scope.pushLte(args[0], args[1]),
             .lt => try scope.pushLt(args[0], args[1]),
-            .istype => |x| try scope.pushIsTypeSet(args[0], x.types),
+            .istype => |x| try scope.pushIsTypeSet(args[0], x.types, if (x.class != null) args[1] else null),
             .checktype => |x| try scope.pushCheckType(args[0], x.types),
             .checkcmp => try scope.pushCheckCmp(args[0], args[1], args[2]),
             .checkdecl => |x| try scope.pushCheckDecl(args[0], x.types, if (x.class != null) args[1] else null),

@@ -2355,8 +2355,10 @@ pub const VM = struct {
                 continue :vm v.step(publish, pc);
             },
             .istype => {
-                const x: GuardType = @bitCast(v.words[pc]);
-                regs[x.dst] = Value.fromBool(object.TypeSet.atomIn(regs[x.src], x.types));
+                const x: IsType = @bitCast(v.words[pc]);
+                const src = regs[x.src];
+                regs[x.dst] = Value.fromBool(object.TypeSet.atomIn(src, x.types) or
+                    (x.class != IsType.no_class and self.rt.isKindOf(src, regs[x.class])));
                 pc += 1;
                 continue :vm v.step(publish, pc);
             },
@@ -4319,7 +4321,6 @@ const op_count = @typeInfo(Op).@"enum".field_names.len;
 pub const Mov = bitpack struct(u64) { op: Op, dst: u8, src: u8, _pad: u40 = 0 };
 pub const CheckType = bitpack struct(u64) { op: Op, dst: u8, src: u8, types: object.TypeSet.Bits, _pad: @Int(.unsigned, 40 - @bitSizeOf(object.TypeSet.Bits)) = 0 };
 pub const CheckCmp = bitpack struct(u64) { op: Op, dst: u8, src: u8, lhs: u8, rhs: u8, _pad: u24 = 0 };
-pub const GuardType = bitpack struct(u64) { op: Op, dst: u8, src: u8, types: object.TypeSet.Bits, _pad: @Int(.unsigned, 40 - @bitSizeOf(object.TypeSet.Bits)) = 0 };
 /// `class` is `no_class` when only atoms are accepted.
 pub const CheckDecl = bitpack struct(u64) {
     op: Op,
@@ -4331,6 +4332,7 @@ pub const CheckDecl = bitpack struct(u64) {
 
     pub const no_class: u8 = 0xff;
 };
+pub const IsType = CheckDecl;
 
 /// Whether `v` has one of the atoms in `bits`. Deliberately `noinline`: `run` is one huge
 /// function whose Debug stack frame is already huge, and every local inlined into it
@@ -4481,7 +4483,7 @@ pub const Encoded = union(Op) {
     not: Mov,
     intern: Mov,
     eql: Eql,
-    istype: GuardType,
+    istype: IsType,
     checktype: CheckType,
     checkcmp: CheckCmp,
     checkdecl: CheckDecl,
@@ -4862,7 +4864,13 @@ const Pools = struct {
                 .lhs = try p.reg(x.lhs),
                 .rhs = try p.reg(x.rhs),
             }),
-            .istype => |x| @bitCast(GuardType{ .op = .istype, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .types = x.types.toBits() }),
+            .istype => |x| @bitCast(IsType{
+                .op = .istype,
+                .dst = try p.reg(x.dst),
+                .src = try p.reg(x.src),
+                .class = if (x.class) |k| try p.reg(k) else IsType.no_class,
+                .types = x.types.toBits(),
+            }),
             .checktype => |x| @bitCast(CheckType{ .op = .checktype, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .types = x.types.toBits() }),
             .checkcmp => |x| @bitCast(CheckCmp{
                 .op = .checkcmp,
@@ -5776,7 +5784,12 @@ pub fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir
         .lt => |x| .{ .lt = .{ .dst = x.dst, .lhs = x.lhs, .rhs = x.rhs } },
         .not => |x| .{ .not = .{ .dst = x.dst, .src = x.src } },
         .intern => |x| .{ .intern = .{ .dst = x.dst, .src = x.src } },
-        .istype => |x| .{ .istype = .{ .dst = x.dst, .src = x.src, .types = .fromBits(x.types) } },
+        .istype => |x| .{ .istype = .{
+            .dst = x.dst,
+            .src = x.src,
+            .class = if (x.class == IsType.no_class) null else x.class,
+            .types = .fromBits(x.types),
+        } },
         .checktype => |x| .{ .checktype = .{ .dst = x.dst, .src = x.src, .types = .fromBits(x.types) } },
         .checkcmp => |x| .{ .checkcmp = .{ .dst = x.dst, .src = x.src, .lhs = x.lhs, .rhs = x.rhs } },
         .checkdecl => |x| .{ .checkdecl = .{
@@ -6397,6 +6410,7 @@ test "every instruction survives a trip through the ISeq" {
         .{ .intern = .{ .dst = 1, .src = 2 } },
         .{ .eql = .{ .dst = 1, .lhs = 2, .rhs = 3 } },
         .{ .istype = .{ .dst = 1, .src = 2, .types = types } },
+        .{ .istype = .{ .dst = 1, .src = 2, .class = 3, .types = types } },
         .{ .checktype = .{ .dst = 1, .src = 2, .types = types } },
         .{ .checkcmp = .{ .dst = 1, .src = 2, .lhs = 3, .rhs = 4 } },
         .{ .checkdecl = .{ .dst = 1, .src = 2, .class = 3, .types = types } },
@@ -8181,6 +8195,9 @@ test "overloaded RBS annotations check the overload the call's shape picks" {
     defer vm.deinit(mem);
 
     _ = try vm.evalString(mem,
+        \\ class A; end
+        \\ class B; end
+        \\ class Sub < A; end
         \\ class Foo
         \\   #: () -> Integer
         \\   #: (Integer) -> Array[Integer]
@@ -8201,6 +8218,24 @@ test "overloaded RBS annotations check the overload the call's shape picks" {
         \\   end
         \\
         \\   #: (Integer) -> Integer
+        \\   #: (String) -> String
+        \\   def lies x
+        \\     x.is_a?(Integer) ? x.to_s : x.size
+        \\   end
+        \\
+        \\   #: (A) -> Symbol
+        \\   #: (B) -> String
+        \\   def cls x
+        \\     x.is_a?(A) ? :a : "b"
+        \\   end
+        \\
+        \\   #: (Integer, Integer) -> Integer
+        \\   #: (String, String) -> String
+        \\   def pair a, b
+        \\     a
+        \\   end
+        \\
+        \\   #: (Integer) -> Integer
         \\   #: (Integer, key: String) -> String
         \\   def kw a, key: nil
         \\     key ? a : a.to_s
@@ -8213,13 +8248,22 @@ test "overloaded RBS annotations check the overload the call's shape picks" {
         \\   end
         \\ end
     );
-    try testing.expectEqualStrings("[1, [2], 3, \"s\", 1]", (try vm.evalString(mem, "[Foo.new.first, Foo.new.first(2), Foo.new.same(3), Foo.new.same('s'), Foo.new.blk].inspect")).cast(RString).slice());
+    try testing.expectEqualStrings("[1, [2], 3, \"s\", 1, :a, \"b\", 1, \"a\"]", (try vm.evalString(mem,
+        \\ f = Foo.new
+        \\ [f.first, f.first(2), f.same(3), f.same('s'), f.blk, f.cls(Sub.new), f.cls(B.new), f.pair(1, 2), f.pair('a', 'b')].inspect
+    )).cast(RString).slice());
 
     const cases = [_][2][]const u8{
         .{ "Foo.new.first('2')", "expected Integer, got String" },
         .{ "Foo.new.swapped", "expected Integer, got Array" },
         .{ "Foo.new.swapped(1)", "expected Array, got Integer" },
         .{ "Foo.new.same(:x)", "expected Integer | String, got Symbol" },
+        // Each overload's own return type, for the overload the argument picked.
+        .{ "Foo.new.lies(1)", "expected Integer, got String" },
+        .{ "Foo.new.lies('s')", "expected String, got Integer" },
+        .{ "Foo.new.cls(1)", "expected A, got Integer" },
+        // Each argument passes some overload, but no one overload takes both.
+        .{ "Foo.new.pair(1, 'b')", "expected Integer, got String" },
         .{ "Foo.new.kw(1)", "expected Integer, got String" },
         .{ "Foo.new.kw(1, key: 2)", "expected String, got Integer" },
         .{ "Foo.new.kw(1, key: 'k')", "expected String, got Integer" },

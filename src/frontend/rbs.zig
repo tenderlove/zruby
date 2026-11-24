@@ -61,22 +61,42 @@ pub const Shape = struct {
 };
 
 /// A call that filled the first `given` optional positionals, and the optional
-/// keywords whose bits are set in `kw_given` (in `Shape.optional_keywords` order), is
-/// checked against what every overload accepting that call says.
+/// keywords whose bits are set in `kw_given` (in `Shape.optional_keywords` order).
+/// `params` and `ret` are what any overload accepting the call says; `overloads`, when
+/// there's more than one, are those overloads in order, for the call to pick the first
+/// its arguments pass.
 pub const ShapeCheck = struct {
     given: usize,
     kw_given: u64,
     params: []const Param,
     ret: ?Check,
+    overloads: []const Choice = &.{},
 
     pub fn sameChecks(a: ShapeCheck, b: ShapeCheck) bool {
-        if (!sameCheck(a.ret, b.ret) or a.params.len != b.params.len) return false;
-        for (a.params, b.params) |x, y| {
-            if (!std.mem.eql(u8, x.name, y.name) or !sameCheck(x.check, y.check)) return false;
-        }
+        if (!(Choice{ .params = a.params, .ret = a.ret }).same(.{ .params = b.params, .ret = b.ret })) return false;
+        if (a.overloads.len != b.overloads.len) return false;
+        for (a.overloads, b.overloads) |x, y| if (!x.same(y)) return false;
         return true;
     }
 };
+
+pub const Choice = struct {
+    params: []const Param,
+    ret: ?Check,
+
+    fn same(a: Choice, b: Choice) bool {
+        if (!sameCheck(a.ret, b.ret)) return false;
+        return sameParams(a.params, b.params);
+    }
+};
+
+fn sameParams(a: []const Param, b: []const Param) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| {
+        if (!std.mem.eql(u8, x.name, y.name) or !sameCheck(x.check, y.check)) return false;
+    }
+    return true;
+}
 
 pub fn sameCheck(a: ?Check, b: ?Check) bool {
     const x = a orelse return b == null;
@@ -205,31 +225,56 @@ fn shapeChecks(arena: std.mem.Allocator, overloads: []const Overload, shape: Sha
         for (0..@as(u64, 1) << @intCast(shape.optional_keywords.len)) |kw_given| {
             @memset(slots, .none);
             var ret: Merge = .none;
-            var matched = false;
+            var choices: std.ArrayList(Choice) = .empty;
+            // Each overload's own checks, kept apart, with the same slots reused.
+            const own = try arena.alloc(Merge, slots.len);
             for (overloads) |o| {
                 if (!o.accepts(n, shape, kw_given)) continue;
-                matched = true;
-                for (0..n) |i| slots[i].add(o.positional(i, n));
+                @memset(own, .none);
+                for (0..n) |i| own[i].add(o.positional(i, n));
                 for (shape.keywords, n..) |name, i| {
-                    if (keywordGiven(shape, name, kw_given)) slots[i].add(o.keyword(name));
+                    if (keywordGiven(shape, name, kw_given)) own[i].add(o.keyword(name));
                 }
+                for (own, slots) |x, *slot| if (x != .none) slot.add(x.get());
                 ret.add(o.ret);
+
+                const params = try slotParams(arena, shape, n, given, own);
+                // An overload taking what an earlier one takes only widens its return.
+                for (choices.items) |*ch| {
+                    if (!sameParams(ch.params, params)) continue;
+                    var widened: Merge = if (ch.ret) |prev| .{ .check = prev } else .unchecked;
+                    widened.add(o.ret);
+                    ch.ret = widened.get();
+                    break;
+                } else try choices.append(arena, .{ .params = params, .ret = o.ret });
             }
-            if (!matched) {
+            if (choices.items.len == 0) {
                 try warnings.append(arena, try noOverloadMessage(arena, shape, n, kw_given));
                 return &.{};
             }
 
-            var params: std.ArrayList(Param) = .empty;
-            for (0..n) |i| if (slots[i].get()) |ck| {
-                const name = if (i < r) shape.requireds[i] else if (i < r + given) shape.optionals[i - r] else shape.posts[i - r - given];
-                try params.append(arena, .{ .name = name, .check = ck });
-            };
-            for (shape.keywords, n..) |name, i| if (slots[i].get()) |ck| try params.append(arena, .{ .name = name, .check = ck });
-            try out.append(arena, .{ .given = given, .kw_given = kw_given, .params = params.items, .ret = ret.get() });
+            try out.append(arena, .{
+                .given = given,
+                .kw_given = kw_given,
+                .params = try slotParams(arena, shape, n, given, slots),
+                .ret = ret.get(),
+                .overloads = if (choices.items.len > 1) choices.items else &.{},
+            });
         }
     }
     return out.items;
+}
+
+/// The checked ones among `slots`: a call's `n` positionals, then the method's keywords.
+fn slotParams(arena: std.mem.Allocator, shape: Shape, n: usize, given: usize, slots: []const Merge) Error![]const Param {
+    const r = shape.requireds.len;
+    var params: std.ArrayList(Param) = .empty;
+    for (0..n) |i| if (slots[i].get()) |ck| {
+        const name = if (i < r) shape.requireds[i] else if (i < r + given) shape.optionals[i - r] else shape.posts[i - r - given];
+        try params.append(arena, .{ .name = name, .check = ck });
+    };
+    for (shape.keywords, n..) |name, i| if (slots[i].get()) |ck| try params.append(arena, .{ .name = name, .check = ck });
+    return params.items;
 }
 
 fn noOverloadMessage(arena: std.mem.Allocator, shape: Shape, n: usize, kw_given: u64) Error![]const u8 {
@@ -666,16 +711,21 @@ test "overloads check each call shape against the overloads that accept it" {
     try testing.expect(by_count.shapes[1].ret.?.atoms.isOnly(.array));
     try testing.expect(by_count.ret.?.atoms.eql(int.meet(.initOne(.array))));
 
-    // Two overloads taking the same call: either one's types pass.
-    const by_type = try read(arena.allocator(), &.{ "#: (Integer) -> Integer", "#: (String) -> String" }, .{
+    // Two overloads taking the same call: the call picks between them, in order.
+    const by_type = try read(arena.allocator(), &.{ "#: (Integer) -> Integer", "#: (String) -> String", "#: (Integer) -> Symbol" }, .{
         .requireds = &.{"x"},
         .optionals = &.{},
         .posts = &.{},
         .keywords = &.{},
     });
     try testing.expectEqual(1, by_type.shapes.len);
-    try testing.expect(by_type.shapes[0].params[0].check.atoms.eql(int.meet(.initOne(.string))));
-    try testing.expect(by_type.shapes[0].ret.?.atoms.eql(int.meet(.initOne(.string))));
+    const sc = by_type.shapes[0];
+    try testing.expect(sc.params[0].check.atoms.eql(int.meet(.initOne(.string))));
+    try testing.expectEqual(2, sc.overloads.len);
+    try testing.expect(sc.overloads[0].params[0].check.atoms.eql(int));
+    // The third takes what the first does, so it only widens the first's return.
+    try testing.expect(sc.overloads[0].ret.?.atoms.eql(int.meet(.initOne(.symbol))));
+    try testing.expect(sc.overloads[1].params[0].check.atoms.isOnly(.string));
 
     const by_keyword = try read(arena.allocator(), &.{ "#: (Integer) -> Integer", "#: (Integer, key: String) -> String" }, .{
         .requireds = &.{"a"},

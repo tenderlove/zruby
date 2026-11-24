@@ -1627,7 +1627,7 @@ pub const Compiler = struct {
     fn beginNilSkip(scope: *Scope, recv: *Insn) !*BasicBlock {
         const do_it = try scope.newBlock();
         const skip = try scope.newBlock();
-        try scope.pushCond(try scope.pushIsTypeSet(recv, .initOne(.nil)), skip, do_it);
+        try scope.pushCond(try scope.pushIsTypeSet(recv, .initOne(.nil), null), skip, do_it);
         try scope.sealBlock(do_it);
         try scope.sealBlock(skip);
         scope.setCurrentBlock(do_it);
@@ -1976,7 +1976,7 @@ pub const Compiler = struct {
         const already = try scope.newBlock();
         const coerce = try scope.newBlock();
         const merge = try scope.newBlock();
-        try scope.pushCond(try scope.pushIsTypeSet(value, passes), already, coerce);
+        try scope.pushCond(try scope.pushIsTypeSet(value, passes, null), already, coerce);
         try scope.sealBlock(already);
         try scope.sealBlock(coerce);
 
@@ -3098,6 +3098,8 @@ pub const Compiler = struct {
         var it = prism.leadingComments(cc.parser, @ptrCast(def));
         while (it.next()) |cm| try comments.append(cc.allocator, cm.text);
         if (comments.items.len == 0) return;
+        // Read upward from the `def`; overloads are tried in the order written.
+        std.mem.reverse([]const u8, comments.items);
 
         // The instruction arena, which the strings have to outlive the compile in.
         const arena = scope.arena.allocator();
@@ -3114,19 +3116,13 @@ pub const Compiler = struct {
             try cc.checkParams(scope, declared.params);
             if (declared.shapes.len > 0) {
                 var rets: std.ArrayList(?rbs.Check) = .empty;
-                for (declared.shapes) |sc| {
-                    for (rets.items) |r| {
-                        if (rbs.sameCheck(r, sc.ret)) break;
-                    } else try rets.append(arena, sc.ret);
-                }
-                if (rets.items.len > 1) {
-                    scope.return_checks = rets.items;
-                    scope.return_choice = try scope.freshVar();
-                }
+                scope.return_choice = try scope.freshVar();
                 const done = try scope.newBlock();
-                try cc.checkShapes(scope, declared.shapes, .{ .opt_raws = opt_raws, .opt_kw_raws = opt_kw_raws, .done = done });
+                try cc.checkShapes(scope, declared.shapes, .{ .opt_raws = opt_raws, .opt_kw_raws = opt_kw_raws, .done = done, .rets = &rets });
                 try scope.sealBlock(done);
                 scope.setCurrentBlock(done);
+                // One return type for every call: the choices written are dead.
+                if (rets.items.len > 1) scope.return_checks = rets.items else scope.return_choice = null;
             }
             for (declared.warnings) |w| try cc.addWarning(prism.lineAt(cc.parser, def.*.base.location.start), w);
             scope.param_checks = declared.params;
@@ -3148,6 +3144,19 @@ pub const Compiler = struct {
         opt_raws: []const *Insn,
         opt_kw_raws: []const *Insn,
         done: *BasicBlock,
+        /// The distinct return types the calls take, in the instruction arena.
+        rets: *std.ArrayList(?rbs.Check),
+
+        fn choose(tree: ShapeTree, scope: *Scope, ret: ?rbs.Check) !void {
+            const which = for (tree.rets.items, 0..) |r, i| {
+                if (rbs.sameCheck(r, ret)) break i;
+            } else blk: {
+                try tree.rets.append(scope.arena.allocator(), ret);
+                break :blk tree.rets.items.len - 1;
+            };
+            try scope.writeVariable(scope.return_choice.?, scope.currentBlock(), try scope.pushLoadi(which));
+            try scope.pushJump(tree.done);
+        }
     };
 
     /// Branches on which optionals the caller passed until the shapes left all check
@@ -3156,17 +3165,7 @@ pub const Compiler = struct {
     fn checkShapes(cc: *Compiler, scope: *Scope, shapes: []const rbs.ShapeCheck, tree: ShapeTree) !void {
         for (shapes[1..]) |sc| {
             if (!sc.sameChecks(shapes[0])) break;
-        } else {
-            try cc.checkParams(scope, shapes[0].params);
-            if (scope.return_choice) |v| {
-                const which = for (scope.return_checks, 0..) |r, i| {
-                    if (rbs.sameCheck(r, shapes[0].ret)) break i;
-                } else unreachable;
-                try scope.writeVariable(v, scope.currentBlock(), try scope.pushLoadi(which));
-            }
-            try scope.pushJump(tree.done);
-            return;
-        }
+        } else return cc.checkShape(scope, shapes[0], tree);
 
         // Shapes come grouped by positional count, keyword combinations within.
         const passed, const split = if (shapes[0].given != shapes[shapes.len - 1].given) blk: {
@@ -3193,6 +3192,34 @@ pub const Compiler = struct {
         try cc.checkShapes(scope, shapes[0..split], tree);
         scope.setCurrentBlock(present);
         try cc.checkShapes(scope, shapes[split..], tree);
+    }
+
+    /// The first of `sc`'s overloads whose types the arguments have, by test. When none
+    /// has them, the checks for what any overload takes, then for what the first takes,
+    /// raise for whichever argument fails.
+    fn checkShape(cc: *Compiler, scope: *Scope, sc: rbs.ShapeCheck, tree: ShapeTree) !void {
+        for (sc.overloads) |choice| {
+            if (choice.params.len == 0) return tree.choose(scope, choice.ret);
+            const next = try scope.newBlock();
+            for (choice.params) |p| {
+                const v = scope.paramVar(p.name) orelse continue;
+                const val = try scope.readVariable(v, scope.currentBlock());
+                const class = if (p.check.class) |path| try cc.annotationConstant(scope, path) else null;
+                const pass = try scope.newBlock();
+                try scope.pushCond(try scope.pushIsTypeSet(val, p.check.atoms, class), pass, next);
+                try scope.sealBlock(pass);
+                scope.setCurrentBlock(pass);
+            }
+            try tree.choose(scope, choice.ret);
+            try scope.sealBlock(next);
+            scope.setCurrentBlock(next);
+        }
+        try cc.checkParams(scope, sc.params);
+        if (sc.overloads.len > 0) {
+            try cc.checkParams(scope, sc.overloads[0].params);
+            return tree.choose(scope, sc.overloads[0].ret);
+        }
+        try tree.choose(scope, sc.ret);
     }
 
     /// `val`, checked against the return type `target` declares, from a return in `scope`.

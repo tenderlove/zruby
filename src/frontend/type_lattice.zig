@@ -624,7 +624,10 @@ pub fn narrowBranches(arena: std.mem.Allocator, rpo: []const *BasicBlock, types:
             const t = tested.data.istype;
             const value = t.in.resolve();
             const set = types[value.id];
-            if (try narrowEdge(arena, rpo, dom, c.truthy, c.falsy, value, set, set.intersect(t.types))) narrowed += 1;
+            // A kind of `class` passes too, whatever its atom.
+            if (t.class == null) {
+                if (try narrowEdge(arena, rpo, dom, c.truthy, c.falsy, value, set, set.intersect(t.types))) narrowed += 1;
+            }
             // Everything but a few atoms is still nearly everything.
             if (!set.hasEveryAtom()) {
                 if (try narrowEdge(arena, rpo, dom, c.falsy, c.truthy, value, set, set.without(t.types))) narrowed += 1;
@@ -716,7 +719,7 @@ pub fn fold(arena: std.mem.Allocator, rpo: []const *BasicBlock, types: []const T
                     const overlap = set.intersect(x.types);
                     if (overlap.eql(set)) {
                         insn.data = .{ .loadtrue = .{} };
-                    } else if (overlap.isBottom()) {
+                    } else if (overlap.isBottom() and x.class == null) {
                         insn.data = .{ .loadfalse = .{} };
                     } else continue;
                     folded += 1;
