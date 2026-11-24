@@ -377,7 +377,7 @@ test "another Ractor reads a class's constants and class variables only when the
         \\class Greeter
         \\  LIST = ["hi"]
         \\  FROZEN = ["hi".freeze].freeze
-        \\  SHALLOW = ["hi"].freeze
+        \\  SHALLOW = [+"hi"].freeze
         \\  MADE = Ractor.make_shareable([{a: "hi"}])
         \\  @@names = ["x"]
         \\  @@count = 1

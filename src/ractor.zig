@@ -1154,12 +1154,12 @@ test "make_shareable deep-freezes what an object reaches, and shareable? follows
     const proc = try @import("process.zig").Process.init(mem);
     defer proc.deinit(mem);
     const out = try proc.evalString(mem,
-        \\h = {a: ["x", {b: "y"}]}
+        \\h = {a: [+"x", {b: +"y"}]}
         \\o = Object.new
-        \\o.instance_variable_set(:@s, "s")
+        \\o.instance_variable_set(:@s, +"s")
         \\S = Struct.new(:a)
-        \\st = S.new("q")
-        \\before = [Ractor.shareable?(h), Ractor.shareable?(["a".freeze].freeze), Ractor.shareable?(["a"].freeze)]
+        \\st = S.new(+"q")
+        \\before = [Ractor.shareable?(h), Ractor.shareable?(["a".freeze].freeze), Ractor.shareable?([+"a"].freeze)]
         \\made = [Ractor.make_shareable(h).equal?(h), Ractor.make_shareable(o), Ractor.make_shareable(st)]
         \\[before, h[:a][1][:b].frozen?, o.instance_variable_get(:@s).frozen?, st.a.frozen?,
         \\ Ractor.shareable?(h), Ractor.shareable?(o), Ractor.shareable?(1), Ractor.shareable?(String),
@@ -1284,7 +1284,7 @@ test "make_shareable takes a Proc's outer locals along only when they're shareab
     const out = try proc.evalString(mem,
         \\t = ->(&b) { b.() rescue $!.message.sub(/0x\h+/, "0x0") }
         \\a = 1
-        \\s = "str"
+        \\s = +"str"
         \\r = 2
         \\r = 3
         \\w = 4
@@ -1361,7 +1361,7 @@ test "Ractor.new runs its block on another Ractor, and value and join wait for i
         \\taken = begin; r.value; r.value; rescue Ractor::Error => e; e.message; end
         \\[r.join.equal?(r), taken, me.value.equal?(me), named.value, named.inspect.sub(/#\d+/, "#N"),
         \\ Ractor.current.equal?(Ractor.main), Ractor.main.inspect, Ractor.count, Ractor.shareable?(r),
-        \\ Ractor.new { "made here" }.value.frozen?, Ractor.new { Thread.new { :inner }.value }.value,
+        \\ Ractor.new { +"made here" }.value.frozen?, Ractor.new { Thread.new { :inner }.value }.value,
         \\ Ractor.new { Ractor.new { :nested }.value }.value].inspect
     );
     try testing.expectEqualStrings(
@@ -1434,7 +1434,7 @@ test "Ractor.new copies unshareable arguments, keeping shared and cyclic referen
         \\class Foo; def initialize = (@a = "x"; @b = [1]); def ab = [@a, @b]; end
         \\class MyA < Array; end
         \\S = Struct.new(:x, :y)
-        \\s = "hi"
+        \\s = +"hi"
         \\cyc = [s, s]; cyc << cyc
         \\h = Hash.new(5); h[[1]] = s
         \\idh = {}.compare_by_identity; idh["k"] = 1
@@ -1868,6 +1868,24 @@ test "Ractors racing coderange caching with object_id on shared strings do not c
         \\ids1 = r2.value
         \\ids2 = r3.value
         \\[a == Array.new(1000) { |i| i.even? }, ids1 == ids2, ids1 == strs.map(&:object_id)].inspect
+    );
+    try testing.expectEqualStrings(
+        "[true, true, true]",
+        out.cast(RString).slice(),
+    );
+}
+
+test "shared Regexps compile alt encoding lock-free without mutating across Ractors" {
+    const mem = testing.allocator;
+    const proc = try @import("process.zig").Process.init(mem);
+    defer proc.deinit(mem);
+    const out = try proc.evalString(mem,
+        \\res = Ractor.make_shareable(Array.new(100) { /[[:alpha:]]+/ })
+        \\r1 = Ractor.new(res) { |arr| Ractor.receive; arr.map { |re| re.match?("123é") } }
+        \\r2 = Ractor.new(res) { |arr| Ractor.receive; arr.map { |re| re.match?("123\xe9".b) } }
+        \\r3 = Ractor.new(res) { |arr| Ractor.receive; arr.map { |re| re.match?("abc") } }
+        \\[r1, r2, r3].each { |r| r << :go }
+        \\[r1.value.all?, r2.value.none?, r3.value.all?].inspect
     );
     try testing.expectEqualStrings(
         "[true, true, true]",

@@ -1227,7 +1227,7 @@ pub fn builtinIoGetc(rt: *Runtime, recv: Value) Error!Value {
     } else if (encoding.Enc.of(ext) == null and (first >= 0x80 or !encoding.get(ext).asciiCompatible())) {
         // The transcoder is what knows where a character in `ext` ends.
         while (len < buf.len) {
-            if (try transcode.allocateConvertedString(rt.mem, &rt.transcoders, encoding.name(ext), "UTF-8", buf[0..len])) |one| {
+            if (try transcode.allocateConvertedString(rt.mem, &rt.shared.transcoders, encoding.name(ext), "UTF-8", buf[0..len])) |one| {
                 rt.mem.free(one);
                 break;
             }

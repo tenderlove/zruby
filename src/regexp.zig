@@ -91,8 +91,11 @@ pub const RRegexp = struct {
     fields: Value = Value.qundef,
     /// The pattern source: a frozen `String`, carrying the encoding.
     src: Value,
-    /// `onig_new`'s result. libc memory, freed by `finalize`.
+    /// `onig_new`'s result for `encIndex()`. libc memory, freed by `finalize`.
     ptr: c.OnigRegex,
+    /// Lazily compiled pattern for the other encoding (UTF-8 vs binary), published
+    /// atomically so `ptr` and `encIndex()` never mutate in place.
+    alt_ptr: c.OnigRegex = null,
     /// `Regexp.new`'s `timeout:` in nanoseconds; 0 defers to `Regexp.timeout`.
     timeout_ns: u64 = 0,
 
@@ -148,14 +151,16 @@ pub const RRegexp = struct {
         return self.header.bits.payload.regexp.enc;
     }
 
-    /// Point the compiled pattern at the encoding `subject` needs, recompiling
-    /// if it is not already there. Only a `fixed_encoding?` regexp refuses.
+    /// Return a compiled pattern for `subject`'s encoding, lazily compiling
+    /// `alt_ptr` once for the other encoding instead of mutating `ptr` in place.
     ///
     /// Allocates nothing on the Zig heap, so a subject slice taken before the
     /// call is still good after it.
-    pub fn prepare(self: *RRegexp, rt: *Runtime, subject: Value) Error!void {
+    pub fn prepare(self: *RRegexp, rt: *Runtime, subject: Value) Error!c.OnigRegex {
         const want = try self.matchEncoding(rt, subject);
-        if (want == self.encIndex()) return;
+        if (want == self.encIndex()) return self.ptr;
+
+        if (@atomicLoad(c.OnigRegex, &self.alt_ptr, .acquire)) |cached| return cached;
 
         const enc = encodingFor(want);
         var buf: [c.ONIG_MAX_ERROR_MESSAGE_LEN]u8 = undefined;
@@ -163,9 +168,11 @@ pub const RRegexp = struct {
         const msg = try compile(self.src.cast(RString).slice(), enc, self.options(), &reg, &buf);
         if (msg.len != 0) return raiseBadPattern(rt, msg, self.src, self.options());
 
-        if (self.ptr) |old| c.onig_free(old);
-        self.ptr = reg;
-        self.header.bits.payload.regexp.enc = want;
+        if (@cmpxchgStrong(c.OnigRegex, &self.alt_ptr, null, reg, .release, .acquire)) |winner| {
+            c.onig_free(reg);
+            return winner;
+        }
+        return reg;
     }
 
     /// Which encoding to read `subject` in.
@@ -204,16 +211,16 @@ pub const RRegexp = struct {
     fn searchHeld(rt: *Runtime, re: handle.Ref, subject: handle.Ref, due: u64, at: usize, how: How, region: ?*c.OnigRegion) Error!c.OnigPosition {
         while (true) {
             const r = re.get().cast(RRegexp);
-            try r.prepare(rt, subject.get());
+            const reg = try r.prepare(rt, subject.get());
             const bytes = subject.get().cast(RString).slice();
             if (at > bytes.len) return c.ONIG_MISMATCH;
-            if (try r.exec(rt, due, bytes, at, how, region)) |pos| return pos;
+            if (try r.exec(rt, reg, due, bytes, at, how, region)) |pos| return pos;
             try rt.checkInterrupts();
         }
     }
 
     /// One Onigmo call over `bytes` from `at`. Null when an interrupt stopped it.
-    fn exec(self: *const RRegexp, rt: *Runtime, due: u64, bytes: []const u8, at: usize, how: How, region: ?*c.OnigRegion) Error!?c.OnigPosition {
+    fn exec(self: *const RRegexp, rt: *Runtime, reg: c.OnigRegex, due: u64, bytes: []const u8, at: usize, how: How, region: ?*c.OnigRegion) Error!?c.OnigPosition {
         var guard: MatchGuard = .{ .rt = rt, .deadline = due };
         const prev = match_guard;
         match_guard = &guard;
@@ -223,9 +230,9 @@ pub const RRegexp = struct {
         const str = bytes.ptr;
         const end = str + bytes.len;
         const pos = switch (how) {
-            .search => c.onig_search(self.ptr, str, end, str + at, end, region, c.ONIG_OPTION_NONE),
-            .anchored => c.onig_match(self.ptr, str, end, str + at, region, c.ONIG_OPTION_NONE),
-            .gpos => |g| c.onig_search_gpos(self.ptr, str, end, str + @min(g, bytes.len), str + at, end, region, c.ONIG_OPTION_NONE),
+            .search => c.onig_search(reg, str, end, str + at, end, region, c.ONIG_OPTION_NONE),
+            .anchored => c.onig_match(reg, str, end, str + at, region, c.ONIG_OPTION_NONE),
+            .gpos => |g| c.onig_search_gpos(reg, str, end, str + @min(g, bytes.len), str + at, end, region, c.ONIG_OPTION_NONE),
         };
         if (prof) |p| if (p.rt == rt) p.regexpMatch(rt.scheduler.current.serial, start, self.src.cast(RString).slice(), bytes.len);
         if (pos != c.ONIGERR_TIMEOUT) return pos;
@@ -235,6 +242,10 @@ pub const RRegexp = struct {
 
     pub fn finalize(v: Value) void {
         const re = v.cast(RRegexp);
+        if (re.alt_ptr) |alt| {
+            c.onig_free(alt);
+            re.alt_ptr = null;
+        }
         if (re.ptr) |p| {
             c.onig_free(p);
             re.ptr = null;
@@ -567,7 +578,7 @@ pub fn readBackref(rt: *Runtime, which: Backref) Error!Value {
 /// in place: `next` returns null with `interrupted` set, and the caller starts
 /// over once it has run.
 const Matcher = union(enum) {
-    re: struct { re: *RRegexp, due: u64, interrupted: bool = false },
+    re: struct { re: *RRegexp, reg: c.OnigRegex, due: u64, interrupted: bool = false },
     lit: []const u8,
 
     /// Byte range of the match at or after `from`, plus the group offsets when
@@ -575,7 +586,7 @@ const Matcher = union(enum) {
     fn next(self: *Matcher, rt: *Runtime, hay: []const u8, from: usize, region: *c.OnigRegion) Error!?struct { usize, usize } {
         switch (self.*) {
             .re => |*r| {
-                const pos = try r.re.exec(rt, r.due, hay, from, .search, region) orelse {
+                const pos = try r.re.exec(rt, r.reg, r.due, hay, from, .search, region) orelse {
                     r.interrupted = true;
                     return null;
                 };
@@ -625,8 +636,8 @@ const Matcher = union(enum) {
 fn matcherFor(rt: *Runtime, pattern: Value, subject: Value) Error!Matcher {
     if (isRegexp(pattern)) {
         const r = pattern.cast(RRegexp);
-        try r.prepare(rt, subject);
-        return .{ .re = .{ .re = r, .due = r.deadline(rt) } };
+        const reg = try r.prepare(rt, subject);
+        return .{ .re = .{ .re = r, .reg = reg, .due = r.deadline(rt) } };
     }
     if (pattern.isString()) {
         _ = try encoding.check(rt, subject, pattern);
@@ -730,7 +741,7 @@ fn expand(
                 // Ruby turns numbered backrefs off in a replacement once the
                 // pattern has named groups: `\1` then expands to nothing.
                 switch (m) {
-                    .re => |r| if (c.onig_noname_group_capture_is_active(r.re.ptr) == 0) continue,
+                    .re => |r| if (c.onig_noname_group_capture_is_active(r.reg) == 0) continue,
                     .lit => {},
                 }
                 break :blk repl[i] - '0';
@@ -765,7 +776,7 @@ fn expand(
                 i = close;
                 switch (m) {
                     .re => |r| {
-                        const n = c.onig_name_to_backref_number(r.re.ptr, name.ptr, name.ptr + name.len, null);
+                        const n = c.onig_name_to_backref_number(r.reg, name.ptr, name.ptr + name.len, null);
                         if (n < 1) return rt.raisef(rt.eIndexError, "undefined group name reference: {s}", .{name});
                         break :blk @intCast(n);
                     },
