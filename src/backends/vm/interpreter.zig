@@ -8205,12 +8205,6 @@ test "overloaded RBS annotations check the overload the call's shape picks" {
         \\     n ? [n] : 1
         \\   end
         \\
-        \\   #: () -> Integer
-        \\   #: (Integer) -> Array[Integer]
-        \\   def swapped n = nil
-        \\     n ? 1 : [n]
-        \\   end
-        \\
         \\   #: (Integer) -> Integer
         \\   #: (String) -> String
         \\   def same x
@@ -8238,7 +8232,7 @@ test "overloaded RBS annotations check the overload the call's shape picks" {
         \\   #: (Integer) -> Integer
         \\   #: (Integer, key: String) -> String
         \\   def kw a, key: nil
-        \\     key ? a : a.to_s
+        \\     key ? a.to_s : a
         \\   end
         \\
         \\   #: () -> Integer
@@ -8248,15 +8242,13 @@ test "overloaded RBS annotations check the overload the call's shape picks" {
         \\   end
         \\ end
     );
-    try testing.expectEqualStrings("[1, [2], 3, \"s\", 1, :a, \"b\", 1, \"a\"]", (try vm.evalString(mem,
+    try testing.expectEqualStrings("[1, [2], 3, \"s\", 1, :a, \"b\", 1, \"a\", 1, \"1\"]", (try vm.evalString(mem,
         \\ f = Foo.new
-        \\ [f.first, f.first(2), f.same(3), f.same('s'), f.blk, f.cls(Sub.new), f.cls(B.new), f.pair(1, 2), f.pair('a', 'b')].inspect
+        \\ [f.first, f.first(2), f.same(3), f.same('s'), f.blk, f.cls(Sub.new), f.cls(B.new), f.pair(1, 2), f.pair('a', 'b'), f.kw(1), f.kw(1, key: 'k')].inspect
     )).cast(RString).slice());
 
     const cases = [_][2][]const u8{
         .{ "Foo.new.first('2')", "expected Integer, got String" },
-        .{ "Foo.new.swapped", "expected Integer, got Array" },
-        .{ "Foo.new.swapped(1)", "expected Array, got Integer" },
         .{ "Foo.new.same(:x)", "expected Integer | String, got Symbol" },
         // Each overload's own return type, for the overload the argument picked.
         .{ "Foo.new.lies(1)", "expected Integer, got String" },
@@ -8264,14 +8256,41 @@ test "overloaded RBS annotations check the overload the call's shape picks" {
         .{ "Foo.new.cls(1)", "expected A, got Integer" },
         // Each argument passes some overload, but no one overload takes both.
         .{ "Foo.new.pair(1, 'b')", "expected Integer, got String" },
-        .{ "Foo.new.kw(1)", "expected Integer, got String" },
         .{ "Foo.new.kw(1, key: 2)", "expected String, got Integer" },
-        .{ "Foo.new.kw(1, key: 'k')", "expected String, got Integer" },
-        // A block can't tell which overload its method's call took, so its return
-        // passes for any of them.
-        .{ "Foo.new.blk(1)", "expected Integer | String, got Symbol" },
+        // A block returning from its method checks the overload the call picked.
+        .{ "Foo.new.blk(1)", "expected String, got Symbol" },
     };
     for (cases) |case| try testing.expectEqualStrings(case[1], try declFailure(vm, mem, case[0]));
+}
+
+test "each overload compiles a body that knows its own types" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+    const rt = vm.runtime();
+
+    // The `()` copy has `n = nil`, so it always returns `[nil]`.
+    try testing.expectError(error.RubyException, vm.evalString(mem,
+        \\ #: () -> Integer
+        \\ #: (Integer) -> Array[Integer]
+        \\ def swapped n = nil
+        \\   n ? 1 : [n]
+        \\ end
+    ));
+    try testing.expect(rt.errinfo.classOf() == rt.eTypeError);
+    try testing.expect(std.mem.endsWith(u8, rt.errinfo.cast(RException).message.cast(RString).slice(), "expected Integer, got Array"));
+
+    // Every copy shares a flip-flop's state slot, which each call starts off.
+    try testing.expectEqualStrings("[[1, 2], [3, 4], [\"a\", \"b\"]]", (try vm.evalString(mem,
+        \\ #: (Integer) -> Array[Integer]
+        \\ #: (String) -> Array[String]
+        \\ def ff x
+        \\   r = []
+        \\   [x, x.succ, x.succ.succ].each { |e| r << e if (e == x)..(e == x.succ) }
+        \\   r
+        \\ end
+        \\ [ff(1), ff(3), ff('a')].inspect
+    )).cast(RString).slice());
 }
 
 test "a failed declared-type check can't be rescued, but every ensure runs" {

@@ -590,7 +590,7 @@ pub const Function = struct {
         const folded = try type_lattice.fold(arena, rpo, types, bind);
         if (folded > 0) Scope.resolveAllOperands(rpo);
         // After the fold, which reads `types` by id and would miss a new guard's.
-        const narrowed = if (bind.trusted or bind.sealed) try type_lattice.narrowBranches(arena, rpo, types, dom) else 0;
+        const narrowed = try type_lattice.narrowBranches(arena, rpo, types, dom);
         if (folded + narrowed > 0) {
             insn_count.* = try numberInsns(rpo);
         } else if (bind.trusted or bind.sealed) {

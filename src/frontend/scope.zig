@@ -139,12 +139,11 @@ pub const Scope = struct {
     self_types: TypeSet = .bottom,
     self_guard: ?TypeSet = null,
     exact_self_guards: std.ArrayList(*Insn) = .empty,
-    /// The return type a user method declares, checked wherever it returns.
+    /// The return type a user method declares, checked wherever it returns. With
+    /// overloads, the one whose copy of the body is compiling.
     return_check: ?rbs.Check = null,
-    /// With overloads whose return types differ by call shape, one check per kind of
-    /// shape, and the variable holding which one this call made.
-    return_checks: []const ?rbs.Check = &.{},
-    return_choice: ?Var = null,
+    /// Each flip-flop's state slot, by node: every copy of an overloaded body shares it.
+    flip_flops: std.AutoHashMapUnmanaged(usize, u16) = .empty,
     param_checks: []const rbs.Param = &.{},
     lock: rbs.Lock = .none,
     self_class: ?[]const u8 = null,

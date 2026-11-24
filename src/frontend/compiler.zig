@@ -3001,38 +3001,29 @@ pub const Compiler = struct {
         var no_preps: TargetPreps = .{};
         for (destructures.items) |d| try cc.destructureParam(scope, d.node, d.value, &no_preps);
 
-        // One branch per optional: bind the caller's value if the slot was filled,
-        // otherwise run the default. Late enough that `%ep` exists, so a default is
-        // free to be any expression — read an earlier parameter, open a block, raise.
-        // A positional slot and a keyword slot are asked the same question, because
-        // dispatch leaves `absent` in whichever it did not fill.
+        // Whether the caller filled each optional's slot, asked once for the defaults
+        // and the overload checks alike. Dispatch leaves `absent` in whichever slot,
+        // positional or keyword, it did not fill.
+        var optionals: std.ArrayList(Optional) = .empty;
+        defer optionals.deinit(cc.allocator);
         if (opt_slots.len > 0) {
-            const params = parameters_node.?;
-            const list = params.*.optionals.nodes[0..params.*.optionals.size];
-
+            const list = parameters_node.?.*.optionals.nodes[0..opt_slots.len];
             for (list, opt_slots, scope.optional_vars) |onode, raw, v| {
                 const op: *const c.pm_optional_parameter_node_t = @ptrCast(@alignCast(onode));
-                const passed = try scope.pushParamGiven(raw);
-                try cc.compileOptionalBranch(scope, v, raw, passed, op.*.value);
+                try optionals.append(cc.allocator, .{ .v = v, .raw = raw, .passed = try scope.pushParamGiven(raw), .value = op.*.value });
             }
         }
-
         // Keyword defaults run in source order, which is not slot order: the slots
         // are sorted by name, but `def foo(b: 1, a: b + 1)` gives `a == 2`.
         for (opt_kws) |ok| {
-            const passed = try scope.pushParamGiven(ok.raw);
-            try cc.compileOptionalBranch(scope, try cc.localVar(scope, ok.node.*.name), ok.raw, passed, ok.node.*.value);
+            const v = try cc.localVar(scope, ok.node.*.name);
+            try optionals.append(cc.allocator, .{ .v = v, .raw = ok.raw, .passed = try scope.pushParamGiven(ok.raw), .value = ok.node.*.value });
         }
 
-        // Every parameter has its value by now, a default's included.
-        if (c.PM_NODE_TYPE(ast_node) == c.PM_DEF_NODE) {
+        const declared: rbs.Annotations = if (c.PM_NODE_TYPE(ast_node) == c.PM_DEF_NODE) blk: {
             const opt_kw_names = try scope.arena.allocator().alloc([]const u8, opt_kws.len);
-            const opt_kw_raws = try scope.arena.allocator().alloc(*Insn, opt_kws.len);
-            for (opt_kws, opt_kw_names, opt_kw_raws) |ok, *name, *raw| {
-                name.* = cc.stringFromId(ok.node.*.name);
-                raw.* = ok.raw;
-            }
-            try cc.declaredTypes(scope, @ptrCast(@alignCast(ast_node)), opt_slots, opt_kw_names, opt_kw_raws);
+            for (opt_kws, opt_kw_names) |ok, *name| name.* = cc.stringFromId(ok.node.*.name);
+            const declared = try cc.declaredTypes(scope, @ptrCast(@alignCast(ast_node)), opt_kw_names);
             // Before the body, whose own calls on `self` are what most often reach it.
             if (scope.lock == .final) if (scope.self_class) |class| {
                 const key = try std.fmt.allocPrint(cc.allocator, "{s}#{s}", .{ class, scope_name });
@@ -3045,6 +3036,30 @@ pub const Compiler = struct {
                         a.keywords() == 0 and !a.kw_rest) a.required else null,
                 };
             };
+            break :blk declared;
+        } else .{};
+
+        var overloads: Overloads = .{ .optionals = optionals.items, .positionals = opt_slots.len, .node = node };
+        if (declared.shapes.len > 0 and overloads.copies(declared.shapes) <= max_overload_copies) {
+            const union_ret = scope.return_check;
+            try cc.checkShapes(scope, declared.shapes, overloads);
+            scope.return_check = union_ret;
+            return scope;
+        }
+
+        // One branch per optional: bind the caller's value if the slot was filled,
+        // otherwise run the default. Late enough that `%ep` exists, so a default is
+        // free to be any expression — read an earlier parameter, open a block, raise.
+        for (optionals.items) |o| try cc.compileOptionalBranch(scope, o.v, o.raw, o.passed, o.value);
+
+        // Every parameter has its value by now, a default's included.
+        try cc.checkParams(scope, declared.params);
+        if (declared.shapes.len > 0) {
+            const done = try scope.newBlock();
+            overloads.done = done;
+            try cc.checkShapes(scope, declared.shapes, overloads);
+            try scope.sealBlock(done);
+            scope.setCurrentBlock(done);
         }
 
         if (c.PM_NODE_TYPE(ast_node) == c.PM_CLASS_NODE or c.PM_NODE_TYPE(ast_node) == c.PM_MODULE_NODE) {
@@ -3081,23 +3096,14 @@ pub const Compiler = struct {
         return scope;
     }
 
-    /// The rbs-inline annotations on a user method, as checks: each annotated
-    /// parameter's here at entry, and the return type's wherever the method returns.
-    /// `opt_raws` and `opt_kw_raws` are the incoming values of the optional
-    /// positionals and keywords, which say whether the caller passed each one.
-    fn declaredTypes(
-        cc: *Compiler,
-        scope: *Scope,
-        def: *const c.pm_def_node_t,
-        opt_raws: []const *Insn,
-        opt_kw_names: []const []const u8,
-        opt_kw_raws: []const *Insn,
-    ) !void {
+    /// The rbs-inline annotations on a method. A user method's are checks: each
+    /// annotated parameter's at entry, and the return type's wherever it returns.
+    fn declaredTypes(cc: *Compiler, scope: *Scope, def: *const c.pm_def_node_t, opt_kw_names: []const []const u8) !rbs.Annotations {
         var comments: std.ArrayList([]const u8) = .empty;
         defer comments.deinit(cc.allocator);
         var it = prism.leadingComments(cc.parser, @ptrCast(def));
         while (it.next()) |cm| try comments.append(cc.allocator, cm.text);
-        if (comments.items.len == 0) return;
+        if (comments.items.len == 0) return .{};
         // Read upward from the `def`; overloads are tried in the order written.
         std.mem.reverse([]const u8, comments.items);
 
@@ -3111,24 +3117,13 @@ pub const Compiler = struct {
             .optional_keywords = opt_kw_names,
             .variadic = scope.arity.has_rest or scope.arity.kw_rest or scope.arity.forwards,
         });
-
-        if (cc.builtin_table == null) {
-            try cc.checkParams(scope, declared.params);
-            if (declared.shapes.len > 0) {
-                var rets: std.ArrayList(?rbs.Check) = .empty;
-                scope.return_choice = try scope.freshVar();
-                const done = try scope.newBlock();
-                try cc.checkShapes(scope, declared.shapes, .{ .opt_raws = opt_raws, .opt_kw_raws = opt_kw_raws, .done = done, .rets = &rets });
-                try scope.sealBlock(done);
-                scope.setCurrentBlock(done);
-                // One return type for every call: the choices written are dead.
-                if (rets.items.len > 1) scope.return_checks = rets.items else scope.return_choice = null;
-            }
-            for (declared.warnings) |w| try cc.addWarning(prism.lineAt(cc.parser, def.*.base.location.start), w);
-            scope.param_checks = declared.params;
-            scope.return_check = declared.ret;
-        }
         scope.lock = declared.lock;
+        if (cc.builtin_table != null) return .{ .lock = declared.lock };
+
+        for (declared.warnings) |w| try cc.addWarning(prism.lineAt(cc.parser, def.*.base.location.start), w);
+        scope.param_checks = declared.params;
+        scope.return_check = declared.ret;
+        return declared;
     }
 
     fn checkParams(cc: *Compiler, scope: *Scope, params: []const rbs.Param) !void {
@@ -3140,66 +3135,92 @@ pub const Compiler = struct {
         }
     }
 
-    const ShapeTree = struct {
-        opt_raws: []const *Insn,
-        opt_kw_raws: []const *Insn,
-        done: *BasicBlock,
-        /// The distinct return types the calls take, in the instruction arena.
-        rets: *std.ArrayList(?rbs.Check),
-
-        fn choose(tree: ShapeTree, scope: *Scope, ret: ?rbs.Check) !void {
-            const which = for (tree.rets.items, 0..) |r, i| {
-                if (rbs.sameCheck(r, ret)) break i;
-            } else blk: {
-                try tree.rets.append(scope.arena.allocator(), ret);
-                break :blk tree.rets.items.len - 1;
-            };
-            try scope.writeVariable(scope.return_choice.?, scope.currentBlock(), try scope.pushLoadi(which));
-            try scope.pushJump(tree.done);
-        }
+    /// An optional parameter, positional or keyword.
+    const Optional = struct {
+        v: Var,
+        raw: *Insn,
+        /// Whether the caller filled `raw`'s slot.
+        passed: *Insn,
+        value: [*c]c.pm_node_t,
     };
 
-    /// Branches on which optionals the caller passed until the shapes left all check
-    /// the same, then checks them. `shapes` share the prefix the branches so far took:
-    /// first the count of optional positionals, then one optional keyword at a time.
-    fn checkShapes(cc: *Compiler, scope: *Scope, shapes: []const rbs.ShapeCheck, tree: ShapeTree) !void {
-        for (shapes[1..]) |sc| {
-            if (!sc.sameChecks(shapes[0])) break;
-        } else return cc.checkShape(scope, shapes[0], tree);
+    /// Past this many, an overloaded method shares one body and checks what any of
+    /// its overloads returns.
+    const max_overload_copies = 8;
 
-        // Shapes come grouped by positional count, keyword combinations within.
-        const passed, const split = if (shapes[0].given != shapes[shapes.len - 1].given) blk: {
-            const given = shapes[0].given;
-            var i: usize = 0;
-            while (shapes[i].given == given) i += 1;
-            break :blk .{ tree.opt_raws[given], i };
-        } else blk: {
+    /// How an overloaded method's checks pick a body. Without `done`, each overload the
+    /// arguments pass compiles a copy of the body of its own, which knows the parameter
+    /// types and return type that overload declares, and binds the defaults the call's
+    /// shape needs.
+    const Overloads = struct {
+        /// The optional positionals, then the optional keywords in source order.
+        optionals: []const Optional,
+        positionals: usize,
+        node: *const prism.pm_scope_node_t,
+        /// The body every pick shares, after the defaults are bound.
+        done: ?*BasicBlock = null,
+
+        const Split = struct { optional: usize, at: usize };
+
+        /// Where `shapes`, which share the prefix the branches so far took, split next:
+        /// first by the count of optional positionals, then one optional keyword at a
+        /// time. Null once they all check the same.
+        fn split(o: Overloads, shapes: []const rbs.ShapeCheck) ?Split {
+            for (shapes[1..]) |sc| {
+                if (!sc.sameChecks(shapes[0])) break;
+            } else return null;
+
+            // Shapes come grouped by positional count, keyword combinations within.
+            if (shapes[0].given != shapes[shapes.len - 1].given) {
+                const given = shapes[0].given;
+                var i: usize = 0;
+                while (shapes[i].given == given) i += 1;
+                return .{ .optional = given, .at = i };
+            }
             // The run is ordered by `kw_given`, so its highest differing bit splits it in two.
             var differ: u64 = 0;
             for (shapes) |sc| differ |= sc.kw_given ^ shapes[0].kw_given;
             const bit: u6 = @intCast(63 - @clz(differ));
             var i: usize = 0;
             while ((shapes[i].kw_given >> bit) & 1 == 0) i += 1;
-            break :blk .{ tree.opt_kw_raws[bit], i };
-        };
+            return .{ .optional = o.positionals + bit, .at = i };
+        }
 
+        /// The bodies `shapes` would compile, one per overload a call can pick.
+        fn copies(o: Overloads, shapes: []const rbs.ShapeCheck) usize {
+            const s = o.split(shapes) orelse {
+                const sc = shapes[0];
+                // The first overload without parameters to test always passes.
+                for (sc.overloads, 1..) |choice, n| if (choice.params.len == 0) return n;
+                return @max(sc.overloads.len, 1);
+            };
+            return o.copies(shapes[0..s.at]) + o.copies(shapes[s.at..]);
+        }
+    };
+
+    /// Branches on which optionals the caller passed until the shapes left all check
+    /// the same, then checks them.
+    fn checkShapes(cc: *Compiler, scope: *Scope, shapes: []const rbs.ShapeCheck, o: Overloads) !void {
+        const s = o.split(shapes) orelse return cc.checkShape(scope, shapes, o);
         const absent = try scope.newBlock();
         const present = try scope.newBlock();
-        try scope.pushCond(try scope.pushParamGiven(passed), present, absent);
+        try scope.pushCond(o.optionals[s.optional].passed, present, absent);
         try scope.sealBlock(absent);
         try scope.sealBlock(present);
         scope.setCurrentBlock(absent);
-        try cc.checkShapes(scope, shapes[0..split], tree);
+        try cc.checkShapes(scope, shapes[0..s.at], o);
         scope.setCurrentBlock(present);
-        try cc.checkShapes(scope, shapes[split..], tree);
+        try cc.checkShapes(scope, shapes[s.at..], o);
     }
 
-    /// The first of `sc`'s overloads whose types the arguments have, by test. When none
-    /// has them, the checks for what any overload takes, then for what the first takes,
-    /// raise for whichever argument fails.
-    fn checkShape(cc: *Compiler, scope: *Scope, sc: rbs.ShapeCheck, tree: ShapeTree) !void {
+    /// The first overload whose types the arguments have, by test, for `shapes`, which
+    /// all check the same. When none has them, the checks for what any overload takes,
+    /// then for what the first takes, raise for whichever argument fails.
+    fn checkShape(cc: *Compiler, scope: *Scope, shapes: []const rbs.ShapeCheck, o: Overloads) !void {
+        if (o.done == null and !(try cc.bindDefaults(scope, shapes, o))) return;
+        const sc = shapes[0];
         for (sc.overloads) |choice| {
-            if (choice.params.len == 0) return tree.choose(scope, choice.ret);
+            if (choice.params.len == 0) return cc.pickOverload(scope, choice.ret, o);
             const next = try scope.newBlock();
             for (choice.params) |p| {
                 const v = scope.paramVar(p.name) orelse continue;
@@ -3210,55 +3231,67 @@ pub const Compiler = struct {
                 try scope.sealBlock(pass);
                 scope.setCurrentBlock(pass);
             }
-            try tree.choose(scope, choice.ret);
+            try cc.pickOverload(scope, choice.ret, o);
             try scope.sealBlock(next);
             scope.setCurrentBlock(next);
         }
         try cc.checkParams(scope, sc.params);
-        if (sc.overloads.len > 0) {
-            try cc.checkParams(scope, sc.overloads[0].params);
-            return tree.choose(scope, sc.overloads[0].ret);
+        if (sc.overloads.len == 0) return cc.pickOverload(scope, sc.ret, o);
+        try cc.checkParams(scope, sc.overloads[0].params);
+        if (o.done) |done| return scope.pushJump(done);
+        // Never reached: the arguments failed the first overload's tests too.
+        _ = try scope.pushLeave(try scope.pushLoadNil());
+    }
+
+    fn pickOverload(cc: *Compiler, scope: *Scope, ret: ?rbs.Check, o: Overloads) !void {
+        if (o.done) |done| return scope.pushJump(done);
+        scope.return_check = ret;
+        const last_op = if (o.node.*.body) |body|
+            (try cc.compileNode(scope, @ptrCast(body)))
+        else
+            try scope.pushLoadNil();
+        if (!scope.currentBlock().isTerminated()) _ = try scope.pushLeave(try cc.checkReturn(scope, scope, last_op));
+    }
+
+    /// The defaults `shapes` leave to run, straight-line where they all agree on
+    /// whether the caller passed the parameter. False when a default left the method.
+    fn bindDefaults(cc: *Compiler, scope: *Scope, shapes: []const rbs.ShapeCheck, o: Overloads) !bool {
+        var min_given = shapes[0].given;
+        var max_given = shapes[0].given;
+        var kw_all: u64 = shapes[0].kw_given;
+        var kw_any: u64 = 0;
+        for (shapes) |sc| {
+            min_given = @min(min_given, sc.given);
+            max_given = @max(max_given, sc.given);
+            kw_all &= sc.kw_given;
+            kw_any |= sc.kw_given;
         }
-        try tree.choose(scope, sc.ret);
+        for (o.optionals, 0..) |opt, i| {
+            const passed: ?bool = if (i < o.positionals)
+                (if (i < min_given) true else if (i >= max_given) false else null)
+            else blk: {
+                const bit: u6 = @intCast(i - o.positionals);
+                break :blk if ((kw_all >> bit) & 1 == 1) true else if ((kw_any >> bit) & 1 == 0) false else null;
+            };
+            const p = passed orelse {
+                try cc.compileOptionalBranch(scope, opt.v, opt.raw, opt.passed, opt.value);
+                continue;
+            };
+            if (p) {
+                try scope.writeVariable(opt.v, scope.currentBlock(), opt.raw);
+                continue;
+            }
+            const value = try cc.compileNode(scope, opt.value);
+            if (scope.currentBlock().isTerminated()) return false;
+            try scope.writeVariable(opt.v, scope.currentBlock(), value);
+        }
+        return true;
     }
 
     /// `val`, checked against the return type `target` declares, from a return in `scope`.
-    /// A block returning from its method can't see which shape the call was, so it
-    /// checks what any of them returns.
     fn checkReturn(cc: *Compiler, scope: *Scope, target: *Scope, val: *Insn) !*Insn {
-        const choice = target.return_choice orelse {
-            const check = target.return_check orelse return val;
-            return cc.checkDeclared(scope, val, check);
-        };
-        if (target != scope) {
-            const check = target.return_check orelse return val;
-            return cc.checkDeclared(scope, val, check);
-        }
-
-        const which = try scope.readVariable(choice, scope.currentBlock());
-        const out = try scope.freshVar();
-        const done = try scope.newBlock();
-        for (scope.return_checks, 0..) |check, i| {
-            if (i + 1 < scope.return_checks.len) {
-                const yes = try scope.newBlock();
-                const no = try scope.newBlock();
-                try scope.pushCond(try scope.pushEql(which, try scope.pushLoadi(i)), yes, no);
-                try scope.sealBlock(yes);
-                try scope.sealBlock(no);
-                scope.setCurrentBlock(yes);
-                try scope.writeVariable(out, yes, if (check) |ck| try cc.checkDeclared(scope, val, ck) else val);
-                try scope.pushJump(done);
-                scope.setCurrentBlock(no);
-            } else {
-                try scope.writeVariable(out, scope.currentBlock(), if (check) |ck| try cc.checkDeclared(scope, val, ck) else val);
-                try scope.pushJump(done);
-            }
-        }
-        try scope.sealBlock(done);
-        scope.setCurrentBlock(done);
-        const result = try scope.readVariable(out, done);
-        scope.retireVar(out);
-        return result;
+        const check = target.return_check orelse return val;
+        return cc.checkDeclared(scope, val, check);
     }
 
     fn collectIvarDecls(cc: *Compiler, arena: std.mem.Allocator, body: ?*const c.pm_node_t, start: u32, end: u32) ![]const rbs.IvarDecl {
@@ -3280,6 +3313,8 @@ pub const Compiler = struct {
 
     /// The warning outlives the compile, and the source table holding the path does not.
     fn addWarning(cc: *Compiler, line: i32, message: []const u8) !void {
+        // A def inside an overloaded method compiles once per copy of the body.
+        for (cc.warnings.items) |w| if (w.line == line and std.mem.eql(u8, w.message, message)) return;
         try cc.warnings.append(cc.allocator, .{
             .path = try cc.allocator.dupe(u8, cc.origins.sources.file(cc.file).path),
             .line = line,
@@ -4309,8 +4344,12 @@ pub const Compiler = struct {
         var depth: u16 = 0;
         while (owning.is_block) : (depth += 1) owning = owning.parent orelse return cc.notImplemented(@ptrCast(node), "a flip-flop in a block with no enclosing method");
 
-        const slot = try owning.reserveHiddenLocal();
-        try owning.seedHiddenLocalFalse(slot);
+        const gop = try owning.flip_flops.getOrPut(owning.arena.allocator(), @intFromPtr(node));
+        if (!gop.found_existing) {
+            gop.value_ptr.* = try owning.reserveHiddenLocal();
+            try owning.seedHiddenLocalFalse(gop.value_ptr.*);
+        }
+        const slot = gop.value_ptr.*;
 
         // A synthetic SSA variable carries the boolean out of the machine's arms;
         // Braun's phi construction joins them at `done`.
