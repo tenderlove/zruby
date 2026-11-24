@@ -15,3 +15,4 @@ fails:File#size returns the file's current size even if modified
 fails:File#size raises an IOError on a closed file
 fails:File#size follows symlinks if necessary
 fails:File#size for an empty file returns 0
+incompatible(utf8-only):File.size accepts a path in a non-UTF-8, ASCII-compatible encoding containing non-ASCII characters

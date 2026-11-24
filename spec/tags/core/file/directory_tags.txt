@@ -1,1 +1,2 @@
 fails:File.directory? calls #to_io to convert a non-IO object
+incompatible(utf8-only):File.directory? accepts a path in a non-UTF-8, ASCII-compatible encoding containing non-ASCII characters

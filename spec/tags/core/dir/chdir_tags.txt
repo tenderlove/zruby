@@ -3,3 +3,5 @@ fails:Dir#chdir changes the current working directory to self for duration of th
 fails:Dir#chdir returns 0 when successfully changing directory
 fails:Dir#chdir returns the value of the block when a block is given
 fails:Dir#chdir does not raise an Errno::ENOENT if the original directory no longer exists
+incompatible(utf8-only):Dir.chdir accepts a path in a non-UTF-8, ASCII-compatible encoding containing non-ASCII characters
+incompatible(utf8-only):Dir.chdir accepts a path in a non-UTF-8, ASCII-compatible encoding containing non-ASCII characters when given a block

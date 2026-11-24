@@ -3123,7 +3123,7 @@ pub const Compiler = struct {
             .variadic = scope.arity.has_rest or scope.arity.kw_rest or scope.arity.forwards,
         });
         scope.lock = declared.lock;
-        if (cc.builtin_table != null) return .{ .lock = declared.lock };
+        if (!cc.checksTypes()) return .{ .lock = declared.lock };
 
         for (declared.warnings) |w| try cc.addWarning(prism.lineAt(cc.parser, def.*.base.location.start), w);
         scope.param_checks = declared.params;
@@ -3299,8 +3299,14 @@ pub const Compiler = struct {
         return cc.checkDeclared(scope, val, check);
     }
 
+    /// Annotations are checks only in sealed user code: builtins are trusted, and
+    /// unsealed code runs without them.
+    fn checksTypes(cc: *const Compiler) bool {
+        return cc.builtin_table == null and cc.sealed;
+    }
+
     fn collectIvarDecls(cc: *Compiler, arena: std.mem.Allocator, body: ?*const c.pm_node_t, start: u32, end: u32) ![]const rbs.IvarDecl {
-        if (cc.builtin_table != null) return &.{};
+        if (!cc.checksTypes()) return &.{};
         const raw_comments = try prism.classBodyComments(cc.allocator, cc.parser, body, start, end);
         defer cc.allocator.free(raw_comments);
         if (raw_comments.len == 0) return &.{};
@@ -3328,7 +3334,7 @@ pub const Compiler = struct {
     }
 
     fn declaredIvarCheck(cc: *Compiler, name: []const u8) ?rbs.Check {
-        if (cc.builtin_table != null) return null;
+        if (!cc.checksTypes()) return null;
         for (cc.method_ivar_decls) |d| {
             if (std.mem.eql(u8, d.name, name)) return d.check;
         }

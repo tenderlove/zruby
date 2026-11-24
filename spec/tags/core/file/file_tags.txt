@@ -1,2 +1,3 @@
 fails:File includes Enumerable
 fails:File includes File::Constants
+incompatible(utf8-only):File.file? accepts a path in a non-UTF-8, ASCII-compatible encoding containing non-ASCII characters

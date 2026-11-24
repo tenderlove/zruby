@@ -1,1 +1,2 @@
 fails:File::Stat#initialize calls #to_path on non-String arguments
+incompatible(utf8-only):File::Stat#initialize accepts a path in a non-UTF-8, ASCII-compatible encoding containing non-ASCII characters

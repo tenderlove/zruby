@@ -3977,6 +3977,27 @@ test "RBS annotation warnings route through Warning.warn" {
     ));
 }
 
+test "RBS annotations aren't checked when ZRUBY_ALLOW_REDEF is set" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+    vm.allowRedefinition();
+
+    const v = try vm.evalString(mem,
+        \\class Unchecked
+        \\  # @rbs @n: Integer
+        \\
+        \\  #: (Integer) -> String
+        \\  #: (String) -> Integer
+        \\  def f x
+        \\    @n = x
+        \\  end
+        \\end
+        \\Unchecked.new.f(:sym).inspect
+    );
+    try testing.expectEqualStrings(":sym", v.cast(RString).slice());
+}
+
 test "Time is an instant: now, at, arithmetic and comparison" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
