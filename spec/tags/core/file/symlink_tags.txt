@@ -1,0 +1,2 @@
+incompatible(utf8-only):File.symlink accepts a path in a non-UTF-8, ASCII-compatible encoding containing non-ASCII characters
+incompatible(utf8-only):File.symlink? accepts a path in a non-UTF-8, ASCII-compatible encoding containing non-ASCII characters
