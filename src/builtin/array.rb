@@ -280,7 +280,7 @@ class Array
     out
   end
 
-  # Small arrays are scanned with `eql?`, larger ones go through a Hash, the same
+  # Small arrays are scanned with `eql?`, larger ones go through a Set, the same
   # split CRuby makes, so which of `hash` and `eql?` gets called matches too.
   #: (Array) -> Array
   def - other
@@ -300,14 +300,14 @@ class Array
         i = i.saturating_succ
       end
     else
-      seen = {}
+      seen = Set.new
       until i >= other.length
-        seen[other[i]] = true
+        seen.add(other[i])
         i = i.saturating_succ
       end
       i = 0
       until i >= length
-        out << self[i] unless seen.key?(self[i])
+        out << self[i] unless seen.include?(self[i])
         i = i.saturating_succ
       end
     end
@@ -318,18 +318,16 @@ class Array
   def & other
     other = Primitive.coerce_to(other, :array)
     out = []
-    seen = {}
+    seen = Set.new
     i = 0
     until i >= other.length
-      seen[other[i]] = true
+      seen.add(other[i])
       i = i.saturating_succ
     end
     i = 0
     until i >= length
       item = self[i]
-      if seen.delete(item)
-        out << item
-      end
+      out << item if seen.delete?(item)
       i = i.saturating_succ
     end
     out
@@ -337,28 +335,90 @@ class Array
 
   #: (Array) -> Array
   def | other
-    other = Primitive.coerce_to(other, :array)
-    out = []
-    seen = {}
+    union other
+  end
+
+  # @frozen
+  #: (*Array) -> Array
+  def union *others
+    arys = [self]
     i = 0
-    until i >= length
-      item = self[i]
-      unless seen.key?(item)
-        seen[item] = true
-        out << item
-      end
+    while i < others.length
+      arys << Primitive.coerce_to(others[i], :array)
       i = i.saturating_succ
     end
+    out = []
+    seen = Set.new
     i = 0
-    until i >= other.length
-      item = other[i]
-      unless seen.key?(item)
-        seen[item] = true
-        out << item
+    while i < arys.length
+      ary = arys[i]
+      j = 0
+      while j < ary.length
+        item = ary[j]
+        out << item if seen.add?(item)
+        j = j.saturating_succ
       end
       i = i.saturating_succ
     end
     out
+  end
+
+  # @frozen
+  #: (*Array) -> Array
+  def difference *others
+    out = self[0, length]
+    i = 0
+    while i < others.length
+      out = out - others[i]
+      i = i.saturating_succ
+    end
+    out
+  end
+
+  # @frozen
+  #: (*Array) -> Array
+  def intersection *others
+    out = self[0, length]
+    i = 0
+    while i < others.length
+      out = out & others[i]
+      i = i.saturating_succ
+    end
+    out
+  end
+
+  # @frozen
+  #: (Array) -> bool
+  def intersect? other
+    other = Primitive.coerce_to(other, :array)
+    return false if length == 0 || other.length == 0
+    if length <= 16 && other.length <= 16
+      i = 0
+      while i < length
+        item = self[i]
+        j = 0
+        while j < other.length
+          return true if item.equal?(other[j]) || item.eql?(other[j])
+          j = j.saturating_succ
+        end
+        i = i.saturating_succ
+      end
+      return false
+    end
+
+    shorter, longer = length > other.length ? [other, self] : [self, other]
+    seen = Set.new
+    i = 0
+    while i < shorter.length
+      seen.add(shorter[i])
+      i = i.saturating_succ
+    end
+    i = 0
+    while i < longer.length
+      return true if seen.include?(longer[i])
+      i = i.saturating_succ
+    end
+    false
   end
 
   # @frozen
