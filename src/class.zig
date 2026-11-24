@@ -107,30 +107,44 @@ pub const RClass = struct {
     const initial_fields_cap: u8 = 4;
 
     pub fn init(rt: *Runtime, classpath: Value, super: Value, class: Value) !Value {
-        return initWithLayout(rt, .class, classpath, super, class, Value.absent);
+        return initWithLayout(rt, .class, classpath, super, class, Value.absent, null);
     }
 
     pub fn initModule(rt: *Runtime, classpath: Value, class: Value) !Value {
-        return initWithLayout(rt, .module, classpath, Value.qnil, class, Value.absent);
+        return initWithLayout(rt, .module, classpath, Value.qnil, class, Value.absent, null);
     }
 
     pub fn initIClass(rt: *Runtime, module: Value, super: Value) !Value {
-        return initWithLayout(rt, .iclass, Value.absent, super, module, Value.absent);
+        return initWithLayout(rt, .iclass, Value.absent, super, module, Value.absent, null);
     }
+
+    /// The module `defined_at.refine(refined)` makes.
+    pub fn initRefinement(rt: *Runtime, super: Value, refined: Value, defined_at: Value) !Value {
+        return initWithLayout(rt, .module, Value.qnil, super, rt.cRefinement, Value.absent, .{ .refined = refined, .defined_at = defined_at });
+    }
+
+    /// The iclass that puts `refinement` in front of `refined` where it is active.
+    pub fn initRefinementIClass(rt: *Runtime, refinement: Value, super: Value, refined: Value) !Value {
+        return initWithLayout(rt, .iclass, Value.absent, super, refinement, Value.absent, .{ .refined = refined });
+    }
+
+    const Refines = struct { refined: Value, defined_at: Value = Value.absent };
 
     /// A singleton class (metaclass) of `attached`: anonymous, layout `.class`,
     /// with `super` the (already-resolved) metaclass of `attached`'s super.
     pub fn initSingleton(rt: *Runtime, super: Value, class: Value, attached: Value) !Value {
-        return initWithLayout(rt, .class, Value.qnil, super, class, attached);
+        return initWithLayout(rt, .class, Value.qnil, super, class, attached, null);
     }
 
-    pub fn initWithLayout(rt: *Runtime, layout: Layout, classpath: Value, super: Value, class: Value, attached: Value) !Value {
+    fn initWithLayout(rt: *Runtime, layout: Layout, classpath: Value, super: Value, class: Value, attached: Value, refines: ?Refines) !Value {
         const scope = rt.newScope();
         defer scope.release();
         const path = scope.holdRef(classpath);
         const sup = scope.holdRef(super);
         const meta = scope.holdRef(class);
         const att = scope.holdRef(attached);
+        const refined = scope.holdRef(if (refines) |r| r.refined else Value.absent);
+        const defined_at = scope.holdRef(if (refines) |r| r.defined_at else Value.absent);
 
         const flds = scope.holdRef(try RFields.init(rt, initial_fields_cap));
 
@@ -155,6 +169,9 @@ pub const RClass = struct {
             .super = sup.get(),
             .classpath = path.get(),
             .attached = att.get(),
+            .refined_class = refined.get(),
+            .defined_at = defined_at.get(),
+            .is_refinement = refines != null,
             .builtin = rt.booting,
             .owner = owner,
         };

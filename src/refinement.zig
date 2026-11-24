@@ -166,9 +166,7 @@ fn addActivatedRefinement(rt: *Runtime, activated: Value, target: Value, ref_mod
         if (c.resolveIClass() == ref.get()) return;
     }
 
-    const iclass = try RClass.initIClass(rt, ref.get(), prev);
-    iclass.cast(RClass).is_refinement = true;
-    rt.heap.writeRef(iclass, &iclass.cast(RClass).refined_class, tgt.get());
+    const iclass = try RClass.initRefinementIClass(rt, ref.get(), prev, tgt.get());
     try act.get().cast(IdentityHash).put(rt, tgt.get(), iclass);
 }
 
@@ -202,10 +200,7 @@ fn modRefine(rt: *Runtime, self: Value, target_arg: Value) Error!Value {
             try RClass.initIClass(rt, target.get(), rt.cBasicObject)
         else
             target.get());
-        const r = scope.holdRef(try RClass.initWithLayout(rt, .module, Value.qnil, super.get(), rt.cRefinement, Value.absent));
-        r.get().cast(RClass).is_refinement = true;
-        rt.heap.writeRef(r.get(), &r.get().cast(RClass).refined_class, target.get());
-        rt.heap.writeRef(r.get(), &r.get().cast(RClass).defined_at, mod.get());
+        const r = scope.holdRef(try RClass.initRefinement(rt, super.get(), target.get(), mod.get()));
         try mod.ptr().refinements.cast(IdentityHash).put(rt, target.get(), r.get());
         try addActivatedRefinement(rt, mod.ptr().activated_refinements, target.get(), r.get());
         break :blk_new r.get();
@@ -251,9 +246,7 @@ fn usingRefinement(rt: *Runtime, cref_v: Value, target_v: Value, ref_v: Value) E
         if (p.resolveIClass() == ref.get()) return;
     }
 
-    const iclass = try RClass.initIClass(rt, ref.get(), prev);
-    iclass.cast(RClass).is_refinement = true;
-    rt.heap.writeRef(iclass, &iclass.cast(RClass).refined_class, target.get());
+    const iclass = try RClass.initRefinementIClass(rt, ref.get(), prev, target.get());
     try cref.ptr().refinements.cast(IdentityHash).put(rt, target.get(), iclass);
     cref.ptr().has_refinements = true;
 }
