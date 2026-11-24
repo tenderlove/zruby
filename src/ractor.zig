@@ -435,7 +435,6 @@ pub fn primitiveNew(rt: *Runtime, body: Value, args: Value, name: Value, isolate
     child.ractor_obj = r.get();
     state.rt = child;
     state.thread = std.Thread.spawn(.{}, ractorMain, .{child}) catch {
-        rt.shared.barrier.unpark(child);
         rt.shared.retireRactor(child);
         return rt.raiseWith(rt.eRactorError, "can not create a thread for the Ractor");
     };
