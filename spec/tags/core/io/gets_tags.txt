@@ -1,0 +1,1 @@
+incompatible(utf8-only):IO#gets transcodes into the IO object's internal encoding, when set

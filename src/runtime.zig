@@ -1893,7 +1893,8 @@ pub const Runtime = struct {
 
         const found = self.findInstanceMethod(class, id) orelse
             return self.raiseUndefinedMethod(class, id);
-        if (self.resolveZSuper(class, found) == null)
+        // A module's visibility-only entry resolves through whatever includes it.
+        if (!class.isModule() and self.resolveZSuper(class, found) == null)
             return self.raiseUndefinedMethod(class, id);
 
         try self.checkRedefinable(class, id);

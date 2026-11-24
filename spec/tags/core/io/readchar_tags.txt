@@ -1,0 +1,2 @@
+incompatible(utf8-only):IO#readchar with internal encoding not specified does not transcode the String
+incompatible(utf8-only):IO#readchar with internal encoding not specified sets the String encoding to the external encoding

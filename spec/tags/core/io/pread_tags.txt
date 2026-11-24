@@ -1,0 +1,1 @@
+incompatible(utf8-only):IO#pread preserves the encoding of the given buffer

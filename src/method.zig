@@ -972,11 +972,16 @@ pub const RBlock = struct {
         return Value.fromBool(self.cast(RBlock).isLambda());
     }
 
+    fn isRefinedProc(blk: *const RBlock) bool {
+        return blk.cref.isCref() and blk.cref.cast(RCRef).is_refined_proc;
+    }
+
     fn procEqual(rt: *Runtime, self: Value, other: Value) Value {
         if (!other.isLayout(.block)) return Value.qfalse;
         if (rt.realClassOf(self) != rt.realClassOf(other)) return Value.qfalse;
         const a = self.cast(RBlock);
         const b = other.cast(RBlock);
+        if (a.cref != b.cref and (isRefinedProc(a) or isRefinedProc(b))) return Value.qfalse;
         return Value.fromBool(
             a.iseq == b.iseq and
                 a.self == b.self and

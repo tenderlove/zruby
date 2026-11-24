@@ -1,0 +1,1 @@
+incompatible(utf8-only):IO#sysread on a file preserves the encoding of the given buffer

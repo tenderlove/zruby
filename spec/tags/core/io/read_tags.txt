@@ -1,0 +1,24 @@
+incompatible(utf8-only):IO.read uses the external encoding specified via the :external_encoding option
+incompatible(utf8-only):IO.read uses the external encoding specified via the :encoding option
+incompatible(utf8-only):IO.read reads a file when given a path in a non-UTF-8, ASCII-compatible encoding containing non-ASCII characters
+incompatible(utf8-only):IO#read preserves the encoding of the given buffer
+incompatible(utf8-only):IO.read with BOM reads a file with a utf-16le bom
+incompatible(utf8-only):IO.read with BOM reads a file with a utf-16be bom
+incompatible(utf8-only):IO.read with BOM reads a file with a utf-32le bom
+incompatible(utf8-only):IO.read with BOM reads a file with a utf-32be bom
+incompatible(utf8-only):IO#read with internal encoding not specified does not transcode the String
+incompatible(utf8-only):IO#read with internal encoding not specified sets the String encoding to the external encoding
+incompatible(utf8-only):IO#read with internal encoding not specified does not change the buffer's encoding when passed a limit
+incompatible(utf8-only):IO#read with internal encoding not specified truncates the buffer but does not change the buffer's encoding when no data remains
+incompatible(utf8-only):IO#read with internal encoding specified by open mode does not change the buffer's encoding when passed a limit
+incompatible(utf8-only):IO#read with internal encoding specified by open mode truncates the buffer but does not change the buffer's encoding when no data remains
+incompatible(utf8-only):IO#read with internal encoding specified by open mode when passed nil for limit sets the buffer's encoding to the internal encoding
+incompatible(utf8-only):IO#read with internal encoding specified by mode: option does not change the buffer's encoding when passed a limit
+incompatible(utf8-only):IO#read with internal encoding specified by mode: option truncates the buffer but does not change the buffer's encoding when no data remains
+incompatible(utf8-only):IO#read with internal encoding specified by mode: option when passed nil for limit sets the buffer's encoding to the internal encoding
+incompatible(utf8-only):IO#read with internal encoding specified by internal_encoding: option does not change the buffer's encoding when passed a limit
+incompatible(utf8-only):IO#read with internal encoding specified by internal_encoding: option truncates the buffer but does not change the buffer's encoding when no data remains
+incompatible(utf8-only):IO#read with internal encoding specified by internal_encoding: option when passed nil for limit sets the buffer's encoding to the internal encoding
+incompatible(utf8-only):IO#read with internal encoding specified by encoding: option does not change the buffer's encoding when passed a limit
+incompatible(utf8-only):IO#read with internal encoding specified by encoding: option truncates the buffer but does not change the buffer's encoding when no data remains
+incompatible(utf8-only):IO#read with internal encoding specified by encoding: option when passed nil for limit sets the buffer's encoding to the internal encoding

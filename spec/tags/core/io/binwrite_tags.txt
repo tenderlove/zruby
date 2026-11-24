@@ -1,0 +1,1 @@
+incompatible(utf8-only):IO.binwrite writes to a file when given a path in a non-UTF-8, ASCII-compatible encoding containing non-ASCII characters

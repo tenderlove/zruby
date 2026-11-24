@@ -1,0 +1,4 @@
+incompatible(utf8-only):IO.copy_stream from an IO to a file name writes to a file when given a path in a non-UTF-8, ASCII-compatible encoding containing non-ASCII characters
+incompatible(utf8-only):IO.copy_stream from a file name reads a file when given a path in a non-UTF-8, ASCII-compatible encoding containing non-ASCII characters
+incompatible(utf8-only):IO.copy_stream from a file name to a file name writes to a file when given a path in a non-UTF-8, ASCII-compatible encoding containing non-ASCII characters
+incompatible(utf8-only):IO.copy_stream from a pipe IO to a file name writes to a file when given a path in a non-UTF-8, ASCII-compatible encoding containing non-ASCII characters
