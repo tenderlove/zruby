@@ -8277,8 +8277,8 @@ test "each overload compiles a body that knows its own types" {
         \\   n ? 1 : [n]
         \\ end
     ));
-    try testing.expect(rt.errinfo.classOf() == rt.eTypeError);
-    try testing.expect(std.mem.endsWith(u8, rt.errinfo.cast(RException).message.cast(RString).slice(), "expected Integer, got Array"));
+    try testing.expect(rt.ec().errinfo.classOf() == rt.eTypeError);
+    try testing.expect(std.mem.endsWith(u8, rt.ec().errinfo.cast(RException).message.cast(RString).slice(), "expected Integer, got Array"));
 
     // Every copy shares a flip-flop's state slot, which each call starts off.
     try testing.expectEqualStrings("[[1, 2], [3, 4], [\"a\", \"b\"]]", (try vm.evalString(mem,
