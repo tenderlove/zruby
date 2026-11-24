@@ -19,6 +19,16 @@ class Array
     allocate.replace(ary)
   end
 
+  # @frozen
+  #: (untyped) -> Array?
+  def self.try_convert obj
+    return obj if Primitive.rb_builtin_is_array(obj)
+    return nil unless Primitive.rb_respond_to(obj, :to_ary)
+    res = obj.to_ary
+    return res if res.nil? || Primitive.rb_builtin_is_array(res)
+    raise TypeError, "can't convert #{obj.class} into Array (#{obj.class}#to_ary gives #{res.class})"
+  end
+
   # `Array.new(3)` -> `[nil, nil, nil]`, `Array.new(3, :x)` -> three `:x`, and
   # `Array.new(3) { |i| ... }` -> the block's answer per index. `Class#new`
   # allocates an empty Array and hands the arguments — and the block — here.
@@ -706,6 +716,9 @@ class Array
     self
   end
 
+  alias append push
+  alias prepend unshift
+
   # @frozen
   #: (?untyped) -> String
   def join sep = nil
@@ -1050,6 +1063,250 @@ class Array
     out
   end
 
+  # @frozen
+  #: () ?{ (Integer) -> void } -> (self | Enumerator)
+  def each_index
+    return to_enum(:each_index) { size } unless block_given?
+    i = 0
+    while i < length
+      yield i
+      i = i.saturating_succ
+    end
+    self
+  end
+
+  # @frozen
+  #: (Integer) -> Array
+  def drop n
+    n = Primitive.coerce_to(n, :long)
+    raise ArgumentError, "attempt to drop negative size" if n < 0
+    self[n, length] || []
+  end
+
+  # @frozen
+  #: () ?{ (untyped) -> boolish } -> (Array | Enumerator)
+  def drop_while
+    return to_enum(:drop_while) unless block_given?
+    i = 0
+    i = i.saturating_succ while i < length && yield(self[i])
+    self[i, length]
+  end
+
+  # @frozen
+  #: () ?{ (untyped) -> boolish } -> (Array | Enumerator)
+  def take_while
+    return to_enum(:take_while) unless block_given?
+    i = 0
+    i = i.saturating_succ while i < length && yield(self[i])
+    self[0, i]
+  end
+
+  # @frozen
+  #: (?Integer?) ?{ (untyped) -> void } -> (nil | Enumerator)
+  def cycle n = nil
+    unless block_given?
+      return to_enum(:cycle, n) do
+        if n.nil?
+          length == 0 ? 0 : Float::INFINITY
+        else
+          count = Primitive.coerce_to(n, :long)
+          count <= 0 ? 0 : length * count
+        end
+      end
+    end
+    unless n.nil?
+      n = Primitive.coerce_to(n, :long)
+      return nil if n <= 0
+    end
+    while length > 0 && (n.nil? || n > 0)
+      i = 0
+      while i < length
+        yield self[i]
+        i = i.saturating_succ
+      end
+      n -= 1 unless n.nil?
+    end
+    nil
+  end
+
+  # If the block raises, the elements it hasn't reached yet stay.
+  # @frozen
+  #: () ?{ (untyped) -> boolish } -> (self? | Enumerator)
+  def select!
+    return to_enum(:select!) { size } unless block_given?
+    raise FrozenError, "can't modify frozen #{self.class}: #{inspect}" if frozen?
+    i = 0
+    w = 0
+    begin
+      while i < length
+        item = self[i]
+        if yield item
+          self[w] = item if w != i
+          w = w.saturating_succ
+        end
+        i = i.saturating_succ
+      end
+    ensure
+      len = length
+      if w < len && w < i
+        tail = i < len ? len - i : 0
+        j = 0
+        while j < tail
+          self[w + j] = self[i + j]
+          j = j.saturating_succ
+        end
+        Primitive.rb_ary_set_len self, w + tail
+      end
+    end
+    i == w ? nil : self
+  end
+
+  alias filter! select!
+
+  # @frozen
+  #: () ?{ (untyped) -> boolish } -> (self | Enumerator)
+  def keep_if
+    return to_enum(:keep_if) { size } unless block_given?
+    select! { |item| yield item }
+    self
+  end
+
+  # @frozen
+  #: () ?{ (untyped) -> untyped } -> (self | Enumerator)
+  def sort_by!
+    return to_enum(:sort_by!) { size } unless block_given?
+    raise FrozenError, "can't modify frozen #{self.class}: #{inspect}" if frozen?
+    replace(sort_by { |item| yield item })
+  end
+
+  # @frozen
+  #: (?untyped) ?{ (untyped) -> boolish } -> (Integer? | Enumerator)
+  def rindex *args
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..1)" if args.size > 1
+    i = length
+    if args.size == 1
+      warn "warning: given block not used" if block_given?
+      obj = args[0]
+      while i > 0
+        i -= 1
+        item = self[i]
+        return i if item.equal?(obj) || item == obj
+        i = length if i > length
+      end
+    else
+      return to_enum(:rindex) unless block_given?
+      while i > 0
+        i -= 1
+        return i if yield(self[i])
+        i = length if i > length
+      end
+    end
+    nil
+  end
+
+  # The block either finds the first element it is true for, or returns a
+  # number steering toward an element it is zero for.
+  # @frozen
+  #: () ?{ (untyped) -> (Numeric | bool | nil) } -> (Integer? | Enumerator)
+  def bsearch_index
+    return to_enum(:bsearch_index) unless block_given?
+    low = 0
+    high = length
+    satisfied = false
+    while low < high
+      mid = low + (high - low) / 2
+      v = yield self[mid]
+      if v.equal?(true)
+        satisfied = true
+        smaller = true
+      elsif !v
+        smaller = false
+      elsif v.is_a?(Numeric)
+        cmp = v <=> 0
+        raise ArgumentError, "comparison of #{v.class} with 0 failed" if cmp.nil?
+        return mid if cmp == 0
+        smaller = cmp < 0
+      else
+        raise TypeError, "wrong argument type #{v.class} (must be numeric, true, false or nil)"
+      end
+      if smaller
+        high = mid
+      else
+        low = mid + 1
+      end
+    end
+    satisfied ? low : nil
+  end
+
+  # @frozen
+  #: () ?{ (untyped) -> (Numeric | bool | nil) } -> untyped
+  def bsearch
+    return to_enum(:bsearch) unless block_given?
+    i = bsearch_index { |item| yield item }
+    i.nil? ? nil : self[i]
+  end
+
+  # @frozen
+  #: (*untyped) -> Array[Array[untyped]]
+  #: (*untyped) { (Array[untyped]) -> void } -> nil
+  def zip *others
+    len = length
+    cols = []
+    i = 0
+    while i < others.length
+      cols << zip_take(others[i], len)
+      i = i.saturating_succ
+    end
+
+    out = block_given? ? nil : []
+    i = 0
+    while i < len
+      tuple = [self[i]]
+      j = 0
+      while j < cols.length
+        tuple << cols[j][i]
+        j = j.saturating_succ
+      end
+      if out.nil?
+        yield tuple
+      else
+        out << tuple
+      end
+      i = i.saturating_succ
+    end
+    out
+  end
+
+  # @frozen
+  #: () -> Array[Array[untyped]]
+  def transpose
+    out = []
+    width = nil
+    i = 0
+    while i < length
+      row = Primitive.coerce_to(self[i], :array)
+      if width.nil?
+        width = row.length
+        width.times { out << [] }
+      elsif row.length != width
+        raise IndexError, "element size differs (#{row.length} should be #{width})"
+      end
+      j = 0
+      while j < width
+        out[j] << row[j]
+        j = j.saturating_succ
+      end
+      i = i.saturating_succ
+    end
+    out
+  end
+
+  # @frozen
+  #: () ?{ (untyped, untyped) -> Integer } -> [untyped, untyped]
+  def minmax &block
+    [min(&block), max(&block)]
+  end
+
   private
 
   ARY_MAX_SIZE = (1 << 60) - 1
@@ -1079,6 +1336,23 @@ class Array
     end
     count = fin - beg
     [beg, count < 0 ? 0 : count]
+  end
+
+  # Up to `n` of `obj`'s elements for `zip`: an Array as is, anything else through
+  # `each`, stopping after `n` so an endless enumerator works.
+  # @frozen
+  #: (untyped, Integer) -> Array
+  def zip_take obj, n
+    ary = Array.try_convert(obj)
+    return ary unless ary.nil?
+    raise TypeError, "wrong argument type #{obj.class} (must respond to :each)" unless Primitive.rb_respond_to(obj, :each)
+    out = []
+    return out if n == 0
+    obj.each do |*vals|
+      out << (vals.length <= 1 ? vals[0] : vals)
+      break if out.length >= n
+    end
+    out
   end
 
   # @frozen

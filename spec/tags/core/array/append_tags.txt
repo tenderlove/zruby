@@ -1,1 +1,0 @@
-fails:Array#append is an alias of Array#push
