@@ -202,13 +202,13 @@ fn modRefine(rt: *Runtime, self: Value, target_arg: Value) Error!Value {
             try RClass.initIClass(rt, target.get(), rt.cBasicObject)
         else
             target.get());
-        const r = try RClass.initWithLayout(rt, .module, Value.qnil, super.get(), rt.cRefinement, Value.absent);
-        r.cast(RClass).is_refinement = true;
-        rt.heap.writeRef(r, &r.cast(RClass).refined_class, target.get());
-        rt.heap.writeRef(r, &r.cast(RClass).defined_at, mod.get());
-        try mod.ptr().refinements.cast(IdentityHash).put(rt, target.get(), r);
-        try addActivatedRefinement(rt, mod.ptr().activated_refinements, target.get(), r);
-        break :blk_new r;
+        const r = scope.holdRef(try RClass.initWithLayout(rt, .module, Value.qnil, super.get(), rt.cRefinement, Value.absent));
+        r.get().cast(RClass).is_refinement = true;
+        rt.heap.writeRef(r.get(), &r.get().cast(RClass).refined_class, target.get());
+        rt.heap.writeRef(r.get(), &r.get().cast(RClass).defined_at, mod.get());
+        try mod.ptr().refinements.cast(IdentityHash).put(rt, target.get(), r.get());
+        try addActivatedRefinement(rt, mod.ptr().activated_refinements, target.get(), r.get());
+        break :blk_new r.get();
     });
 
     const new_cref = scope.holdRef(try RCRef.init(rt, ref.get(), b.get().cast(RBlock).cref, .public));
