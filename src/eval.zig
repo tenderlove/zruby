@@ -236,8 +236,11 @@ fn localName(rt: *Runtime, name: Value) Error!SymbolId {
 
 /// `Primitive.rb_binding_local_get(binding, name)`
 pub fn primitiveLocalGet(rt: *Runtime, b: Value, name: Value) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const held_b = scope.holdRef(b);
     const id = try localName(rt, name);
-    const slot = try findLocal(rt, b, id) orelse
+    const slot = try findLocal(rt, held_b.get(), id) orelse
         return rt.raisef(rt.eNameError, "local variable '{s}' is not defined for {s}", .{ rt.id2name(id), "binding" });
     const v = rt.vm.envGet(slot.env, slot.offset);
     return if (v == Value.qundef or v == Value.absent) .qnil else v;
@@ -246,16 +249,23 @@ pub fn primitiveLocalGet(rt: *Runtime, b: Value, name: Value) Error!Value {
 /// `Primitive.rb_binding_local_set(binding, name, value)`: false when the binding
 /// has no such local yet, for the caller to define it and try again.
 pub fn primitiveLocalSet(rt: *Runtime, b: Value, name: Value, value: Value) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const held_b = scope.holdRef(b);
+    const held_v = scope.holdRef(value);
     const id = try localName(rt, name);
-    const slot = try findLocal(rt, b, id) orelse return .qfalse;
-    rt.vm.envSet(slot.env, slot.offset, value);
+    const slot = try findLocal(rt, held_b.get(), id) orelse return .qfalse;
+    rt.vm.envSet(slot.env, slot.offset, held_v.get());
     return .qtrue;
 }
 
 /// `Primitive.rb_binding_local_defined(binding, name)`
 pub fn primitiveLocalDefined(rt: *Runtime, b: Value, name: Value) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const held_b = scope.holdRef(b);
     const id = try localName(rt, name);
-    return if (try findLocal(rt, b, id) != null) .qtrue else .qfalse;
+    return if (try findLocal(rt, held_b.get(), id) != null) .qtrue else .qfalse;
 }
 
 /// `Primitive.rb_binding_local_variables(binding)`: innermost scope first, as CRuby.
@@ -266,9 +276,9 @@ pub fn primitiveLocalVariables(rt: *Runtime, b_in: Value) Error!Value {
     const ary = scope.holdRef(try RArray.init(rt, 0, rt.cArray));
     const code = scope.holdRef(try field(rt, b.get(), .code));
     while (!code.get().isNil()) {
-        const iseq = method_mod.codeIseq(code.get()).cast(RISeq);
+        const local_len = method_mod.codeIseq(code.get()).cast(RISeq).local_len;
         var i: usize = 0;
-        while (i < iseq.local_len) : (i += 1) {
+        while (i < local_len) : (i += 1) {
             const id = method_mod.codeIseq(code.get()).cast(RISeq).localIds()[i];
             const text = rt.id2name(id);
             // Hidden locals the compiler adds aren't Ruby's to see.

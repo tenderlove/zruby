@@ -4,13 +4,6 @@ test_eval.rb:733b372fa8ab9253 test_eval.rb:91
 test_eval.rb:db38dde0ccb0f7ff test_eval.rb:96
 test_eval.rb:5ecabdbbe9bacf8c test_eval.rb:338
 test_fiber.rb:03c8b04941070378 test_fiber.rb:49
-test_finalizer.rb:8f41affa703b08c7 test_finalizer.rb:10
 test_literal.rb:eb479b1a6a9348dd test_literal.rb:178
 test_massign.rb:4fa73d7598b846e5 test_massign.rb:8
-test_proc.rb:58562497bf09cf25 test_proc.rb:250
-test_thread.rb:7bb0a42d50dc0bfd test_thread.rb:518
-test_thread.rb:8b7cb572fc5557ce test_thread.rb:532
-test_thread.rb:2d6ec4d302fd4e56 test_thread.rb:548
-test_thread.rb:21937784b822860f test_thread.rb:561
 test_thread.rb:0fdcc5705829a266 test_thread.rb:578
-test_thread.rb:64a5126d51ca914e test_thread.rb:674
