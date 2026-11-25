@@ -27,16 +27,19 @@ class Random
       end
       seed = converted
     end
-    Primitive.rb_random_srand(seed)
+    Primitive.rb_random_seed_set(Random, seed)
   end
 
   # @frozen
   #: (?Integer) -> (Integer | Float)
   def self.rand max = 0
     if max == 0
-      Primitive.rb_random_float
+      Primitive.rb_random_real(Random, true)
+    elsif max.is_a?(Float)
+      Primitive.rb_random_real(Random, true) * max
     else
-      Primitive.rb_random_int(max)
+      raise ArgumentError, "invalid argument - #{max}" if max < 0
+      Primitive.rb_random_ulong_limited(Random, max - 1)
     end
   end
 end

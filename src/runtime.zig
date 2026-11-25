@@ -189,11 +189,11 @@ pub const Runtime = struct {
     main_thread: Value = Value.absent,
 
     scheduler: Scheduler = .{},
-    prng: std.Random.DefaultPrng,
-    /// The Integer `prng` was last seeded from; nil until `srand` first asks, when it
-    /// is built from `boot_seed`.
-    random_seed: Value = Value.qnil,
-    boot_seed: u64,
+    /// This Ractor's default generator, the one `Random` itself names. Seeded on
+    /// first use.
+    random_mt: @import("random.zig").MT = .{},
+    /// The Integer `random_mt` was seeded from.
+    random_seed: Value = Value.fromInt(0),
 
     /// The host's `std.Io`
     io: std.Io,
@@ -228,6 +228,7 @@ pub const Runtime = struct {
     cRefinement: Value = Value.absent,
     cRegexp: Value = Value.absent,
     cSet: Value = Value.absent,
+    cRandom: Value = Value.absent,
     cString: Value = Value.absent,
     cSymbol: Value = Value.absent,
     cThread: Value = Value.absent,
@@ -349,14 +350,10 @@ pub const Runtime = struct {
     pub fn init(mem: std.mem.Allocator, shared: *Shared, io: std.Io, preemption: Preemption) !*Runtime {
         const rt = try mem.create(Runtime);
         errdefer mem.destroy(rt);
-        var seed: [8]u8 = undefined;
-        try io.randomSecure(&seed);
         rt.* = .{
             .mem = mem,
             .heap = undefined,
             .io = io,
-            .prng = .init(@bitCast(seed)),
-            .boot_seed = @bitCast(seed),
             .scheduler = .{ .preemption = preemption },
             .shared = shared,
             .vm = undefined,
@@ -378,13 +375,10 @@ pub const Runtime = struct {
         const mem = parent.mem;
         const rt = try mem.create(Runtime);
         errdefer mem.destroy(rt);
-        var seed: [8]u8 = undefined;
-        try parent.io.randomSecure(&seed);
         // Enough to join with; `inherit` fills in the rest.
         rt.mem = mem;
         rt.io = parent.io;
         rt.shared = parent.shared;
-        rt.boot_seed = @bitCast(seed);
         try rt.attach(parent);
         errdefer rt.detach();
         rt.main_thread.cast(ObjectHeader).setClass(rt.heap, rt.cThread);
@@ -400,15 +394,13 @@ pub const Runtime = struct {
     /// copy, and joining right after roots it.
     pub fn inherit(self: *Runtime, parent: *Runtime) void {
         const heap = self.heap;
-        const seed = self.boot_seed;
         self.* = parent.*;
         self.heap = heap;
         self.vm = undefined;
         self.ractor_id = parent.shared.next_ractor_id.fetchAdd(1, .monotonic);
         self.scheduler = .{ .preemption = parent.scheduler.preemption };
-        self.prng = .init(seed);
-        self.boot_seed = seed;
-        self.random_seed = .qnil;
+        self.random_mt = .{};
+        self.random_seed = Value.fromInt(0);
         self.current_thread = .absent;
         self.main_thread = .absent;
         self.pending_fatal = .qnil;
@@ -564,6 +556,8 @@ pub const Runtime = struct {
         self.cRange = try self.defineClass("Range", self.cObject);
         self.cHash = try self.defineClass("Hash", self.cObject);
         self.cSet = try self.defineClass("Set", self.cObject);
+        self.cRandom = try self.defineClass("Random", self.cObject);
+        try @import("random.zig").initialize_class(self);
         self.cNumeric = try self.defineClass("Numeric", self.cObject);
         self.cInteger = try self.defineClass("Integer", self.cNumeric);
         self.cFloat = try self.defineClass("Float", self.cNumeric);

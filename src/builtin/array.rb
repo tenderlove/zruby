@@ -1643,12 +1643,13 @@ class Array
     out
   end
 
-  # An Integer in `0...max` from `rng`: the default generator for `Random` itself,
-  # otherwise whatever its public `rand(max)` returns, range-checked.
+  # An Integer in `0...max` from `rng`: drawn straight from the generator for
+  # `Random` and its instances, otherwise whatever its public `rand(max)`
+  # returns, range-checked.
   # @frozen
   #: (untyped, Integer) -> Integer
   def rand_upto rng, max
-    return Primitive.rb_random_int(max) if rng.equal?(Random)
+    return Primitive.rb_random_ulong_limited(rng, max - 1) if rng.equal?(Random) || rng.is_a?(Random)
     v = Primitive.coerce_to(rng.rand(max), :long)
     raise RangeError, "random number too small #{v}" if v < 0
     raise RangeError, "random number too big #{v}" if v >= max
