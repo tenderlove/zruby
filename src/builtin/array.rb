@@ -1473,6 +1473,158 @@ class Array
     self
   end
 
+  # The same draws in the same order as CRuby, so a seeded generator picks the
+  # same elements.
+  # @frozen
+  #: (?random: untyped) -> untyped
+  #: (Integer, ?random: untyped) -> Array
+  def sample n = single = true, random: Random
+    len = length
+    return self[len < 2 ? 0 : rand_upto(random, len)] if single
+
+    n = Primitive.coerce_to(n, :long)
+    raise ArgumentError, "negative sample number" if n < 0
+    n = len if n > len
+    if n <= 10
+      rnds = []
+      i = 0
+      while i < n
+        rnds << rand_upto(random, len - i)
+        i = i.saturating_succ
+      end
+      drawn_len = len
+      len = length
+      if len < drawn_len
+        i = 0
+        while i < n
+          return [] if rnds[i] >= len - i
+          i = i.saturating_succ
+        end
+      end
+      n = len if n > len
+      case n
+      when 0
+        return []
+      when 1
+        return [self[rnds[0]]]
+      when 2
+        i = rnds[0]
+        j = rnds[1]
+        j += 1 if j >= i
+        return [self[i], self[j]]
+      when 3
+        i = rnds[0]
+        j = rnds[1]
+        k = rnds[2]
+        lo = j
+        hi = i
+        if j >= i
+          lo = i
+          j += 1
+          hi = j
+        end
+        if k >= lo
+          k += 1
+          k += 1 if k >= hi
+        end
+        return [self[i], self[j], self[k]]
+      end
+
+      # Each draw counts among the indexes not taken yet; walking the taken ones
+      # in order turns it into a real index.
+      sorted = [rnds[0]]
+      out = [self[rnds[0]]]
+      i = 1
+      while i < n
+        k = rnds[i]
+        j = 0
+        while j < i && k >= sorted[j]
+          k += 1
+          j = j.saturating_succ
+        end
+        sorted.insert(j, k)
+        out << self[k]
+        i = i.saturating_succ
+      end
+      return out
+    end
+
+    memo_threshold = if len < 2560
+      len / 128
+    elsif len < 5120
+      len / 64
+    elsif len < 10240
+      len / 32
+    else
+      len / 16
+    end
+    if n <= memo_threshold / 2
+      # A Fisher-Yates over indexes, with only the swapped slots remembered.
+      picks = []
+      max_idx = 0
+      i = 0
+      while i < n
+        r = rand_upto(random, len - i) + i
+        picks << r
+        max_idx = r if r > max_idx
+        i = i.saturating_succ
+      end
+      len = length
+      if len <= max_idx
+        n = 0
+      elsif n > len
+        n = len
+      end
+      swapped = {}
+      out = []
+      i = 0
+      while i < n
+        j = picks[i]
+        from_i = swapped.fetch(i, i)
+        from_j = swapped.fetch(j, j)
+        swapped[j] = from_i
+        out << self[from_j]
+        i = i.saturating_succ
+      end
+      out
+    else
+      out = self[0, len]
+      i = 0
+      while i < n
+        j = rand_upto(random, len - i) + i
+        tmp = out[j]
+        out[j] = out[i]
+        out[i] = tmp
+        i = i.saturating_succ
+      end
+      Primitive.rb_ary_set_len out, n
+      out
+    end
+  end
+
+  # @frozen
+  #: (?random: untyped) -> self
+  def shuffle! random: Random
+    raise FrozenError, "can't modify frozen #{self.class}: #{inspect}" if frozen?
+    len = length
+    i = len
+    while i > 1
+      j = rand_upto(random, i)
+      raise RuntimeError, "modified during shuffle" unless len == length
+      i -= 1
+      tmp = self[i]
+      self[i] = self[j]
+      self[j] = tmp
+    end
+    self
+  end
+
+  # @frozen
+  #: (?random: untyped) -> Array
+  def shuffle random: Random
+    self[0, length].shuffle!(random: random)
+  end
+
   private
 
   ARY_MAX_SIZE = (1 << 60) - 1
@@ -1489,6 +1641,18 @@ class Array
       i = i.saturating_succ
     end
     out
+  end
+
+  # An Integer in `0...max` from `rng`: the default generator for `Random` itself,
+  # otherwise whatever its public `rand(max)` returns, range-checked.
+  # @frozen
+  #: (untyped, Integer) -> Integer
+  def rand_upto rng, max
+    return Primitive.rb_random_int(max) if rng.equal?(Random)
+    v = Primitive.coerce_to(rng.rand(max), :long)
+    raise RangeError, "random number too small #{v}" if v < 0
+    raise RangeError, "random number too big #{v}" if v >= max
+    v
   end
 
   # n * (n - 1) * ... for k factors: how many k-permutations n elements have.
