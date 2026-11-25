@@ -1,2 +1,0 @@
-fails:Array#sample returns nil for an empty array when called without n and a Random is given
-fails:Array#sample returns a single value when not passed a count and a Random is given

@@ -477,6 +477,12 @@ class Numeric
     [Float(other), Float(self)]
   end
 
+  # @frozen
+  #: () -> Integer
+  def to_int
+    Primitive.send(self, :to_i)
+  end
+
   private
 
   # 0, 1 or 2 for half up, even or down, from `round`'s `half:`.

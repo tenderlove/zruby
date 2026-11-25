@@ -320,7 +320,9 @@ pub fn builtinRandomSeedSet(rt: *Runtime, rng: Value, seed: Value) Error!Value {
     defer scope.release();
     const held_rng = scope.holdRef(rng);
     const held_seed = scope.holdRef(seed);
-    const prev = scope.holdRef((try started(rt, rng)).seed.*);
+    // `srand` reports the default generator's seed even when nothing drew from it
+    // yet, so that one starts first.
+    const prev = scope.holdRef((if (rng == rt.cRandom) try started(rt, rng) else try resolve(rt, rng)).seed.*);
     const r = try resolve(rt, held_rng.get());
     const new_seed = if (held_seed.get().isNil())
         try seedDefault(rt, r.mt)
@@ -376,6 +378,37 @@ pub fn builtinRandomBytes(rt: *Runtime, rng: Value, n_arg: Value) Error!Value {
     defer rt.mem.free(buf);
     mt.bytes(buf);
     return rt.newStringIn(buf, .ascii_8bit);
+}
+
+/// `Primitive.rb_random_equal(a, b)` -> whether `b` is a generator of `a`'s
+/// class in the same position. The seeds are left to the caller.
+pub fn builtinRandomEqual(rt: *Runtime, a: Value, b: Value) Error!Value {
+    if (rt.realClassOf(a) != rt.realClassOf(b)) return Value.qfalse;
+    const x = (try resolve(rt, a)).mt;
+    const y = (try resolve(rt, b)).mt;
+    return Value.fromBool(x.left == y.left and std.mem.eql(u32, &x.state, &y.state));
+}
+
+/// `Primitive.rb_random_copy(dst, src)` -> `dst`, now in `src`'s position with
+/// its seed.
+pub fn builtinRandomCopy(rt: *Runtime, dst: Value, src: Value) Error!Value {
+    const d = try resolve(rt, dst);
+    const s = try resolve(rt, src);
+    d.mt.* = s.mt.*;
+    d.setSeed(rt, s.seed.*);
+    return dst;
+}
+
+/// `Primitive.rb_random_state(rng)` -> the 624 state words as one Integer,
+/// least significant word first.
+pub fn builtinRandomState(rt: *Runtime, rng: Value) Error!Value {
+    const mt = (try resolve(rt, rng)).mt;
+    return fromWords(rt, &mt.state);
+}
+
+/// `Primitive.rb_random_left(rng)` -> how many draws are left before the next twist.
+pub fn builtinRandomLeft(rt: *Runtime, rng: Value) Error!Value {
+    return Value.fromInt((try resolve(rt, rng)).mt.left);
 }
 
 const testing = std.testing;
@@ -468,5 +501,22 @@ test "a seed gives the same numbers as Ruby's generator" {
     );
     try testing.expectEqualStrings(
         \\[0.1915194503788923, 0.6221087710398319, 4, 664, 1234, 388866174638180416591]
+    , out.cast(RString).slice());
+}
+
+test "a Random keeps its own seed and position, and a copy carries both" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\a = Random.new(2**100)
+        \\b = a.dup
+        \\c = Random.new(2**100)
+        \\c.bytes(1)
+        \\[a.seed == 2**100, a == b, a == c, a.bytes(3) == b.bytes(3), Random.new(33).bytes(2), Random.new(42) == Random.new(42.5)].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[true, true, false, true, "\x14\\", true]
     , out.cast(RString).slice());
 }
