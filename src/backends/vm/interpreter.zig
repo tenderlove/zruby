@@ -4699,7 +4699,7 @@ inline fn opOf(word: u64) Op {
 /// allocation. `consts` therefore stores a *description* of each entry — an immediate,
 /// or the borrowed bytes of a string literal — and publishing is where the strings
 /// become cells.
-/// A pooled call site: the call's name, argument count, and flags, plus the sorted
+/// A call site: the call's name, argument count, and flags, plus the sorted
 /// keyword names for a keyword site.
 pub const CallInfoEntry = struct {
     name: []const u8,
@@ -4708,9 +4708,10 @@ pub const CallInfoEntry = struct {
     kw_names: []const []const u8 = &.{},
 };
 
-fn kwNamesEql(a: []const []const u8, b: []const []const u8) bool {
-    if (a.len != b.len) return false;
-    for (a, b) |x, y| {
+fn callInfoEntryEql(a: CallInfoEntry, b: CallInfoEntry) bool {
+    if (a.argc != b.argc or @as(u8, @bitCast(a.flags)) != @as(u8, @bitCast(b.flags))) return false;
+    if (!std.mem.eql(u8, a.name, b.name) or a.kw_names.len != b.kw_names.len) return false;
+    for (a.kw_names, b.kw_names) |x, y| {
         if (!std.mem.eql(u8, x, y)) return false;
     }
     return true;
@@ -4778,9 +4779,8 @@ const Pools = struct {
         return @intCast(self.symbols.items.len - 1);
     }
 
-    /// Pack the call's static metadata into one `CallInfoEntry` and return its index —
-    /// deduped by content, since two call sites that agree on name, argc, and flags can
-    /// share one entry (and, later, one call cache).
+    /// Pack the call's static metadata into one `CallInfoEntry` and return its index.
+    /// One entry per site, never shared: the index is the site's identity.
     fn callInfoIndex(self: *Pools, call: @FieldType(lir.LirInsn, "call")) !u16 {
         const kw_names = call.kw_names;
         const flags: CallInfo.Flags = .{
@@ -4793,15 +4793,6 @@ const Pools = struct {
             .dispatch = call.dispatch,
             .has_kw = kw_names.len > 0,
         };
-        for (self.call_infos.items, 0..) |entry, i| {
-            if (entry.argc == call.argc and
-                @as(u8, @bitCast(entry.flags)) == @as(u8, @bitCast(flags)) and
-                std.mem.eql(u8, entry.name, call.name) and
-                kwNamesEql(entry.kw_names, kw_names))
-            {
-                return @intCast(i);
-            }
-        }
         if (self.call_infos.items.len == std.math.maxInt(u16)) return error.TooManyCallInfos;
         try self.call_infos.append(self.mem, .{
             .name = call.name,
@@ -5520,11 +5511,12 @@ fn loadISeqOnce(mem: std.mem.Allocator, rt: *Runtime, encoded: EncodedISeq) !Val
     // gets a heap `RCallInfo` allocated here (into the rooted buffer) the way `consts`
     // allocates its `RString`s. The buffer is preallocated to the exact length, so each
     // `push` is a pure store — no allocation can move `RCallInfo` between build and push.
+    // Sites with the same keyword call share one `RCallInfo`.
     const call_infos_ref = scope.holdRef(if (encoded.call_infos.len == 0)
         Value.absent
     else
         try ArrayBuffer.init(rt, encoded.call_infos.len));
-    for (encoded.call_infos) |entry| {
+    for (encoded.call_infos, 0..) |entry, i| {
         const info: CallInfo = .{
             .name = try rt.intern(entry.name),
             .argc = entry.argc,
@@ -5533,6 +5525,10 @@ fn loadISeqOnce(mem: std.mem.Allocator, rt: *Runtime, encoded: EncodedISeq) !Val
         const val = if (entry.kw_names.len == 0)
             info.toValue()
         else blk: {
+            for (encoded.call_infos[0..i], 0..) |earlier, j| {
+                if (earlier.kw_names.len != 0 and callInfoEntryEql(earlier, entry))
+                    break :blk call_infos_ref.get().cast(ArrayBuffer).get(j);
+            }
             const kw_ids = try mem.alloc(SymbolId, entry.kw_names.len);
             defer mem.free(kw_ids);
             for (entry.kw_names, kw_ids) |n, *slot| slot.* = try rt.intern(n);
@@ -6670,12 +6666,9 @@ test "call round-trips its has_block bit" {
         .call = .{ .name = "each", .argc = 1 },
     }))).call;
     try testing.expect(!pools.call_infos.items[without.ci].flags.has_block);
-
-    // The flag is part of the call-info identity, so the two sites cannot share an entry.
-    try testing.expect(with.ci != without.ci);
 }
 
-test "call round-trips its is_super bit, and the flag keys the call-info pool" {
+test "call round-trips its is_super bit" {
     const mem = testing.allocator;
 
     var pools = Pools.init(mem);
@@ -6690,10 +6683,6 @@ test "call round-trips its is_super bit, and the flag keys the call-info pool" {
         .call = .{ .name = "foo", .argc = 1, .self_call = true },
     }))).call;
     try testing.expect(!pools.call_infos.items[plain.ci].flags.is_super);
-
-    // Same name, same argc, same self_call: only the flag separates them, so the dedup
-    // must not collapse a `super` site onto the ordinary call it shadows.
-    try testing.expect(sup.ci != plain.ci);
 
     // And it survives the packed-immediate trip, which is how a call site's flags reach
     // the interpreter: `callInfoSlice()` holds `Value`s, not `CallInfo`s. `toLir`'s read
@@ -6719,11 +6708,10 @@ test "the pools dedup" {
         \\ method(:fun)
     )).cast(RMethodObj).entry.cast(RMethod).body().iseq().cast(RISeq);
 
-    // More instructions than pool entries, which is the property being tested — the
-    // tables are not just short, they are short *because* of the dedup.
     try testing.expect(iseq.insn_len > 6);
-    try testing.expectEqual(1, iseq.callInfoSlice().len);
-    try testing.expectEqualStrings("puts", vm.id2name(CallInfo.fromValue(iseq.callInfoSlice()[0]).name));
+    // Call infos are the exception: each site has its own.
+    try testing.expectEqual(3, iseq.callInfoSlice().len);
+    for (iseq.callInfoSlice()) |ci| try testing.expectEqualStrings("puts", vm.id2name(CallInfo.fromValue(ci).name));
 
     var zeros: usize = 0;
     for (iseq.insns()) |word| {
@@ -6738,6 +6726,7 @@ test "the pools dedup" {
         if ((try decode(word)) == .callfinal) {
             pairs += 1;
             try testing.expectEqual(0, (try decode(word)).callfinal.k);
+            try testing.expectEqual(pairs - 1, (try decode(word)).callfinal.ci);
         }
     }
     try testing.expectEqual(3, pairs);
@@ -6745,6 +6734,30 @@ test "the pools dedup" {
     // Nothing in this program names a child sequence, so that pool is not merely empty —
     // it was never allocated. An ISeq that defines no methods costs no cell for them.
     try testing.expectEqual(Value.absent, iseq.children);
+}
+
+test "call sites with the same keywords share one call info object" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const iseq = (try vm.evalString(mem,
+        \\ def kw a:, b:; end
+        \\ def fun
+        \\ kw a: 1, b: 2
+        \\ kw a: 3, b: 4
+        \\ kw b: 5, a: 6
+        \\ puts 0
+        \\ end
+        \\ method(:fun)
+    )).cast(RMethodObj).entry.cast(RMethod).body().iseq().cast(RISeq);
+
+    const cis = iseq.callInfoSlice();
+    try testing.expectEqual(4, cis.len);
+    try testing.expect(cis[0].isHeapObject());
+    try testing.expectEqual(cis[0], cis[1]);
+    try testing.expectEqual(cis[0], cis[2]);
+    try testing.expect(!cis[3].isHeapObject());
 }
 
 test "the encoder rejects what it cannot narrow" {
