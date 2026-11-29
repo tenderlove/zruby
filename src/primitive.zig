@@ -185,6 +185,7 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_builtin_str_char_at_byte", RString.builtinStrCharAtByte, .top),
     Builtin.of("rb_int2str", RNumeric.builtinInt2Str, .initOne(.string)),
     Builtin.of("rb_float_round", RNumeric.builtinFloatRound, .top),
+    Builtin.of("rb_float_ldexp", RNumeric.builtinFloatLdexp, .initMany(&.{ .flonum, .heap_float })),
     Builtin.of("rb_recursion_push", recursionPush, .initMany(&.{ .true_, .false_ })),
     Builtin.of("rb_recursion_pop", recursionPop, .initOne(.nil)),
     Builtin.of("rb_hash_start", @import("object.zig").builtinHashStart, .initOne(.fixnum)),

@@ -1,2 +1,0 @@
-fails:Integer#** fixnum returns a complex number when negative and raised to a fractional power
-fails:Integer#** bignum returns a complex number when negative and raised to a fractional power

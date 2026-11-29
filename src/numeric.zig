@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Value = @import("value.zig").Value;
 const bignum = @import("bignum.zig");
 const RBignum = bignum.RBignum;
@@ -16,6 +17,22 @@ const testing = std.testing;
 /// The C library's `pow`, which is what CRuby uses: `std.math.pow` can be an ulp or
 /// two off (`10.0 ** 300` came out `1.0000000000000006e+300`).
 extern "c" fn pow(x: f64, y: f64) f64;
+
+/// `cos(pi * x)` and `sin(pi * x)`: Darwin's libm has exact ones (`cospi(1.0/3)` is
+/// 0.5), and elsewhere it's the plain product, as in CRuby. Not in Zig's std.
+fn cospi(x: f64) f64 {
+    if (comptime builtin.os.tag.isDarwin()) return struct {
+        extern "c" fn __cospi(f64) f64;
+    }.__cospi(x);
+    return @cos(std.math.pi * x);
+}
+
+fn sinpi(x: f64) f64 {
+    if (comptime builtin.os.tag.isDarwin()) return struct {
+        extern "c" fn __sinpi(f64) f64;
+    }.__sinpi(x);
+    return @sin(std.math.pi * x);
+}
 
 /// Native methods for the `Numeric` tower: `Integer` and `Float`.
 pub const RNumeric = struct {
@@ -38,6 +55,7 @@ pub const RNumeric = struct {
         try rt.defineFrozenMethod(rt.cInteger, "**", intPow);
         try rt.defineFrozenMethod(rt.cInteger, "to_f", intToF);
         try rt.defineFrozenMethod(rt.cInteger, "bit_length", intBitLength);
+        try rt.defineFrozenMethod(rt.cInteger, "bit_count", intBitCount);
         try rt.defineFrozenMethod(rt.cInteger, "chr", intChr);
 
         try rt.defineFrozenMethod(rt.cFloat, "+", floatPlus);
@@ -156,36 +174,41 @@ pub const RNumeric = struct {
     fn intAnd(rt: *Runtime, recv: Value, a: Value) Error!Value {
         if (recv.isFixnum() and a.isFixnum()) return Value.fromInt(recv.toInt() & a.toInt());
         if (a.isInteger()) return bignum.bitOp(rt, recv, a, .@"and");
-        return coerceError(rt, a, "Integer");
+        return coerceBit(rt, recv, a, "&");
     }
 
     fn intOr(rt: *Runtime, recv: Value, a: Value) Error!Value {
         if (recv.isFixnum() and a.isFixnum()) return Value.fromInt(recv.toInt() | a.toInt());
         if (a.isInteger()) return bignum.bitOp(rt, recv, a, .@"or");
-        return coerceError(rt, a, "Integer");
+        return coerceBit(rt, recv, a, "|");
     }
 
     fn intXor(rt: *Runtime, recv: Value, a: Value) Error!Value {
         if (recv.isFixnum() and a.isFixnum()) return Value.fromInt(recv.toInt() ^ a.toInt());
         if (a.isInteger()) return bignum.bitOp(rt, recv, a, .xor);
-        return coerceError(rt, a, "Integer");
+        return coerceBit(rt, recv, a, "^");
     }
 
     fn intLShift(rt: *Runtime, recv: Value, a: Value) Error!Value {
         return shift(rt, recv, a, true);
     }
 
-    fn shift(rt: *Runtime, recv: Value, a: Value, left_in: bool) Error!Value {
+    fn shift(rt: *Runtime, recv_in: Value, a_in: Value, left_in: bool) Error!Value {
         var left = left_in;
+        const scope = rt.newScope();
+        defer scope.release();
+        const held = scope.holdRef(recv_in);
+        const a = if (a_in.isFixnum()) a_in else try toInteger(rt, a_in);
+        const recv = held.get();
         // A width past any Fixnum: no shift right leaves anything but the sign, and
         // no shift left could be held in memory.
         if (a.isBignum()) {
             if (a.cast(RBignum).isNegative()) left = !left;
             if (recv == Value.fromInt(0)) return recv;
-            if (left) return error.OutOfMemory;
+            if (left) return shiftTooBig(rt);
             return Value.fromInt(if (isNegative(recv)) -1 else 0);
         }
-        var width = try shiftWidth(rt, a);
+        var width = a.toInt();
         if (width < 0) {
             left = !left;
             width = -width;
@@ -198,11 +221,18 @@ pub const RNumeric = struct {
             // `val` is under 2^62, so a width under 63 still fits the i128.
             if (n < 63) return boxInt(rt, @as(i128, val) << @intCast(n));
         }
-        return if (left) bignum.lshift(rt, recv, n) else bignum.rshift(rt, recv, n);
+        if (!left) return bignum.rshift(rt, recv, n);
+        // Half a gigabyte of digits; refused up front rather than allocated.
+        if (n >= 1 << 32) return shiftTooBig(rt);
+        return bignum.lshift(rt, recv, n);
+    }
+
+    fn shiftTooBig(rt: *Runtime) Error {
+        return rt.raiseWith(rt.eRangeError, "shift width too big");
     }
 
     fn intPow(rt: *Runtime, recv: Value, a: Value) Error!Value {
-        if (a.isFloat()) return newFloat(rt, pow(intToF64(recv), a.floatValue()));
+        if (a.isFloat()) return powFloat(rt, intToF64(recv), a.floatValue());
         if (!a.isInteger()) return coerceBin(rt, recv, a, "**", "Integer");
 
         // In CRuby's `fix_pow` order: 1 and -1 stay Integers even under a negative
@@ -314,6 +344,12 @@ pub const RNumeric = struct {
         return us + r;
     }
 
+    /// `Primitive.rb_float_ldexp(f, e)` -> `f * 2**e`, rounded once.
+    pub fn builtinFloatLdexp(rt: *Runtime, f: Value, e: Value) Error!Value {
+        const exp = std.math.clamp(e.toInt(), -4096, 4096);
+        return newFloat(rt, std.math.ldexp(realToF64(f), @intCast(exp)));
+    }
+
     pub fn builtinInt2Str(rt: *Runtime, recv: Value, base_arg: Value) Error!Value {
         const base = try shiftWidth(rt, base_arg);
         if (base < 2 or base > 36) return rt.raisef(rt.eArgumentError, "invalid radix {d}", .{base});
@@ -337,6 +373,14 @@ pub const RNumeric = struct {
         if (recv.cast(RBignum).isNegative()) try out.append(rt.mem, '-');
         try bignum.appendMagnitude(rt.mem, &out, recv, base, .lower);
         return rt.newString(out.items);
+    }
+
+    fn intBitCount(rt: *Runtime, recv: Value) Error!Value {
+        if (isNegative(recv)) return rt.raiseWith(rt.eArgumentError, "bit_count is undefined for negative integers");
+        if (recv.isFixnum()) return Value.fromInt(@popCount(@as(u64, @intCast(recv.toInt()))));
+        var n: i64 = 0;
+        for (recv.cast(RBignum).digits()) |d| n += @popCount(d);
+        return Value.fromInt(n);
     }
 
     fn intBitLength(rt: *Runtime, recv: Value) Error!Value {
@@ -399,6 +443,27 @@ pub const RNumeric = struct {
             });
         }
         return conversionError(rt, held.get());
+    }
+
+    /// `rb_to_int`: an Integer as it is, a Float truncated, anything else through
+    /// `to_int`, which must return an Integer.
+    pub fn toInteger(rt: *Runtime, v: Value) Error!Value {
+        if (v.isInteger()) return v;
+        if (v.isFloat()) return floatToI(rt, v);
+        const scope = rt.newScope();
+        defer scope.release();
+        const held = scope.holdRef(v);
+        const id_to_int = try rt.intern("to_int");
+        if (!try object.RObject.respondTo(rt, held.get(), Value.fromSymbolId(id_to_int), true)) {
+            return conversionError(rt, held.get());
+        }
+        const converted = try rt.dispatch(id_to_int, held.get(), &.{});
+        if (converted.isInteger()) return converted;
+        return rt.raisef(rt.eTypeError, "can't convert {s} into Integer ({s}#to_int gives {s})", .{
+            rt.nameOfClassOf(held.get()),
+            rt.nameOfClassOf(held.get()),
+            rt.nameOfClassOf(converted),
+        });
     }
 
     /// The `rb_to_int` failure, which names `nil`, `true` and `false` by value
@@ -525,12 +590,31 @@ pub const RNumeric = struct {
         return Value.fromBool(a.isFloat() and recv.floatValue() == a.floatValue());
     }
 
-    /// CRuby answers a Complex for a negative base raised to a fractional power
-    /// (`(-8.0) ** (1.0/3)`); `pow` gives NaN there, which no flonum can hold, so it
-    /// arrives at `newFloat`'s seam instead.
     fn floatPow(rt: *Runtime, recv: Value, a: Value) Error!Value {
         if (!isReal(a)) return coerceBin(rt, recv, a, "**", "Float");
-        return newFloat(rt, pow(recv.floatValue(), realToF64(a)));
+        return powFloat(rt, recv.floatValue(), realToF64(a));
+    }
+
+    /// `x ** y`, a Complex on the polar form when a negative base is raised to a
+    /// fractional power (`(-8.0) ** (1.0/3)`), where `pow` would give NaN.
+    fn powFloat(rt: *Runtime, x: f64, y: f64) Error!Value {
+        if (!(x < 0 and y != @round(y))) return newFloat(rt, pow(x, y));
+        const r = pow(-x, y);
+        const frac = std.math.modf(y).fpart;
+        const scope = rt.newScope();
+        defer scope.release();
+        // A quarter turn is exact: no cos rounding leaks into the real part.
+        if (frac == 0.5 or frac == -0.5) {
+            const whole = std.math.modf(y).ipart;
+            const odd = @rem(whole, 2.0) != 0;
+            const imag = if (odd != (frac < 0)) -r else r;
+            const im = scope.holdRef(try newFloat(rt, imag));
+            const re = try newFloat(rt, 0.0);
+            return builtinComplexRaw(rt, re, im.get());
+        }
+        const re = scope.holdRef(try newFloat(rt, r * cospi(y)));
+        const im = try newFloat(rt, r * sinpi(y));
+        return builtinComplexRaw(rt, re.get(), im);
     }
 
     fn floatToS(rt: *Runtime, recv: Value) Error!Value {
@@ -614,6 +698,18 @@ pub const RNumeric = struct {
     fn coerceBin(rt: *Runtime, recv: Value, a: Value, comptime op: []const u8, comptime into: []const u8) Error!Value {
         const pair = try coerce(rt, recv, a) orelse return coerceError(rt, a, into);
         return rt.funcall(pair[0], try rt.intern(op), &.{pair[1]});
+    }
+
+    /// `rb_num_coerce_bit`: the coerced receiver must have the operator itself, or
+    /// the error names the original argument.
+    fn coerceBit(rt: *Runtime, recv: Value, a: Value, comptime op: []const u8) Error!Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const held = scope.holdRef(a);
+        const pair = try coerce(rt, recv, a) orelse return coerceError(rt, held.get(), "Integer");
+        const id = try rt.intern(op);
+        if (rt.findMethod(pair[0], id) == null) return coerceError(rt, held.get(), "Integer");
+        return rt.funcall(pair[0], id, &.{pair[1]});
     }
 
     fn coerceRelop(rt: *Runtime, recv: Value, a: Value, comptime op: []const u8, comptime class_name: []const u8) Error!Value {
@@ -850,34 +946,47 @@ fn intChr(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
         return rt.raisef(rt.eRangeError, "bignum out of char range", .{});
     }
     const n = recv.toInt();
-    if (args.len == 0) {
-        if (n < 0 or n > 0xff) {
-            return rt.raisef(rt.eRangeError, "{d} out of char range", .{n});
-        }
-        const b = [1]u8{@intCast(n)};
-        const enc_idx: encoding.Enc = if (n <= 0x7f) .utf_8 else .ascii_8bit;
-        return rt.newStringIn(&b, enc_idx);
-    }
-
-    const enc_idx = try encoding.REncoding.coerceEnc(rt, args[0]);
     if (n < 0 or n > std.math.maxInt(u32)) {
         return rt.raisef(rt.eRangeError, "{d} out of char range", .{n});
     }
     const code: u32 = @intCast(n);
+    const enc_idx: encoding.Enc = if (args.len == 0) blk: {
+        if (code <= 0xff) {
+            const b = [1]u8{@intCast(code)};
+            return rt.newStringIn(&b, if (code <= 0x7f) .utf_8 else .ascii_8bit);
+        }
+        const internal = rt.shared.defaultInternal();
+        if (internal.isNil()) return rt.raisef(rt.eRangeError, "{d} out of char range", .{code});
+        break :blk try encoding.REncoding.coerceEnc(rt, internal);
+    } else try encoding.REncoding.coerceEnc(rt, args[0]);
+    return encodeCodepoint(rt, code, enc_idx);
+}
+
+/// `code` as one character in `enc_idx`, CRuby's `rb_enc_uint_chr`: written, then
+/// read back, so a code the encoder accepts but no decoder would is still invalid.
+fn encodeCodepoint(rt: *Runtime, code: u32, enc_idx: encoding.Enc) Error!Value {
+    const onig = encoding.onig;
     if (enc_idx == .utf_8 and code >= 0xd800 and code <= 0xdfff) {
-        return rt.raisef(rt.eRangeError, "invalid codepoint 0x{x} in {s}", .{ code, enc_idx.name() });
+        return rt.raisef(rt.eRangeError, "invalid codepoint 0x{X} in {s}", .{ code, enc_idx.name() });
     }
-    const enc = encoding.onig.encodingFor(enc_idx);
+    const enc = onig.encodingFor(enc_idx);
     const len = enc.code_to_mbclen.?(code, enc);
-    if (len <= 0) {
-        return rt.raisef(rt.eRangeError, "invalid codepoint 0x{x} in {s}", .{ code, enc_idx.name() });
+    switch (len) {
+        onig.c.ONIGERR_INVALID_CODE_POINT_VALUE => return rt.raisef(rt.eRangeError, "invalid codepoint 0x{X} in {s}", .{ code, enc_idx.name() }),
+        onig.c.ONIGERR_TOO_BIG_WIDE_CHAR_VALUE, 0 => return rt.raisef(rt.eRangeError, "{d} out of char range", .{code}),
+        else => {},
     }
     var buf: [16]u8 = undefined;
     const written = enc.code_to_mbc.?(code, &buf, enc);
-    if (written <= 0) {
-        return rt.raisef(rt.eRangeError, "invalid codepoint 0x{x} in {s}", .{ code, enc_idx.name() });
+    if (written <= 0 or written != len) {
+        return rt.raisef(rt.eRangeError, "invalid codepoint 0x{X} in {s}", .{ code, enc_idx.name() });
     }
-    return rt.newStringIn(buf[0..@intCast(written)], enc_idx);
+    const bytes = buf[0..@intCast(written)];
+    const read = onig.preciseLen(enc, bytes);
+    if (read != .char or read.char != bytes.len) {
+        return rt.raisef(rt.eRangeError, "invalid codepoint 0x{X} in {s}", .{ code, enc_idx.name() });
+    }
+    return rt.newStringIn(bytes, enc_idx);
 }
 
 test "Integer#chr returns a single-character string in the default or requested encoding" {

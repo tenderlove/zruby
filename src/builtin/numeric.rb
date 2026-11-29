@@ -43,6 +43,13 @@ class Integer
   #         | (Complex) -> Complex
   #   def to_f: () -> Float
   #   def bit_length: () -> fix
+  #   def bit_count: () -> fix
+  #   def ===: (untyped) -> bool
+  #   def inspect: () -> String
+  #   def magnitude: () -> Integer
+  #   def next: () -> Integer
+  #   def modulo: (Integer) -> Integer
+  #             | (Float) -> Float
 
   # @frozen
   #: () -> Integer
@@ -114,10 +121,75 @@ class Integer
     self + 1
   end
 
+  alias next succ
+
   # @frozen
   #: () -> Integer
   def pred
     self - 1
+  end
+
+  # @frozen
+  #: () -> Integer
+  def ord
+    self
+  end
+
+  alias === ==
+
+  # @frozen
+  #: (Integer) -> bool
+  def allbits? mask
+    mask = to_integer(mask)
+    (self & mask) == mask
+  end
+
+  # @frozen
+  #: (Integer) -> bool
+  def anybits? mask
+    mask = to_integer(mask)
+    (self & mask) != 0
+  end
+
+  # @frozen
+  #: (Integer) -> bool
+  def nobits? mask
+    mask = to_integer(mask)
+    (self & mask) == 0
+  end
+
+  # @frozen
+  #: (Integer | Float | Range) -> Integer
+  #: (Integer, Integer) -> Integer
+  def [] i, len = (one = true; nil)
+    return (self >> i) & ((1 << len) - 1) unless one
+
+    if i.is_a?(Range)
+      b = i.begin
+      e = i.end
+      if b.nil?
+        return 0 if e.negative?
+        e += 1 unless i.exclude_end?
+        return 0 if (self & ((1 << e) - 1)) == 0
+        raise ArgumentError, "The beginless range for Integer#[] results in infinity"
+      end
+      c = b <=> e
+      if !e.nil? && !c.nil? && c < 0
+        len = e - b
+        len += 1 unless i.exclude_end?
+        return (self >> b) & ((1 << len) - 1)
+      elsif c == 0
+        return 0 if i.exclude_end?
+        i = b
+      else
+        return self >> b
+      end
+    end
+
+    i = to_integer(i)
+    return 0 if i < 0
+    return negative? ? 1 : 0 unless Primitive.rb_builtin_is_fixnum(i)
+    (self >> i) & 1
   end
 
   #: (Integer) -> bool
@@ -154,8 +226,9 @@ class Integer
         0
       end
     elsif Primitive.rb_respond_to(other, :coerce)
-      a, b = other.coerce(self)
-      a <=> b
+      pair = other.coerce(self)
+      return nil unless Primitive.rb_builtin_is_array(pair) && pair.size == 2
+      pair[0] <=> pair[1]
     end
   end
 
@@ -184,19 +257,41 @@ class Integer
   end
 
   # @frozen
-  #: () -> Integer
-  def floor
-    self
+  #: (?Integer) -> Integer
+  def floor ndigits = 0
+    ndigits = ndigits_arg ndigits
+    return self if ndigits >= 0
+    f = 10 ** -ndigits
+    self - self % f
+  end
+
+  # @frozen
+  #: (?Integer) -> Integer
+  def ceil ndigits = 0
+    ndigits = ndigits_arg ndigits
+    return self if ndigits >= 0
+    f = 10 ** -ndigits
+    self + -self % f
+  end
+
+  # @frozen
+  #: (?Integer) -> Integer
+  def truncate ndigits = 0
+    ndigits = ndigits_arg ndigits
+    return self if ndigits >= 0
+    return 0 if round_to_zero? ndigits
+    f = 10 ** -ndigits
+    m = self % f
+    m == 0 || self > 0 ? self - m : self - m + f
   end
 
   # @frozen
   #: (?Integer, ?half: (Symbol | String)?) -> Integer
   def round ndigits = 0, half: nil
-    ndigits = Primitive.coerce_to(ndigits, :long)
+    ndigits = ndigits_arg ndigits
     mode = rounding_mode half
     return self if ndigits >= 0
-    # 10**-ndigits / 2 is past anything this many bytes holds.
-    return 0 if -0.415241 * ndigits - 0.125 > size
+    return 0 if round_to_zero? ndigits
 
     f = 10 ** -ndigits
     r = self % f
@@ -220,26 +315,60 @@ class Integer
 
   #: (Integer | Float) -> Integer
   def >> width
-    if width.is_a?(Integer) || width.is_a?(Float)
-      self << -width.to_i
-    else
-      # Nothing to negate, and `<<` raises the same TypeError for it.
-      self << width
-    end
+    self << -to_integer(width)
   end
 
-  # @frozen
-  #: (Integer) -> Integer
-  #: (Float) -> Float
-  def modulo other
-    self % other
-  end
+  alias modulo %
 
   # @frozen
   #: (Integer | Float) -> Integer
   def div other
+    unless other.is_a?(Integer) || other.is_a?(Float)
+      x, y = coerce_pair other
+      return x.div(y)
+    end
     raise ZeroDivisionError, "divided by 0" if other == 0
     (self / other).floor
+  end
+
+  # @frozen
+  #: (Integer | Float) -> Integer
+  def ceildiv other
+    -div(0 - other)
+  end
+
+  # The remainder takes the receiver's sign, where `%` takes the divisor's.
+  # @frozen
+  #: (Integer) -> Integer
+  #: (Float) -> Float
+  def remainder other
+    x = self
+    y = other
+    x, y = coerce_pair other unless other.is_a?(Numeric)
+    z = x % y
+    if z != 0 && (x.negative? ? y.positive? : x.positive? && y.negative?)
+      return x if y.is_a?(Float) && y.infinite?
+      z -= y
+    end
+    z
+  end
+
+  # @frozen
+  #: (?Integer) -> Array[Integer]
+  def digits base = 10
+    raise Math::DomainError, "out of domain" if negative?
+    base = to_integer(base)
+    raise ArgumentError, "negative radix" if base.negative?
+    raise ArgumentError, "invalid radix #{base}" if base < 2
+    return [0] if zero?
+
+    out = []
+    n = self
+    while n > 0
+      n, d = n.divmod(base)
+      out << d
+    end
+    out
   end
 
   # @frozen
@@ -249,14 +378,23 @@ class Integer
   end
 
   # @frozen
+  #: (untyped) -> Integer?
+  def self.try_convert obj
+    return obj if obj.is_a?(Integer)
+    return nil unless Primitive.rb_respond_to(obj, :to_int)
+    res = obj.to_int
+    return res if res.nil? || res.is_a?(Integer)
+    raise TypeError, "can't convert #{obj.class} into Integer (#{obj.class}#to_int gives #{res.class})"
+  end
+
+  # @frozen
   #: (Integer) -> Integer
   def self.sqrt n
     unless n.is_a?(Integer)
       if n.is_a?(Float)
         n = n.to_i
       else
-        desc = n.nil? || n == true || n == false ? n.inspect : n.class
-        raise TypeError, "no implicit conversion of #{desc} into Integer"
+        n = Primitive.send(0, :to_integer, n)
       end
     end
     raise Math::DomainError, "Numerical argument is out of domain - \"isqrt\"" if n < 0
@@ -272,8 +410,8 @@ class Integer
 
   # @frozen
   #: (Integer, ?Integer) -> Integer
-  def pow b, m = nil
-    return self ** b if m.nil?
+  def pow b, m = (one = true; nil)
+    return self ** b if one
     raise TypeError, "Integer#pow() 2nd argument not allowed unless a 1st argument is integer" unless b.is_a?(Integer)
     raise RangeError, "Integer#pow() 1st argument cannot be negative when 2nd argument specified" if b < 0
     raise TypeError, "Integer#pow() 2nd argument not allowed unless all arguments are integers" unless m.is_a?(Integer)
@@ -302,22 +440,21 @@ class Integer
     Primitive.rb_int2str(self, base)
   end
 
-  # @frozen
-  #: () -> String
-  def inspect
-    to_s
-  end
-
-  # @frozen
-  #: () -> Integer
-  def magnitude
-    abs
-  end
+  alias inspect to_s
+  alias magnitude abs
 
   # @frozen
   #: (Integer | Float) -> Float
   def fdiv other
-    to_f / other
+    if other.is_a?(Integer)
+      return to_f / other if other == 0
+      exact_fdiv other
+    elsif other.is_a?(Float)
+      to_f / other
+    else
+      x, y = coerce_pair other
+      x.fdiv(y)
+    end
   end
 
   # @frozen
@@ -330,6 +467,32 @@ class Integer
   #: () -> bool
   def odd?
     (self & 1).equal? 1
+  end
+
+  private
+
+  # `self / other` rounded once: the quotient scaled to 55 bits or more, with the
+  # remainder folded into its lowest bit, then scaled back. A subnormal result
+  # keeps fewer bits so `ldexp` does the only rounding.
+  # @frozen
+  #: (Integer) -> Float
+  def exact_fdiv other
+    x = abs
+    y = other.abs
+    return to_f / other if x == 0
+    s = 55 - (x.bit_length - y.bit_length)
+    s = 1076 if s > 1076
+    q, r = s >= 0 ? (x << s).divmod(y) : x.divmod(y << -s)
+    q |= 1 if r != 0
+    f = Primitive.rb_float_ldexp(q.to_f, -s)
+    negative? == other.negative? ? f : -f
+  end
+
+  # 10**-ndigits / 2 is past anything this many bytes holds.
+  # @frozen
+  #: (Integer) -> bool
+  def round_to_zero? ndigits
+    -0.415241 * ndigits - 0.125 > size
   end
 end
 
@@ -484,6 +647,44 @@ class Numeric
   end
 
   private
+
+  # `rb_to_int`: an Integer as it is, else whatever `to_int` returns, which
+  # must be an Integer.
+  # @frozen
+  #: (untyped) -> Integer
+  def to_integer obj
+    return obj if obj.is_a?(Integer)
+    unless Primitive.rb_respond_to(obj, :to_int)
+      desc = obj.nil? || obj == true || obj == false ? obj.inspect : obj.class
+      raise TypeError, "no implicit conversion of #{desc} into Integer"
+    end
+    res = obj.to_int
+    return res if res.is_a?(Integer)
+    raise TypeError, "can't convert #{obj.class} into Integer (#{obj.class}#to_int gives #{res.class})"
+  end
+
+  # A digit count, which has to fit a C int.
+  # @frozen
+  #: (untyped) -> Integer
+  def ndigits_arg n
+    n = Primitive.coerce_to(n, :long)
+    raise RangeError, "integer #{n} too big to convert to 'int'" if n > 2147483647
+    raise RangeError, "integer #{n} too small to convert to 'int'" if n < -2147483648
+    n
+  end
+
+  # `other.coerce(self)`, which must return a pair.
+  # @frozen
+  #: (untyped) -> [Numeric, Numeric]
+  def coerce_pair other
+    unless Primitive.rb_respond_to(other, :coerce)
+      desc = other.nil? || other == true || other == false ? other.inspect : other.class
+      raise TypeError, "#{desc} can't be coerced into #{self.class}"
+    end
+    pair = other.coerce(self)
+    raise TypeError, "coerce must return [x, y]" unless Primitive.rb_builtin_is_array(pair) && pair.size == 2
+    pair
+  end
 
   # 0, 1 or 2 for half up, even or down, from `round`'s `half:`.
   # @frozen

@@ -1,1 +1,0 @@
-fails:Integer#modulo is an alias of Integer#%
