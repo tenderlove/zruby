@@ -393,6 +393,65 @@ test "including a module's final method checks what already defines it below" {
     );
 }
 
+test "singleton classes and already-included modules are checked for final methods" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const got = try vm.evalString(mem,
+        \\def try_it
+        \\  yield
+        \\  :allowed
+        \\rescue => e
+        \\  e.message
+        \\end
+        \\module M
+        \\  # @final
+        \\  #: () -> Integer
+        \\  def fin = 1
+        \\end
+        \\module Shadow
+        \\  def fin = 2
+        \\end
+        \\class A; end
+        \\a = A.new
+        \\def a.fin = 3
+        \\class B; end
+        \\class B2 < B
+        \\  def self.fin = 4
+        \\end
+        \\module Mid1; end
+        \\class C
+        \\  include Mid1
+        \\  def fin = 5
+        \\end
+        \\class D
+        \\  # @final
+        \\  #: () -> Integer
+        \\  def fin = 6
+        \\end
+        \\module Mid2; end
+        \\class E < D
+        \\  include Mid2
+        \\end
+        \\module Mid3; end
+        \\class F
+        \\  include Mid3
+        \\end
+        \\[
+        \\  try_it { A.include M },
+        \\  try_it { B.singleton_class.include M },
+        \\  try_it { Mid1.include M },
+        \\  try_it { Mid2.include Shadow },
+        \\  try_it { Mid3.include M },
+        \\  F.new.fin,
+        \\].inspect
+    );
+    const s = got.cast(RString).slice();
+    try testing.expectStringStartsWith(s, "[\"can't override final method M#fin in #<Class:#<A:0x");
+    try testing.expectStringEndsWith(s, ">>\", \"can't override final method M#fin in #<Class:B2>\", \"can't override final method M#fin in C\", \"can't override final method D#fin in E through Shadow\", :allowed, 1]");
+}
+
 test "a call on self binds only to a final method every receiver there finds" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);

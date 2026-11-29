@@ -948,11 +948,14 @@ pub const Runtime = struct {
         }
 
         const sm = scope.holdRef(super_meta);
-        const meta = try RClass.initSingleton(self, sm.get(), self.cClass, obj.get());
-        if (obj.get().isFrozen()) meta.freeze();
+        const meta = scope.holdRef(try RClass.initSingleton(self, sm.get(), self.cClass, obj.get()));
+        if (obj.get().isFrozen()) meta.get().freeze();
         // The allocation above may have moved `obj`; re-read before writing it.
-        obj.get().cast(ObjectHeader).setClass(self.heap, meta);
-        return meta;
+        obj.get().cast(ObjectHeader).setClass(self.heap, meta.get());
+        if (sm.get().isClass()) {
+            try self.appendWeak(sm.get(), "subclasses", meta.get());
+        }
+        return meta.get();
     }
 
     /// Give a new class its metaclass. Method lookup on a class starts at its
@@ -1064,7 +1067,8 @@ pub const Runtime = struct {
         // through handles rather than from the by-value copies it was handed. Held
         // before locking too, since waiting for the lock lets a collection run.
         const cls = scope.holdRef(klass);
-        const cursor = scope.holdRef(mod);
+        const held_mod = scope.holdRef(mod);
+        const cursor = scope.holdRef(held_mod.get());
         self.lockHierarchy();
         defer self.unlockHierarchy();
         // Insert below origin so prepended modules stay ahead of included ones.
@@ -1075,7 +1079,18 @@ pub const Runtime = struct {
             // Skip the prepended module head; its own methods are visited at its origin iclass.
             if (RClass.isPrependedHead(cursor.get())) continue;
             const owner = cursor.get().resolveIClass();
-            if (chainHas(cls.get(), owner)) continue;
+            var seen = insert.get() == cls.get();
+            var superclass_seen = false;
+            var p = cls.get().cast(RClass).getSuper();
+            const found: ?Value = while (p.isHeapObject()) : (p = p.cast(RClass).getSuper()) {
+                if (p == insert.get()) seen = true;
+                if (p.resolveIClass() == owner) break p;
+                if (p.isClass()) superclass_seen = true;
+            } else null;
+            if (found) |at| {
+                if (!superclass_seen and seen) insert.set(at);
+                continue;
+            }
 
             // `initIClass` holds both arguments, so reading them here is safe; `insert`
             // is re-read after it returns.
@@ -1086,8 +1101,46 @@ pub const Runtime = struct {
             try self.appendWeak(cursor.get().resolveIClass(), "includers", insert.get());
         }
 
+        if (cls.get().isModule() and cls.get().cast(RClass).weakList("includers").isHeapObject()) {
+            var i: usize = 0;
+            while (i < cls.get().cast(RClass).weakList("includers").cast(WeakList).slots().len) : (i += 1) {
+                const ic = cls.get().cast(RClass).weakList("includers").cast(WeakList).slots()[i];
+                if (ic.isHeapObject()) try self.spliceAfter(ic, held_mod.get());
+            }
+        }
+
         // The chain just grew, so a module's `initialize` may now be on it.
         self.recomputeIvarEstimate(cls.get());
+    }
+
+    fn spliceAfter(self: *Runtime, ic_in: Value, mod: Value) !void {
+        const scope = self.newScope();
+        defer scope.release();
+        const insert = scope.holdRef(ic_in);
+        const host = scope.holdRef(ic_in.cast(RClass).attached);
+        const cursor = scope.holdRef(mod);
+        while (cursor.get().isHeapObject()) : (cursor.set(cursor.get().cast(RClass).getSuper())) {
+            if (RClass.isPrependedHead(cursor.get())) continue;
+            const owner = cursor.get().resolveIClass();
+            var seen = insert.get() == host.get();
+            var superclass_seen = false;
+            var p = host.get().cast(RClass).getSuper();
+            const found: ?Value = while (p.isHeapObject()) : (p = p.cast(RClass).getSuper()) {
+                if (p == insert.get()) seen = true;
+                if (p.resolveIClass() == owner) break p;
+                if (p.isClass()) superclass_seen = true;
+            } else null;
+            if (found) |at| {
+                if (!superclass_seen and seen) insert.set(at);
+                continue;
+            }
+            const fresh = try RClass.initIClass(self, owner, insert.get().cast(RClass).getSuper());
+            insert.get().cast(RClass).setSuper(self.heap, fresh);
+            insert.set(fresh);
+            self.heap.writeRef(fresh, &fresh.cast(RClass).attached, host.get());
+            try self.appendWeak(cursor.get().resolveIClass(), "includers", insert.get());
+        }
+        self.recomputeIvarEstimate(host.get());
     }
 
     pub fn prependModule(self: *Runtime, klass: Value, mod: Value) !void {
@@ -1783,8 +1836,23 @@ pub const Runtime = struct {
 
             fn visit(ctx: *@This(), id: SymbolId) void {
                 if (ctx.hit != null) return;
-                const existing = ctx.rt.findInstanceMethod(ctx.above, id) orelse return;
-                ctx.hit = ctx.rt.redefinitionError(ctx.class, ctx.above, existing);
+                if (ctx.rt.findInstanceMethod(ctx.above, id)) |existing| {
+                    if (ctx.rt.redefinitionError(ctx.class, ctx.above, existing)) |err| {
+                        ctx.hit = err;
+                        return;
+                    }
+                }
+                const includers = ctx.class.cast(RClass).weakList("includers");
+                if (!includers.isHeapObject()) return;
+                for (includers.cast(WeakList).slots()) |ic| {
+                    if (!ic.isHeapObject()) continue;
+                    const ic_above = if (ctx.above == ctx.class) ic else ic.cast(RClass).getSuper();
+                    const existing = ctx.rt.findInstanceMethod(ic_above, id) orelse continue;
+                    if (ctx.rt.redefinitionError(ic.cast(RClass).attached, ic_above, existing)) |err| {
+                        ctx.hit = err;
+                        return;
+                    }
+                }
             }
         };
         // A final method landing above `class` is overridden by whatever already
@@ -1792,13 +1860,14 @@ pub const Runtime = struct {
         const Final = struct {
             rt: *Runtime,
             class: Value,
+            stop: Value,
             hit: ?RedefinitionError = null,
 
             fn visit(ctx: *@This(), slot: *Value) void {
                 if (ctx.hit != null) return;
                 const entry = slot.cast(RMethod);
                 if (entry.lock != .final) return;
-                const definer = ctx.rt.definerBelow(ctx.class, ctx.class, slot.*) orelse return;
+                const definer = ctx.rt.definerBelow(ctx.stop, ctx.class, slot.*) orelse return;
                 ctx.hit = .{ .kind = .final, .class = definer, .method = slot.* };
             }
         };
@@ -1815,18 +1884,17 @@ pub const Runtime = struct {
                 e.via = cursor.resolveIClass();
                 return self.raiseRedefinitionError(e);
             }
-            var final: Final = .{ .rt = self, .class = class };
+            var final: Final = .{ .rt = self, .class = class, .stop = above };
             mt.cast(IdTable).forEachRef(&final, Final.visit);
             if (final.hit) |err| return self.raiseRedefinitionError(err);
         }
     }
 
-    /// The class, at or below `top`, whose own chain defines `entry`'s name before
-    /// reaching `top`'s superclass: `top` itself, an iclass under it, or a subclass's.
+    /// The class, at or below `class`, whose own chain defines `entry`'s name before
+    /// reaching `stop`: `class` itself, an iclass under it, or a subclass/includer's.
     /// `entry` itself doesn't count, where a subclass already includes its module.
-    fn definerBelow(self: *Runtime, top: Value, class: Value, entry: Value) ?Value {
+    fn definerBelow(self: *Runtime, stop: Value, class: Value, entry: Value) ?Value {
         const id = entry.cast(RMethod).name;
-        const stop = top.cast(RClass).getSuper();
         var at = class;
         while (at.isHeapObject() and at != stop) : (at = at.cast(RClass).getSuper()) {
             const mt = RClass.chainMethodTable(at);
@@ -1835,10 +1903,19 @@ pub const Runtime = struct {
             if (found != entry) return class;
         }
         const subs = class.cast(RClass).weakList("subclasses");
-        if (!subs.isHeapObject()) return null;
-        for (subs.cast(WeakList).slots()) |sub| {
-            if (!sub.isHeapObject()) continue;
-            if (self.definerBelow(top, sub, entry)) |d| return d;
+        if (subs.isHeapObject()) {
+            for (subs.cast(WeakList).slots()) |sub| {
+                if (!sub.isHeapObject()) continue;
+                if (self.definerBelow(stop, sub, entry)) |d| return d;
+            }
+        }
+        const includers = class.cast(RClass).weakList("includers");
+        if (includers.isHeapObject()) {
+            for (includers.cast(WeakList).slots()) |ic| {
+                if (!ic.isHeapObject()) continue;
+                const ic_stop = if (stop == class) ic else ic.cast(RClass).getSuper();
+                if (self.definerBelow(ic_stop, ic.cast(RClass).attached, entry)) |d| return d;
+            }
         }
         return null;
     }
