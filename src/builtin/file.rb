@@ -106,6 +106,14 @@ class File < IO
       result
     end
 
+    # @frozen
+    #: ((Time | Numeric)?) -> Integer?
+    def utime_ns time
+      return nil if time.nil?
+      return Primitive.send(time, :epoch_ns) if time.is_a?(Time)
+      (time * 1_000_000_000).to_i
+    end
+
     # `to_path`, then `to_str`, like CRuby's `rb_get_path`.
     # @frozen
     #: (untyped) -> String
@@ -137,6 +145,36 @@ class File < IO
   #: (String) -> File::Stat
   def self.stat path
     Stat.new path_of(path)
+  end
+
+  # @frozen
+  #: (untyped) -> File::Stat
+  def self.lstat path
+    st = Stat.allocate
+    Primitive.send(st, :load, Primitive.rb_file_stat(path_of(path), false))
+    st
+  end
+
+  # @frozen
+  #: (untyped, untyped) -> Integer
+  def self.link old_name, new_name
+    Primitive.rb_file_link(path_of(old_name), path_of(new_name), false)
+  end
+
+  # @frozen
+  #: (untyped, ?Integer) -> Integer
+  def self.mkfifo path, mode = 0o666
+    Primitive.rb_file_mkfifo(path_of(path), Primitive.coerce_to(mode, :long))
+  end
+
+  # Times are a Time, seconds since the epoch, or nil for now.
+  # @frozen
+  #: ((Time | Numeric)?, (Time | Numeric)?, *untyped) -> Integer
+  def self.utime atime, mtime, *paths
+    a = utime_ns(atime)
+    m = utime_ns(mtime)
+    paths.each { |path| Primitive.rb_file_utime(path_of(path), a, m) }
+    paths.size
   end
 
   # @frozen
@@ -181,19 +219,37 @@ class File < IO
   # @frozen
   #: (untyped) -> bool
   def self.readable? file
-    Primitive.rb_file_access(path_of(file), 4)
+    Primitive.rb_file_access(path_of(file), 4, true)
+  end
+
+  # @frozen
+  #: (untyped) -> bool
+  def self.readable_real? file
+    Primitive.rb_file_access(path_of(file), 4, false)
   end
 
   # @frozen
   #: (untyped) -> bool
   def self.writable? file
-    Primitive.rb_file_access(path_of(file), 2)
+    Primitive.rb_file_access(path_of(file), 2, true)
+  end
+
+  # @frozen
+  #: (untyped) -> bool
+  def self.writable_real? file
+    Primitive.rb_file_access(path_of(file), 2, false)
   end
 
   # @frozen
   #: (untyped) -> bool
   def self.executable? file
-    Primitive.rb_file_access(path_of(file), 1)
+    Primitive.rb_file_access(path_of(file), 1, true)
+  end
+
+  # @frozen
+  #: (untyped) -> bool
+  def self.executable_real? file
+    Primitive.rb_file_access(path_of(file), 1, false)
   end
 
   # @frozen
@@ -215,10 +271,20 @@ class File < IO
     paths.size
   end
 
+  # A nil or -1 id leaves that one alone.
+  # @frozen
+  #: (Integer?, Integer?, *untyped) -> Integer
+  def self.chown owner, group, *paths
+    owner = owner.nil? ? -1 : Primitive.coerce_to(owner, :long)
+    group = group.nil? ? -1 : Primitive.coerce_to(group, :long)
+    paths.each { |path| Primitive.rb_file_chown(path_of(path), owner, group) }
+    paths.size
+  end
+
   # @frozen
   #: (untyped, untyped) -> Integer
   def self.symlink old_name, new_name
-    Primitive.rb_file_symlink(path_of(old_name), path_of(new_name))
+    Primitive.rb_file_link(path_of(old_name), path_of(new_name), true)
   end
 
   # @frozen
@@ -261,26 +327,9 @@ class File < IO
 
     # @frozen
     #: (String | IO) -> void
-    def initialize(path)
-      raw = Primitive.rb_file_stat(path)
-      @dev = raw[0]
-      @ino = raw[1]
-      @mode = raw[2]
-      @nlink = raw[3]
-      @uid = raw[4]
-      @gid = raw[5]
-      @rdev = raw[6]
-      @size = raw[7]
-      @blksize = raw[8]
-      @blocks = raw[9]
-      @atime_sec = raw[10]
-      @atime_nsec = raw[11]
-      @mtime_sec = raw[12]
-      @mtime_nsec = raw[13]
-      @ctime_sec = raw[14]
-      @ctime_nsec = raw[15]
-      @birthtime_sec = raw[16]
-      @birthtime_nsec = raw[17]
+    def initialize path
+      path = File.path(path) unless path.is_a?(IO)
+      load Primitive.rb_file_stat(path, true)
     end
 
     # `attr_reader` leaves no `def` for the annotation scanner to attach to, so the
@@ -404,43 +453,75 @@ class File < IO
 
     # @frozen
     #: () -> Time
-    def atime; raise NotImplementedError, "File::Stat#atime needs Time"; end
+    def atime; time_at @atime_sec, @atime_nsec; end
     #: () -> Time
-    def mtime; raise NotImplementedError, "File::Stat#mtime needs Time"; end
+    def mtime; time_at @mtime_sec, @mtime_nsec; end
     #: () -> Time
-    def ctime; raise NotImplementedError, "File::Stat#ctime needs Time"; end
+    def ctime; time_at @ctime_sec, @ctime_nsec; end
+
+    # @frozen
     #: () -> Time
-    def birthtime; raise NotImplementedError, "File::Stat#birthtime needs Time"; end
+    def birthtime
+      raise NotImplementedError, "birthtime is unimplemented" if @birthtime_sec.nil?
+      time_at @birthtime_sec, @birthtime_nsec
+    end
 
     # @frozen
     #: () -> Integer
-    def dev_major; raise NotImplementedError, "File::Stat#dev_major is not implemented"; end
+    def dev_major; Primitive.rb_dev_split(@dev)[0]; end
     #: () -> Integer
-    def dev_minor; raise NotImplementedError, "File::Stat#dev_minor is not implemented"; end
+    def dev_minor; Primitive.rb_dev_split(@dev)[1]; end
     #: () -> Integer
-    def rdev_major; raise NotImplementedError, "File::Stat#rdev_major is not implemented"; end
+    def rdev_major; Primitive.rb_dev_split(@rdev)[0]; end
     #: () -> Integer
-    def rdev_minor; raise NotImplementedError, "File::Stat#rdev_minor is not implemented"; end
+    def rdev_minor; Primitive.rb_dev_split(@rdev)[1]; end
 
-    # CRuby's `rb_stat_inspect`, minus the timestamps it ends with.
     # @frozen
     #: () -> String
     def inspect
-      "#<#{self.class} " +
-        "dev=" + sprintf("0x%x", @dev) +
+      s = "#<#{self.class} " +
+        "dev=0x" + @dev.to_s(16) +
         ", ino=" + @ino.to_s +
-        ", mode=" + sprintf("0%o", @mode) +
+        ", mode=" + sprintf("%07o", @mode) +
         ", nlink=" + @nlink.to_s +
         ", uid=" + @uid.to_s +
         ", gid=" + @gid.to_s +
-        ", rdev=" + sprintf("0x%x", @rdev) +
+        ", rdev=0x" + @rdev.to_s(16) +
         ", size=" + @size.to_s +
-        ", blksize=" + @blksize.to_s +
-        ", blocks=" + @blocks.to_s +
-        ">"
+        ", blksize=" + @blksize.inspect +
+        ", blocks=" + @blocks.inspect +
+        ", atime=" + atime.inspect +
+        ", mtime=" + mtime.inspect +
+        ", ctime=" + ctime.inspect
+      # Linux gets birthtime from statx, but inspect shows it only where struct stat has one
+      s << ", birthtime=" + birthtime.inspect unless @birthtime_sec.nil? || RUBY_PLATFORM.include?("linux")
+      s << ">"
     end
 
     private
+
+    # @frozen
+    #: (Array[Integer?]) -> void
+    def load raw
+      @dev = raw[0]
+      @ino = raw[1]
+      @mode = raw[2]
+      @nlink = raw[3]
+      @uid = raw[4]
+      @gid = raw[5]
+      @rdev = raw[6]
+      @size = raw[7]
+      @blksize = raw[8]
+      @blocks = raw[9]
+      @atime_sec = raw[10]
+      @atime_nsec = raw[11]
+      @mtime_sec = raw[12]
+      @mtime_nsec = raw[13]
+      @ctime_sec = raw[14]
+      @ctime_nsec = raw[15]
+      @birthtime_sec = raw[16]
+      @birthtime_nsec = raw[17]
+    end
 
     # @frozen
     #: (Integer, bool, Integer, Integer, Integer) -> bool
@@ -458,6 +539,14 @@ class File < IO
     def euid; Primitive.rb_process_ids[1]; end
     #: () -> Integer
     def uid_real; Primitive.rb_process_ids[0]; end
+
+    # @frozen
+    #: (Integer, Integer) -> Time
+    def time_at sec, nsec
+      t = Time.allocate
+      Primitive.send(t, :epoch_ns=, sec * 1_000_000_000 + nsec)
+      t
+    end
   end
 end
 

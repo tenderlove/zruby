@@ -787,7 +787,6 @@ combined_error	spec/ruby/core/file/chown_spec.rb
 combined_error	spec/ruby/core/file/open_spec.rb
 combined_error	spec/ruby/core/file/owned_spec.rb
 combined_error	spec/ruby/core/file/setgid_spec.rb
-combined_error	spec/ruby/core/file/stat/owned_spec.rb
 combined_error	spec/ruby/core/filetest/blockdev_spec.rb
 combined_error	spec/ruby/core/filetest/chardev_spec.rb
 combined_error	spec/ruby/core/filetest/directory_spec.rb
@@ -874,11 +873,5 @@ combined_error	spec/ruby/core/file/writable_spec.rb
 combined_error	spec/ruby/core/kernel/require_spec.rb
 combined_error	spec/ruby/core/kernel/require_relative_spec.rb
 combined_error	spec/ruby/core/proc/parameters_spec.rb
-combined_error	spec/ruby/core/file/stat/executable_real_spec.rb
-combined_error	spec/ruby/core/file/stat/executable_spec.rb
-combined_error	spec/ruby/core/file/stat/readable_real_spec.rb
-combined_error	spec/ruby/core/file/stat/readable_spec.rb
-combined_error	spec/ruby/core/file/stat/writable_real_spec.rb
-combined_error	spec/ruby/core/file/stat/writable_spec.rb
 combined_error	spec/ruby/core/kernel/load_spec.rb
 combined_error	spec/ruby/language/proc_spec.rb

@@ -2261,7 +2261,9 @@ fn writeBlockingImpl(rt: *Runtime, fd: i32, buf: []const u8, offset: i64, append
     }
 }
 
-pub fn builtinFileStat(rt: *Runtime, path_arg: Value) Error!Value {
+/// `Primitive.rb_file_stat(path, follow)`: the raw fields, of a symlink itself when
+/// `follow` is false.
+pub fn builtinFileStat(rt: *Runtime, path_arg: Value, follow: Value) Error!Value {
     const scope = rt.newScope();
     defer scope.release();
     const path_h = scope.holdRef(path_arg);
@@ -2275,8 +2277,14 @@ pub fn builtinFileStat(rt: *Runtime, path_arg: Value) Error!Value {
     } else {
         var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
         _ = try cPath(rt, path_h.get(), &pathbuf);
-        const e = try statBlocking(rt, .{ .path = @ptrCast(&pathbuf) }, &st);
-        if (e != .SUCCESS) return errno.raise(rt, e, "rb_file_s_stat", path_h.get().cast(RString).slice());
+        const e = if (follow.isTruthy())
+            try statBlocking(rt, .{ .path = @ptrCast(&pathbuf) }, &st)
+        else
+            try statBlocking(rt, .{ .lpath = @ptrCast(&pathbuf) }, &st);
+        if (e != .SUCCESS) {
+            const label = if (follow.isTruthy()) "rb_file_s_stat" else "rb_file_s_lstat";
+            return errno.raise(rt, e, label, path_h.get().cast(RString).slice());
+        }
     }
 
     return tuple(rt, &.{
@@ -2347,6 +2355,16 @@ pub fn builtinProcessIds(rt: *Runtime) Error!Value {
 }
 
 extern "c" fn getgroups(size: c_int, list: ?[*]std.c.gid_t) c_int;
+
+/// `Primitive.rb_process_groups` -> the supplementary group ids, `Process.groups`.
+pub fn builtinProcessGroups(rt: *Runtime) Error!Value {
+    var list: [256]std.c.gid_t = undefined;
+    const n = getgroups(list.len, &list);
+    if (n < 0) return errno.raise(rt, std.c.errno(n), "getgroups", null);
+    var vals: [256]Value = undefined;
+    for (list[0..@intCast(n)], 0..) |g, i| vals[i] = try statNum(rt, "gid", g);
+    return tuple(rt, vals[0..@intCast(n)]);
+}
 
 /// `Primitive.rb_group_member(gid)` -> whether the process belongs to `gid`, counting
 /// the supplementary groups. CRuby's `rb_group_member`, which `File::Stat#grpowned?`
@@ -2843,11 +2861,14 @@ pub fn builtinFileOflags(rt: *Runtime) Error!Value {
 
 /// `access(2)` with the effective ids, which is what `File.readable?` and friends
 /// mean: ACLs and mount options count, not just the permission bits.
-pub fn builtinFileAccess(rt: *Runtime, path_arg: Value, mode_arg: Value) Error!Value {
+/// `Primitive.rb_file_access(path, mode, effective)`: checked against the effective
+/// ids, or the real ones for the `_real?` predicates.
+pub fn builtinFileAccess(rt: *Runtime, path_arg: Value, mode_arg: Value, effective: Value) Error!Value {
     if (!mode_arg.isFixnum()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(mode_arg)});
     var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
     _ = try cPath(rt, path_arg, &pathbuf);
-    const rc = std.c.faccessat(std.c.AT.FDCWD, @ptrCast(&pathbuf), @intCast(mode_arg.toInt()), at_eaccess);
+    const flags: c_uint = if (effective.isTruthy()) at_eaccess else 0;
+    const rc = std.c.faccessat(std.c.AT.FDCWD, @ptrCast(&pathbuf), @intCast(mode_arg.toInt()), flags);
     return Value.fromBool(rc == 0);
 }
 
@@ -2862,6 +2883,19 @@ pub fn builtinFileUnlink(rt: *Runtime, path_arg: Value) Error!Value {
     return Value.qnil;
 }
 
+/// `Primitive.rb_file_chown(path, owner, group)`; -1 leaves that id alone.
+pub fn builtinFileChown(rt: *Runtime, path_arg: Value, owner: Value, group: Value) Error!Value {
+    var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try cPath(rt, path_arg, &pathbuf);
+    const uid: std.c.uid_t = @bitCast(std.math.cast(i32, owner.toInt()) orelse
+        return rt.raiseWith(rt.eRangeError, "integer out of range"));
+    const gid: std.c.gid_t = @bitCast(std.math.cast(i32, group.toInt()) orelse
+        return rt.raiseWith(rt.eRangeError, "integer out of range"));
+    const rc = std.c.fchownat(std.c.AT.FDCWD, @ptrCast(&pathbuf), uid, gid, 0);
+    if (rc != 0) return errno.raise(rt, std.c.errno(rc), "apply2files", path);
+    return Value.qnil;
+}
+
 pub fn builtinFileChmod(rt: *Runtime, path_arg: Value, mode_arg: Value) Error!Value {
     var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
     const path = try cPath(rt, path_arg, &pathbuf);
@@ -2872,14 +2906,66 @@ pub fn builtinFileChmod(rt: *Runtime, path_arg: Value, mode_arg: Value) Error!Va
     return Value.qnil;
 }
 
-pub fn builtinFileSymlink(rt: *Runtime, old_arg: Value, new_arg: Value) Error!Value {
+/// `Primitive.rb_file_link(old, new, symbolic)`: `File.symlink`, or `File.link` for a
+/// hard link.
+pub fn builtinFileLink(rt: *Runtime, old_arg: Value, new_arg: Value, symbolic: Value) Error!Value {
     var oldbuf: [std.fs.max_path_bytes]u8 = undefined;
     const old_path = try cPath(rt, old_arg, &oldbuf);
     var newbuf: [std.fs.max_path_bytes]u8 = undefined;
     _ = try cPath(rt, new_arg, &newbuf);
-    const rc = std.c.symlink(@ptrCast(&oldbuf), @ptrCast(&newbuf));
-    if (rc != 0) return errno.raise(rt, std.c.errno(rc), "symlink_s", old_path);
+    if (symbolic.isTruthy()) {
+        const rc = std.c.symlink(@ptrCast(&oldbuf), @ptrCast(&newbuf));
+        if (rc != 0) return errno.raise(rt, std.c.errno(rc), "symlink_s", old_path);
+    } else {
+        const rc = std.c.link(@ptrCast(&oldbuf), @ptrCast(&newbuf));
+        if (rc != 0) return errno.raise(rt, std.c.errno(rc), "rb_file_s_link", old_path);
+    }
     return Value.fromInt(0);
+}
+
+/// Not in Zig's std.
+extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+
+pub fn builtinFileMkfifo(rt: *Runtime, path_arg: Value, mode_arg: Value) Error!Value {
+    var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try cPath(rt, path_arg, &pathbuf);
+    const mode = std.math.cast(std.c.mode_t, mode_arg.toInt()) orelse
+        return rt.raiseWith(rt.eRangeError, "integer out of range");
+    const rc = mkfifo(@ptrCast(&pathbuf), mode);
+    if (rc != 0) return errno.raise(rt, std.c.errno(rc), "rb_file_s_mkfifo", path);
+    return Value.fromInt(0);
+}
+
+/// `Primitive.rb_file_utime(path, atime_ns, mtime_ns)`, each time nanoseconds since
+/// the epoch, or nil for now.
+pub fn builtinFileUtime(rt: *Runtime, path_arg: Value, atime: Value, mtime: Value) Error!Value {
+    var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try cPath(rt, path_arg, &pathbuf);
+    const times = [2]std.c.timespec{ try utimeSpec(rt, atime), try utimeSpec(rt, mtime) };
+    const rc = std.c.utimensat(std.c.AT.FDCWD, @ptrCast(&pathbuf), &times, 0);
+    if (rc != 0) return errno.raise(rt, std.c.errno(rc), "apply2files", path);
+    return Value.qnil;
+}
+
+fn utimeSpec(rt: *Runtime, ns: Value) Error!std.c.timespec {
+    if (ns.isNil()) return std.c.UTIME.NOW;
+    if (!ns.isFixnum()) return rt.raiseWith(rt.eRangeError, "time out of range");
+    const n = ns.toInt();
+    return .{ .sec = @intCast(@divFloor(n, std.time.ns_per_s)), .nsec = @intCast(@mod(n, std.time.ns_per_s)) };
+}
+
+/// `Primitive.rb_dev_split(dev)` -> `[major, minor]`, the platform's `major()` and
+/// `minor()` macros, which Zig's std does not have.
+pub fn builtinDevSplit(rt: *Runtime, dev_arg: Value) Error!Value {
+    const dev: u64 = @bitCast(dev_arg.toInt());
+    const major: u64, const minor: u64 = switch (builtin.os.tag) {
+        .linux => .{
+            ((dev >> 8) & 0xfff) | ((dev >> 32) & ~@as(u64, 0xfff)),
+            (dev & 0xff) | ((dev >> 12) & ~@as(u64, 0xff)),
+        },
+        else => .{ (dev >> 24) & 0xff, dev & 0xffffff },
+    };
+    return tuple(rt, &.{ try statNum(rt, "dev", major), try statNum(rt, "dev", minor) });
 }
 
 pub fn builtinFileUmask(rt: *Runtime, mask_arg: Value) Error!Value {
@@ -3498,6 +3584,32 @@ test "File.chmod sets the permission bits of each path and returns the count" {
     defer mem.free(src);
 
     try expectInts(&.{ 2, 0o640, 0o640, 0 }, try vm.evalString(mem, src));
+}
+
+test "File.lstat, File.link, File.utime and File::Stat times see the file system" {
+    const mem = testing.allocator;
+    var scratch = try Scratch.init(mem);
+    defer scratch.deinit();
+    try scratch.write("a", "");
+
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const a = try scratch.lit("a");
+    defer mem.free(a);
+    const src = try std.fmt.allocPrint(mem,
+        \\a = {s}
+        \\File.symlink(a, a + ".sym")
+        \\File.link(a, a + ".hard")
+        \\File.utime(1000, 2000, a)
+        \\st = File.stat(a)
+        \\[File.lstat(a + ".sym").symlink? ? 1 : 0, File.stat(a + ".sym").symlink? ? 1 : 0, st.nlink,
+        \\ st.atime.to_i, st.mtime.to_i, st.mtime.is_a?(Time) ? 1 : 0, st.dev_major.is_a?(Integer) ? 1 : 0,
+        \\ Process.uid == st.uid ? 1 : 0, File.readable_real?(a) ? 1 : 0]
+    , .{a});
+    defer mem.free(src);
+
+    try expectInts(&.{ 1, 0, 2, 1000, 2000, 1, 1, 1, 1 }, try vm.evalString(mem, src));
 }
 
 test "File.stat reads a directory as one, and an empty file as zero-sized" {

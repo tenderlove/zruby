@@ -1,3 +1,1 @@
-fails:File::Stat#readable? returns true if named file is readable by the effective user id of the process, otherwise false
-fails:File::Stat#readable? accepts an object that has a #to_path method
-fails:File::Stat#readable? accepts a path in a non-UTF-8, ASCII-compatible encoding containing non-ASCII characters
+incompatible(utf8-only):File::Stat#readable? accepts a path in a non-UTF-8, ASCII-compatible encoding containing non-ASCII characters

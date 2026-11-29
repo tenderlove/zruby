@@ -60,6 +60,36 @@ module Process
   end
 
   # @frozen
+  #: () -> Integer
+  def self.uid
+    Primitive.rb_process_ids[0]
+  end
+
+  # @frozen
+  #: () -> Integer
+  def self.euid
+    Primitive.rb_process_ids[1]
+  end
+
+  # @frozen
+  #: () -> Integer
+  def self.gid
+    Primitive.rb_process_ids[2]
+  end
+
+  # @frozen
+  #: () -> Integer
+  def self.egid
+    Primitive.rb_process_ids[3]
+  end
+
+  # @frozen
+  #: () -> Array[Integer]
+  def self.groups
+    Primitive.rb_process_groups
+  end
+
+  # @frozen
   #: (*untyped, **untyped) -> bot
   def self.exec *args, **opts
     Kernel.send(:exec, *args, **opts)
