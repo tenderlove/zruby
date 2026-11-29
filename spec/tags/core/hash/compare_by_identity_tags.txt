@@ -1,1 +1,0 @@
-fails:Hash#compare_by_identity doesn't regard two hashes equal when they differ only by compare_by_identity

@@ -368,6 +368,40 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             return .{ .key = e.key, .value = e.record };
         }
 
+        pub fn setEntryValueAt(self: *Self, rt: *Runtime, index: usize, val: V) bool {
+            const t = self.table.cast(StHash);
+            if (index >= t.entries_bound) return false;
+            const e = &entries(t)[index];
+            if (e.isDeleted()) return false;
+            storeSlot(V, rt, Value.fromHeapPtr(t), &e.record, val);
+            return true;
+        }
+
+        pub fn deleteEntryAt(self: *Self, index: usize) bool {
+            const t = self.table.cast(StHash);
+            if (index >= t.entries_bound) return false;
+            const e = &entries(t)[index];
+            if (e.isDeleted()) return false;
+
+            const bins = t.binsPtr();
+            var ind = t.hashBin(e.hash);
+            var perturb: usize = @intCast(e.hash);
+            while (true) {
+                const bin = getBin(bins, t.size_ind, ind);
+                std.debug.assert(bin != empty_bin);
+                if (bin != deleted_bin and bin - entry_base == index) break;
+                ind = t.secondaryHash(ind, &perturb);
+            }
+
+            setBin(bins, t.size_ind, ind, deleted_bin);
+            e.hash = reserved_hash;
+            clearSlot(K, &e.key);
+            clearSlot(V, &e.record);
+            t.num_entries -= 1;
+            t.updateRangeForDeleted(index);
+            return true;
+        }
+
         /// What `StHash.init` records so the collector can size/scan this typing.
         const meta: StHash.Meta = .{
             .entry_size = @sizeOf(Entry),
@@ -633,13 +667,14 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             return if (try recv.cast(Self).includes(rt, key)) Value.qtrue else Value.qfalse;
         }
 
-        /// `Hash#delete`
-        fn hashDelete(rt: *Runtime, recv: Value, key: Value) Error!Value {
+        /// `Hash#delete` / `Primitive.rb_hash_delete`
+        pub fn primHashDelete(rt: *Runtime, recv: Value, key: Value, not_found: Value) Error!Value {
             if (recv.isFrozen()) return rt.raiseFrozen(recv);
             const scope = rt.newScope();
             defer scope.release();
             const h = scope.hold(Self, recv);
-            return (try h.ptr().delete(rt, key)) orelse Value.qnil;
+            const nf = scope.holdRef(not_found);
+            return (try h.ptr().delete(rt, key)) orelse nf.get();
         }
 
         /// `Hash#[]`: the value for `key`, or the default on a miss.
@@ -653,12 +688,24 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             // `get` dispatches `hash`/`eql?`, so `recv` may have moved by the time the
             // default is needed — read `ifnone` off the handle, not off `recv`.
             if (try h.ptr().get(rt, k.get())) |val| return val;
+            if (h.get().realClassOf() != rt.cHash) {
+                const default_id = try rt.intern("default");
+                return rt.dispatch(default_id, h.get(), &.{k.get()});
+            }
             if (h.ptr().has_default_proc) {
                 const proc = scope.holdRef(h.ptr().ifnone);
                 const call_id = try rt.intern("call");
                 return rt.dispatch(call_id, proc.get(), &.{ h.get(), k.get() });
             }
             return h.ptr().ifnone;
+        }
+
+        pub fn primHashArefRaw(rt: *Runtime, recv: Value, key: Value, not_found: Value) Error!Value {
+            const scope = rt.newScope();
+            defer scope.release();
+            const h = scope.hold(Self, try expectHash(rt, recv));
+            const nf = scope.holdRef(not_found);
+            return (try h.ptr().get(rt, key)) orelse nf.get();
         }
 
         /// `Hash#[]=`, answering with the stored value the way Ruby's assignment does.
@@ -769,11 +816,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             try rt.defineFrozenMethod(rt.cHash, "size", hashSize);
             try rt.defineFrozenMethod(rt.cHash, "[]", aref);
             try rt.defineFrozenMethod(rt.cHash, "[]=", hashAset);
-            try rt.defineFrozenMethod(rt.cHash, "delete", hashDelete);
             try rt.defineFrozenMethod(rt.cHash, "include?", hashIncludes);
-            try rt.defineFrozenMethod(rt.cHash, "member?", hashIncludes);
-            try rt.defineFrozenMethod(rt.cHash, "key?", hashIncludes);
-            try rt.defineFrozenMethod(rt.cHash, "has_key?", hashIncludes);
             try rt.defineFrozenMethod(rt.cHash, "keys", hashKeys);
             try rt.defineFrozenMethod(rt.cHash, "clear", hashClear);
             try rt.defineFrozenMethod(rt.cHash, "shift", hashShift);
@@ -1027,13 +1070,35 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
                         // New key, so it needs an entry slot. Nothing is mutated yet, so
                         // the caller's rebuild-and-retry starts clean.
                         if (p.t.entries_bound == p.t.allocatedEntries()) return error.Full;
+                        var k_to_store = keyOf(key);
+                        if (comptime dispatches and !is_set) {
+                            if (!ctx.by_identity and k_to_store.isString() and !k_to_store.isFrozen()) {
+                                if (k_to_store.classOf() == rt.cString and k_to_store.header().shape().id == .root) {
+                                    k_to_store = try RString.initFrozenFrom(rt, k_to_store, rt.cString);
+                                    if (p.reload()) continue :restart;
+                                } else {
+                                    const scope = rt.newScope();
+                                    defer scope.release();
+                                    const dup_id = try rt.intern("dup");
+                                    const duped = scope.holdRef(try rt.dispatch(dup_id, keyOf(key), &.{}));
+                                    const freeze_id = try rt.intern("freeze");
+                                    _ = try rt.dispatch(freeze_id, duped.get(), &.{});
+                                    k_to_store = duped.get();
+                                    if (p.reload()) continue :restart;
+                                    // `dup` or `freeze` may have mutated the hash without rebuilding it.
+                                    if (getBin(p.bins, p.t.size_ind, ind) != empty_bin or p.t.entries_bound == p.t.allocatedEntries()) {
+                                        continue :restart;
+                                    }
+                                }
+                            }
+                        }
                         const ei = p.t.entries_bound;
                         const e = &p.es[ei];
                         // A live entry carrying the stamp would read as a tombstone.
                         std.debug.assert(h != reserved_hash);
                         e.hash = h;
                         const table = Value.fromHeapPtr(p.t);
-                        storeSlot(K, rt, table, &e.key, keyOf(key));
+                        storeSlot(K, rt, table, &e.key, k_to_store);
                         storeSlot(V, rt, table, &e.record, valOf(value));
                         p.t.entries_bound = ei + 1; // publish only after the fields are written
                         setBin(p.bins, p.t.size_ind, reuse orelse ind, ei + entry_base);
@@ -1320,6 +1385,35 @@ pub fn primHashDup(rt: *Runtime, h: Value) Error!Value {
     return out.get();
 }
 
+pub fn primHashRehash(rt: *Runtime, recv: Value) Error!Value {
+    const h = try expectHash(rt, recv);
+    if (h.isFrozen()) return rt.raiseFrozen(h);
+    const scope = rt.newScope();
+    defer scope.release();
+    const held = scope.hold(RHash, h);
+    const n = held.ptr().size();
+    if (n == 0) return held.get();
+
+    const pairs = scope.hold(RArray, try RArray.init(rt, n * 2, rt.cArray));
+    var it = held.ptr().iterator();
+    while (it.next() catch unreachable) |pair| {
+        pairs.ptr().pushPresized(rt.heap, pair.key);
+        pairs.ptr().pushPresized(rt.heap, pair.value);
+    }
+
+    const fresh = try StHash.init(rt, getPower2(n), RHash.meta);
+    fresh.cast(StHash).rebuilds_num = held.ptr().table.cast(StHash).rebuilds_num + 1;
+    rt.heap.writeRef(held.get(), &held.ptr().table, fresh);
+
+    var i: usize = 0;
+    while (i < pairs.ptr().len()) : (i += 2) {
+        const k = scope.holdRef(pairs.ptr().slice()[i]);
+        const v = scope.holdRef(pairs.ptr().slice()[i + 1]);
+        try held.ptr().put(rt, k.get(), v.get());
+    }
+    return held.get();
+}
+
 pub fn primHashInitializeCopy(rt: *Runtime, dest_arg: Value, orig_arg: Value) Error!Value {
     if (dest_arg.isHeapObject() and dest_arg.header().bits.layout == .set and
         orig_arg.isHeapObject() and orig_arg.header().bits.layout == .set)
@@ -1422,6 +1516,26 @@ pub fn primHashEntryKey(rt: *Runtime, hash_arg: Value, index: Value) Error!Value
 
 pub fn primHashEntryValue(rt: *Runtime, hash_arg: Value, index: Value) Error!Value {
     return (try liveEntry(rt, hash_arg, index)).value;
+}
+
+pub fn primHashEntrySetValue(rt: *Runtime, hash_arg: Value, index: Value, val: Value) Error!Value {
+    const h = try expectHash(rt, hash_arg);
+    if (h.isFrozen()) return rt.raiseFrozen(h);
+    const i = try walkState(rt, index);
+    if (!h.cast(RHash).setEntryValueAt(rt, i, val)) {
+        return rt.raisef(rt.eRuntimeError, "hash entry {d} is not live", .{i});
+    }
+    return val;
+}
+
+pub fn primHashEntryDelete(rt: *Runtime, hash_arg: Value, index: Value) Error!Value {
+    const h = try expectHash(rt, hash_arg);
+    if (h.isFrozen()) return rt.raiseFrozen(h);
+    const i = try walkState(rt, index);
+    if (!h.cast(RHash).deleteEntryAt(i)) {
+        return rt.raisef(rt.eRuntimeError, "hash entry {d} is not live", .{i});
+    }
+    return Value.qnil;
 }
 
 fn liveEntry(rt: *Runtime, hash_arg: Value, index: Value) Error!RHash.Pair {

@@ -1,4 +1,0 @@
-fails:Hash#[]= duplicates string keys using dup semantics
-fails:Hash#[]= duplicates and freezes string keys
-fails:Hash#[]= keeps the existing String key in the hash if there is a matching one
-fails:Hash#[]= does not dispatch to hash for Boolean, Integer, Float, String, or Symbol

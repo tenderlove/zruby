@@ -1,8 +1,0 @@
-fails:Hash#merge returns a new hash by combining self with the contents of other
-fails:Hash#merge does not call to_hash on hash subclasses
-fails:Hash#merge returns subclass instance for subclasses
-fails:Hash#merge accepts zero arguments and returns a copy of self
-fails:Hash#merge retains the default value
-fails:Hash#merge retains the default_proc
-fails:Hash#merge retains compare_by_identity flag
-fails:Hash#merge! does not call to_hash on hash subclasses

@@ -37,6 +37,44 @@ class Symbol
   end
 
   # @frozen
+  #: (untyped) -> Integer?
+  def <=> other
+    return nil unless other.is_a? Symbol
+    to_s <=> other.to_s
+  end
+
+  # @frozen
+  #: () -> Symbol
+  def succ
+    to_s.succ.to_sym
+  end
+  alias next succ
+
+  # @frozen
+  #: () -> Symbol
+  def upcase
+    to_s.upcase.to_sym
+  end
+
+  # @frozen
+  #: () -> Symbol
+  def downcase
+    to_s.downcase.to_sym
+  end
+
+  # @frozen
+  #: () -> Symbol
+  def capitalize
+    to_s.capitalize.to_sym
+  end
+
+  # @frozen
+  #: () -> Symbol
+  def swapcase
+    to_s.swapcase.to_sym
+  end
+
+  # @frozen
   #: () -> String
   def inspect
     ":" + to_s

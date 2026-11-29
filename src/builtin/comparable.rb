@@ -101,3 +101,7 @@ end
 class String
   include Comparable
 end
+
+class Symbol
+  include Comparable
+end

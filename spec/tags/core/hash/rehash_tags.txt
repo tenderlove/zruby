@@ -1,6 +1,0 @@
-fails:Hash#rehash reorganizes the Hash by recomputing all key hash codes
-fails:Hash#rehash calls #hash for each key
-fails:Hash#rehash removes duplicate keys
-fails:Hash#rehash removes duplicate keys for large hashes
-fails:Hash#rehash iterates keys in insertion order
-fails:Hash#rehash raises a FrozenError if called on a frozen instance

@@ -22,7 +22,6 @@ load_error	spec/ruby/core/enumerator/product_spec.rb
 load_error	spec/ruby/core/file/expand_path_spec.rb
 load_error	spec/ruby/core/file/lchown_spec.rb
 NotImplemented	spec/ruby/core/file/printf_spec.rb
-timeout	spec/ruby/core/hash/equal_value_spec.rb
 load_error	spec/ruby/core/kernel/__callee___spec.rb
 load_error	spec/ruby/core/kernel/__method___spec.rb
 load_error	spec/ruby/core/kernel/eval_spec.rb
@@ -741,7 +740,6 @@ load_error	spec/ruby/security/cve_2013_4164_spec.rb
 load_error	spec/ruby/security/cve_2019_8323_spec.rb
 no_finish ()	spec/ruby/core/comparable/equal_value_spec.rb
 no_finish ()	spec/ruby/core/complex/equal_value_spec.rb
-no_finish ()	spec/ruby/core/hash/equal_value_spec.rb
 no_finish ()	spec/ruby/core/kernel/exit_spec.rb
 no_finish ()	spec/ruby/core/kernel/printf_spec.rb
 no_finish ()	spec/ruby/core/kernel/require_spec.rb

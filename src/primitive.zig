@@ -188,6 +188,7 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_float_ldexp", RNumeric.builtinFloatLdexp, .initMany(&.{ .flonum, .heap_float })),
     Builtin.of("rb_recursion_push", recursionPush, .initMany(&.{ .true_, .false_ })),
     Builtin.of("rb_recursion_pop", recursionPop, .initOne(.nil)),
+    Builtin.of("rb_recursion_outer", recursionOuter, .initMany(&.{ .true_, .false_ })),
     Builtin.of("rb_hash_start", @import("object.zig").builtinHashStart, .initOne(.fixnum)),
     Builtin.of("rb_hash_uint", @import("object.zig").builtinHashUint, .initOne(.fixnum)),
     Builtin.of("rb_rational_raw", RNumeric.builtinRationalRaw, .initOne(.object)),
@@ -222,8 +223,13 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_hash_entry_next", hash.primHashEntryNext, .initMany(&.{ .fixnum, .nil })),
     Builtin.of("rb_hash_entry_key", hash.primHashEntryKey, .top),
     Builtin.of("rb_hash_entry_value", hash.primHashEntryValue, .top),
+    Builtin.of("rb_hash_entry_set_value", hash.primHashEntrySetValue, .top),
+    Builtin.of("rb_hash_entry_delete", hash.primHashEntryDelete, .initOne(.nil)),
     Builtin.of("rb_hash_get_default", hash.primHashGetDefault, .top),
     Builtin.of("rb_hash_set_default", hash.primHashSetDefault, .top),
+    Builtin.of("rb_hash_delete", hash.RHash.primHashDelete, .top),
+    Builtin.of("rb_hash_aref_raw", hash.RHash.primHashArefRaw, .top),
+    Builtin.of("rb_hash_rehash", hash.primHashRehash, .initOne(.hash)),
     Builtin.of("rb_getiv", RObject.objInstanceVariableGet, .top),
     Builtin.of("rb_setiv", RObject.objInstanceVariableSet, .top),
     Builtin.of("rb_ivar_defined_p", RObject.objInstanceVariableDefinedP, .initMany(&.{ .true_, .false_ })),
@@ -563,6 +569,14 @@ fn recursionPush(rt: *Runtime, mid: Value, obj: Value, pair: Value) Error!Value 
 fn recursionPop(rt: *Runtime, mid: Value, obj: Value, pair: Value) Error!Value {
     rt.current_thread.cast(@import("thread.zig").RThread).state.?.ec().recursionPop(mid, obj, pair);
     return Value.qnil;
+}
+
+fn recursionOuter(rt: *Runtime, mid: Value) Error!Value {
+    const ec = rt.current_thread.cast(@import("thread.zig").RThread).state.?.ec();
+    for (ec.recursion_guard.items) |e| {
+        if (e.mid.raw() == mid.raw()) return Value.qfalse;
+    }
+    return Value.qtrue;
 }
 
 fn catchPush(rt: *Runtime, tag: Value) Error!Value {

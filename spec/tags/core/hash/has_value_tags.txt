@@ -1,1 +1,0 @@
-fails:Hash#has_value? is an alias of Hash#value?

@@ -4,11 +4,56 @@ class Hash
   # @rbs!
   #   def size: () -> fix
   #   def keys: () -> Array
-  #   def key?: (untyped) -> bool
+  #   def include?: (untyped) -> bool
   #   def clear: () -> Hash
   #   def update: (*untyped) ?{ (untyped, untyped, untyped) -> untyped } -> Hash
 
   alias length size
+  alias store []=
+  alias member? include?
+  alias key? include?
+  alias has_key? include?
+
+  # @frozen
+  #: (*untyped) -> Hash
+  def self.[] *args
+    if args.length.equal? 1
+      arg = args[0]
+      h = try_convert(arg)
+      if h
+        out = allocate
+        h.each { |k, v| out[k] = v }
+        return out
+      end
+      ary = Array.try_convert(arg)
+      if ary
+        out = allocate
+        i = 0
+        while i < ary.length
+          e = ary[i]
+          v = Array.try_convert(e)
+          if v.nil?
+            name = e.nil? || e.equal?(true) || e.equal?(false) ? e.inspect : e.class
+            raise ArgumentError, "wrong element type #{name} at #{i} (expected array)"
+          end
+          unless v.length.equal?(1) || v.length.equal?(2)
+            raise ArgumentError, "invalid number of elements (#{v.length} for 1..2)"
+          end
+          out[v[0]] = v[1]
+          i = i.saturating_succ
+        end
+        return out
+      end
+    end
+    raise ArgumentError, "odd number of arguments for Hash" unless (args.length & 1).equal? 0
+    out = allocate
+    i = 0
+    while i < args.length
+      out[args[i]] = args[i + 1]
+      i += 2
+    end
+    out
+  end
 
   # @frozen
   #: (untyped) -> Hash?
@@ -25,6 +70,7 @@ class Hash
   # @frozen
   #: (*untyped, ?capacity: Integer?) ?{ (Hash, untyped) -> untyped } -> self
   def initialize *args, capacity: nil, &block
+    raise FrozenError, "can't modify frozen #{self.class}" if frozen?
     if args.length > 1
       raise ArgumentError, "wrong number of arguments (given #{args.length}, expected 0..1)"
     end
@@ -32,8 +78,9 @@ class Hash
       raise ArgumentError, "wrong number of arguments (given #{args.length}, expected 0)" unless args.empty?
       self.default_proc = block
     elsif args.length == 1
-      raise FrozenError, "can't modify frozen #{self.class}" if frozen?
       Primitive.rb_hash_set_default(self, args[0], false)
+    else
+      Primitive.rb_hash_set_default(self, nil, false)
     end
     self
   end
@@ -100,6 +147,127 @@ class Hash
   end
 
   # @frozen
+  #: (untyped) ?{ (untyped) -> untyped } -> untyped
+  def delete key
+    sentinel = Object.new
+    val = Primitive.rb_hash_delete(self, key, sentinel)
+    if val.equal? sentinel
+      block_given? ? yield(key) : nil
+    else
+      val
+    end
+  end
+
+  # @frozen
+  #: (untyped) -> Array?
+  def assoc key
+    each do |k, v|
+      return [k, v] if k == key
+    end
+    nil
+  end
+
+  # @frozen
+  #: (untyped) -> Array?
+  def rassoc value
+    each do |k, v|
+      return [k, v] if v == value
+    end
+    nil
+  end
+
+  # @frozen
+  #: (untyped) -> untyped
+  def deconstruct_keys keys
+    self
+  end
+
+  # @frozen
+  #: () ?{ (untyped) -> void } -> (Hash | Enumerator)
+  def each_key
+    return to_enum(:each_key) { size } unless block_given?
+    bound = Primitive.rb_hash_entry_bound(self)
+    rebuilds = Primitive.rb_hash_rebuilds(self)
+    i = 0
+    while (at = Primitive.rb_hash_entry_next(self, i, bound, rebuilds))
+      i = at.saturating_succ
+      yield Primitive.rb_hash_entry_key(self, at)
+    end
+    self
+  end
+
+  # @frozen
+  #: (*untyped) ?{ (untyped) -> untyped } -> Array
+  def fetch_values *keys
+    out = []
+    i = 0
+    while i < keys.length
+      k = keys[i]
+      if key? k
+        out << self[k]
+      elsif block_given?
+        out << yield(k)
+      else
+        raise KeyError.new("key not found: #{k.inspect}", receiver: self, key: k)
+      end
+      i = i.saturating_succ
+    end
+    out
+  end
+
+  # @frozen
+  #: (?Integer) -> Array
+  def flatten level = 1
+    level = Primitive.coerce_to(level, :int)
+    to_a.flatten(level)
+  end
+
+  # @frozen
+  #: () -> Hash
+  def invert
+    out = {}
+    each { |k, v| out[v] = k }
+    out
+  end
+
+  # @frozen
+  #: (untyped) -> untyped
+  def key value
+    each do |k, v|
+      return k if v == value
+    end
+    nil
+  end
+
+  # @frozen
+  #: (untyped) -> bool
+  def value? value
+    each_value do |v|
+      return true if v == value
+    end
+    false
+  end
+  alias has_value? value?
+
+  # @frozen
+  #: (*untyped) -> Array
+  def values_at *keys
+    out = []
+    i = 0
+    while i < keys.length
+      out << self[keys[i]]
+      i = i.saturating_succ
+    end
+    out
+  end
+
+  # @frozen
+  #: () -> self
+  def to_hash
+    self
+  end
+
+  # @frozen
   #: () -> bool
   def empty?
     size.equal? 0
@@ -110,15 +278,106 @@ class Hash
   def == other
     return true if equal? other
     unless other.is_a? Hash
-      return false unless other.respond_to? :to_hash
-      return other == self
+      return false unless Primitive.rb_respond_to(other, :to_hash)
+      return other == self ? true : false
     end
     return false unless size == other.size
-    each do |k, v|
-      return false unless other.key? k
-      return false unless v == other[k]
+    return true if size.equal? 0
+    return false unless compare_by_identity? == other.compare_by_identity?
+    return true unless Primitive.rb_recursion_push(:==, self, other)
+    begin
+      sentinel = Object.new
+      each do |k, v|
+        ov = Primitive.rb_hash_aref_raw(other, k, sentinel)
+        return false if ov.equal? sentinel
+        return false unless v.equal?(ov) || v == ov
+      end
+      true
+    ensure
+      Primitive.rb_recursion_pop(:==, self, other)
     end
-    true
+  end
+
+  # @frozen
+  #: (untyped) -> bool
+  def eql? other
+    return true if equal? other
+    unless other.is_a? Hash
+      return false unless Primitive.rb_respond_to(other, :to_hash)
+      return other.eql?(self) ? true : false
+    end
+    return false unless size == other.size
+    return true if size.equal? 0
+    return false unless compare_by_identity? == other.compare_by_identity?
+    return true unless Primitive.rb_recursion_push(:eql?, self, other)
+    begin
+      sentinel = Object.new
+      each do |k, v|
+        ov = Primitive.rb_hash_aref_raw(other, k, sentinel)
+        return false if ov.equal? sentinel
+        return false unless v.equal?(ov) || v.eql?(ov)
+      end
+      true
+    ensure
+      Primitive.rb_recursion_pop(:eql?, self, other)
+    end
+  end
+
+  # @frozen
+  #: () -> fix
+  def hash
+    outer = Primitive.rb_recursion_outer(:hash)
+    unless Primitive.rb_recursion_push(:hash, self, nil)
+      Primitive.rb_throw(:__recursive_hash__, 0) unless outer
+      return 0
+    end
+    Primitive.rb_catch_push(:__recursive_hash__) if outer
+    begin
+      h = Primitive.rb_hash_start(size)
+      each do |k, v|
+        pair_h = Primitive.rb_hash_start(k.hash)
+        pair_h = Primitive.rb_hash_uint(pair_h, v.hash)
+        h ^= pair_h
+      end
+      h
+    ensure
+      Primitive.rb_catch_pop if outer
+      Primitive.rb_recursion_pop(:hash, self, nil)
+    end
+  end
+
+  # @frozen
+  #: (untyped) -> bool
+  def < other
+    other = coerce_to_hash(other)
+    return false if equal?(other) || size >= other.size
+    subset_of?(other)
+  end
+
+  # @frozen
+  #: (untyped) -> bool
+  def <= other
+    other = coerce_to_hash(other)
+    return true if equal?(other)
+    return false if size > other.size
+    subset_of?(other)
+  end
+
+  # @frozen
+  #: (untyped) -> bool
+  def > other
+    other = coerce_to_hash(other)
+    return false if equal?(other) || size <= other.size
+    other < self
+  end
+
+  # @frozen
+  #: (untyped) -> bool
+  def >= other
+    other = coerce_to_hash(other)
+    return true if equal?(other)
+    return false if size < other.size
+    other <= self
   end
 
   # @frozen
@@ -136,9 +395,13 @@ class Hash
     if default.length > 1
       raise ArgumentError, "wrong number of arguments (given #{default.length + 1}, expected 1..2)"
     end
-    if key? key
-      self[key]
-    elsif block_given?
+    warn "warning: block supersedes default value argument" if block_given? && default.length > 0
+    sentinel = Object.new
+    val = Primitive.rb_hash_aref_raw(self, key, sentinel)
+    unless val.equal? sentinel
+      return val
+    end
+    if block_given?
       yield key
     elsif default.length > 0
       default[0]
@@ -221,7 +484,15 @@ class Hash
   def delete_if
     return to_enum(:delete_if) { size } unless block_given?
     raise FrozenError, "can't modify frozen #{self.class}" if frozen?
-    each { |k, v| delete(k) if yield(k, v) }
+    bound = Primitive.rb_hash_entry_bound(self)
+    rebuilds = Primitive.rb_hash_rebuilds(self)
+    i = 0
+    while (at = Primitive.rb_hash_entry_next(self, i, bound, rebuilds))
+      i = at.saturating_succ
+      k = Primitive.rb_hash_entry_key(self, at)
+      v = Primitive.rb_hash_entry_value(self, at)
+      Primitive.rb_hash_entry_delete(self, at) if yield(k, v)
+    end
     self
   end
 
@@ -233,6 +504,214 @@ class Hash
     n = size
     delete_if { |k, v| yield(k, v) }
     size == n ? nil : self
+  end
+
+  # @frozen
+  #: () ?{ (untyped, untyped) -> untyped } -> (Hash | Enumerator)
+  def keep_if
+    return to_enum(:keep_if) { size } unless block_given?
+    raise FrozenError, "can't modify frozen #{self.class}" if frozen?
+    bound = Primitive.rb_hash_entry_bound(self)
+    rebuilds = Primitive.rb_hash_rebuilds(self)
+    i = 0
+    while (at = Primitive.rb_hash_entry_next(self, i, bound, rebuilds))
+      i = at.saturating_succ
+      k = Primitive.rb_hash_entry_key(self, at)
+      v = Primitive.rb_hash_entry_value(self, at)
+      Primitive.rb_hash_entry_delete(self, at) unless yield(k, v)
+    end
+    self
+  end
+
+  # @frozen
+  #: () ?{ (untyped, untyped) -> untyped } -> (Hash | Enumerator | nil)
+  def select!
+    return to_enum(:select!) { size } unless block_given?
+    raise FrozenError, "can't modify frozen #{self.class}" if frozen?
+    n = size
+    keep_if { |k, v| yield(k, v) }
+    size == n ? nil : self
+  end
+  alias filter! select!
+
+  # @frozen
+  #: () -> Hash
+  def compact
+    out = Primitive.rb_hash_dup(self)
+    out.compact!
+    out
+  end
+
+  # @frozen
+  #: () -> Hash?
+  def compact!
+    raise FrozenError, "can't modify frozen #{self.class}" if frozen?
+    n = size
+    bound = Primitive.rb_hash_entry_bound(self)
+    rebuilds = Primitive.rb_hash_rebuilds(self)
+    i = 0
+    while (at = Primitive.rb_hash_entry_next(self, i, bound, rebuilds))
+      i = at.saturating_succ
+      v = Primitive.rb_hash_entry_value(self, at)
+      Primitive.rb_hash_entry_delete(self, at) if v.nil?
+    end
+    size == n ? nil : self
+  end
+
+  # @frozen
+  #: (*untyped) -> Hash
+  def slice *keys
+    out = {}
+    out.compare_by_identity if compare_by_identity?
+    return out if keys.empty?
+    sentinel = Object.new
+    i = 0
+    while i < keys.length
+      k = keys[i]
+      v = Primitive.rb_hash_aref_raw(self, k, sentinel)
+      out[k] = v unless v.equal? sentinel
+      i = i.saturating_succ
+    end
+    out
+  end
+
+  # @frozen
+  #: (*untyped) -> Hash
+  def except *keys
+    out = Primitive.rb_hash_dup(self)
+    Primitive.rb_hash_set_default(out, nil, false)
+    i = 0
+    while i < keys.length
+      out.delete(keys[i])
+      i = i.saturating_succ
+    end
+    out
+  end
+
+  # @frozen
+  #: (*untyped) ?{ (untyped) -> untyped } -> (Hash | Enumerator)
+  def transform_keys *args
+    if args.length > 1
+      raise ArgumentError, "wrong number of arguments (given #{args.length}, expected 0..1)"
+    end
+    if args.empty?
+      return to_enum(:transform_keys) { size } unless block_given?
+      out = {}
+      each { |k, v| out[yield(k)] = v }
+      return out
+    end
+    trans = coerce_to_hash(args[0])
+    out = {}
+    return out if empty?
+    sentinel = Object.new
+    with_block = block_given?
+    each do |k, v|
+      nk = Primitive.rb_hash_aref_raw(trans, k, sentinel)
+      if nk.equal? sentinel
+        nk = with_block ? yield(k) : k
+      end
+      out[nk] = v
+    end
+    out
+  end
+
+  # @frozen
+  #: (*untyped) ?{ (untyped) -> untyped } -> (self | Enumerator)
+  def transform_keys! *args
+    if args.length > 1
+      raise ArgumentError, "wrong number of arguments (given #{args.length}, expected 0..1)"
+    end
+    if args.empty?
+      return to_enum(:transform_keys!) { size } unless block_given?
+      trans = nil
+    else
+      trans = coerce_to_hash(args[0])
+    end
+    raise FrozenError, "can't modify frozen #{self.class}" if frozen?
+    return self if empty?
+    pairs = []
+    each { |k, v| pairs << k << v }
+    new_keys = {}
+    new_keys.compare_by_identity if compare_by_identity?
+    sentinel = Object.new
+    with_block = block_given?
+    i = 0
+    while i < pairs.length
+      k = pairs[i]
+      v = pairs[i + 1]
+      if trans.nil?
+        nk = yield(k)
+      else
+        nk = Primitive.rb_hash_aref_raw(trans, k, sentinel)
+        if nk.equal? sentinel
+          nk = with_block ? yield(k) : k
+        end
+      end
+      Primitive.rb_hash_delete(self, k, sentinel) unless new_keys.key?(k)
+      self[nk] = v
+      new_keys[nk] = true
+      i += 2
+    end
+    self
+  end
+
+  # @frozen
+  #: () ?{ (untyped) -> untyped } -> (Hash | Enumerator)
+  def transform_values
+    return to_enum(:transform_values) { size } unless block_given?
+    out = {}
+    out.compare_by_identity if compare_by_identity?
+    each { |k, v| out[k] = yield(v) }
+    out
+  end
+
+  # @frozen
+  #: () ?{ (untyped) -> untyped } -> (self | Enumerator)
+  def transform_values!
+    return to_enum(:transform_values!) { size } unless block_given?
+    raise FrozenError, "can't modify frozen #{self.class}" if frozen?
+    bound = Primitive.rb_hash_entry_bound(self)
+    rebuilds = Primitive.rb_hash_rebuilds(self)
+    i = 0
+    while (at = Primitive.rb_hash_entry_next(self, i, bound, rebuilds))
+      i = at.saturating_succ
+      v = Primitive.rb_hash_entry_value(self, at)
+      Primitive.rb_hash_entry_set_value(self, at, yield(v))
+    end
+    self
+  end
+
+  # @frozen
+  #: () -> self
+  def rehash
+    Primitive.rb_hash_rehash(self)
+  end
+
+  # @frozen
+  #: () ?{ (untyped, untyped) -> untyped } -> Hash
+  def to_h
+    if block_given?
+      out = {}
+      each do |k, v|
+        pair = yield(k, v)
+        ary = Array.try_convert(pair)
+        raise TypeError, "wrong element type #{pair.class} (expected array)" if ary.nil?
+        raise ArgumentError, "element has wrong array length (expected 2, was #{ary.length})" unless ary.length.equal? 2
+        out[ary[0]] = ary[1]
+      end
+      return out
+    end
+    return self if self.class.equal? Hash
+    out = {}
+    Primitive.rb_hash_initialize_copy(out, self)
+    out
+  end
+
+  # @frozen
+  #: () -> Proc
+  def to_proc
+    h = self
+    lambda { |k| h[k] }
   end
 
   # @frozen
@@ -249,9 +728,9 @@ class Hash
         if key.is_a?(Symbol)
           name = key.to_s
           name = name.inspect if Primitive.rb_sym_key_needs_quote(key)
-          out << name << ": " << value.inspect
+          out << name << ": " << inspect_str(value)
         else
-          out << key.inspect << " => " << value.inspect
+          out << inspect_str(key) << " => " << inspect_str(value)
         end
       end
       out << "}"
@@ -285,13 +764,25 @@ class Hash
 
   # @frozen
   #: (*untyped) ?{ (untyped, untyped, untyped) -> untyped } -> Hash
-  def merge(...)
-    Primitive.rb_hash_dup(self).merge!(...)
+  def merge *others, &block
+    dup.merge!(*others, &block)
   end
 
   # @frozen
-  #: (Hash) -> self
+  #: (untyped) -> self
   def replace orig
+    raise FrozenError, "can't modify frozen #{self.class}: #{inspect}" if frozen?
+    orig = coerce_to_hash(orig)
+    return self if equal? orig
+    Primitive.rb_hash_initialize_copy self, orig
+    self
+  end
+
+  private
+
+  # @frozen
+  #: (untyped) -> self
+  def initialize_copy orig
     return self if equal? orig
     raise FrozenError, "can't modify frozen #{self.class}: #{inspect}" if frozen?
     raise TypeError, "initialize_copy should take same class object" unless self.class.equal? orig.class
@@ -299,9 +790,27 @@ class Hash
     self
   end
 
-  private
+  # @frozen
+  #: (untyped) -> String
+  def inspect_str obj
+    s = obj.inspect
+    return s if Primitive.rb_builtin_is_string(s)
+    s = s.to_s
+    return s if Primitive.rb_builtin_is_string(s)
+    ::Kernel.instance_method(:to_s).bind_call(obj)
+  end
 
-  alias initialize_copy replace
+  # @frozen
+  #: (Hash) -> bool
+  def subset_of? other
+    sentinel = Object.new
+    each do |k, v|
+      ov = Primitive.rb_hash_aref_raw(other, k, sentinel)
+      return false if ov.equal? sentinel
+      return false unless v.equal?(ov) || v == ov
+    end
+    true
+  end
 
   # @frozen
   #: (untyped) -> Hash

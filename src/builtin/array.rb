@@ -554,7 +554,12 @@ class Array
   # @frozen
   #: () -> fix
   def hash
-    return 0 unless Primitive.rb_recursion_push(:hash, self, nil)
+    outer = Primitive.rb_recursion_outer(:hash)
+    unless Primitive.rb_recursion_push(:hash, self, nil)
+      Primitive.rb_throw(:__recursive_hash__, 0) unless outer
+      return 0
+    end
+    Primitive.rb_catch_push(:__recursive_hash__) if outer
     begin
       h = Primitive.rb_hash_start(length)
       i = 0
@@ -564,6 +569,7 @@ class Array
       end
       h
     ensure
+      Primitive.rb_catch_pop if outer
       Primitive.rb_recursion_pop(:hash, self, nil)
     end
   end
