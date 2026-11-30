@@ -892,6 +892,15 @@ module ZRuby
       TLS1_3_VERSION = 0x0304
 
       class SSLContext
+        SESSION_CACHE_OFF = 0
+        SESSION_CACHE_CLIENT = 1
+        SESSION_CACHE_SERVER = 2
+        SESSION_CACHE_BOTH = 3
+        SESSION_CACHE_NO_AUTO_CLEAR = 128
+        SESSION_CACHE_NO_INTERNAL_LOOKUP = 256
+        SESSION_CACHE_NO_INTERNAL_STORE = 512
+        SESSION_CACHE_NO_INTERNAL = 768
+
         DEFAULT_PARAMS = {
           verify_mode: VERIFY_PEER,
           verify_hostname: true,
@@ -901,7 +910,8 @@ module ZRuby
         attr_accessor :cert_store, :ca_file, :ca_path, :verify_mode, :verify_depth,
                       :verify_callback, :verify_hostname, :cert, :key, :extra_chain_cert,
                       :client_ca, :timeout, :options, :security_level, :alpn_protocols,
-                      :alpn_select_cb, :npn_protocols, :npn_select_cb, :session_id_context
+                      :alpn_select_cb, :npn_protocols, :npn_select_cb, :session_id_context,
+                      :session_cache_mode, :session_new_cb
 
         #: (?untyped) -> void
         def initialize version = nil
@@ -967,7 +977,7 @@ module ZRuby
         include SocketForwarder
 
         attr_reader :io, :context
-        attr_accessor :sync_close, :hostname
+        attr_accessor :sync_close, :hostname, :session
 
         class << self
           #: () -> SSLSocket
@@ -1032,6 +1042,24 @@ module ZRuby
             @context.cert_store,
             @context.ca_file
           )
+        end
+
+        #: (?exception: bool) -> self
+        def connect_nonblock exception: true
+          connect
+        end
+
+        #: (Integer, ?String?, ?exception: bool) -> String?
+        def read_nonblock maxlen, outbuf = nil, exception: true
+          sysread(maxlen, outbuf)
+        rescue EOFError
+          raise if exception
+          nil
+        end
+
+        #: (untyped, ?exception: bool) -> Integer
+        def write_nonblock str, exception: true
+          syswrite(str)
         end
 
         #: (?Integer?, ?String?) -> String?

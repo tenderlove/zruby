@@ -1445,8 +1445,22 @@ fn mdRegexp(rt: *Runtime, recv: Value) Error!Value {
 /// `Regexp#===`, which is what `case`/`when` uses. Unlike `match?` it sets `$~`,
 /// and a non-String argument is false rather than a TypeError.
 fn reCaseEq(rt: *Runtime, recv: Value, arg: Value) Error!Value {
-    if (!arg.isString()) return Value.qfalse;
-    const m = try RRegexp.matchAgainst(rt, recv, arg, 0, false);
+    const scope = rt.newScope();
+    defer scope.release();
+    const recv_h = scope.holdRef(recv);
+    const subject = if (arg.isString())
+        arg
+    else if (arg.isSymbol())
+        try rt.newString(rt.shared.symbols.nameOf(arg.toSymbolId()))
+    else blk: {
+        const s = try rt.callRuby(rt.cString, "try_convert", &.{arg});
+        if (!s.isString()) {
+            _ = try rt.setBackref(Value.qnil);
+            return Value.qfalse;
+        }
+        break :blk s;
+    };
+    const m = try RRegexp.matchAgainst(rt, recv_h.get(), subject, 0, false);
     return if (m.isNil()) Value.qfalse else Value.qtrue;
 }
 
@@ -1930,3 +1944,19 @@ test "a match past Regexp.timeout or the regexp's own timeout raises Regexp::Tim
         \\out.inspect
     )).cast(RString).slice());
 }
+
+test "Regexp#=== matches Symbols and to_str objects and updates backref" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\o = Object.new
+        \\def o.to_str = "bar="
+        \\res = [:foo=, :baz, o, 123].grep(/\A(\w+)=\z/) { |m| [m == o ? :obj : m, $1] }
+        \\non_match = (/\A(\w+)=\z/ === 123)
+        \\[res, non_match, $~].inspect
+    );
+    try testing.expectEqualStrings("[[[:foo=, \"foo\"], [:obj, \"bar\"]], false, nil]", v.cast(RString).slice());
+}
+
