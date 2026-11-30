@@ -70,58 +70,35 @@ class String
   end
 
   # @frozen
-  #: (Regexp | String, ?String?) ?{ (String) -> _ToS } -> String
-  def sub pattern, replacement = nil
-    if block_given?
-      pat = pattern.is_a?(Regexp) ? pattern : Regexp.new(Regexp.escape(pattern.to_s))
-      m = pat.match self
-      return dup unless m
-      m.pre_match + yield(m[0]).to_s + m.post_match
-    else
-      raise ArgumentError, "wrong number of arguments (given 1, expected 2)" if replacement.nil?
-      Primitive.rb_str_sub self, pattern, replacement
-    end
+  #: (Regexp | string, ?(string | Hash[untyped, untyped])) ?{ (String) -> _ToS } -> String
+  def sub pattern, replacement = no_repl = true, &blk
+    raise ArgumentError, "wrong number of arguments (given 1, expected 2)" if no_repl && blk.nil?
+    subst pattern, replacement, no_repl, blk, false, false
   end
 
   # @frozen
-  #: (Regexp | String, ?String?) ?{ (String) -> _ToS } -> String
-  def gsub pattern, replacement = nil
-    if block_given?
-      pat = pattern.is_a?(Regexp) ? pattern : Regexp.new(Regexp.escape(pattern.to_s))
-      out = +""
-      rest = self
-      while (m = pat.match(rest))
-        out << m.pre_match << yield(m[0]).to_s
-        rest = m.post_match
-        break if m[0].empty? && rest.empty?
-        if m[0].empty? && !rest.empty?
-          out << rest[0]
-          rest = rest[1..-1] || ""
-        end
-      end
-      out << rest
-    else
-      raise ArgumentError, "wrong number of arguments (given 1, expected 2)" if replacement.nil?
-      Primitive.rb_str_gsub self, pattern, replacement
-    end
+  #: (Regexp | string, ?(string | Hash[untyped, untyped])) ?{ (String) -> _ToS } -> (String | Enumerator)
+  def gsub pattern, replacement = no_repl = true, &blk
+    return to_enum(:gsub, pattern) if no_repl && blk.nil?
+    subst pattern, replacement, no_repl, blk, true, false
   end
 
   # @frozen
-  #: (Regexp | String, ?String) ?{ (String) -> untyped } -> String?
-  def sub! pattern, replacement = nil, &blk
+  #: (Regexp | string, ?(string | Hash[untyped, untyped])) ?{ (String) -> _ToS } -> String?
+  def sub! pattern, replacement = no_repl = true, &blk
+    raise ArgumentError, "wrong number of arguments (given 1, expected 2)" if no_repl && blk.nil?
     raise FrozenError, "can't modify frozen String: #{inspect}" if frozen?
-    pat = pattern.is_a?(Regexp) ? pattern : Regexp.new(Regexp.escape(Primitive.coerce_to(pattern, :str)))
-    return nil unless pat.match?(self)
-    replace(blk.nil? ? sub(pat, replacement) : sub(pat, &blk))
+    out = subst(pattern, replacement, no_repl, blk, false, true)
+    Primitive.rb_backref_get.nil? ? nil : replace(out)
   end
 
   # @frozen
-  #: (Regexp | String, ?String) ?{ (String) -> untyped } -> String?
-  def gsub! pattern, replacement = nil, &blk
+  #: (Regexp | string, ?(string | Hash[untyped, untyped])) ?{ (String) -> _ToS } -> (String | Enumerator)?
+  def gsub! pattern, replacement = no_repl = true, &blk
+    return to_enum(:gsub!, pattern) if no_repl && blk.nil?
     raise FrozenError, "can't modify frozen String: #{inspect}" if frozen?
-    pat = pattern.is_a?(Regexp) ? pattern : Regexp.new(Regexp.escape(Primitive.coerce_to(pattern, :str)))
-    return nil unless pat.match?(self)
-    replace(blk.nil? ? gsub(pat, replacement) : gsub(pat, &blk))
+    out = subst(pattern, replacement, no_repl, blk, true, true)
+    Primitive.rb_backref_get.nil? ? nil : replace(out)
   end
 
   # @frozen
@@ -1348,6 +1325,71 @@ class String
   end
 
   private
+
+  # Plain `sub` works on a copy, so a block may change self.
+  #: (Regexp | string, untyped, bool, Proc?, bool, bool) -> String
+  def subst pattern, replacement, no_repl, blk, global, bang
+    unless no_repl || replacement.is_a?(Hash)
+      replacement = Primitive.coerce_to(replacement, :str)
+      pattern = subst_pattern(pattern)
+      return global ? Primitive.rb_str_gsub(self, pattern, replacement) : Primitive.rb_str_sub(self, pattern, replacement)
+    end
+    pattern = subst_pattern(pattern)
+    pattern = Regexp.new(Regexp.escape(pattern)) unless pattern.is_a?(Regexp)
+    src = global || bang ? self : String.new(self)
+    Primitive.send(src, :subst_each, pattern, no_repl ? nil : replacement, blk, global)
+  end
+
+  #: (Regexp | string) -> (Regexp | String)
+  def subst_pattern pattern
+    return pattern if pattern.is_a?(Regexp) || pattern.is_a?(String)
+    raise TypeError, "wrong argument type #{pattern.class} (expected Regexp)" unless Primitive.rb_respond_to(pattern, :to_str)
+    Primitive.coerce_to(pattern, :str)
+  end
+
+  # `sub`/`gsub` with a Hash or a block, which run Ruby for every match.
+  #: (Regexp, Hash[untyped, untyped]?, Proc?, bool) -> String
+  def subst_each pat, hash, blk, global
+    len = bytesize
+    out = String.new(encoding: encoding)
+    offset = 0
+    last = 0
+    while Primitive.rb_reg_byteindex(pat, self, offset)
+      m = Primitive.rb_backref_get
+      b, e = m.byteoffset(0)
+      val = (hash.nil? ? blk.call(m[0]) : hash[m[0]]).to_s
+      raise RuntimeError, "string modified" if bytesize != len
+      out << byteslice(offset, b - offset) << val
+      last = offset
+      offset = e
+      if b == e
+        break if e >= len
+        n = char_bytes_at(e)
+        out << byteslice(e, n)
+        offset = e + n
+      end
+      break unless global
+    end
+    out << byteslice(offset, len - offset) if len > offset
+    Primitive.rb_reg_byteindex(pat, self, last)
+    out
+  end
+
+  # Byte length of the character starting at byte `i`.
+  #: (Integer) -> Integer
+  def char_bytes_at i
+    lead = getbyte(i)
+    n = if encoding != Encoding::UTF_8 || lead < 0xc0
+      1
+    elsif lead < 0xe0
+      2
+    elsif lead < 0xf0
+      3
+    else
+      4
+    end
+    n > bytesize - i ? bytesize - i : n
+  end
 
   # Truncate at the cut and append the rest back: the two in-place edits there
   # are primitives for. `value` may be this very string, so it is copied first.

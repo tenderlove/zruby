@@ -732,7 +732,14 @@ fn substOnce(rt: *Runtime, recv: Value, pattern: Value, repl: Value, global: boo
     // `$~` is the last match, which needs a search of its own: the region above
     // is reused and gone by now.
     if (last) |at| {
-        if (isRegexp(pattern)) _ = try RRegexp.matchAgainst(rt, pattern, recv, at, false);
+        const scope = rt.newScope();
+        defer scope.release();
+        const recv_h = scope.holdRef(recv);
+        const re = if (isRegexp(pattern)) pattern else blk: {
+            const src = try rt.dupFrozenString(try builtinRegQuote(rt, pattern));
+            break :blk try RRegexp.init(rt, src, .{ .fixed_encoding = !recv_h.get().asciiOnly() });
+        };
+        _ = try RRegexp.matchAgainst(rt, re, recv_h.get(), at, false);
     } else {
         _ = try rt.setBackref(Value.qnil);
     }

@@ -1,26 +1,2 @@
-fails:String#sub with pattern, replacement ignores a block if supplied
-fails:String#sub with pattern, replacement tries to convert pattern to a string using to_str
-fails:String#sub with pattern, replacement raises a TypeError when pattern can't be converted to a string
-fails:String#sub with pattern, replacement tries to convert replacement to a string using to_str
-fails:String#sub with pattern, replacement sets $~ to MatchData of match and nil when there's none
 fails:String#sub with pattern and block sets $~ for access from the block
 fails:String#sub! with pattern and block sets $~ for access from the block
-fails:String#sub! with pattern and block raises a RuntimeError if the string is modified while substituting
-fails:String#sub with pattern and Hash returns a copy of self with the first occurrence of pattern replaced with the value of the corresponding hash key
-fails:String#sub with pattern and Hash removes keys that don't correspond to matches
-fails:String#sub with pattern and Hash ignores non-String keys
-fails:String#sub with pattern and Hash uses a key's value only a single time
-fails:String#sub with pattern and Hash uses the hash's default value for missing keys
-fails:String#sub with pattern and Hash coerces the hash values with #to_s
-fails:String#sub with pattern and Hash uses the hash's value set from default_proc for missing keys
-fails:String#sub with pattern and Hash sets $~ to MatchData of first match and nil when there's none for access from outside
-fails:String#sub with pattern and Hash doesn't interpolate special sequences like \1 for the block's return value
-fails:String#sub! with pattern and Hash returns self with the first occurrence of pattern replaced with the value of the corresponding hash key
-fails:String#sub! with pattern and Hash removes keys that don't correspond to matches
-fails:String#sub! with pattern and Hash ignores non-String keys
-fails:String#sub! with pattern and Hash uses a key's value only a single time
-fails:String#sub! with pattern and Hash uses the hash's default value for missing keys
-fails:String#sub! with pattern and Hash coerces the hash values with #to_s
-fails:String#sub! with pattern and Hash uses the hash's value set from default_proc for missing keys
-fails:String#sub! with pattern and Hash sets $~ to MatchData of first match and nil when there's none for access from outside
-fails:String#sub! with pattern and Hash doesn't interpolate special sequences like \1 for the block's return value
