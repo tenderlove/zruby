@@ -1,0 +1,3 @@
+fails:OpenSSL::X509::Store#verify returns true for valid certificate
+fails:OpenSSL::X509::Store#verify returns false for an expired certificate
+fails:OpenSSL::X509::Store#verify returns false for an expired root certificate

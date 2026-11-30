@@ -433,6 +433,22 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_zlib_zstream_closed_p", @import("zlib.zig").primZstreamClosedP, .initMany(&.{ .true_, .false_ })),
     Builtin.of("rb_zlib_zstream_reset", @import("zlib.zig").primZstreamReset, .initOne(.nil)),
     Builtin.of("rb_zlib_zstream_end", @import("zlib.zig").primZstreamEnd, .initOne(.nil)),
+    Builtin.of("rb_openssl_digest_alloc", @import("openssl.zig").primDigestAlloc, .top),
+    Builtin.of("rb_openssl_digest_init", @import("openssl.zig").primDigestInit, .top),
+    Builtin.of("rb_openssl_digest_copy", @import("openssl.zig").primDigestCopy, .top),
+    Builtin.of("rb_openssl_digest_reset", @import("openssl.zig").primDigestReset, .top),
+    Builtin.of("rb_openssl_digest_update", @import("openssl.zig").primDigestUpdate, .top),
+    Builtin.of("rb_openssl_digest_finish", @import("openssl.zig").primDigestFinish, .initOne(.string)),
+    Builtin.of("rb_openssl_digest_name", @import("openssl.zig").primDigestName, .initOne(.string)),
+    Builtin.of("rb_openssl_digest_length", @import("openssl.zig").primDigestLength, .initOne(.fixnum)),
+    Builtin.of("rb_openssl_digest_block_length", @import("openssl.zig").primDigestBlockLength, .initOne(.fixnum)),
+    Builtin.of("rb_openssl_hmac_digest", @import("openssl.zig").primHmacDigest, .initOne(.string)),
+    Builtin.of("rb_openssl_kdf_pbkdf2_hmac", @import("openssl.zig").primKdfPbkdf2Hmac, .initOne(.string)),
+    Builtin.of("rb_openssl_kdf_scrypt", @import("openssl.zig").primKdfScrypt, .initOne(.string)),
+    Builtin.of("rb_openssl_random_bytes", @import("openssl.zig").primRandomBytes, .initOne(.string)),
+    Builtin.of("rb_openssl_fixed_length_secure_compare", @import("openssl.zig").primFixedLengthSecureCompare, .initMany(&.{ .true_, .false_ })),
+    Builtin.of("rb_openssl_hex_encode", @import("openssl.zig").primHexEncode, .initOne(.string)),
+    Builtin.of("rb_openssl_base64_encode", @import("openssl.zig").primBase64Encode, .initOne(.string)),
 };
 
 const hash = @import("hash.zig");
