@@ -28,7 +28,6 @@ class String
   #   def next: () -> String
   #   def chars: () -> Array
   #   def bytes: () -> Array
-  #   def unpack: (String) -> Array
   #   def getbyte: (Integer) -> Integer?
   #   def to_sym: () -> Symbol
   #   def intern: () -> Symbol
@@ -217,9 +216,18 @@ class String
   end
 
   # @frozen
-  #: (String) -> untyped
-  def unpack1 fmt
-    unpack(fmt)[0]
+  #: (String, ?offset: Integer) ?{ (untyped) -> void } -> Array[untyped]?
+  def unpack fmt, offset: 0, &blk
+    values = Primitive.rb_str_unpack(self, fmt, Primitive.coerce_to(offset, :long), false)
+    return values unless blk
+    values.each(&blk)
+    nil
+  end
+
+  # @frozen
+  #: (String, ?offset: Integer) -> untyped
+  def unpack1 fmt, offset: 0
+    Primitive.rb_str_unpack(self, fmt, Primitive.coerce_to(offset, :long), true)
   end
 
   #: (Integer) -> String

@@ -1,22 +1,4 @@
-fails:Array#pack with format 'U' ignores whitespace in the format string
-fails:Array#pack with format 'U' ignores comments in the format string
-fails:Array#pack with format 'U' calls #to_str to coerce the directives string
-fails:Array#pack with format 'U' raises an ArgumentError if there are fewer elements than the format requires
-fails:Array#pack with format 'U' encodes ASCII values as a Unicode codepoint
-fails:Array#pack with format 'U' encodes UTF-8 BMP codepoints
-fails:Array#pack with format 'U' constructs strings with valid encodings
 fails:Array#pack with format 'U' encodes values larger than UTF-8 max codepoints
-fails:Array#pack with format 'U' encodes UTF-8 max codepoints
-fails:Array#pack with format 'U' encodes the number of array elements specified by the count modifier
-fails:Array#pack with format 'U' encodes all remaining elements when passed the '*' modifier
-fails:Array#pack with format 'U' calls #to_int to convert the pack argument to an Integer
-fails:Array#pack with format 'U' raises a TypeError if #to_int does not return an Integer
-fails:Array#pack with format 'U' raise ArgumentError for NULL bytes between directives
-fails:Array#pack with format 'U' ignores spaces between directives
-fails:Array#pack with format 'U' raises a RangeError if passed a negative number
-fails:Array#pack with format 'U' raises a RangeError if passed a number larger than an unsigned 32-bit integer
-fails:Array#pack with format 'U' sets the output string to UTF-8 encoding
-fails:Array#pack with format 'U' raises a TypeError when passed nil
 fails:Array#pack with format 'u' ignores whitespace in the format string
 fails:Array#pack with format 'u' ignores comments in the format string
 fails:Array#pack with format 'u' calls #to_str to coerce the directives string
