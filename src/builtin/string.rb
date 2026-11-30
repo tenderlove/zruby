@@ -49,7 +49,7 @@ class String
   # @frozen
   #: () -> String
   def to_s
-    self
+    instance_of?(String) ? self : String.new(self)
   end
   alias to_str to_s
 
@@ -152,8 +152,9 @@ class String
   end
 
   # @frozen
-  #: (?String?, ?chomp: boolish) -> Array
-  def lines sep = $/, chomp: false
+  #: (?String?, ?chomp: boolish) ?{ (String) -> void } -> (Array | String)
+  def lines sep = $/, chomp: false, &blk
+    return each_line(sep, chomp: chomp, &blk) unless blk.nil?
     out = []
     each_line(sep, chomp: chomp) { |line| out << line }
     out
@@ -254,7 +255,7 @@ class String
     width = Primitive.coerce_to(width, :long)
     padstr = Primitive.coerce_to(padstr, :str)
     raise ArgumentError, "zero width padding" if padstr.empty?
-    out = dup
+    out = String.new(self)
     need = width - length
     plen = padstr.length
     while need >= plen
@@ -553,7 +554,7 @@ class String
   # @frozen
   #: () -> String
   def reverse
-    return dup if bytesize <= 1
+    return String.new(self) if bytesize <= 1
     out = byteslice(0, 0)
     cs = chars
     i = cs.length - 1
@@ -574,7 +575,7 @@ class String
   # @frozen
   #: () -> String
   def chop
-    str = dup
+    str = String.new(self)
     str.chop!
     str
   end
@@ -600,7 +601,7 @@ class String
     padstr = Primitive.coerce_to(padstr, :str)
     raise ArgumentError, "zero width padding" if padstr.empty?
     len = length
-    return dup if width <= len
+    return String.new(self) if width <= len
     total = width - len
     left = total / 2
     right = total - left
@@ -639,11 +640,11 @@ class String
         m = $~
         return [m.pre_match, m[0], m.post_match]
       end
-      return [dup, "", ""]
+      return [String.new(self), "", ""]
     end
     sep = Primitive.coerce_to(sep, :str)
     idx = index(sep)
-    return [dup, "", ""] unless idx
+    return [String.new(self), "", ""] unless idx
     [self[0, idx], self[idx, sep.length], self[idx + sep.length, length - idx - sep.length]]
   end
 
@@ -656,11 +657,11 @@ class String
         m = $~
         return [m.pre_match, m[0], m.post_match]
       end
-      return ["", "", dup]
+      return ["", "", String.new(self)]
     end
     sep = Primitive.coerce_to(sep, :str)
     idx = rindex(sep)
-    return ["", "", dup] unless idx
+    return ["", "", String.new(self)] unless idx
     [self[0, idx], self[idx, sep.length], self[idx + sep.length, length - idx - sep.length]]
   end
 
@@ -867,6 +868,40 @@ class String
   end
 
   # @frozen
+  #: (?(Regexp | String)?, ?int) ?{ (String) -> void } -> (Array[String] | String)
+  def split pattern = nil, limit = 0, &blk
+    pattern = Primitive.coerce_to(pattern, :str) unless pattern.nil? || pattern.is_a?(Regexp)
+    parts = Primitive.rb_str_split(self, pattern, limit)
+    return parts if blk.nil?
+    parts.each { |part| blk.call(part) }
+    self
+  end
+
+  # Each match lands in the caller's `$~` as it is yielded, and the last one stays.
+  # @frozen
+  #: (Regexp | String) ?{ (untyped) -> void } -> (Array | String)
+  def scan pattern, &blk
+    pattern = Primitive.coerce_to(pattern, :str) unless pattern.is_a?(Regexp)
+    return Primitive.rb_str_scan(self, pattern) if blk.nil?
+    pat = pattern.is_a?(Regexp) ? pattern : Regexp.new(Regexp.escape(pattern))
+    last = nil
+    pos = 0
+    while (m = pat.match(self, pos))
+      last = m
+      blk.call(m.size == 1 ? m[0] : m.captures)
+      Primitive.rb_backref_set(m)
+      b = m.begin(0)
+      pos = m.end(0)
+      if b == pos
+        break if pos >= length
+        pos += 1
+      end
+    end
+    Primitive.rb_backref_set(last)
+    self
+  end
+
+  # @frozen
   #: (String, String) -> String
   def tr from, to
     Primitive.rb_str_tr(self, Primitive.coerce_to(from, :str), Primitive.coerce_to(to, :str), false) || String.new(self)
@@ -949,7 +984,7 @@ class String
   # @frozen
   #: (?String?) -> String
   def chomp(rs = $/)
-    str = dup
+    str = String.new(self)
     str.chomp!(rs)
     str
   end
@@ -989,7 +1024,7 @@ class String
   # @frozen
   #: () -> String
   def strip
-    str = dup
+    str = String.new(self)
     str.strip!
     str
   end
@@ -997,7 +1032,7 @@ class String
   # @frozen
   #: () -> String
   def lstrip
-    str = dup
+    str = String.new(self)
     str.lstrip!
     str
   end
@@ -1005,7 +1040,7 @@ class String
   # @frozen
   #: () -> String
   def rstrip
-    str = dup
+    str = String.new(self)
     str.rstrip!
     str
   end

@@ -869,8 +869,6 @@ pub const RString = extern struct {
         try rt.defineFrozenMethod(rt.cString, "match?", strMatchP);
         try rt.defineFrozenMethod(rt.cString, "sub", strSub);
         try rt.defineFrozenMethod(rt.cString, "gsub", strGsub);
-        try rt.defineFrozenMethod(rt.cString, "scan", strScan);
-        try rt.defineFrozenMethod(rt.cString, "split", strSplit);
         try rt.defineFrozenMethod(rt.cString, "dup", strDup);
         try rt.defineFrozenMethod(rt.cString, "to_sym", strToSym);
         try rt.defineFrozenMethod(rt.cString, "intern", strToSym);
@@ -1155,7 +1153,8 @@ pub const RString = extern struct {
         return regexp.subst(rt, recv, pat, repl, true);
     }
 
-    fn strScan(rt: *Runtime, recv: Value, arg: Value) Error!Value {
+    /// `Primitive.rb_str_scan(str, pattern)` -> every match, as `scan` without a block.
+    pub fn builtinStrScan(rt: *Runtime, recv: Value, arg: Value) Error!Value {
         return regexp.scan(rt, recv, arg);
     }
 
@@ -1216,13 +1215,15 @@ pub const RString = extern struct {
         return held.get();
     }
 
-    fn strSplit(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
-        if (args.len > 2) {
-            return rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 0..2)", .{args.len});
-        }
-        const pattern = if (args.len > 0) args[0] else Value.qnil;
-        const limit = if (args.len > 1) try toIndex(rt, args[1]) else 0;
-        return regexp.split(rt, recv, pattern, limit);
+    /// `Primitive.rb_str_split(str, pattern, limit)` -> the pieces, as `split`
+    /// without a block.
+    pub fn builtinStrSplit(rt: *Runtime, recv: Value, pattern: Value, limit: Value) Error!Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const str_h = scope.holdRef(recv);
+        const pat_h = scope.holdRef(pattern);
+        const n = try toIndex(rt, limit);
+        return regexp.split(rt, str_h.get(), pat_h.get(), n);
     }
 
     /// `String#=~`, `#match`, `#match?`. The argument is the pattern, so these

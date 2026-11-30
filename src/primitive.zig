@@ -202,6 +202,8 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_str_to_dbl", RString.builtinStrToDbl, .initMany(&.{ .flonum, .heap_float, .nil })),
     Builtin.of("rb_str_set_len", RString.builtinStrSetLen, .initOne(.string)),
     Builtin.of("rb_str_tr", RString.builtinStrTr, .initMany(&.{ .string, .nil })),
+    Builtin.of("rb_str_scan", RString.builtinStrScan, .initOne(.array)),
+    Builtin.of("rb_str_split", RString.builtinStrSplit, .initOne(.array)),
     Builtin.of("rb_str_invalid_runs", RString.builtinStrInvalidRuns, .initMany(&.{ .array, .nil })),
     Builtin.of("rb_str_tr_sets", RString.builtinStrTrSets, .initMany(&.{ .string, .nil })),
     Builtin.of("rb_str_append_raw", RString.builtinStrAppendRaw, .initOne(.string)),

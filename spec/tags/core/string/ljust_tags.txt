@@ -1,3 +1,2 @@
-fails:String#ljust with length, padding returns String instances when called on subclasses
 incompatible(utf8-only):String#ljust with length, padding with width returns a String in the same encoding as the original
 incompatible(utf8-only):String#ljust with length, padding with width, pattern returns a String in the compatible encoding
