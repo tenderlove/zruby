@@ -75,6 +75,7 @@ pub const core_features = [_]Feature{
     .{ .name = "marshal", .file = "<internal:marshal>", .source = @embedFile("builtin/marshal.rb") },
     .{ .name = "zruby/profiler", .file = "<internal:zruby>", .source = @embedFile("builtin/zruby/profiler.rb") },
     .{ .name = "zruby/json", .file = "<internal:zruby>", .source = @embedFile("builtin/zruby/json.rb") },
+    .{ .name = "zruby/zlib", .file = "<internal:zruby>", .source = @embedFile("builtin/zruby/zlib.rb") },
 };
 
 /// Loaded only where the primitives behind it exist. See `primitive.test_builtins`.
