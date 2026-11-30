@@ -70,6 +70,16 @@ class String
   end
 
   # @frozen
+  #: (*(string | Integer)) -> String
+  def concat *args
+    raise FrozenError, "can't modify frozen String: #{inspect}" if frozen?
+    return self << args[0] if args.size == 1
+    tmp = String.new(encoding: encoding)
+    args.each { |arg| tmp << arg }
+    Primitive.rb_str_buf_append(self, tmp)
+  end
+
+  # @frozen
   #: (Regexp | string, ?(string | Hash[untyped, untyped])) ?{ (String) -> _ToS } -> String
   def sub pattern, replacement = no_repl = true, &blk
     raise ArgumentError, "wrong number of arguments (given 1, expected 2)" if no_repl && blk.nil?
@@ -1325,6 +1335,25 @@ class String
   end
 
   private
+
+  # `<<` with anything but a String, which the native handles itself.
+  #: (untyped) -> String
+  def append_other other
+    other = other.is_a?(Integer) ? codepoint_str(other) : Primitive.coerce_to(other, :str)
+    Primitive.rb_str_buf_append(self, other)
+  end
+
+  # The character `code` names in this string's encoding, for `<<`.
+  #: (Integer) -> String
+  def codepoint_str code
+    raise RangeError, "#{code} out of char range" if code < 0
+    raise RangeError, "bignum out of char range" if code > 0x3fff_ffff_ffff_ffff
+    if encoding == Encoding::BINARY
+      raise RangeError, "#{code} out of char range" if code > 255
+      return code.chr
+    end
+    code.chr(encoding)
+  end
 
   # Plain `sub` works on a copy, so a block may change self.
   #: (Regexp | string, untyped, bool, Proc?, bool, bool) -> String

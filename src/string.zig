@@ -191,7 +191,6 @@ pub const RString = extern struct {
 
     fn strConcatBang(rt: *Runtime, recv: Value, other: Value) Error!Value {
         if (recv.isFrozen()) return rt.raiseFrozen(recv);
-        // Integer (codepoint) and other coercions are TODO; String only for now.
         if (!other.isString()) {
             return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(other)});
         }
@@ -235,6 +234,13 @@ pub const RString = extern struct {
         return held.get();
     }
 
+    /// `String#<<`. Codepoints and `to_str` conversion are in Ruby, in `append_other`.
+    fn strAppend(rt: *Runtime, recv: Value, other: Value) Error!Value {
+        if (other.isString()) return strConcatBang(rt, recv, other);
+        return rt.callRuby(recv, "append_other", &.{other});
+    }
+
+    /// Also `Primitive.rb_str_buf_append(str, other)`, the String case of `String#<<`.
     pub fn concatBang(rt: *Runtime, recv: Value, other: Value) Error!Value {
         return strConcatBang(rt, recv, other);
     }
@@ -558,6 +564,14 @@ pub const RString = extern struct {
         }
         const total: i64 = @intCast(recv.cast(RString).slice().len);
 
+        if (args.len == 1 and args[0].isLayout(.range)) {
+            const scope = rt.newScope();
+            defer scope.release();
+            const held = scope.holdRef(recv);
+            const bl = try RRange.begLen(rt, args[0].cast(RRange), total) orelse return Value.qnil;
+            return substr(rt, held.get(), @intCast(bl.beg), @intCast(bl.len));
+        }
+
         var start = try toIndex(rt, args[0]);
         if (start < 0) start += total;
         if (start < 0 or start > total) return Value.qnil;
@@ -846,12 +860,11 @@ pub const RString = extern struct {
         try rt.defineFrozenMethod(rt.cString, "next", strSucc);
         try rt.defineFrozenMethod(rt.cString, "succ!", strSuccBang);
         try rt.defineFrozenMethod(rt.cString, "next!", strSuccBang);
-        try rt.defineFrozenMethod(rt.cString, "<<", strConcatBang);
-        try rt.defineFrozenMethod(rt.cString, "concat", strConcatBang);
         try rt.defineFrozenMethod(rt.cString, "length", strLength);
         try rt.defineFrozenMethod(rt.cString, "size", strLength);
         try rt.defineFrozenMethod(rt.cString, "bytesize", strBytesize);
         try rt.defineFrozenMethod(rt.cString, "[]", strAref);
+        try rt.defineFrozenMethod(rt.cString, "<<", strAppend);
         try rt.defineFrozenMethod(rt.cString, "byteslice", strByteslice);
         try rt.defineFrozenMethod(rt.cString, "to_i", strToI);
         try rt.defineFrozenMethod(rt.cString, "bytes", strBytes);
