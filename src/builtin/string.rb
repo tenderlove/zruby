@@ -870,8 +870,23 @@ class String
   # @frozen
   #: (?(Regexp | String)?, ?int) ?{ (String) -> void } -> (Array[String] | String)
   def split pattern = nil, limit = 0, &blk
+    lim = Primitive.coerce_to(limit, :long)
+    raise RangeError, "integer #{lim} too big to convert to 'int'" if lim > 2147483647
+    raise RangeError, "integer #{lim} too small to convert to 'int'" if lim < -2147483648
+    if pattern.nil?
+      pattern = $;
+      warn "warning: $; is set to non-nil value", category: :deprecated unless pattern.nil?
+    end
     pattern = Primitive.coerce_to(pattern, :str) unless pattern.nil? || pattern.is_a?(Regexp)
-    parts = Primitive.rb_str_split(self, pattern, limit)
+    raise ArgumentError, "invalid byte sequence in #{encoding}" unless valid_encoding?
+    if !pattern.nil? && !pattern.is_a?(Regexp) && !pattern.valid_encoding?
+      raise ArgumentError, "invalid byte sequence in #{pattern.encoding}"
+    end
+    parts = if lim == 1
+      empty? ? [] : [String.new(self)]
+    else
+      Primitive.rb_str_split(self, pattern, lim)
+    end
     return parts if blk.nil?
     parts.each { |part| blk.call(part) }
     self

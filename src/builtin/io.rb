@@ -1219,13 +1219,43 @@ class Object
 end
 
 module Warning
+  @categories = { deprecated: false, experimental: true, performance: false, strict_unused_block: false }
+
   #: (String, ?category: Symbol?) -> nil
   def warn message, category: nil
+    return nil unless category.nil? || ::Warning[category]
     $stderr.write message
     nil
   end
 
   extend Warning
+
+  # @frozen
+  #: () -> Array[Symbol]
+  def self.categories
+    @categories.keys
+  end
+
+  # @frozen
+  #: (Symbol) -> bool
+  def self.[] category
+    @categories[check_category(category)]
+  end
+
+  # @frozen
+  #: (Symbol, untyped) -> untyped
+  def self.[]= category, enabled
+    @categories[check_category(category)] = enabled ? true : false
+    enabled
+  end
+
+  #: (untyped) -> Symbol
+  def self.check_category category
+    raise TypeError, "wrong argument type #{category.class} (expected Symbol)" unless category.is_a?(Symbol)
+    raise ArgumentError, "unknown category: #{category}" unless @categories.key?(category)
+    category
+  end
+  private_class_method :check_category
 end
 
 module Kernel
@@ -1233,6 +1263,11 @@ module Kernel
   def warn *msgs, uplevel: nil, category: nil
     return nil if $VERBOSE.nil?
     return nil if msgs.empty?
+    unless category.nil? || category.is_a?(Symbol)
+      raise TypeError, "#{category.inspect} is not a symbol nor a string" unless Primitive.rb_respond_to(category, :to_sym)
+      category = category.to_sym
+    end
+    return nil unless category.nil? || ::Warning[category]
 
     str = ""
     msgs.each do |msg|

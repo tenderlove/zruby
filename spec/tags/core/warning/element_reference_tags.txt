@@ -1,4 +1,2 @@
 fails:Warning.[] returns default values for categories :deprecated and :experimental
 fails:Warning.[] returns default values for :performance category
-fails:Warning.[] raises for unknown category
-fails:Warning.[] raises for non-Symbol category

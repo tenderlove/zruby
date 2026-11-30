@@ -941,18 +941,38 @@ fn isSpace(ch: u8) bool {
 }
 
 fn awkSplit(rt: *Runtime, out: *std.ArrayList([2]usize), hay: []const u8, limit: i64) !void {
-    var i: usize = 0;
-    while (i < hay.len) {
-        while (i < hay.len and isSpace(hay[i])) i += 1;
-        if (i == hay.len) break;
-        if (limit > 0 and out.items.len + 1 == @as(usize, @intCast(limit))) {
-            try out.append(rt.mem, .{ i, hay.len });
-            return;
+    var skip = true;
+    var beg: usize = 0;
+    var end: usize = 0;
+    var fields: i64 = 1;
+    var p: usize = 0;
+    while (p < hay.len) {
+        const ch = hay[p];
+        p += 1;
+        if (skip) {
+            if (isSpace(ch)) {
+                beg = p;
+            } else {
+                end = p;
+                skip = false;
+                if (limit > 0 and limit <= fields) break;
+            }
+        } else if (isSpace(ch)) {
+            try out.append(rt.mem, .{ beg, end });
+            skip = true;
+            beg = p;
+            if (limit > 0) fields += 1;
+        } else {
+            end = p;
         }
-        const start = i;
-        while (i < hay.len and !isSpace(hay[i])) i += 1;
-        try out.append(rt.mem, .{ start, i });
     }
+    try appendRest(rt, out, hay.len, beg, limit);
+}
+
+/// The text after the last separator, as a field of its own: kept when a limit
+/// was given, even empty, and otherwise only when there is some.
+fn appendRest(rt: *Runtime, out: *std.ArrayList([2]usize), len: usize, beg: usize, limit: i64) !void {
+    if (len > 0 and (limit != 0 or len > beg)) try out.append(rt.mem, .{ beg, len });
 }
 
 /// The Regexp and literal-String cases, which share `rb_str_split_m`'s handling
@@ -972,14 +992,13 @@ fn patternSplit(rt: *Runtime, out: *std.ArrayList([2]usize), recv: Value, patter
     var beg: usize = 0;
     var start: usize = 0;
     var last_null = false;
+    var fields: i64 = 1;
 
     while (start <= hay.len) {
-        if (limit > 0 and out.items.len + 1 == @as(usize, @intCast(limit))) break;
         const mb, const me = try m.next(rt, hay, start, &region) orelse break;
 
         if (start == me and mb == me) {
             if (hay.len == 0) {
-                try out.append(rt.mem, .{ 0, 0 });
                 break;
             } else if (last_null) {
                 const step = stepOver(hay, beg, idx, cr);
@@ -1003,9 +1022,14 @@ fn patternSplit(rt: *Runtime, out: *std.ArrayList([2]usize), recv: Value, patter
             const r = m.group(&region, g, .{ mb, me }) orelse continue;
             try out.append(rt.mem, r);
         }
+        // The limit counts fields, not the captures between them.
+        if (limit > 0) {
+            fields += 1;
+            if (limit <= fields) break;
+        }
     }
     if (m.interrupted()) return false;
-    if (beg <= hay.len) try out.append(rt.mem, .{ beg, hay.len });
+    try appendRest(rt, out, hay.len, beg, limit);
     return true;
 }
 
