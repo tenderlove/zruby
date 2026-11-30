@@ -1,10 +1,28 @@
 # encoding: us-ascii
 class Symbol
+  class << self
+    undef_method :new if method_defined?(:new)
+
+    # @frozen
+    #: () -> Array[Symbol]
+    def all_symbols
+      Primitive.rb_sym_all_symbols
+    end
+  end
+
+  # @frozen
+  #: (untyped) -> bool
+  def == other
+    equal?(other)
+  end
+  alias === ==
+
   # @frozen
   #: () -> String
   def to_s
     Primitive.rb_builtin_sym_to_s(self)
   end
+  alias id2name to_s
 
   # @frozen
   #: () -> String
@@ -23,17 +41,19 @@ class Symbol
   def to_sym
     self
   end
+  alias intern to_sym
 
   # @frozen
   #: () -> Integer
   def length
     to_s.length
   end
+  alias size length
 
   # @frozen
-  #: () -> Integer
-  def size
-    to_s.length
+  #: () -> bool
+  def empty?
+    to_s.empty?
   end
 
   # @frozen
@@ -41,6 +61,20 @@ class Symbol
   def <=> other
     return nil unless other.is_a? Symbol
     to_s <=> other.to_s
+  end
+
+  # @frozen
+  #: (untyped) -> Integer?
+  def casecmp other
+    return nil unless other.is_a? Symbol
+    to_s.casecmp(other.to_s)
+  end
+
+  # @frozen
+  #: (untyped) -> bool?
+  def casecmp? other
+    return nil unless other.is_a? Symbol
+    to_s.casecmp?(other.to_s)
   end
 
   # @frozen
@@ -77,25 +111,44 @@ class Symbol
   # @frozen
   #: () -> String
   def inspect
-    ":" + to_s
+    Primitive.rb_sym_inspect(self)
   end
 
   # @frozen
-  #: (Regexp | String) -> Integer?
+  #: (*untyped) -> String?
+  def [] *args
+    to_s[*args]
+  end
+  alias slice []
+
+  # @frozen
+  #: (*untyped) -> bool
+  def start_with? *prefixes
+    to_s.start_with?(*prefixes)
+  end
+
+  # @frozen
+  #: (*untyped) -> bool
+  def end_with? *suffixes
+    to_s.end_with?(*suffixes)
+  end
+
+  # @frozen
+  #: (untyped) -> Integer?
   def =~ pattern
     to_s =~ pattern
   end
 
   # @frozen
-  #: (Regexp | String) ?{ (MatchData) -> untyped } -> MatchData?
-  def match pattern, &blk
-    to_s.match(pattern, &blk)
+  #: (Regexp | String, ?Integer) ?{ (MatchData) -> untyped } -> untyped
+  def match pattern, pos = 0, &blk
+    to_s.match(pattern, pos, &blk)
   end
 
   # @frozen
-  #: (Regexp | String) -> bool
-  def match? pattern
-    to_s.match?(pattern)
+  #: (Regexp | String, ?Integer) -> bool
+  def match? pattern, pos = 0
+    to_s.match?(pattern, pos)
   end
 
   # @frozen

@@ -216,6 +216,8 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_reg_set_timeout", regexp.builtinRegSetTimeout, .initOne(.nil)).leaf(),
     Builtin.of("rb_reg_start_with_p", regexp.RRegexp.builtinRegStartWithP, .initMany(&.{ .true_, .false_ })),
     Builtin.of("rb_builtin_sym_to_s", symToS, .top),
+    Builtin.of("rb_sym_all_symbols", symAllSymbols, .initOne(.array)),
+    Builtin.of("rb_sym_inspect", symInspect, .initOne(.string)),
     Builtin.of("rb_sym_key_needs_quote", symKeyNeedsQuote, .initMany(&.{ .true_, .false_ })),
     Builtin.of("rb_sym_proc_lookup", symProcLookup, .top),
     Builtin.of("rb_sym_proc_store", symProcStore, .top),
@@ -247,6 +249,7 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_struct_aref", @import("struct.zig").primAref, .top),
     Builtin.of("rb_struct_aset", @import("struct.zig").primAset, .top),
     Builtin.of("rb_struct_size", @import("struct.zig").primSize, .initOne(.fixnum)),
+    Builtin.of("rb_range_init", @import("range.zig").RRange.primRangeInit, .top).leaf(),
     Builtin.of("rb_method_klass", methodKlass, .top),
     Builtin.of("rb_method_body_owner", methodBodyOwner, .top),
     Builtin.of("rb_class_superclass", classSuperclass, .top).leaf(),
@@ -369,6 +372,7 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_proc_new", method.primitiveProcNew, .top),
     Builtin.of("rb_proc_parameters", method.primitiveProcParameters, .initOne(.array)),
     Builtin.of("rb_proc_arity", method.RBlock.procArity, .initOne(.fixnum)),
+    Builtin.of("rb_proc_source_location", method.primitiveProcSourceLocation, .initMany(&.{ .array, .nil })),
     Builtin.of("rb_class_new", @import("class.zig").RClass.primitiveClassNew, .initOne(.class)),
     Builtin.of("rb_module_new", @import("class.zig").RClass.primitiveModuleNew, .initOne(.module)),
     Builtin.of("rb_mod_dup", @import("class.zig").RClass.primitiveModDup, .top),
@@ -495,6 +499,118 @@ fn symProcStore(rt: *Runtime, sym: Value, proc: Value) Error!Value {
 
 fn symToS(rt: *Runtime, sym: Value) Error!Value {
     return rt.symbolString(sym.toSymbolId());
+}
+
+fn symAllSymbols(rt: *Runtime) Error!Value {
+    const n = rt.shared.symbols.count();
+    const arr = try RArray.init(rt, n, rt.cArray);
+    for (0..n) |i| {
+        arr.cast(RArray).pushPresized(rt.heap, Value.fromSymbolId(@fromBackingInt(@intCast(i))));
+    }
+    return arr;
+}
+
+fn symInspect(rt: *Runtime, sym: Value) Error!Value {
+    const id = sym.toSymbolId();
+    const name = rt.shared.symbols.nameOf(id);
+    const idx = rt.symbolEncoding(id);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(rt.mem);
+    try out.append(rt.mem, ':');
+    if (symbolIsBareName(name, idx)) {
+        try out.appendSlice(rt.mem, name);
+        return rt.newStringIn(out.items, idx);
+    }
+    try RString.inspectInto(rt.mem, &out, name, idx);
+    return rt.newStringIn(out.items, .utf_8);
+}
+
+fn symbolIsBareName(name: []const u8, idx: encoding.Enc) bool {
+    if (name.len == 0 or std.mem.indexOfScalar(u8, name, 0) != null) return false;
+    if (idx != .utf_8 and coderange.searchNonAscii(name) != null) return false;
+    if (!symbolPrintable(name, idx)) return false;
+
+    const bare_ops = [_][]const u8{
+        "<", "<=", "<=>", "<<", ">", ">=", ">>", "==", "===", "=~",
+        "*", "**", "+", "+@", "-", "-@", "|", "^", "&", "/", "%", "~", "`",
+        "[]", "[]=", "!", "!=", "!~",
+    };
+    for (bare_ops) |op| {
+        if (std.mem.eql(u8, name, op)) return true;
+    }
+
+    var p: usize = 0;
+    const Kind = enum { global, instance, class, local_or_const };
+    var kind: Kind = .local_or_const;
+    if (name[0] == '$') {
+        if (isSpecialGlobalName(name[1..], idx)) return true;
+        kind = .global;
+        p = 1;
+    } else if (name[0] == '@') {
+        if (name.len > 1 and name[1] == '@') {
+            kind = .class;
+            p = 2;
+        } else {
+            kind = .instance;
+            p = 1;
+        }
+    }
+
+    if (p >= name.len) return false;
+    if (name[p] < 0x80 and !std.ascii.isAlphabetic(name[p]) and name[p] != '_') return false;
+    const enc = encoding.onig.encodingFor(idx);
+    while (p < name.len) {
+        const b = name[p];
+        if (b < 0x80) {
+            if (std.ascii.isAlphanumeric(b) or b == '_') {
+                p += 1;
+                continue;
+            }
+            break;
+        }
+        switch (encoding.onig.preciseLen(enc, name[p..])) {
+            .char => |len| p += len,
+            else => return false,
+        }
+    }
+    if (p == name.len) return true;
+    if (p + 1 == name.len and kind == .local_or_const and (name[p] == '!' or name[p] == '?' or name[p] == '=')) return true;
+    return false;
+}
+
+fn isSpecialGlobalName(rest: []const u8, idx: encoding.Enc) bool {
+    if (rest.len == 0) return false;
+    if (rest.len == 1 and std.mem.indexOfScalar(u8, "~*$?!@/\\;,.=:<>\"&`'+0", rest[0]) != null) return true;
+    if (rest[0] == '-') {
+        const after = rest[1..];
+        if (after.len == 0) return false;
+        if (after[0] < 0x80) return after.len == 1 and (std.ascii.isAlphanumeric(after[0]) or after[0] == '_');
+        const enc = encoding.onig.encodingFor(idx);
+        return switch (encoding.onig.preciseLen(enc, after)) {
+            .char => |len| len == after.len,
+            else => false,
+        };
+    }
+    for (rest) |b| {
+        if (!std.ascii.isDigit(b)) return false;
+    }
+    return true;
+}
+
+fn symbolPrintable(name: []const u8, idx: encoding.Enc) bool {
+    const onig = encoding.onig;
+    const enc = onig.encodingFor(idx);
+    var p: usize = 0;
+    while (p < name.len) {
+        const n = switch (onig.preciseLen(enc, name[p..])) {
+            .char => |len| len,
+            else => return false,
+        };
+        const c = enc.mbc_to_code.?(name.ptr + p, name.ptr + name.len, enc);
+        if (enc.is_code_ctype.?(c, onig.c.ONIGENC_CTYPE_PRINT, enc) == 0) return false;
+        p += n;
+    }
+    return true;
 }
 
 fn symKeyNeedsQuote(rt: *Runtime, sym: Value) Error!Value {

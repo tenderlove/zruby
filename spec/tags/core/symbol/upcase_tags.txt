@@ -1,4 +1,0 @@
-fails:Symbol#upcase returns a Symbol
-fails:Symbol#upcase converts lowercase ASCII characters to their uppercase equivalents
-fails:Symbol#upcase capitalizes all Unicode characters
-fails:Symbol#upcase leaves non-alphabetic ASCII characters as they were

@@ -1,6 +1,0 @@
-fails:Symbol#swapcase returns a Symbol
-fails:Symbol#swapcase converts lowercase ASCII characters to their uppercase equivalents
-fails:Symbol#swapcase converts uppercase ASCII characters to their lowercase equivalents
-fails:Symbol#swapcase works with both upper- and lowercase ASCII characters in the same Symbol
-fails:Symbol#swapcase swaps the case for Unicode characters
-fails:Symbol#swapcase leaves non-alphabetic ASCII characters as they were

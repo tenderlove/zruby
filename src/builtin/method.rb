@@ -124,6 +124,15 @@ class Proc
   end
 
   # @frozen
+  #: () -> Array?
+  def source_location
+    m = Primitive.rb_getiv(self, :__method__)
+    return m.source_location unless m.nil?
+    return nil if Primitive.rb_getiv(self, :__symbol__)
+    Primitive.rb_proc_source_location(self)
+  end
+
+  # @frozen
   #: (?untyped) -> Proc
   def curry arity = nil
     variadic = self.arity < 0

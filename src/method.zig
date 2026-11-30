@@ -391,25 +391,28 @@ pub const RMethod = struct {
         const def = entry.body();
 
         if (def.kind == .iseq or def.kind == .bmethod) {
-            const iseq = def.code.iseq.cast(RISeq);
-            if (iseq.origin_len == 0 or iseq.origin_path == @as(SymbolId, @fromBackingInt(0))) return Value.qnil;
-
-            var it: line_program.Iterator = .{ .program = iseq.originProgram() };
-            const row = it.next() orelse return Value.qnil;
-
-            const scope = rt.newScope();
-            defer scope.release();
-
-            const path_str = rt.shared.symbols.nameOf(iseq.origin_path);
-            const path_val = scope.holdRef(try rt.newString(path_str));
-
-            const out = scope.hold(RArray, try RArray.init(rt, 2, rt.cArray));
-            out.ptr().pushPresized(rt.heap, path_val.get());
-            out.ptr().pushPresized(rt.heap, Value.fromInt(row.line));
-            return out.get();
+            return iseqSourceLocation(rt, def.code.iseq.cast(RISeq));
         }
 
         return Value.qnil;
+    }
+
+    pub fn iseqSourceLocation(rt: *Runtime, iseq: *RISeq) runtime.Error!Value {
+        if (iseq.trusted or iseq.origin_len == 0 or iseq.origin_path == @as(SymbolId, @fromBackingInt(0))) return Value.qnil;
+
+        var it: line_program.Iterator = .{ .program = iseq.originProgram() };
+        const row = it.next() orelse return Value.qnil;
+
+        const scope = rt.newScope();
+        defer scope.release();
+
+        const path_str = rt.shared.symbols.nameOf(iseq.origin_path);
+        const path_val = scope.holdRef(try rt.newString(path_str));
+
+        const out = scope.hold(RArray, try RArray.init(rt, 2, rt.cArray));
+        out.ptr().pushPresized(rt.heap, path_val.get());
+        out.ptr().pushPresized(rt.heap, Value.fromInt(row.line));
+        return out.get();
     }
 
     fn objMethod(rt: *Runtime, recv: Value, name: Value) runtime.Error!Value {
@@ -869,6 +872,10 @@ pub fn primitiveProcParameters(rt: *Runtime, blk: Value, strict: Value) Error!Va
     const out = scope.holdRef(try RArray.init(rt, 0, rt.cArray));
     try RMethod.pushIseqParams(rt, out.get(), b.get().cast(RBlock).iseq, strict.isTruthy());
     return out.get();
+}
+
+pub fn primitiveProcSourceLocation(rt: *Runtime, blk: Value) Error!Value {
+    return RMethod.iseqSourceLocation(rt, blk.cast(RBlock).iseq.cast(RISeq));
 }
 
 pub fn primitiveProcNew(rt: *Runtime, klass: Value, blk: Value) Error!Value {

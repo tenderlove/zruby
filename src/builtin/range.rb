@@ -1,5 +1,16 @@
 class Range
   # @frozen
+  #: (untyped, untyped, ?boolish) -> void
+  private def initialize b, e, exclude_end = false
+    raise FrozenError, "can't modify frozen Range: #{inspect}" if frozen?
+    unless b.nil? || e.nil?
+      c = b <=> e
+      raise ArgumentError, "bad value for range" if c.nil?
+    end
+    Primitive.rb_range_init(self, b, e, exclude_end)
+  end
+
+  # @frozen
   #: () ?{ (untyped) -> void } -> (Range | Enumerator)
   def each
     return to_enum(:each) { enum_size } unless block_given?

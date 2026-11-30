@@ -517,7 +517,7 @@ pub const RString = extern struct {
         const md = m.cast(regexp.RMatchData);
         const n: i64 = @intCast(md.num_regs);
         const i = if (group < 0) group + n else group;
-        if (i < 0 or i >= n) return Value.qnil;
+        if (i < 0 or i >= n or (group < 0 and i == 0)) return Value.qnil;
         return md.group(rt, @intCast(i));
     }
 
@@ -1127,15 +1127,37 @@ pub const RString = extern struct {
     /// pattern is compiled on the spot, as CRuby does.
     fn strMatchOp(rt: *Runtime, recv: Value, arg: Value) Error!Value {
         if (arg.isString()) return rt.raisef(rt.eTypeError, "type mismatch: String given", .{});
-        return regexp.reverseMatch(rt, arg, recv, .offset);
+        if (!regexp.isRegexp(arg)) return rt.callRuby(arg, "=~", &.{recv});
+        return regexp.reverseMatch(rt, arg, recv, 0, .offset);
     }
 
-    fn strMatch(rt: *Runtime, recv: Value, arg: Value) Error!Value {
-        return regexp.reverseMatch(rt, arg, recv, .match_data);
+    fn strMatch(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        if (args.len == 0 or args.len > 2) {
+            return rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 1..2)", .{args.len});
+        }
+        const scope = rt.newScope();
+        defer scope.release();
+        const recv_h = scope.holdRef(recv);
+        const pat_h = scope.holdRef(args[0]);
+        const pos = if (args.len == 2) try toIndex(rt, args[1]) else 0;
+        const m = try regexp.reverseMatch(rt, pat_h.get(), recv_h.get(), pos, .match_data);
+        const blk = rt.vm.ec.passed_block;
+        if (!m.isNil() and !blk.isNil()) {
+            return rt.vm.callBlock(blk, &.{m});
+        }
+        return m;
     }
 
-    fn strMatchP(rt: *Runtime, recv: Value, arg: Value) Error!Value {
-        return regexp.reverseMatch(rt, arg, recv, .boolean);
+    fn strMatchP(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        if (args.len == 0 or args.len > 2) {
+            return rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 1..2)", .{args.len});
+        }
+        const scope = rt.newScope();
+        defer scope.release();
+        const recv_h = scope.holdRef(recv);
+        const pat_h = scope.holdRef(args[0]);
+        const pos = if (args.len == 2) try toIndex(rt, args[1]) else 0;
+        return regexp.reverseMatch(rt, pat_h.get(), recv_h.get(), pos, .boolean);
     }
 
     /// `String#upcase`, `#downcase`, `#capitalize`, `#swapcase`

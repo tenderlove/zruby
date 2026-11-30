@@ -1,3 +1,0 @@
-fails:Symbol.all_symbols returns an array of Symbols
-fails:Symbol.all_symbols includes symbols that are strongly referenced
-fails:Symbol.all_symbols includes symbols that are referenced in source code but not yet executed

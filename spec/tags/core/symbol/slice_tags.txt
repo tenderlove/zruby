@@ -1,1 +1,0 @@
-fails:Symbol#slice is an alias of Symbol#[]

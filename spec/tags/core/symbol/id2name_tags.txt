@@ -1,1 +1,0 @@
-fails:Symbol#id2name is an alias of Symbol#to_s

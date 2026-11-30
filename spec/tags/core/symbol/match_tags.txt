@@ -1,4 +1,0 @@
-fails:Symbol#match when passed a block yields the MatchData
-fails:Symbol#match when passed a block returns the block result
-fails:Symbol#match? takes matching position as the 2nd argument
-fails:Symbol#match? when matches the given regex returns true but does not set Regexp.last_match

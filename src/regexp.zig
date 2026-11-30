@@ -271,12 +271,12 @@ pub const RRegexp = struct {
         return try rt.setBackref(try RMatchData.init(rt, re_h.get(), sub_h.get(), &region));
     }
 
-    /// Whether `re` matches anywhere in `subject`, leaving `$~` alone.
-    fn matches(rt: *Runtime, re_val: Value, subject: Value) Error!bool {
+    /// Whether `re` matches anywhere in `subject` from `from`, leaving `$~` alone.
+    fn matches(rt: *Runtime, re_val: Value, subject: Value, from: usize) Error!bool {
         const re = try castRegexp(rt, re_val);
         const scope = rt.newScope();
         defer scope.release();
-        return try searchHeld(rt, scope.holdRef(re_val), scope.holdRef(subject), re.deadline(rt), 0, .search, null) >= 0;
+        return try searchHeld(rt, scope.holdRef(re_val), scope.holdRef(subject), re.deadline(rt), from, .search, null) >= 0;
     }
 
     /// `Primitive.rb_reg_start_with_p(re, str)`: whether `re` matches at the very
@@ -502,27 +502,48 @@ pub fn isRegexp(v: Value) bool {
 /// three answers.
 pub const MatchWant = enum { offset, match_data, boolean };
 
+/// Byte offset of character index `pos` in `subject`, or null when `pos` is out
+/// of bounds. Raises `ArgumentError` if `subject` has invalid bytes.
+pub fn charPosToByte(rt: *Runtime, subject: Value, pos: i64) Error!?usize {
+    const cr = subject.coderange();
+    if (cr == .broken) {
+        return rt.raisef(rt.eArgumentError, "invalid byte sequence in {s}", .{subject.encodingIndex().name()});
+    }
+    if (pos == 0) return 0;
+    const bytes = subject.cast(RString).slice();
+    const w = encoding.chars.Walker.init(subject.encodingIndex(), cr);
+    const total: i64 = @intCast(w.count(bytes));
+    const idx = if (pos < 0) pos + total else pos;
+    if (idx < 0 or idx > total) return null;
+    return w.offsetOf(bytes, @intCast(idx));
+}
+
 /// The `String`-side spelling: the pattern is the argument. A String pattern is
 /// compiled on the spot, which is what makes `"ab".match("a")` work.
-pub fn reverseMatch(rt: *Runtime, pattern: Value, subject: Value, want: MatchWant) Error!Value {
+pub fn reverseMatch(rt: *Runtime, pattern: Value, subject: Value, pos: i64, want: MatchWant) Error!Value {
     const scope = rt.newScope();
     defer scope.release();
     const held = scope.holdRef(subject);
     const re = if (isRegexp(pattern)) pattern else blk: {
-        if (!pattern.isString()) {
-            return rt.raisef(rt.eTypeError, "wrong argument type {s} (expected Regexp)", .{rt.nameOfClassOf(pattern)});
-        }
-        const src = try rt.dupFrozenString(pattern);
+        const pat = if (pattern.isString()) pattern else try encoding.REncoding.coerceToStr(rt, pattern);
+        const src = try rt.dupFrozenString(pat);
         break :blk try RRegexp.init(rt, src, .{ .fixed_encoding = !held.get().asciiOnly() });
+    };
+    const re_h = scope.holdRef(re);
+    const from = try charPosToByte(rt, held.get(), pos) orelse {
+        if (want == .boolean) return Value.qfalse;
+        return rt.setBackref(Value.qnil);
     };
 
     // `match?` is the one that does not touch `$~`, so it takes the short path.
-    if (want == .boolean) return Value.fromBool(try RRegexp.matches(rt, re, held.get()));
+    if (want == .boolean) return Value.fromBool(try RRegexp.matches(rt, re_h.get(), held.get(), from));
 
-    const m = try RRegexp.matchAgainst(rt, re, held.get(), 0, false);
+    const m = try RRegexp.matchAgainst(rt, re_h.get(), held.get(), from, false);
     if (want == .match_data or m.isNil()) return m;
     const beg, _ = m.cast(RMatchData).range(0).?;
-    return Value.fromInt(@intCast(beg));
+    const bytes = held.get().cast(RString).slice();
+    const w = encoding.chars.Walker.init(held.get().encodingIndex(), held.get().coderange());
+    return Value.fromInt(@intCast(w.count(bytes[0..beg])));
 }
 
 /// Which piece of `$~` a backref global names. `$1`..`$9` and `$&` are groups;
@@ -1261,21 +1282,40 @@ fn matchSubject(rt: *Runtime, arg: Value) Error!?Value {
     return arg;
 }
 
-fn reMatch(rt: *Runtime, recv: Value, arg: Value) Error!Value {
+fn reMatch(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+    if (args.len == 0 or args.len > 2) {
+        return rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 1..2)", .{args.len});
+    }
+    const scope = rt.newScope();
+    defer scope.release();
+    const recv_h = scope.holdRef(recv);
+    const arg1_h = scope.holdRef( if (args.len == 2) args[1] else Value.qnil );
+    const subject = try matchSubject(rt, args[0]) orelse return rt.setBackref(Value.qnil);
+    const sub_h = scope.holdRef(subject);
+    const pos = if (args.len == 2) try @import("numeric.zig").RNumeric.toLong(rt, arg1_h.get()) else 0;
+    const from = try charPosToByte(rt, sub_h.get(), pos) orelse return rt.setBackref(Value.qnil);
+    const m = try RRegexp.matchAgainst(rt, recv_h.get(), sub_h.get(), from, false);
+    const blk = rt.vm.ec.passed_block;
+    if (!m.isNil() and !blk.isNil()) {
+        return rt.vm.callBlock(blk, &.{m});
+    }
+    return m;
+}
+
+/// `=~` answers the character offset rather than the `MatchData`, but sets `$~`
+/// the same way.
+fn reMatchOp(rt: *Runtime, recv: Value, arg: Value) Error!Value {
     const scope = rt.newScope();
     defer scope.release();
     const recv_h = scope.holdRef(recv);
     const subject = try matchSubject(rt, arg) orelse return rt.setBackref(Value.qnil);
-    return RRegexp.matchAgainst(rt, recv_h.get(), subject, 0, false);
-}
-
-/// `=~` answers the byte offset rather than the `MatchData`, but sets `$~` the
-/// same way.
-fn reMatchOp(rt: *Runtime, recv: Value, arg: Value) Error!Value {
-    const m = try reMatch(rt, recv, arg);
+    const sub_h = scope.holdRef(subject);
+    const m = try RRegexp.matchAgainst(rt, recv_h.get(), sub_h.get(), 0, false);
     if (m.isNil()) return Value.qnil;
     const beg, _ = m.cast(RMatchData).range(0).?;
-    return Value.fromInt(@intCast(beg));
+    const bytes = sub_h.get().cast(RString).slice();
+    const w = encoding.chars.Walker.init(sub_h.get().encodingIndex(), sub_h.get().coderange());
+    return Value.fromInt(@intCast(w.count(bytes[0..beg])));
 }
 
 /// `~re`: `re =~ $_`, nil when `$_` is not a String.
@@ -1290,16 +1330,20 @@ fn reMatchLastLine(rt: *Runtime, recv: Value) Error!Value {
 
 fn mdAref(rt: *Runtime, recv: Value, arg: Value) Error!Value {
     const md = try castMatchData(rt, recv);
-    if (arg.isFixnum()) {
-        const i = arg.toInt();
-        const n: i64 = @intCast(md.num_regs);
-        // A negative index counts back from the last group, as for an Array.
-        const idx = if (i < 0) i + n else i;
-        if (idx < 0 or idx >= n) return Value.qnil;
-        return md.group(rt, @intCast(idx));
+    if (arg.isString() or arg.isSymbol()) {
+        const name = try nameArg(rt, arg);
+        return md.group(rt, try groupNumber(rt, md, name));
     }
-    const name = try nameArg(rt, arg);
-    return md.group(rt, try groupNumber(rt, md, name));
+    const scope = rt.newScope();
+    defer scope.release();
+    const md_h = scope.holdRef(recv);
+    const i = if (arg.isFixnum()) arg.toInt() else try @import("numeric.zig").RNumeric.toLong(rt, arg);
+    const m = md_h.get().cast(RMatchData);
+    const n: i64 = @intCast(m.num_regs);
+    // A negative index counts back from the last group, and -n is out of range (cannot index group 0 negatively).
+    const idx = if (i < 0) i + n else i;
+    if (idx < 0 or idx >= n or (i < 0 and idx == 0)) return Value.qnil;
+    return m.group(rt, @intCast(idx));
 }
 
 /// A `String` or `Symbol` group name, as `MatchData#[]` accepts both.
@@ -1406,12 +1450,19 @@ fn reCaseEq(rt: *Runtime, recv: Value, arg: Value) Error!Value {
     return if (m.isNil()) Value.qfalse else Value.qtrue;
 }
 
-fn reMatchP(rt: *Runtime, recv: Value, arg: Value) Error!Value {
+fn reMatchP(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+    if (args.len == 0 or args.len > 2) {
+        return rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 1..2)", .{args.len});
+    }
     const scope = rt.newScope();
     defer scope.release();
     const recv_h = scope.holdRef(recv);
-    const subject = try matchSubject(rt, arg) orelse return Value.qfalse;
-    return Value.fromBool(try RRegexp.matches(rt, recv_h.get(), subject));
+    const arg1_h = scope.holdRef(if (args.len == 2) args[1] else Value.qnil);
+    const subject = try matchSubject(rt, args[0]) orelse return Value.qfalse;
+    const sub_h = scope.holdRef(subject);
+    const pos = if (args.len == 2) try @import("numeric.zig").RNumeric.toLong(rt, arg1_h.get()) else 0;
+    const from = try charPosToByte(rt, sub_h.get(), pos) orelse return Value.qfalse;
+    return Value.fromBool(try RRegexp.matches(rt, recv_h.get(), sub_h.get(), from));
 }
 
 /// Test helper: compile `pattern` as UTF-8 outside any `Runtime`.

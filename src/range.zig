@@ -72,7 +72,42 @@ pub const RRange = struct {
         return .{ .beg = beg, .len = @max(@min(end, len) - beg, 0) };
     }
 
+    /// `Range.allocate`
+    fn rangeAlloc(rt: *Runtime, class: Value) Error!Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const cls = scope.holdRef(class);
+
+        const words = try rt.heap.allocCell(@sizeOf(RRange));
+        const r: *RRange = @ptrCast(words.ptr);
+        r.* = .{
+            .header = .{
+                .bits = .{
+                    .layout = .range,
+                    .shape = .{ .id = .root, .layout = .embedded, .capacity = 1 },
+                },
+                .class = cls.get(),
+            },
+            .fields = Value.qundef,
+            .begin = Value.qnil,
+            .end = Value.qnil,
+            .exclude_end = false,
+        };
+        return Value.fromHeapPtr(r);
+    }
+
+    /// `Primitive.rb_range_init(range, begin, end, exclude_end)`
+    pub fn primRangeInit(rt: *Runtime, recv: Value, begin: Value, end: Value, exclude_end: Value) Error!Value {
+        const r = recv.cast(Self);
+        rt.heap.writeRef(recv, &r.begin, begin);
+        rt.heap.writeRef(recv, &r.end, end);
+        r.exclude_end = exclude_end.isTruthy();
+        if (recv.classOf() == rt.cRange) recv.freeze();
+        return recv;
+    }
+
     pub fn initialize(rt: *Runtime) !void {
+        try rt.defineAllocFunc(rt.cRange, rangeAlloc);
         try rt.defineFrozenMethod(rt.cRange, "begin", rangeBegin);
         try rt.defineFrozenMethod(rt.cRange, "end", rangeEnd);
         try rt.defineFrozenMethod(rt.cRange, "last", rangeEnd);

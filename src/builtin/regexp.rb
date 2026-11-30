@@ -34,6 +34,14 @@ class Regexp
   end
 
   # @frozen
+  #: (?untyped) -> (MatchData | String)?
+  def self.last_match n = (no_arg = true; nil)
+    m = Primitive.rb_backref_get
+    return m if no_arg || m.nil?
+    m[n]
+  end
+
+  # @frozen
   #: (*(Regexp | String | Array[Regexp | String])) -> Regexp
   def self.union *args
     if args.size == 1

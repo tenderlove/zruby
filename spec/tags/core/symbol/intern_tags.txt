@@ -1,1 +1,0 @@
-fails:Symbol#intern is an alias of Symbol#to_sym
