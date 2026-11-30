@@ -449,6 +449,21 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_openssl_fixed_length_secure_compare", @import("openssl.zig").primFixedLengthSecureCompare, .initMany(&.{ .true_, .false_ })),
     Builtin.of("rb_openssl_hex_encode", @import("openssl.zig").primHexEncode, .initOne(.string)),
     Builtin.of("rb_openssl_base64_encode", @import("openssl.zig").primBase64Encode, .initOne(.string)),
+    Builtin.of("rb_openssl_x509_cert_parse", @import("openssl.zig").primX509CertParse, .initOne(.array)),
+    Builtin.of("rb_openssl_x509_store_alloc", @import("openssl.zig").primX509StoreAlloc, .top),
+    Builtin.of("rb_openssl_x509_store_set_default_paths", @import("openssl.zig").primX509StoreSetDefaultPaths, .initOne(.nil)),
+    Builtin.of("rb_openssl_x509_store_add_file", @import("openssl.zig").primX509StoreAddFile, .top),
+    Builtin.of("rb_openssl_x509_store_add_cert", @import("openssl.zig").primX509StoreAddCert, .top),
+    Builtin.of("rb_openssl_x509_store_verify", @import("openssl.zig").primX509StoreVerify, .initMany(&.{ .true_, .false_ })),
+    Builtin.of("rb_openssl_x509_store_error", @import("openssl.zig").primX509StoreError, .initOne(.fixnum)),
+    Builtin.of("rb_openssl_x509_store_error_string", @import("openssl.zig").primX509StoreErrorString, .initOne(.string)),
+    Builtin.of("rb_openssl_ssl_socket_alloc", @import("openssl.zig").primSslSocketAlloc, .top),
+    Builtin.of("rb_openssl_ssl_socket_connect", @import("openssl.zig").primSslSocketConnect, .top),
+    Builtin.of("rb_openssl_ssl_socket_read", @import("openssl.zig").primSslSocketRead, .initMany(&.{ .string, .nil })),
+    Builtin.of("rb_openssl_ssl_socket_write", @import("openssl.zig").primSslSocketWrite, .initOne(.fixnum)),
+    Builtin.of("rb_openssl_ssl_socket_close", @import("openssl.zig").primSslSocketClose, .initOne(.nil)),
+    Builtin.of("rb_openssl_ssl_socket_version", @import("openssl.zig").primSslSocketVersion, .initMany(&.{ .string, .nil })),
+    Builtin.of("rb_openssl_ssl_socket_cipher", @import("openssl.zig").primSslSocketCipher, .initMany(&.{ .array, .nil })),
 };
 
 const hash = @import("hash.zig");

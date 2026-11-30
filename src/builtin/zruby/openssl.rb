@@ -670,6 +670,560 @@ module ZRuby
           "#<#{self.class} #{to_utf8}>"
         end
       end
+
+      class CertificateError < OpenSSLError; end
+
+      class Certificate
+        attr_accessor :subject, :issuer, :not_before, :not_after, :version, :serial, :public_key
+
+        #: (?untyped) -> void
+        def initialize data = nil
+          if data.nil?
+            @der = nil
+            @subject = Name.new
+            @issuer = Name.new
+            @not_before = nil
+            @not_after = nil
+            @version = 2
+            @serial = 0
+            @public_key = nil
+          else
+            raw = data.respond_to?(:read) ? data.read : OpenSSL.__coerce_str(data)
+            info = Primitive.rb_openssl_x509_cert_parse(raw)
+            @der = info[0]
+            @subject = Name.new(info[1])
+            @issuer = Name.new(info[2])
+            @not_before = Time.at(info[3]).utc
+            @not_after = Time.at(info[4]).utc
+            @version = info[5]
+            @serial = 0
+            @public_key = nil
+          end
+        end
+
+        #: () -> String
+        def to_der
+          raise CertificateError, "not initialized" unless @der
+          @der
+        end
+
+        #: () -> String
+        def to_pem
+          b64 = OpenSSL.__base64_encode(to_der)
+          lines = b64.scan(/.{1,64}/)
+          "-----BEGIN CERTIFICATE-----\n#{lines.join("\n")}\n-----END CERTIFICATE-----\n"
+        end
+        alias to_s to_pem
+
+        #: (untyped) -> bool
+        def == other
+          return false unless other.is_a?(Certificate)
+          to_der == other.to_der
+        rescue CertificateError
+          false
+        end
+      end
+
+      class StoreError < OpenSSLError; end
+
+      class Store
+        class << self
+          #: () -> Store
+          def allocate
+            Primitive.rb_openssl_x509_store_alloc(self)
+          end
+
+          #: (*untyped) -> Store
+          def new *args
+            obj = allocate
+            obj.__send__(:initialize, *args)
+            obj
+          end
+        end
+
+        #: () -> void
+        def initialize
+        end
+
+        #: () -> nil
+        def set_default_paths
+          Primitive.rb_openssl_x509_store_set_default_paths(self)
+        end
+
+        #: (untyped) -> self
+        def add_file file
+          path = if file.respond_to?(:to_path)
+            file.to_path
+          else
+            OpenSSL.__coerce_str(file)
+          end
+          Primitive.rb_openssl_x509_store_add_file(self, path)
+        end
+
+        #: (Certificate) -> self
+        def add_cert cert
+          raise TypeError, "wrong argument type #{cert.class} (expected OpenSSL::X509::Certificate)" unless cert.is_a?(Certificate)
+          Primitive.rb_openssl_x509_store_add_cert(self, cert.to_der)
+        end
+
+        #: (Certificate, ?untyped) -> bool
+        def verify cert, chain = nil
+          raise TypeError, "wrong argument type #{cert.class} (expected OpenSSL::X509::Certificate)" unless cert.is_a?(Certificate)
+          Primitive.rb_openssl_x509_store_verify(self, cert.to_der)
+        end
+
+        #: () -> Integer
+        def error
+          Primitive.rb_openssl_x509_store_error(self)
+        end
+
+        #: () -> String
+        def error_string
+          Primitive.rb_openssl_x509_store_error_string(self)
+        end
+      end
+
+      V_OK = 0
+      V_ERR_UNABLE_TO_GET_ISSUER_CERT = 2
+      V_ERR_CERT_SIGNATURE_FAILURE = 7
+      V_ERR_CERT_NOT_YET_VALID = 9
+      V_ERR_CERT_HAS_EXPIRED = 10
+      V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT = 18
+      V_ERR_SELF_SIGNED_CERT_IN_CHAIN = 19
+      V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY = 20
+      V_ERR_CERT_UNTRUSTED = 27
+      V_ERR_HOSTNAME_MISMATCH = 62
+    end
+
+    module SSL
+      class SSLError < OpenSSLError; end
+
+      module SocketForwarder
+        #: () -> untyped
+        def addr
+          to_io.addr
+        end
+
+        #: () -> untyped
+        def peeraddr
+          to_io.peeraddr
+        end
+
+        #: () -> untyped
+        def local_address
+          to_io.local_address
+        end
+
+        #: () -> untyped
+        def remote_address
+          to_io.remote_address
+        end
+
+        #: (*untyped) -> untyped
+        def setsockopt *args
+          to_io.setsockopt(*args)
+        end
+
+        #: (*untyped) -> untyped
+        def getsockopt *args
+          to_io.getsockopt(*args)
+        end
+
+        #: (*untyped) -> untyped
+        def fcntl *args
+          to_io.fcntl(*args)
+        end
+
+        #: () -> Integer?
+        def fileno
+          to_io.fileno
+        end
+
+        #: () -> bool
+        def closed?
+          to_io.closed?
+        end
+
+        #: (?untyped) -> untyped
+        def close_on_exec= value
+          to_io.close_on_exec = value
+        end
+
+        #: () -> bool
+        def close_on_exec?
+          to_io.close_on_exec?
+        end
+
+        #: (*untyped) -> untyped
+        def wait *args
+          to_io.wait(*args)
+        end
+
+        #: (*untyped) -> untyped
+        def wait_readable *args
+          to_io.wait_readable(*args)
+        end
+
+        #: (*untyped) -> untyped
+        def wait_writable *args
+          to_io.wait_writable(*args)
+        end
+      end
+
+      VERIFY_NONE = 0
+      VERIFY_PEER = 1
+      VERIFY_FAIL_IF_NO_PEER_CERT = 2
+      VERIFY_CLIENT_ONCE = 4
+
+      OP_ALL = 0x80000054
+      OP_NO_SSLv2 = 0x0
+      OP_NO_SSLv3 = 0x02000000
+      OP_NO_TLSv1 = 0x04000000
+      OP_NO_TLSv1_1 = 0x10000000
+      OP_NO_TLSv1_2 = 0x08000000
+      OP_NO_TLSv1_3 = 0x20000000
+      OP_NO_COMPRESSION = 0x00020000
+
+      SSL2_VERSION = 0x0002
+      SSL3_VERSION = 0x0300
+      TLS1_VERSION = 0x0301
+      TLS1_1_VERSION = 0x0302
+      TLS1_2_VERSION = 0x0303
+      TLS1_3_VERSION = 0x0304
+
+      class SSLContext
+        DEFAULT_PARAMS = {
+          verify_mode: VERIFY_PEER,
+          verify_hostname: true,
+          options: OP_ALL | OP_NO_SSLv2 | OP_NO_SSLv3 | OP_NO_COMPRESSION
+        }.freeze
+
+        attr_accessor :cert_store, :ca_file, :ca_path, :verify_mode, :verify_depth,
+                      :verify_callback, :verify_hostname, :cert, :key, :extra_chain_cert,
+                      :client_ca, :timeout, :options, :security_level, :alpn_protocols,
+                      :alpn_select_cb, :npn_protocols, :npn_select_cb, :session_id_context
+
+        #: (?untyped) -> void
+        def initialize version = nil
+          @verify_mode = VERIFY_NONE
+          @verify_hostname = false
+          @cert_store = nil
+          @ca_file = nil
+          @ca_path = nil
+          @options = OP_ALL
+          @min_version = nil
+          @max_version = nil
+          @alpn_protocols = nil
+          @ciphers = nil
+        end
+
+        #: (?Hash[Symbol, untyped]) -> Hash[Symbol, untyped]
+        def set_params params = {}
+          params = DEFAULT_PARAMS.merge(params)
+          params.each do |name, value|
+            __send__(:"#{name}=", value)
+          end
+          unless @cert_store
+            @cert_store = X509::Store.new
+            @cert_store.set_default_paths
+          end
+          params
+        end
+
+        #: (untyped) -> void
+        def min_version= ver
+          @min_version = ver
+        end
+
+        #: (untyped) -> void
+        def max_version= ver
+          @max_version = ver
+        end
+
+        #: (untyped) -> void
+        def ssl_version= ver
+          @min_version = ver
+          @max_version = ver
+        end
+
+        #: (untyped) -> void
+        def ciphers= val
+          @ciphers = val
+        end
+
+        #: () -> untyped
+        def ciphers
+          @ciphers
+        end
+
+        #: () -> bool
+        def setup
+          true
+        end
+        alias freeze setup
+      end
+
+      class SSLSocket
+        include SocketForwarder
+
+        attr_reader :io, :context
+        attr_accessor :sync_close, :hostname
+
+        class << self
+          #: () -> SSLSocket
+          def allocate
+            Primitive.rb_openssl_ssl_socket_alloc(self)
+          end
+
+          #: (*untyped) -> SSLSocket
+          def new *args
+            obj = allocate
+            obj.__send__(:initialize, *args)
+            obj
+          end
+
+          #: (String, Integer | String, ?local_host: String?, ?local_port: Integer?, ?context: SSLContext?) ?{ (SSLSocket) -> untyped } -> untyped
+          def open remote_host, remote_port, local_host = nil, local_port = nil, context: nil
+            sock = ::TCPSocket.open(remote_host, remote_port, local_host, local_port)
+            begin
+              ctx = context || SSLContext.new.tap(&:set_params)
+              ssl = new(sock, ctx)
+              ssl.sync_close = true
+              ssl.hostname = remote_host
+              ssl.connect
+            rescue
+              sock.close
+              raise
+            end
+            if block_given?
+              begin
+                yield ssl
+              ensure
+                ssl.close
+              end
+            else
+              ssl
+            end
+          end
+        end
+
+        #: (untyped, ?SSLContext?) -> void
+        def initialize io, context = nil
+          @io = io
+          @context = context || SSLContext.new
+          @sync_close = false
+          @hostname = nil
+          @rbuf = "".b
+          @eof = false
+        end
+
+        #: () -> untyped
+        def to_io
+          @io
+        end
+
+        #: () -> self
+        def connect
+          Primitive.rb_openssl_ssl_socket_connect(
+            self,
+            @io,
+            @hostname,
+            @context.verify_mode || VERIFY_NONE,
+            @context.cert_store,
+            @context.ca_file
+          )
+        end
+
+        #: (?Integer?, ?String?) -> String?
+        def sysread length = nil, outbuf = nil
+          if length == 0
+            if outbuf
+              outbuf.clear
+              outbuf.force_encoding(Encoding::BINARY)
+              return outbuf
+            end
+            return "".b
+          end
+          unless @rbuf.empty?
+            chunk = length ? @rbuf.byteslice(0, length) : @rbuf
+            @rbuf = length && @rbuf.bytesize > length ? @rbuf.byteslice(length, @rbuf.bytesize - length) : "".b
+            if outbuf
+              outbuf.replace(chunk)
+              return outbuf
+            end
+            return chunk
+          end
+          raise EOFError, "end of file reached" if @eof
+          want = length || 16384
+          data = Primitive.rb_openssl_ssl_socket_read(self, @io, want)
+          if data.nil?
+            @eof = true
+            raise EOFError, "end of file reached"
+          end
+          if outbuf
+            outbuf.replace(data)
+            return outbuf
+          end
+          data
+        end
+        alias readpartial sysread
+
+        #: (?Integer?, ?String?) -> String?
+        def read length = nil, outbuf = nil
+          if length == 0
+            if outbuf
+              outbuf.clear
+              outbuf.force_encoding(Encoding::BINARY)
+              return outbuf
+            end
+            return "".b
+          end
+          if length.nil?
+            buf = @rbuf
+            @rbuf = "".b
+            until @eof
+              chunk = Primitive.rb_openssl_ssl_socket_read(self, @io, 16384)
+              if chunk.nil?
+                @eof = true
+              else
+                buf << chunk
+              end
+            end
+            if outbuf
+              outbuf.replace(buf)
+              return outbuf
+            end
+            return buf
+          end
+
+          while @rbuf.bytesize < length && !@eof
+            chunk = Primitive.rb_openssl_ssl_socket_read(self, @io, length - @rbuf.bytesize)
+            if chunk.nil?
+              @eof = true
+            else
+              @rbuf << chunk
+            end
+          end
+
+          return nil if @rbuf.empty? && @eof
+
+          res = @rbuf.byteslice(0, length)
+          @rbuf = @rbuf.bytesize > length ? @rbuf.byteslice(length, @rbuf.bytesize - length) : "".b
+          if outbuf
+            outbuf.replace(res)
+            return outbuf
+          end
+          res
+        end
+
+        #: (?String, ?Integer?) -> String?
+        def gets sep = $/, limit = nil
+          if sep.is_a?(Integer) && limit.nil?
+            limit = sep
+            sep = $/
+          end
+          if sep.nil?
+            return read(limit)
+          end
+          sep_s = OpenSSL.__coerce_str(sep)
+          loop do
+            idx = @rbuf.index(sep_s)
+            if idx
+              take_len = idx + sep_s.bytesize
+              take_len = limit if limit && limit < take_len
+              line = @rbuf.byteslice(0, take_len)
+              @rbuf = @rbuf.byteslice(take_len, @rbuf.bytesize - take_len) || "".b
+              return line
+            end
+            if limit && @rbuf.bytesize >= limit
+              line = @rbuf.byteslice(0, limit)
+              @rbuf = @rbuf.byteslice(limit, @rbuf.bytesize - limit) || "".b
+              return line
+            end
+            break if @eof
+            chunk = Primitive.rb_openssl_ssl_socket_read(self, @io, 16384)
+            if chunk.nil?
+              @eof = true
+            else
+              @rbuf << chunk
+            end
+          end
+          return nil if @rbuf.empty?
+          line = @rbuf
+          @rbuf = "".b
+          line
+        end
+
+        #: () -> bool
+        def eof?
+          return false unless @rbuf.empty?
+          return true if @eof
+          chunk = Primitive.rb_openssl_ssl_socket_read(self, @io, 16384)
+          if chunk.nil?
+            @eof = true
+            true
+          else
+            @rbuf << chunk
+            false
+          end
+        end
+        alias eof eof?
+
+        #: (untyped) -> Integer
+        def syswrite str
+          s = str.is_a?(String) ? str : str.to_s
+          Primitive.rb_openssl_ssl_socket_write(self, @io, s)
+        end
+
+        #: (*untyped) -> Integer
+        def write *strs
+          total = 0
+          strs.each do |str|
+            total += syswrite(str)
+          end
+          total
+        end
+
+        #: (untyped) -> self
+        def << str
+          syswrite(str)
+          self
+        end
+
+        #: () -> self
+        def flush
+          @io.flush if @io.respond_to?(:flush)
+          self
+        end
+
+        #: () -> nil
+        def sysclose
+          Primitive.rb_openssl_ssl_socket_close(self, @io)
+          @io.close if @sync_close && @io.respond_to?(:close)
+          nil
+        end
+        alias close sysclose
+
+        #: () -> String?
+        def ssl_version
+          Primitive.rb_openssl_ssl_socket_version(self)
+        end
+
+        #: () -> Array[untyped]?
+        def cipher
+          Primitive.rb_openssl_ssl_socket_cipher(self)
+        end
+
+        #: () -> String?
+        def alpn_protocol
+          nil
+        end
+
+        #: (?String?) -> void
+        def post_connection_check hostname = nil
+          true
+        end
+      end
     end
   end
 end
