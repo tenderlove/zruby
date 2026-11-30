@@ -1049,6 +1049,81 @@ pub const RString = extern struct {
         return .{ .len = need, .complete = true };
     }
 
+    const BitOp = enum(u2) { count, set, clear, flip };
+
+    /// Mask of the logical in-byte positions lo..hi. MSB-first numbering mirrors
+    /// the run within the byte.
+    fn bitRegionMask(lo: u3, hi: u3, lsb_first: bool) u8 {
+        const m = (@as(u8, 0xff) >> (7 - hi)) & (@as(u8, 0xff) << lo);
+        return if (lsb_first) m else @bitReverse(m);
+    }
+
+    fn applyBitMask(byte: *u8, mask: u8, op: BitOp) u64 {
+        switch (op) {
+            .count => return @popCount(byte.* & mask),
+            .set => byte.* |= mask,
+            .clear => byte.* &= ~mask,
+            .flip => byte.* ^= mask,
+        }
+        return 0;
+    }
+
+    /// `Primitive.rb_str_bit_region(str, beg, len, lsb_first, op)` counts (op 0)
+    /// or sets, clears or flips (1-3) the bits `[beg, beg + len)`, which the
+    /// caller has bounds-checked; a mutation also needs an unfrozen `str`.
+    /// Returns the count, or `str`.
+    pub fn builtinStrBitRegion(rt: *Runtime, str: Value, beg_v: Value, len_v: Value, lsb_first_v: Value, op_v: Value) Error!Value {
+        _ = rt;
+        const op: BitOp = @enumFromInt(op_v.toInt());
+        const len: u64 = @intCast(len_v.toInt());
+        if (op != .count) str.setCoderange(.unknown);
+        if (len == 0) return if (op == .count) Value.fromInt(0) else str;
+        const lsb_first = lsb_first_v.isTruthy();
+        const bytes: []u8 = @constCast(str.cast(RString).slice());
+        const first: u64 = @intCast(beg_v.toInt());
+        const last = first + len - 1;
+        const first_byte = first / 8;
+        const last_byte = last / 8;
+        const first_off: u3 = @intCast(first % 8);
+        const last_off: u3 = @intCast(last % 8);
+
+        var count: u64 = 0;
+        if (first_byte == last_byte) {
+            count = applyBitMask(&bytes[first_byte], bitRegionMask(first_off, last_off, lsb_first), op);
+        } else {
+            count += applyBitMask(&bytes[first_byte], bitRegionMask(first_off, 7, lsb_first), op);
+            for (bytes[first_byte + 1 .. last_byte]) |*b| count += applyBitMask(b, 0xff, op);
+            count += applyBitMask(&bytes[last_byte], bitRegionMask(0, last_off, lsb_first), op);
+        }
+        return if (op == .count) Value.fromInt(@intCast(count)) else str;
+    }
+
+    /// `Primitive.rb_str_bitwise(str, other, op)` replaces each byte of `str` with
+    /// its NOT (op 0, `other` nil) or its AND, OR or XOR (1-3) with the byte of
+    /// `other` at the same index. The caller checks lengths and frozenness.
+    pub fn builtinStrBitwise(rt: *Runtime, str: Value, other: Value, op_v: Value) Error!Value {
+        _ = rt;
+        const dst: []u8 = @constCast(str.cast(RString).slice());
+        str.setCoderange(.unknown);
+        if (op_v.toInt() == 0) {
+            for (dst) |*b| b.* = ~b.*;
+            return str;
+        }
+        const src = other.cast(RString).slice();
+        switch (op_v.toInt()) {
+            1 => for (dst, src) |*d, s| {
+                d.* &= s;
+            },
+            2 => for (dst, src) |*d, s| {
+                d.* |= s;
+            },
+            else => for (dst, src) |*d, s| {
+                d.* ^= s;
+            },
+        }
+        return str;
+    }
+
     /// `Primitive.rb_str_tr(str, from, to, squeeze)` -> a copy of `str` with the
     /// characters of `from` replaced by those of `to`, or nil when none was. An
     /// empty `to` deletes; `squeeze` collapses runs of one replacement.

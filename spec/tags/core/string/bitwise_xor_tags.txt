@@ -1,6 +1,0 @@
-fails:String#bitwise_xor returns a new string containing the byte-wise XOR with another string
-fails:String#bitwise_xor converts the argument with to_str
-fails:String#bitwise_xor raises an ArgumentError if byte sizes differ
-fails:String#bitwise_xor returns a BINARY string
-fails:String#bitwise_xor! replaces self with the byte-wise XOR and returns self
-fails:String#bitwise_xor! raises a FrozenError if self is frozen

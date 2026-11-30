@@ -1,6 +1,0 @@
-fails:String#bit_get returns 0 or 1 for a bit offset in LSB-first order by default
-fails:String#bit_get returns 0 or 1 for a bit offset in MSB-first order
-fails:String#bit_get preserves byte order when using MSB-first order
-fails:String#bit_get returns nil for a bit offset beyond the string
-fails:String#bit_get raises an IndexError for a negative bit offset
-fails:String#bit_get raises an ArgumentError for an invalid lsb_first value

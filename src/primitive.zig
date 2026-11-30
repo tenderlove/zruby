@@ -208,6 +208,8 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_str_tr_sets", RString.builtinStrTrSets, .initMany(&.{ .string, .nil })),
     Builtin.of("rb_str_append_raw", RString.builtinStrAppendRaw, .initOne(.string)),
     Builtin.of("rb_str_affix_p", RString.builtinStrAffixP, .initMany(&.{ .true_, .false_ })),
+    Builtin.of("rb_str_bit_region", RString.builtinStrBitRegion, .initMany(&.{ .string, .fixnum })).leaf(),
+    Builtin.of("rb_str_bitwise", RString.builtinStrBitwise, .initOne(.string)).leaf(),
     Builtin.of("rb_ary_pack", @import("pack.zig").builtinAryPack, .initOne(.string)),
     Builtin.of("rb_str_index", RString.builtinStrIndex, .initMany(&.{ .fixnum, .nil })).leaf(),
     Builtin.of("rb_str_rindex", RString.builtinStrRindex, .initMany(&.{ .fixnum, .nil })).leaf(),

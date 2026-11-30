@@ -691,6 +691,116 @@ class String
   end
 
   # @frozen
+  #: (int, ?lsb_first: bool) -> Integer?
+  def bit_get offset, lsb_first: true
+    lsb = bit_lsb_first(lsb_first)
+    i = bit_offset(offset)
+    return nil if i >= bytesize * 8
+    Primitive.rb_str_bit_region(self, i, 1, lsb, 0)
+  end
+
+  # @frozen
+  #: (int, ?lsb_first: bool) -> bool?
+  def bit_set? offset, lsb_first: true
+    bit = bit_get(offset, lsb_first: lsb_first)
+    bit.nil? ? nil : bit == 1
+  end
+
+  # @frozen
+  #: (int | Range[int?], ?int, ?lsb_first: bool) -> String
+  def bit_set target, length = omitted = true, lsb_first: true
+    bit_mutate 1, target, length, !omitted, lsb_first
+  end
+
+  # @frozen
+  #: (int | Range[int?], ?int, ?lsb_first: bool) -> String
+  def bit_clear target, length = omitted = true, lsb_first: true
+    bit_mutate 2, target, length, !omitted, lsb_first
+  end
+
+  # @frozen
+  #: (int | Range[int?], ?int, ?lsb_first: bool) -> String
+  def bit_flip target, length = omitted = true, lsb_first: true
+    bit_mutate 3, target, length, !omitted, lsb_first
+  end
+
+  # @frozen
+  #: (?(int | Range[int?]), ?int, ?lsb_first: bool) -> Integer
+  def bit_count target = no_target = true, length = no_length = true, lsb_first: true
+    lsb = bit_lsb_first(lsb_first)
+    total = bytesize * 8
+    return Primitive.rb_str_bit_region(self, 0, total, lsb, 0) if no_target
+
+    if target.is_a?(Range)
+      raise ArgumentError, "bit length not allowed with a Range" unless no_length
+      beg, len = bit_range(target)
+      return 0 if beg > total
+    else
+      raise ArgumentError, "no bit length given" if no_length
+      beg = bit_offset(target)
+      len = bit_length(length)
+      return 0 if beg >= total
+    end
+    len = total - beg if len > total - beg
+    Primitive.rb_str_bit_region(self, beg, len, lsb, 0)
+  end
+
+  # @frozen
+  #: () -> String
+  def bitwise_not
+    Primitive.rb_str_bitwise(b, nil, 0)
+  end
+
+  # @frozen
+  #: () -> String
+  def bitwise_not!
+    raise FrozenError, "can't modify frozen String: #{inspect}" if frozen?
+    Primitive.rb_str_bitwise(self, nil, 0)
+  end
+
+  # @frozen
+  #: (string) -> String
+  def bitwise_and other
+    Primitive.rb_str_bitwise(b, bitwise_operand(other), 1)
+  end
+
+  # @frozen
+  #: (string) -> String
+  def bitwise_and! other
+    other = bitwise_operand(other)
+    raise FrozenError, "can't modify frozen String: #{inspect}" if frozen?
+    Primitive.rb_str_bitwise(self, other, 1)
+  end
+
+  # @frozen
+  #: (string) -> String
+  def bitwise_or other
+    Primitive.rb_str_bitwise(b, bitwise_operand(other), 2)
+  end
+
+  # @frozen
+  #: (string) -> String
+  def bitwise_or! other
+    other = bitwise_operand(other)
+    raise FrozenError, "can't modify frozen String: #{inspect}" if frozen?
+    Primitive.rb_str_bitwise(self, other, 2)
+  end
+
+  # @frozen
+  #: (string) -> String
+  def bitwise_xor other
+    Primitive.rb_str_bitwise(b, bitwise_operand(other), 3)
+  end
+
+  # @frozen
+  #: (string) -> String
+  def bitwise_xor! other
+    other = bitwise_operand(other)
+    raise FrozenError, "can't modify frozen String: #{inspect}" if frozen?
+    Primitive.rb_str_bitwise(self, other, 3)
+  end
+
+  # @frozen
   #: (String, ?boolish) ?{ (String) -> void } -> (String | Enumerator)
   def upto last, exclusive = false
     last = Primitive.coerce_to(last, :str)
@@ -1251,6 +1361,76 @@ class String
     Primitive.rb_str_set_len(self, head)
     self << value
     self << tail
+  end
+
+  #: (untyped) -> bool
+  def bit_lsb_first value
+    return value if value == true || value == false
+    raise ArgumentError, "lsb_first must be true or false"
+  end
+
+  # A Bignum offset is valid up to 2**64 - 1 but always lies past the string,
+  # so callers bounds-check it before it reaches a primitive.
+  #: (int) -> Integer
+  def bit_offset index
+    i = index.is_a?(Integer) ? index : Primitive.coerce_to(index, :long)
+    raise IndexError, "bit index out of range" if i < 0
+    raise ArgumentError, "bit index out of representable range" if i > 0xffff_ffff_ffff_ffff
+    i
+  end
+
+  #: (int) -> Integer
+  def bit_length length
+    l = length.is_a?(Integer) ? length : Primitive.coerce_to(length, :long)
+    raise ArgumentError, "negative bit length" if l < 0
+    raise ArgumentError, "bit length out of representable range" if l > 0xffff_ffff_ffff_ffff
+    l
+  end
+
+  # [offset, length] for a bit Range; the length is not clamped to the string.
+  #: (Range[int?]) -> [Integer, Integer]
+  def bit_range range
+    beg = range.begin.nil? ? 0 : bit_offset(range.begin)
+    if range.end.nil?
+      stop = bytesize * 8
+    else
+      stop = bit_offset(range.end)
+      stop += 1 unless range.exclude_end?
+    end
+    stop = beg if stop < beg
+    [beg, stop - beg]
+  end
+
+  # Op 1, 2 or 3 sets, clears or flips. Writes never clamp: a region past the
+  # end raises even when it is empty.
+  #: (Integer, untyped, untyped, bool, untyped) -> String
+  def bit_mutate op, target, length, has_length, lsb_first
+    lsb = bit_lsb_first(lsb_first)
+    if target.is_a?(Range)
+      raise ArgumentError, "bit length not allowed with a Range" if has_length
+      beg, len = bit_range(target)
+    elsif has_length
+      beg = bit_offset(target)
+      len = bit_length(length)
+    else
+      i = bit_offset(target)
+      raise FrozenError, "can't modify frozen String: #{inspect}" if frozen?
+      raise IndexError, "bit index out of range" if i >= bytesize * 8
+      return Primitive.rb_str_bit_region(self, i, 1, lsb, op)
+    end
+    raise FrozenError, "can't modify frozen String: #{inspect}" if frozen?
+    total = bytesize * 8
+    raise IndexError, "bit range out of range" if beg > total || len > total - beg
+    Primitive.rb_str_bit_region(self, beg, len, lsb, op)
+  end
+
+  #: (string) -> String
+  def bitwise_operand other
+    other = Primitive.coerce_to(other, :str)
+    if bytesize != other.bytesize
+      raise ArgumentError, "operands must have the same length (#{bytesize} vs #{other.bytesize})"
+    end
+    other
   end
 
   #: (Integer) -> String
