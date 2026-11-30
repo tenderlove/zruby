@@ -1,19 +1,24 @@
 # ZRuby
 
-A Ruby implementation written in [Zig](https://ziglang.org), built on the [Prism parser](https://github.com/ruby/prism).
+A Ruby implementation written in [Zig](https://ziglang.org), built on the [Prism parser](https://github.com/ruby/prism), and [MMTk garbage collector](https://www.mmtk.io).
 
 ## Description
 
 ZRuby is a Ruby implementation written in Zig.
+ZRuby targets Ruby master (currently 4.1).
 It uses [MMTk](https://www.mmtk.io) for the GC implementation and [Prism](https://github.com/ruby/prism) as the parser.
 The object relationships and internals are very similar to CRuby.
 The virtual machine uses registers and a register transfer language.
 
 The compiler is an optimizing compiler, so it takes more liberties with Ruby than CRuby's YARV compiler.
 
-I pretty much wrote this so I could mess around with compiler techniques before implementing them in ZJIT.
-The goal of this project is to have fun hacking on a Ruby implementation in Zig.
-If I can make it faster than CRuby, that's great, but I'm just doing this to have fun and learn things.
+I initially wrote ZRuby as a way to play with compiler techniques before implementing them in ZJIT.
+But working with Ruby and Zig together made me wonder how far I could take the project.
+My goal now is to write a Ruby implementation in Zig that makes language level trade-offs: trading language features for speed or ease of implementation.
+Don't expect ZRuby to be 100% compatible with CRuby.
+Expect it to be VERY compatible with commonly used code and idioms, and incompatible with rarely used features.
+
+ZRuby is slower than CRuby today, but I plan on making it faster over time!
 
 ## Compiling and Running Tests
 
