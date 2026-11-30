@@ -1340,36 +1340,36 @@ pub const RString = extern struct {
     }
 
     /// `String#upcase`, `#downcase`, `#capitalize`, `#swapcase`
-    fn strUpcase(rt: *Runtime, recv: Value) Error!Value {
-        return caseMap(rt, recv, .upcase, false);
+    fn strUpcase(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        return caseMap(rt, recv, .upcase, args, false);
     }
 
-    fn strUpcaseBang(rt: *Runtime, recv: Value) Error!Value {
-        return caseMap(rt, recv, .upcase, true);
+    fn strUpcaseBang(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        return caseMap(rt, recv, .upcase, args, true);
     }
 
-    fn strDowncase(rt: *Runtime, recv: Value) Error!Value {
-        return caseMap(rt, recv, .downcase, false);
+    fn strDowncase(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        return caseMap(rt, recv, .downcase, args, false);
     }
 
-    fn strDowncaseBang(rt: *Runtime, recv: Value) Error!Value {
-        return caseMap(rt, recv, .downcase, true);
+    fn strDowncaseBang(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        return caseMap(rt, recv, .downcase, args, true);
     }
 
-    fn strCapitalize(rt: *Runtime, recv: Value) Error!Value {
-        return caseMap(rt, recv, .capitalize, false);
+    fn strCapitalize(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        return caseMap(rt, recv, .capitalize, args, false);
     }
 
-    fn strCapitalizeBang(rt: *Runtime, recv: Value) Error!Value {
-        return caseMap(rt, recv, .capitalize, true);
+    fn strCapitalizeBang(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        return caseMap(rt, recv, .capitalize, args, true);
     }
 
-    fn strSwapcase(rt: *Runtime, recv: Value) Error!Value {
-        return caseMap(rt, recv, .swapcase, false);
+    fn strSwapcase(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        return caseMap(rt, recv, .swapcase, args, false);
     }
 
-    fn strSwapcaseBang(rt: *Runtime, recv: Value) Error!Value {
-        return caseMap(rt, recv, .swapcase, true);
+    fn strSwapcaseBang(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        return caseMap(rt, recv, .swapcase, args, true);
     }
 
     fn strOrd(rt: *Runtime, recv: Value) Error!Value {
@@ -1388,7 +1388,7 @@ pub const RString = extern struct {
         const idx = s.encodingIndex();
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(rt.mem);
-        const changed = encoding.onig.caseMap(rt.mem, &out, s.cast(RString).slice(), idx, .downcase_fold) catch |err| switch (err) {
+        const changed = encoding.onig.caseMap(rt.mem, &out, s.cast(RString).slice(), idx, .downcase_fold, .{}) catch |err| switch (err) {
             error.InvalidByteSequence => return s,
             else => |e| return e,
         };
@@ -1396,17 +1396,84 @@ pub const RString = extern struct {
         return rt.newStringIn(out.items, idx);
     }
 
-    fn caseMap(rt: *Runtime, recv: Value, op: encoding.onig.Op, bang: bool) Error!Value {
+    const CaseOptions = struct {
+        op: encoding.onig.Op,
+        ascii: bool = false,
+        tailoring: encoding.onig.Tailoring = .{},
+    };
+
+    const CaseOptionName = enum { turkic, lithuanian, ascii, fold };
+
+    fn caseOptionName(rt: *Runtime, v: Value) ?CaseOptionName {
+        if (!v.isSymbol()) return null;
+        return std.meta.stringToEnum(CaseOptionName, rt.shared.symbols.nameOf(v.toSymbolId()));
+    }
+
+    /// The mapping options: `:ascii`, `:fold` (downcase only), or `:turkic` and
+    /// `:lithuanian` in either order.
+    fn caseOptions(rt: *Runtime, op: encoding.onig.Op, args: []const Value) Error!CaseOptions {
+        var opts: CaseOptions = .{ .op = op };
+        if (args.len == 0) return opts;
+        if (args.len > 2) return rt.raiseWith(rt.eArgumentError, "too many options");
+        const first = caseOptionName(rt, args[0]);
+        switch (first orelse .ascii) {
+            .turkic, .lithuanian => |n| {
+                opts.tailoring.turkic = n == .turkic;
+                opts.tailoring.lithuanian = n == .lithuanian;
+                if (args.len == 2) {
+                    const want: CaseOptionName = if (n == .turkic) .lithuanian else .turkic;
+                    if (caseOptionName(rt, args[1]) != want) return rt.raiseWith(rt.eArgumentError, "invalid second option");
+                    opts.tailoring = .{ .turkic = true, .lithuanian = true };
+                }
+                return opts;
+            },
+            else => {},
+        }
+        if (args.len > 1) return rt.raiseWith(rt.eArgumentError, "too many options");
+        switch (first orelse return rt.raiseWith(rt.eArgumentError, "invalid option")) {
+            .ascii => opts.ascii = true,
+            .fold => {
+                if (op != .downcase) return rt.raiseWith(rt.eArgumentError, "option :fold only allowed for downcasing");
+                opts.op = .downcase_fold;
+            },
+            else => unreachable,
+        }
+        return opts;
+    }
+
+    /// `:ascii` mapping, which leaves every non-ASCII byte as it is.
+    fn asciiCaseMap(mem: std.mem.Allocator, out: *std.ArrayList(u8), bytes: []const u8, op: encoding.onig.Op) !bool {
+        try out.ensureUnusedCapacity(mem, bytes.len);
+        var changed = false;
+        for (bytes, 0..) |b, i| {
+            const mapped = switch (op) {
+                .upcase => std.ascii.toUpper(b),
+                .downcase, .downcase_fold => std.ascii.toLower(b),
+                .capitalize => if (i == 0) std.ascii.toUpper(b) else std.ascii.toLower(b),
+                .swapcase => if (std.ascii.isUpper(b)) std.ascii.toLower(b) else std.ascii.toUpper(b),
+            };
+            changed = changed or mapped != b;
+            out.appendAssumeCapacity(mapped);
+        }
+        return changed;
+    }
+
+    fn caseMap(rt: *Runtime, recv: Value, op: encoding.onig.Op, args: []const Value, bang: bool) Error!Value {
+        const opts = try caseOptions(rt, op, args);
         if (bang and recv.isFrozen()) return rt.raiseFrozen(recv);
         const idx = recv.encodingIndex();
         // A string with no cased characters is the common case, so the mapper
         // reports whether it wrote anything different and we copy on no.
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(rt.mem);
-        const changed = encoding.onig.caseMap(rt.mem, &out, recv.cast(RString).slice(), idx, op) catch |err| switch (err) {
-            error.InvalidByteSequence => return rt.raisef(rt.eArgumentError, "input string invalid", .{}),
-            else => |e| return e,
-        };
+        const bytes = recv.cast(RString).slice();
+        const changed = if (opts.ascii)
+            try asciiCaseMap(rt.mem, &out, bytes, opts.op)
+        else
+            encoding.onig.caseMap(rt.mem, &out, bytes, idx, opts.op, opts.tailoring) catch |err| switch (err) {
+                error.InvalidByteSequence => return rt.raisef(rt.eArgumentError, "input string invalid", .{}),
+                else => |e| return e,
+            };
         if (!changed) return if (bang) Value.qnil else initFrom(rt, recv, rt.cString);
         if (bang) {
             const scope = rt.newScope();

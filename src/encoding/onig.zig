@@ -36,6 +36,9 @@ pub fn init() void {
 /// `String#upcase`, `#downcase`, `#capitalize`, `#swapcase`, and case folding.
 pub const Op = enum { upcase, downcase, capitalize, swapcase, downcase_fold };
 
+/// The language tailorings `String#upcase(:turkic, :lithuanian)` and friends take.
+pub const Tailoring = struct { turkic: bool = false, lithuanian: bool = false };
+
 pub const Error = error{
     /// The string is not valid in its encoding. Ruby raises
     /// `ArgumentError: input string invalid`.
@@ -48,6 +51,8 @@ const case_upcase: c.OnigCaseFoldType = 1 << 13;
 const case_downcase: c.OnigCaseFoldType = 1 << 14;
 const case_titlecase: c.OnigCaseFoldType = 1 << 15;
 const case_fold: c.OnigCaseFoldType = 1 << 19;
+const case_fold_turkish_azeri: c.OnigCaseFoldType = 1 << 20;
+const case_fold_lithuanian: c.OnigCaseFoldType = 1 << 21;
 
 /// Extra room per pass, so a one-character tail that expands still fits.
 /// CRuby's `CASE_MAPPING_ADDITIONAL_LENGTH` (`string.c:8389`).
@@ -63,6 +68,7 @@ pub fn caseMap(
     bytes: []const u8,
     e: Enc,
     op: Op,
+    tailoring: Tailoring,
 ) Error!bool {
     if (bytes.len == 0) return false;
     const enc = encodingFor(e);
@@ -77,6 +83,8 @@ pub fn caseMap(
         .swapcase => case_upcase | case_downcase,
         .downcase_fold => case_downcase | case_fold,
     };
+    if (tailoring.turkic) flags |= case_fold_turkish_azeri;
+    if (tailoring.lithuanian) flags |= case_fold_lithuanian;
 
     const start = out.items.len;
     var p: [*]const u8 = bytes.ptr;

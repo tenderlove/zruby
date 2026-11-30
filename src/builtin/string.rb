@@ -14,10 +14,10 @@ class String
   #   def eql?: (untyped) -> bool
   #   def +: (String) -> String
   #   def %: (untyped) -> String
-  #   def upcase: () -> String
-  #   def downcase: () -> String
-  #   def capitalize: () -> String
-  #   def swapcase: () -> String
+  #   def upcase: (*untyped) -> String
+  #   def downcase: (*untyped) -> String
+  #   def capitalize: (*untyped) -> String
+  #   def swapcase: (*untyped) -> String
   #   def dup: () -> String
   #   def inspect: () -> String
   #   def dump: () -> String
