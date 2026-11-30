@@ -383,13 +383,23 @@ pub const RString = extern struct {
         return (try parseInteger(rt, recv, base, false)).?;
     }
 
-    pub fn builtinStrToInumStrict(rt: *Runtime, str: Value, base_arg: Value) Error!Value {
+    /// A negative base is the default when the string has no `0x`-style prefix.
+    pub fn builtinStrToInum(rt: *Runtime, str: Value, base_arg: Value, strict: Value) Error!Value {
         const base = try toIndex(rt, base_arg);
         if (base < -36 or base == 1 or base > 36) return rt.raisef(rt.eArgumentError, "invalid radix {d}", .{@abs(base)});
-        return (try parseInteger(rt, str, base, true)) orelse Value.qnil;
+        return (try parseInteger(rt, str, base, strict.isTruthy())) orelse Value.qnil;
     }
 
-    pub fn builtinStrToFStrict(rt: *Runtime, str: Value) Error!Value {
+    /// Strict returns nil for anything but a whole float; lenient reads the longest
+    /// float prefix and returns 0.0 when there is none.
+    pub fn builtinStrToDbl(rt: *Runtime, str: Value, strict: Value) Error!Value {
+        if (!strict.isTruthy()) {
+            var buf: std.ArrayList(u8) = .empty;
+            defer buf.deinit(rt.mem);
+            try floatPrefix(rt.mem, str.cast(RString).slice(), &buf);
+            const d = std.fmt.parseFloat(f64, buf.items) catch 0.0;
+            return Value.flonumFromDouble(d) orelse @import("numeric.zig").RFloat.init(rt, d);
+        }
         const raw = std.mem.trim(u8, str.cast(RString).slice(), " \t\r\n\x0b\x0c");
         if (raw.len == 0) return Value.qnil;
         var clean: std.ArrayList(u8) = .empty;
@@ -408,6 +418,58 @@ pub const RString = extern struct {
         if (body.len == 0 or (!std.ascii.isDigit(body[0]) and body[0] != '.')) return Value.qnil;
         const d = std.fmt.parseFloat(f64, s) catch return Value.qnil;
         return Value.flonumFromDouble(d) orelse @import("numeric.zig").RFloat.init(rt, d);
+    }
+
+    /// Copies the float at the front of `bytes` into `out` without underscores, as
+    /// `[sign]digits[.digits][e[sign]digits]`; `out` is "0" when there is none.
+    fn floatPrefix(gpa: std.mem.Allocator, bytes: []const u8, out: *std.ArrayList(u8)) !void {
+        const s = std.mem.trimStart(u8, bytes, " \t\r\n\x0b\x0c");
+        var i: usize = 0;
+        if (i < s.len and (s[i] == '+' or s[i] == '-')) {
+            try out.append(gpa, s[i]);
+            i += 1;
+        }
+        const int_digits = try digitRun(gpa, s, &i, out);
+        if (int_digits == 0) try out.append(gpa, '0');
+        if (i + 1 < s.len and s[i] == '.' and std.ascii.isDigit(s[i + 1])) {
+            try out.append(gpa, '.');
+            i += 1;
+            _ = try digitRun(gpa, s, &i, out);
+        } else if (int_digits == 0) {
+            out.items.len = 0;
+            return out.append(gpa, '0');
+        } else if (i < s.len and s[i] == '.' and exponentAt(s, i + 1)) {
+            i += 1;
+        }
+        if (exponentAt(s, i)) {
+            try out.append(gpa, 'e');
+            i += 1;
+            if (s[i] == '+' or s[i] == '-') {
+                try out.append(gpa, s[i]);
+                i += 1;
+            }
+            _ = try digitRun(gpa, s, &i, out);
+        }
+    }
+
+    fn exponentAt(s: []const u8, i: usize) bool {
+        if (i >= s.len or (s[i] != 'e' and s[i] != 'E')) return false;
+        const j = if (i + 1 < s.len and (s[i + 1] == '+' or s[i + 1] == '-')) i + 2 else i + 1;
+        return j < s.len and std.ascii.isDigit(s[j]);
+    }
+
+    /// Digits with single underscores between them; returns how many digits it took.
+    fn digitRun(gpa: std.mem.Allocator, s: []const u8, i: *usize, out: *std.ArrayList(u8)) !usize {
+        var n: usize = 0;
+        while (i.* < s.len) {
+            const c = s[i.*];
+            if (std.ascii.isDigit(c)) {
+                try out.append(gpa, c);
+                n += 1;
+            } else if (!(c == '_' and n > 0 and i.* + 1 < s.len and std.ascii.isDigit(s[i.* + 1]))) break;
+            i.* += 1;
+        }
+        return n;
     }
 
     fn parseInteger(rt: *Runtime, str: Value, base: i64, strict: bool) Error!?Value {

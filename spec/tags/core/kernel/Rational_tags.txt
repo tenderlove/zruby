@@ -1,8 +1,6 @@
 fails:Kernel#Rational is a private method
 fails:Kernel#Rational raises a TypeError if the second argument is nil
 fails:Kernel#Rational raises an ArgumentError if exception: is not true or false
-fails:Kernel#Rational when passed a String converts the String to a Rational using the same method as String#to_r
-fails:Kernel#Rational when passed a String scales the Rational value of the first argument by the Rational value of the second
 fails:Kernel#Rational when passed a Complex [Numeric, Complex] divides a numerator by the Complex denominator if the imaginary part is not 0
 fails:Kernel#Rational when passed neither a Numeric nor a String tries to convert to Integer with #to_int method if it does not respond to #to_r
 fails:Kernel#Rational when passed neither a Numeric nor a String raises TypeError if #to_r does not return Rational

@@ -947,6 +947,32 @@ class String
   end
 
   # @frozen
+  #: () -> Integer
+  def oct
+    Primitive.rb_str_to_inum(self, -8, false)
+  end
+
+  # @frozen
+  #: () -> Float
+  def to_f
+    Primitive.rb_str_to_dbl(self, false)
+  end
+
+  # @frozen
+  #: () -> Rational
+  def to_r
+    v = Primitive.send(Rational, :scan, sub(/\A\s*/, ""))
+    v.nil? ? Primitive.rb_rational_raw(0, 1) : v[0]
+  end
+
+  # @frozen
+  #: () -> Complex
+  def to_c
+    v = Primitive.send(Complex, :scan, sub(/\A\s*/, ""))
+    v.nil? ? Primitive.rb_complex_raw(0, 0) : v[0]
+  end
+
+  # @frozen
   #: (untyped) -> Integer?
   def casecmp other
     other = String.try_convert(other)

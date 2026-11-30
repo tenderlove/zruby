@@ -319,7 +319,7 @@ module Kernel
       arg = arg.to_str
     end
 
-    n = Primitive.rb_str_to_inum_strict(arg, base)
+    n = Primitive.rb_str_to_inum(arg, base, true)
     raise ArgumentError, "invalid value for Integer(): #{arg.inspect}" if n.nil?
     n
   end
@@ -332,7 +332,7 @@ module Kernel
     raise TypeError, "can't convert nil into Float" if arg.nil?
 
     if Primitive.rb_builtin_is_string(arg)
-      f = Primitive.rb_str_to_f_strict(arg)
+      f = Primitive.rb_str_to_dbl(arg, true)
       raise ArgumentError, "invalid value for Float(): #{arg.inspect}" if f.nil?
       return f
     end

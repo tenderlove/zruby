@@ -38,27 +38,50 @@ class Rational
     end
 
     # @frozen
-    #: (String) -> Rational?
+    #: (String) -> Rational
     def parse str
-      m = /\A\s*([-+])?(\d+(?:_\d+)*)(?:\.(\d+(?:_\d+)*))?(?:[eE]([-+]?\d+))?(?:\/(\d+(?:_\d+)*))?\s*\z/.match(str)
-      raise ArgumentError, "invalid value for convert(): #{str.inspect}" if m.nil?
+      v = scan str.sub(/\A\s*/, "")
+      # A trailing point with nothing after it is accepted, as in "5."
+      raise ArgumentError, "invalid value for convert(): #{str.inspect}" if v.nil? || !v[1].match?(/\A\.?\s*\z/)
+      v[0]
+    end
 
-      whole = m[2].gsub("_", "")
-      frac = m[3].nil? ? "" : m[3].gsub("_", "")
-      num = (whole + frac).to_i
+    # Reads the rational at the front of str, returning it with the rest of str.
+    # @frozen
+    #: (String) -> [Rational, String]?
+    def scan str
+      n = scan_decimal str, true
+      return nil if n.nil?
+      num, den, rest = n
+      if rest.start_with?("/") && (d = scan_decimal(rest[1..], false))
+        num *= d[1]
+        den *= d[0]
+        rest = d[2]
+      end
+      [reduce(num, den), rest]
+    end
+
+    # @frozen
+    #: (String, bool) -> [Integer, Integer, String]?
+    def scan_decimal str, signed
+      m = /\A([-+])?(\d+(?:_\d+)*)?(?:\.(\d+(?:_\d+)*))?(?:[eE]([-+]?\d+(?:_\d+)*))?/.match(str)
+      return nil if m[2].nil? && m[3].nil?
+      return nil if !signed && !m[1].nil?
+
+      frac = m[3].nil? ? "" : m[3].delete("_")
+      num = ((m[2] || "") + frac).delete("_").to_i
       den = 10 ** frac.length
-      exp = m[4].nil? ? 0 : m[4].to_i
+      exp = m[4].nil? ? 0 : m[4].delete("_").to_i
       if exp > 0
         num *= 10 ** exp
       elsif exp < 0
         den *= 10 ** -exp
       end
-      den *= m[5].gsub("_", "").to_i unless m[5].nil?
       num = -num if m[1] == "-"
-      Primitive.send(Rational, :reduce, num, den)
+      [num, den, m.post_match]
     end
 
-    private :reduce, :convert, :parse
+    private :reduce, :convert, :parse, :scan, :scan_decimal
   end
 
   # @frozen

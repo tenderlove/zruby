@@ -21,6 +21,61 @@ class Complex
       x.is_a?(Numeric) && !x.is_a?(Complex)
     end
     private :real?
+
+    # @frozen
+    #: (String) -> Complex
+    def parse str
+      v = scan str.sub(/\A\s*/, "")
+      raise ArgumentError, "invalid value for convert(): #{str.inspect}" if v.nil? || !v[1].match?(/\A\s*\z/)
+      v[0]
+    end
+
+    # Reads the complex at the front of str, returning it with the rest of str.
+    # @frozen
+    #: (String) -> [Complex, String]?
+    def scan str
+      a = scan_number str, true
+      if a.nil?
+        m = /\A([-+])?[iIjJ]/.match(str)
+        return nil if m.nil?
+        return [Primitive.rb_complex_raw(0, m[1] == "-" ? -1 : 1), m.post_match]
+      end
+      real, rest = a
+      if (m = /\A[iIjJ]/.match(rest))
+        return [Primitive.rb_complex_raw(0, real), m.post_match]
+      end
+      if rest.start_with?("@") && (b = scan_number(rest[1..], true))
+        return [polar(real, b[0]), b[1]]
+      end
+      if (m = /\A[-+]/.match(rest))
+        b = scan_number(m.post_match, false) || [1, m.post_match]
+        if (unit = /\A[iIjJ]/.match(b[1]))
+          imag = m[0] == "-" ? -b[0] : b[0]
+          return [Primitive.rb_complex_raw(real, imag), unit.post_match]
+        end
+      end
+      [Primitive.rb_complex_raw(real, 0), rest]
+    end
+
+    # An Integer, a Float when there is a point or an exponent, or a Rational
+    # when there is a slash.
+    # @frozen
+    #: (String, bool) -> [Numeric, String]?
+    def scan_number str, signed
+      m = /\A([-+])?(?:\d+(?:_\d+)*(?:\.\d+(?:_\d+)*)?|\.\d+(?:_\d+)*)([eE][-+]?\d+(?:_\d+)*)?(\/\d+(?:_\d+)*)?/.match(str)
+      return nil if m.nil? || (!signed && !m[1].nil?)
+
+      t = m[0]
+      n = if !m[3].nil?
+        Primitive.send(Rational, :parse, t)
+      elsif !m[2].nil? || t.include?(".")
+        Float(t)
+      else
+        t.to_i
+      end
+      [n, m.post_match]
+    end
+    private :parse, :scan, :scan_number
   end
 
   # @frozen
@@ -346,7 +401,8 @@ class Complex
   # @frozen
   #: (Numeric, Numeric) -> String
   def format_parts re, im
-    sign = @imaginary.negative? ? "-" : "+"
+    neg = @imaginary.is_a?(Float) && @imaginary.zero? ? (1.0 / @imaginary).negative? : @imaginary.negative?
+    sign = neg ? "-" : "+"
     star = im.end_with?("0", "1", "2", "3", "4", "5", "6", "7", "8", "9") ? "" : "*"
     "#{re}#{sign}#{im}#{star}i"
   end
@@ -481,8 +537,10 @@ end
 
 module Kernel
   # @frozen
-  #: (Numeric, ?Numeric?) -> Complex
+  #: ((Numeric | String), ?(Numeric | String)?) -> Complex
   def Complex real, imag = nil
+    real = Primitive.send(Complex, :parse, real) if real.is_a?(String)
+    imag = Primitive.send(Complex, :parse, imag) if imag.is_a?(String)
     raise TypeError, "can't convert nil into Complex" if real.nil?
     raise TypeError, "can't convert #{real.class} into Complex" unless real.is_a?(Numeric)
     return (real.is_a?(Complex) ? real : Primitive.rb_complex_raw(real, 0)) if imag.nil?
