@@ -651,6 +651,272 @@ class String
   end
 
   # @frozen
+  #: (int, int) -> Integer
+  def setbyte index, byte
+    i = Primitive.coerce_to(index, :long)
+    b = Primitive.coerce_to(byte, :long)
+    raise FrozenError, "can't modify frozen String: #{inspect}" if frozen?
+    n = bytesize
+    j = i < 0 ? i + n : i
+    raise IndexError, "index #{i} out of string" if j < 0 || j >= n
+    tail = byteslice(j + 1, n - j - 1)
+    Primitive.rb_str_set_len(self, j)
+    Primitive.rb_str_append_raw(self, (b & 0xff).chr)
+    Primitive.rb_str_append_raw(self, tail)
+    b
+  end
+
+  # @frozen
+  #: (?int) -> Integer
+  def sum bits = 16
+    bits = Primitive.coerce_to(bits, :long)
+    total = 0
+    each_byte { |b| total += b }
+    bits > 0 ? total & ((1 << bits) - 1) : total
+  end
+
+  # @frozen
+  #: (String, ?boolish) ?{ (String) -> void } -> (String | Enumerator)
+  def upto last, exclusive = false
+    last = Primitive.coerce_to(last, :str)
+    return to_enum(:upto, last, exclusive) unless block_given?
+
+    enc = Encoding.compatible?(self, last)
+    raise Encoding::CompatibilityError, "incompatible character encodings: #{encoding} and #{last.encoding}" unless enc
+
+    if bytesize == 1 && last.bytesize == 1 && ascii_only? && last.ascii_only?
+      c = getbyte(0)
+      e = last.getbyte(0)
+      e -= 1 if exclusive
+      while c <= e
+        yield c.chr.force_encoding(enc)
+        c += 1
+      end
+    elsif /\A\d+\z/.match?(self) && /\A\d+\z/.match?(last)
+      width = bytesize
+      e = last.to_i
+      e -= 1 if exclusive
+      i = to_i
+      while i <= e
+        yield i.to_s.rjust(width, "0")
+        i += 1
+      end
+    else
+      n = self <=> last
+      return self if n > 0 || (exclusive && n == 0)
+
+      after_end = last.succ
+      current = String.new(self)
+      until current == after_end
+        succ = exclusive || current != last ? current.succ : nil
+        yield current
+        break if succ.nil?
+        current = succ
+        break if exclusive && current == last
+        break if current.length > last.length || current.empty?
+      end
+    end
+    self
+  end
+
+  # @frozen
+  #: (?String?) ?{ (String) -> String } -> String
+  def scrub repl = nil, &blk
+    runs = Primitive.rb_str_invalid_runs(self)
+    return String.new(self) if runs.nil?
+    unless repl.nil?
+      repl = Primitive.coerce_to(repl, :str)
+      raise ArgumentError, "replacement must be valid byte sequence '#{repl.inspect[1..-2]}'" unless repl.valid_encoding?
+    end
+    repl = "�" if repl.nil? && blk.nil?
+
+    out = "".b
+    pos = 0
+    i = 0
+    while i < runs.length
+      off = runs[i]
+      len = runs[i + 1]
+      Primitive.rb_str_append_raw(out, byteslice(pos, off - pos))
+      Primitive.rb_str_append_raw(out, blk.nil? ? repl : Primitive.coerce_to(blk.call(byteslice(off, len)), :str))
+      pos = off + len
+      i += 2
+    end
+    Primitive.rb_str_append_raw(out, byteslice(pos, bytesize - pos))
+    out.force_encoding(encoding)
+  end
+
+  # @frozen
+  #: (?String?) ?{ (String) -> String } -> self
+  def scrub! repl = nil, &blk
+    return self if Primitive.rb_str_invalid_runs(self).nil?
+    replace(scrub(repl, &blk))
+  end
+
+  # @frozen
+  #: () -> String
+  def undump
+    raise RuntimeError, "non-ASCII character detected" unless ascii_only?
+    raise RuntimeError, "string contains null byte" if include?("\0")
+    invalid = "invalid dumped string; not wrapped with '\"' nor '\"...\".force_encoding(\"...\")' form"
+    n = bytesize
+    raise RuntimeError, invalid if n < 2 || getbyte(0) != 34
+
+    out = "".b
+    enc = encoding
+    utf8 = false
+    binary = false
+    i = 1
+    while true
+      raise RuntimeError, "unterminated dumped string" if i >= n
+      b = getbyte(i)
+      if b == 34
+        i += 1
+        break if i == n
+        rest = byteslice(i, n - i)
+        rest = rest.byteslice(4, rest.bytesize - 4) if rest.bytesize > 4 && rest.start_with?(".dup")
+        m = /\A\.force_encoding\("([^"]*)"\)\z/.match(rest)
+        raise RuntimeError, invalid if m.nil?
+        raise RuntimeError, "dumped string contained Unicode escape but used force_encoding" if utf8
+        begin
+          enc = Encoding.find(m[1])
+        rescue ArgumentError
+          raise RuntimeError, "dumped string has unknown encoding name"
+        end
+        break
+      end
+
+      if b != 92
+        Primitive.rb_str_append_raw(out, b.chr)
+        i += 1
+        next
+      end
+      i += 1
+      raise RuntimeError, "invalid escape" if i >= n
+      c = getbyte(i)
+      i += 1
+      case c
+      when 92, 34, 35
+        Primitive.rb_str_append_raw(out, c.chr)
+      when 110 then Primitive.rb_str_append_raw(out, "\n")
+      when 114 then Primitive.rb_str_append_raw(out, "\r")
+      when 116 then Primitive.rb_str_append_raw(out, "\t")
+      when 102 then Primitive.rb_str_append_raw(out, "\f")
+      when 118 then Primitive.rb_str_append_raw(out, "\v")
+      when 98 then Primitive.rb_str_append_raw(out, "\b")
+      when 97 then Primitive.rb_str_append_raw(out, "\a")
+      when 101 then Primitive.rb_str_append_raw(out, "\e")
+      when 117
+        raise RuntimeError, "hex escape and Unicode escape are mixed" if binary
+        utf8 = true
+        raise RuntimeError, "invalid Unicode escape" if i >= n
+        if getbyte(i) == 123
+          i += 1
+          while true
+            raise RuntimeError, "unterminated Unicode escape" if i >= n
+            d = getbyte(i)
+            if d == 125
+              i += 1
+              break
+            end
+            if d == 32 || (d >= 9 && d <= 13)
+              i += 1
+              next
+            end
+            hex = /\A\h*/.match(byteslice(i, n - i))[0]
+            raise RuntimeError, "invalid Unicode escape" if hex.empty? || hex.length > 6
+            i += hex.length
+            Primitive.rb_str_append_raw(out, undump_codepoint(hex.to_i(16)))
+          end
+        else
+          hex = /\A\h{0,4}/.match(byteslice(i, n - i))[0]
+          raise RuntimeError, "invalid Unicode escape" unless hex.length == 4
+          i += 4
+          Primitive.rb_str_append_raw(out, undump_codepoint(hex.to_i(16)))
+        end
+      when 120
+        raise RuntimeError, "invalid hex escape" if i >= n
+        hex = /\A\h{0,2}/.match(byteslice(i, n - i))[0]
+        raise RuntimeError, "invalid hex escape" unless hex.length == 2
+        i += 2
+        byte = hex.to_i(16)
+        if byte >= 0x80
+          raise RuntimeError, "hex escape and Unicode escape are mixed" if utf8
+          binary = true
+        end
+        Primitive.rb_str_append_raw(out, byte.chr)
+      else
+        Primitive.rb_str_append_raw(out, "\\")
+        Primitive.rb_str_append_raw(out, c.chr)
+      end
+    end
+    out.force_encoding(utf8 ? Encoding::UTF_8 : enc)
+  end
+
+  # @frozen
+  #: (String, String) -> String
+  def tr from, to
+    Primitive.rb_str_tr(self, Primitive.coerce_to(from, :str), Primitive.coerce_to(to, :str), false) || String.new(self)
+  end
+
+  # @frozen
+  #: (String, String) -> String?
+  def tr! from, to
+    from = Primitive.coerce_to(from, :str)
+    to = Primitive.coerce_to(to, :str)
+    raise FrozenError, "can't modify frozen String: #{inspect}" if frozen?
+    s = Primitive.rb_str_tr(self, from, to, false)
+    s && replace(s)
+  end
+
+  # @frozen
+  #: (String, String) -> String
+  def tr_s from, to
+    Primitive.rb_str_tr(self, Primitive.coerce_to(from, :str), Primitive.coerce_to(to, :str), true) || String.new(self)
+  end
+
+  # @frozen
+  #: (String, String) -> String?
+  def tr_s! from, to
+    from = Primitive.coerce_to(from, :str)
+    to = Primitive.coerce_to(to, :str)
+    raise FrozenError, "can't modify frozen String: #{inspect}" if frozen?
+    s = Primitive.rb_str_tr(self, from, to, true)
+    s && replace(s)
+  end
+
+  # @frozen
+  #: (*String) -> String
+  def delete *sets
+    raise ArgumentError, "wrong number of arguments (given 0, expected 1+)" if sets.empty?
+    Primitive.rb_str_tr_sets(self, sets.map { |s| Primitive.coerce_to(s, :str) }, false) || String.new(self)
+  end
+
+  # @frozen
+  #: (*String) -> String?
+  def delete! *sets
+    raise ArgumentError, "wrong number of arguments (given 0, expected 1+)" if sets.empty?
+    sets = sets.map { |s| Primitive.coerce_to(s, :str) }
+    raise FrozenError, "can't modify frozen String: #{inspect}" if frozen?
+    s = Primitive.rb_str_tr_sets(self, sets, false)
+    s && replace(s)
+  end
+
+  # @frozen
+  #: (*String) -> String
+  def squeeze *sets
+    Primitive.rb_str_tr_sets(self, sets.map { |s| Primitive.coerce_to(s, :str) }, true) || String.new(self)
+  end
+
+  # @frozen
+  #: (*String) -> String?
+  def squeeze! *sets
+    sets = sets.map { |s| Primitive.coerce_to(s, :str) }
+    raise FrozenError, "can't modify frozen String: #{inspect}" if frozen?
+    s = Primitive.rb_str_tr_sets(self, sets, true)
+    s && replace(s)
+  end
+
+  # @frozen
   #: (*String) -> Integer
   def count *selectors
     raise ArgumentError, "wrong number of arguments (given 0, expected 1+)" if selectors.empty?
@@ -908,6 +1174,13 @@ class String
   end
 
   private
+
+  #: (Integer) -> String
+  def undump_codepoint c
+    raise RuntimeError, "invalid Unicode codepoint (too large)" if c > 0x10ffff
+    raise RuntimeError, "invalid Unicode codepoint" if c >= 0xd800 && c <= 0xdfff
+    c.chr(Encoding::UTF_8)
+  end
 
   def resolve_byte_range str, idx_or_range, len_arg, has_len
     bs = str.bytesize

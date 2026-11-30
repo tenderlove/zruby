@@ -1,3 +1,0 @@
-fails:String#delete respects backslash for escaping a -
-fails:String#delete raises if the given ranges are invalid
-fails:String#delete tries to convert each set arg to a string using to_str

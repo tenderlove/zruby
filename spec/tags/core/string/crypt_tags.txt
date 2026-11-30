@@ -1,6 +1,6 @@
-fails:String#crypt returns a cryptographic hash of self by applying the UNIX crypt algorithm with the specified salt
-fails:String#crypt raises an ArgumentError when the string contains NUL character
-fails:String#crypt calls #to_str to converts the salt arg to a String
-fails:String#crypt doesn't return subclass instances
-fails:String#crypt raises an ArgumentError when the salt is shorter than two characters
-fails:String#crypt raises a type error when the salt arg can't be converted to a string
+incompatible(no-crypt):String#crypt returns a cryptographic hash of self by applying the UNIX crypt algorithm with the specified salt
+incompatible(no-crypt):String#crypt raises an ArgumentError when the string contains NUL character
+incompatible(no-crypt):String#crypt calls #to_str to converts the salt arg to a String
+incompatible(no-crypt):String#crypt doesn't return subclass instances
+incompatible(no-crypt):String#crypt raises an ArgumentError when the salt is shorter than two characters
+incompatible(no-crypt):String#crypt raises a type error when the salt arg can't be converted to a string

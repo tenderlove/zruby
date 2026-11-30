@@ -865,228 +865,257 @@ pub const RString = extern struct {
         try rt.defineFrozenMethod(rt.cString, "inspect", strInspect);
         try rt.defineFrozenMethod(rt.cString, "dump", strDump);
         try rt.defineFrozenMethod(rt.cString, "getbyte", strGetByte);
-        try rt.defineFrozenMethod(rt.cString, "tr", strTr);
-        try rt.defineFrozenMethod(rt.cString, "delete", strDelete);
-        try rt.defineFrozenMethod(rt.cString, "delete!", strDeleteBang);
         try rt.defineFrozenMethod(rt.cString, "ord", strOrd);
     }
 
-    fn strTr(rt: *Runtime, recv: Value, from_val: Value, to_val: Value) Error!Value {
-        if (!from_val.isString()) {
-            return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(from_val)});
-        }
-        if (!to_val.isString()) {
-            return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(to_val)});
-        }
-        const from_str = from_val.cast(RString).slice();
-        const to_str = to_val.cast(RString).slice();
-        const src = recv.cast(RString).slice();
+    const TrRange = struct { lo: u21, hi: u21 };
 
-        var from_chars: std.ArrayList(u21) = .empty;
-        defer from_chars.deinit(rt.mem);
-        var to_chars: std.ArrayList(u21) = .empty;
-        defer to_chars.deinit(rt.mem);
-
-        try expandTrPattern(rt.mem, from_str, &from_chars);
-        try expandTrPattern(rt.mem, to_str, &to_chars);
-
-        var map: std.AutoHashMapUnmanaged(u21, ?u21) = .empty;
-        defer map.deinit(rt.mem);
-
-        const last_to: ?u21 = if (to_chars.items.len > 0) to_chars.items[to_chars.items.len - 1] else null;
-        for (from_chars.items, 0..) |fc, i| {
-            const repl = if (i < to_chars.items.len) to_chars.items[i] else last_to;
-            try map.put(rt.mem, fc, repl);
-        }
-
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(rt.mem);
-
-        const utf8_view = std.unicode.Utf8View.init(src) catch {
-            for (src) |b| {
-                if (map.get(b)) |repl| {
-                    if (repl) |r| {
-                        try out.append(rt.mem, @intCast(r));
-                    }
-                } else {
-                    try out.append(rt.mem, b);
-                }
-            }
-            return rt.newStringIn(out.items, recv.encodingIndex());
-        };
-
-        var it = utf8_view.iterator();
-        while (it.nextCodepoint()) |cp| {
-            if (map.get(cp)) |repl| {
-                if (repl) |r| {
-                    var buf: [4]u8 = undefined;
-                    const len = std.unicode.utf8Encode(r, &buf) catch 0;
-                    try out.appendSlice(rt.mem, buf[0..len]);
-                }
-            } else {
-                var buf: [4]u8 = undefined;
-                const len = std.unicode.utf8Encode(cp, &buf) catch 0;
-                try out.appendSlice(rt.mem, buf[0..len]);
-            }
-        }
-
-        return rt.newStringIn(out.items, recv.encodingIndex());
-    }
-
-    fn expandTrPattern(mem: std.mem.Allocator, s: []const u8, out: *std.ArrayList(u21)) !void {
-        const utf8_view = std.unicode.Utf8View.init(s) catch {
-            for (s) |b| try out.append(mem, b);
-            return;
-        };
-        var cps: std.ArrayList(u21) = .empty;
-        defer cps.deinit(mem);
-        var it = utf8_view.iterator();
-        while (it.nextCodepoint()) |cp| try cps.append(mem, cp);
-
-        var i: usize = 0;
-        const n = cps.items.len;
-        while (i < n) {
-            if (i + 2 < n and cps.items[i + 1] == '-') {
-                const start_c = cps.items[i];
-                const end_c = cps.items[i + 2];
-                if (start_c <= end_c) {
-                    var c = start_c;
-                    while (c <= end_c) : (c += 1) {
-                        try out.append(mem, c);
-                    }
-                }
-                i += 3;
-            } else {
-                try out.append(mem, cps.items[i]);
-                i += 1;
-            }
-        }
-    }
-
-    const CharRange = struct { lo: u21, hi: u21 };
-
-    const CharSelector = struct {
+    /// A `tr`, `delete` or `squeeze` character set: a leading `^` negates, `\`
+    /// escapes the next character, and `a-z` is a range.
+    const TrSet = struct {
         negated: bool,
-        ranges: []const CharRange,
+        ranges: std.ArrayList(TrRange) = .empty,
 
-        fn matches(self: CharSelector, cp: u21) bool {
-            for (self.ranges) |r| {
-                if (cp >= r.lo and cp <= r.hi) return !self.negated;
+        fn deinit(self: *TrSet, gpa: std.mem.Allocator) void {
+            self.ranges.deinit(gpa);
+        }
+
+        fn contains(self: TrSet, c: u21) bool {
+            for (self.ranges.items) |r| if (c >= r.lo and c <= r.hi) return true;
+            return false;
+        }
+
+        fn matches(self: TrSet, c: u21) bool {
+            return self.contains(c) != self.negated;
+        }
+
+        /// Where `c` sits in the expanded set, the last place when it repeats; tr
+        /// pairs that position with the replacement.
+        fn lastIndexOf(self: TrSet, c: u21) ?usize {
+            var off: usize = 0;
+            var found: ?usize = null;
+            for (self.ranges.items) |r| {
+                if (c >= r.lo and c <= r.hi) found = off + (c - r.lo);
+                off += @as(usize, r.hi - r.lo) + 1;
             }
-            return self.negated;
+            return found;
+        }
+
+        fn at(self: TrSet, i: usize) ?u21 {
+            var off: usize = 0;
+            for (self.ranges.items) |r| {
+                const n = @as(usize, r.hi - r.lo) + 1;
+                if (i < off + n) return @intCast(r.lo + (i - off));
+                off += n;
+            }
+            return null;
+        }
+
+        fn last(self: TrSet) ?u21 {
+            const items = self.ranges.items;
+            return if (items.len == 0) null else items[items.len - 1].hi;
         }
     };
 
-    fn parseSelector(rt: *Runtime, pat: []const u8, range_buf: *std.ArrayList(CharRange)) Error!CharSelector {
+    /// `negatable` is false for tr's replacement, where `^` is an ordinary character.
+    fn parseTrSet(rt: *Runtime, str: Value, negatable: bool) Error!TrSet {
         var cps: std.ArrayList(u21) = .empty;
         defer cps.deinit(rt.mem);
-
-        if (std.unicode.Utf8View.init(pat)) |view| {
+        const bytes = str.cast(RString).slice();
+        if (str.encodingIndex() == .ascii_8bit) {
+            for (bytes) |b| try cps.append(rt.mem, b);
+        } else {
+            const view = std.unicode.Utf8View.init(bytes) catch
+                return rt.raisef(rt.eArgumentError, "invalid byte sequence in UTF-8", .{});
             var it = view.iterator();
             while (it.nextCodepoint()) |cp| try cps.append(rt.mem, cp);
-        } else |_| {
-            for (pat) |b| try cps.append(rt.mem, b);
         }
 
-        const start_ranges = range_buf.items.len;
-        const n = cps.items.len;
-        const negated = n > 1 and cps.items[0] == '^';
-        var i: usize = if (negated) 1 else 0;
-        while (i < n) {
-            if (i + 2 < n and cps.items[i + 1] == '-') {
-                const lo = cps.items[i];
-                const hi = cps.items[i + 2];
+        const c = cps.items;
+        var set: TrSet = .{ .negated = negatable and c.len > 1 and c[0] == '^' };
+        errdefer set.deinit(rt.mem);
+        var p: usize = if (set.negated) 1 else 0;
+        while (p < c.len) {
+            if (c[p] == '\\' and p + 1 < c.len) p += 1;
+            const lo = c[p];
+            var hi = lo;
+            p += 1;
+            if (p + 1 < c.len and c[p] == '-') {
+                hi = c[p + 1];
+                p += 2;
                 if (lo > hi) {
+                    if (lo < 0x80 and hi < 0x80) {
+                        return rt.raisef(rt.eArgumentError, "invalid range \"{c}-{c}\" in string transliteration", .{ @as(u8, @intCast(lo)), @as(u8, @intCast(hi)) });
+                    }
                     return rt.raisef(rt.eArgumentError, "invalid range in string transliteration", .{});
                 }
-                try range_buf.append(rt.mem, .{ .lo = lo, .hi = hi });
-                i += 3;
-            } else {
-                try range_buf.append(rt.mem, .{ .lo = cps.items[i], .hi = cps.items[i] });
-                i += 1;
             }
+            try set.ranges.append(rt.mem, .{ .lo = lo, .hi = hi });
         }
-        return .{ .negated = negated, .ranges = range_buf.items[start_ranges..] };
+        return set;
     }
 
-    fn matchesAllSelectors(selectors: []const CharSelector, cp: u21) bool {
-        for (selectors) |sel| {
-            if (!sel.matches(cp)) return false;
+    /// A String's characters: codepoints, or bytes for a binary or broken string.
+    const CharIter = struct {
+        s: []const u8,
+        i: usize = 0,
+        bytes: bool,
+
+        fn init(str: Value) CharIter {
+            const s = str.cast(RString).slice();
+            return .{ .s = s, .bytes = str.encodingIndex() == .ascii_8bit or !std.unicode.utf8ValidateSlice(s) };
         }
-        return true;
-    }
 
-    fn strDelete(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
-        return strDeleteCommon(rt, recv, args, false);
-    }
-
-    fn strDeleteBang(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
-        return strDeleteCommon(rt, recv, args, true);
-    }
-
-    fn strDeleteCommon(rt: *Runtime, recv: Value, args: []const Value, bang: bool) Error!Value {
-        if (args.len == 0) {
-            return rt.raisef(rt.eArgumentError, "wrong number of arguments (given 0, expected 1+)", .{});
+        fn next(self: *CharIter) ?struct { c: u21, raw: []const u8 } {
+            if (self.i >= self.s.len) return null;
+            const n: usize = if (self.bytes) 1 else std.unicode.utf8ByteSequenceLength(self.s[self.i]) catch unreachable;
+            const raw = self.s[self.i..][0..n];
+            self.i += n;
+            const c: u21 = if (self.bytes) raw[0] else std.unicode.utf8Decode(raw) catch unreachable;
+            return .{ .c = c, .raw = raw };
         }
-        if (bang and recv.isFrozen()) return rt.raiseFrozen(recv);
+    };
 
-        var range_buf: std.ArrayList(CharRange) = .empty;
-        defer range_buf.deinit(rt.mem);
-        var selectors: std.ArrayList(CharSelector) = .empty;
-        defer selectors.deinit(rt.mem);
+    fn appendChar(gpa: std.mem.Allocator, out: *std.ArrayList(u8), c: u21, binary: bool) !void {
+        if (binary and c < 0x100) return out.append(gpa, @intCast(c));
+        var buf: [4]u8 = undefined;
+        const n = std.unicode.utf8Encode(c, &buf) catch return error.OutOfMemory;
+        try out.appendSlice(gpa, buf[0..n]);
+    }
 
-        var ranges_per_arg: std.ArrayList(struct { negated: bool, start: usize, end: usize }) = .empty;
-        defer ranges_per_arg.deinit(rt.mem);
-
-        for (args) |arg| {
-            if (!arg.isString()) {
-                return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(arg)});
+    /// `Primitive.rb_str_invalid_runs(str)` -> `[offset, length, ...]` for each run
+    /// of invalid bytes, or nil when `str` is valid. A run is the part of a
+    /// character that could still have been completed, or else one byte.
+    pub fn builtinStrInvalidRuns(rt: *Runtime, str: Value) Error!Value {
+        if (str.coderange() != .broken) return Value.qnil;
+        var runs: std.ArrayList(usize) = .empty;
+        defer runs.deinit(rt.mem);
+        const s = str.cast(RString).slice();
+        var i: usize = 0;
+        while (i < s.len) {
+            const p = utf8Prefix(s[i..]);
+            if (p.complete) {
+                i += p.len;
+                continue;
             }
-            const start = range_buf.items.len;
-            const sel = try parseSelector(rt, arg.cast(RString).slice(), &range_buf);
-            try ranges_per_arg.append(rt.mem, .{ .negated = sel.negated, .start = start, .end = range_buf.items.len });
+            const n = @max(p.len, 1);
+            try runs.appendSlice(rt.mem, &.{ i, n });
+            i += n;
         }
-        for (ranges_per_arg.items) |r| {
-            try selectors.append(rt.mem, .{ .negated = r.negated, .ranges = range_buf.items[r.start..r.end] });
-        }
+        const arr = try RArray.init(rt, runs.items.len, rt.cArray);
+        for (runs.items) |v| arr.cast(RArray).pushPresized(rt.heap, Value.fromInt(@intCast(v)));
+        return arr;
+    }
 
-        const src = recv.cast(RString).slice();
+    /// How many bytes at the front of `s` are a well-formed start of a UTF-8
+    /// character, and whether they finish it. std has no helper for this: its
+    /// validators reject a bad sequence without saying how much of it was good.
+    fn utf8Prefix(s: []const u8) struct { len: usize, complete: bool } {
+        const b0 = s[0];
+        const need: usize = switch (b0) {
+            0x00...0x7f => 1,
+            0xc2...0xdf => 2,
+            0xe0...0xef => 3,
+            0xf0...0xf4 => 4,
+            else => return .{ .len = 0, .complete = false },
+        };
+        const lo: u8 = switch (b0) {
+            0xe0 => 0xa0,
+            0xf0 => 0x90,
+            else => 0x80,
+        };
+        const hi: u8 = switch (b0) {
+            0xed => 0x9f,
+            0xf4 => 0x8f,
+            else => 0xbf,
+        };
+        var k: usize = 1;
+        while (k < need) : (k += 1) {
+            if (k >= s.len) return .{ .len = k, .complete = false };
+            const b = s[k];
+            const ok = if (k == 1) b >= lo and b <= hi else b >= 0x80 and b <= 0xbf;
+            if (!ok) return .{ .len = k, .complete = false };
+        }
+        return .{ .len = need, .complete = true };
+    }
+
+    /// `Primitive.rb_str_tr(str, from, to, squeeze)` -> a copy of `str` with the
+    /// characters of `from` replaced by those of `to`, or nil when none was. An
+    /// empty `to` deletes; `squeeze` collapses runs of one replacement.
+    pub fn builtinStrTr(rt: *Runtime, str: Value, from: Value, to: Value, squeeze: Value) Error!Value {
+        if (to.cast(RString).slice().len == 0) return trSets(rt, str, &.{from}, false);
+        var src = try parseTrSet(rt, from, true);
+        defer src.deinit(rt.mem);
+        var repl = try parseTrSet(rt, to, false);
+        defer repl.deinit(rt.mem);
+        const last = repl.last().?;
+        const binary = str.encodingIndex() == .ascii_8bit;
+
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(rt.mem);
-        var deleted = false;
-
-        if (std.unicode.Utf8View.init(src)) |view| {
-            var it = view.iterator();
-            while (it.nextCodepoint()) |cp| {
-                if (matchesAllSelectors(selectors.items, cp)) {
-                    deleted = true;
-                } else {
-                    var buf: [4]u8 = undefined;
-                    const len = std.unicode.utf8Encode(cp, &buf) catch 0;
-                    try out.appendSlice(rt.mem, buf[0..len]);
-                }
-            }
-        } else |_| {
-            for (src) |b| {
-                if (matchesAllSelectors(selectors.items, b)) {
-                    deleted = true;
-                } else {
-                    try out.append(rt.mem, b);
-                }
+        var modified = false;
+        var save: ?u21 = null;
+        var it = CharIter.init(str);
+        while (it.next()) |ch| {
+            const t: ?u21 = if (src.negated)
+                (if (src.contains(ch.c)) null else last)
+            else if (src.lastIndexOf(ch.c)) |i| repl.at(i) orelse last else null;
+            if (t) |r| {
+                modified = true;
+                if (squeeze.isTruthy() and save == r) continue;
+                save = r;
+                try appendChar(rt.mem, &out, r, binary);
+            } else {
+                save = null;
+                try out.appendSlice(rt.mem, ch.raw);
             }
         }
+        if (!modified) return Value.qnil;
+        return rt.newStringIn(out.items, str.encodingIndex());
+    }
 
-        if (bang) {
-            if (!deleted) return Value.qnil;
-            const scope = rt.newScope();
-            defer scope.release();
-            const held = scope.hold(RString, recv);
-            if (held.ptr().isEvacuated()) held.ptr().ext().len = 0 else held.ptr().len = 0;
-            try RString.appendRaw(rt, held.get(), out.items);
-            if (held.get().cachedCoderange() != .unknown) held.get().setCoderange(.unknown);
-            return held.get();
+    /// `Primitive.rb_str_tr_sets(str, sets, squeeze)` -> a copy of `str` without
+    /// the characters in every set, or with runs of them squeezed to one when
+    /// `squeeze`; nil when nothing changed. No sets selects every character.
+    pub fn builtinStrTrSets(rt: *Runtime, str: Value, sets: Value, squeeze: Value) Error!Value {
+        return trSets(rt, str, sets.cast(RArray).slice(), squeeze.isTruthy());
+    }
+
+    fn trSets(rt: *Runtime, str: Value, set_strs: []const Value, squeeze: bool) Error!Value {
+        var sets: std.ArrayList(TrSet) = .empty;
+        defer {
+            for (sets.items) |*set| set.deinit(rt.mem);
+            sets.deinit(rt.mem);
         }
-        return rt.newStringIn(out.items, recv.encodingIndex());
+        for (set_strs) |v| {
+            var set = try parseTrSet(rt, v, true);
+            sets.append(rt.mem, set) catch |err| {
+                set.deinit(rt.mem);
+                return err;
+            };
+        }
+
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(rt.mem);
+        var modified = false;
+        var prev: ?u21 = null;
+        var it = CharIter.init(str);
+        outer: while (it.next()) |ch| {
+            defer prev = ch.c;
+            for (sets.items) |set| {
+                if (!set.matches(ch.c)) {
+                    try out.appendSlice(rt.mem, ch.raw);
+                    continue :outer;
+                }
+            }
+            if (squeeze and prev != ch.c) {
+                try out.appendSlice(rt.mem, ch.raw);
+                continue;
+            }
+            modified = true;
+        }
+        if (!modified) return Value.qnil;
+        return rt.newStringIn(out.items, str.encodingIndex());
     }
 
     /// `String#sub` and `#gsub`. Only the two-argument form: the block and Hash
