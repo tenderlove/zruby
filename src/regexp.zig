@@ -477,6 +477,7 @@ pub const RMatchData = struct {
         try rt.defineFrozenMethod(rt.cMatchData, "post_match", mdPostMatch);
         try rt.defineFrozenMethod(rt.cMatchData, "begin", mdBegin);
         try rt.defineFrozenMethod(rt.cMatchData, "end", mdEnd);
+        try rt.defineFrozenMethod(rt.cMatchData, "byteoffset", mdByteoffset);
         try rt.defineFrozenMethod(rt.cMatchData, "string", mdString);
         try rt.defineFrozenMethod(rt.cMatchData, "regexp", mdRegexp);
     }
@@ -1328,7 +1329,7 @@ fn reMatchLastLine(rt: *Runtime, recv: Value) Error!Value {
     return reMatchOp(rt, recv, line);
 }
 
-fn mdAref(rt: *Runtime, recv: Value, arg: Value) Error!Value {
+pub fn mdAref(rt: *Runtime, recv: Value, arg: Value) Error!Value {
     const md = try castMatchData(rt, recv);
     if (arg.isString() or arg.isSymbol()) {
         const name = try nameArg(rt, arg);
@@ -1417,6 +1418,27 @@ fn mdBegin(rt: *Runtime, recv: Value, arg: Value) Error!Value {
 
 fn mdEnd(rt: *Runtime, recv: Value, arg: Value) Error!Value {
     return edge(rt, recv, arg, false);
+}
+
+/// `MatchData#byteoffset(n)` -> `[beg, end]` in bytes, `[nil, nil]` for a group
+/// that took no part in the match.
+fn mdByteoffset(rt: *Runtime, recv: Value, arg: Value) Error!Value {
+    const md = try castMatchData(rt, recv);
+    const i = if (arg.isString() or arg.isSymbol())
+        @as(i64, @intCast(try groupNumber(rt, md, try nameArg(rt, arg))))
+    else
+        try @import("numeric.zig").RNumeric.toLong(rt, arg);
+    if (i < 0 or i >= @as(i64, @intCast(md.num_regs))) {
+        return rt.raisef(rt.eIndexError, "index {d} out of matches", .{i});
+    }
+    const beg: Value, const end: Value = if (md.range(@intCast(i))) |r|
+        .{ Value.fromInt(@intCast(r[0])), Value.fromInt(@intCast(r[1])) }
+    else
+        .{ Value.qnil, Value.qnil };
+    const arr = try RArray.init(rt, 2, rt.cArray);
+    arr.cast(RArray).pushPresized(rt.heap, beg);
+    arr.cast(RArray).pushPresized(rt.heap, end);
+    return arr;
 }
 
 /// `#begin`/`#end` answer a *character* offset, not a byte one, so the prefix

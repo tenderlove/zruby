@@ -282,6 +282,7 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_str_gsub", @import("string.zig").RString.builtinStrGsub, .top),
     Builtin.of("rb_str_downcase_fold", @import("string.zig").RString.builtinStrDowncaseFold, .initOne(.string)).leaf(),
     Builtin.of("rb_respond_to", RObject.objRespondTo, .top),
+    Builtin.of("rb_check_respond_to", RObject.builtinCheckRespondTo, .top),
     Builtin.of("rb_ractor_shareable_p", @import("ractor.zig").primitiveShareableP, .initMany(&.{ .true_, .false_ })).leaf(),
     Builtin.of("rb_ractor_make_shareable", @import("ractor.zig").primitiveMakeShareable, .top).leaf(),
     Builtin.of("rb_ractor_new", @import("ractor.zig").primitiveNew, .top),

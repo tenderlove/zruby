@@ -2540,7 +2540,14 @@ pub const Runtime = struct {
     }
 
     pub fn dispatchWithBlock(self: *Runtime, id: SymbolId, recv: Value, args: []const Value, blk: Value) Error!Value {
-        const mv = self.findMethod(recv, id) orelse return self.raiseNoMethod(recv, id);
+        const mv = self.findMethod(recv, id) orelse {
+            const mm = self.findMethodMissing(recv) orelse return self.raiseNoMethod(recv, id);
+            const full = try self.mem.alloc(Value, args.len + 1);
+            defer self.mem.free(full);
+            full[0] = Value.fromSymbolId(id);
+            @memcpy(full[1..], args);
+            return self.dispatchEntryWithBlock(mm, self.id_method_missing, recv, full, blk);
+        };
         return self.dispatchEntryWithBlock(mv, id, recv, args, blk);
     }
 

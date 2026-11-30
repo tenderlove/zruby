@@ -341,7 +341,10 @@ pub const RString = extern struct {
         }
         if (args.len == 1 and args[0].isString()) return strArefStr(rt, recv, args[0]);
         if (args.len == 1 and regexp.isRegexp(args[0])) return strArefRe(rt, recv, args[0], 0);
-        if (args.len == 2 and regexp.isRegexp(args[0])) return strArefRe(rt, recv, args[0], try toIndex(rt, args[1]));
+        if (args.len == 2 and regexp.isRegexp(args[0])) {
+            if (args[1].isString() or args[1].isSymbol()) return strArefReName(rt, recv, args[0], args[1]);
+            return strArefRe(rt, recv, args[0], try toIndex(rt, args[1]));
+        }
 
         const w = encoding.chars.Walker.init(recv.encodingIndex(), recv.coderange());
         const bytes = recv.cast(RString).slice();
@@ -581,6 +584,15 @@ pub const RString = extern struct {
         const i = if (group < 0) group + n else group;
         if (i < 0 or i >= n or (group < 0 and i == 0)) return Value.qnil;
         return md.group(rt, @intCast(i));
+    }
+
+    fn strArefReName(rt: *Runtime, recv: Value, re: Value, name: Value) Error!Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const name_h = scope.holdRef(name);
+        const m = try regexp.RRegexp.matchAgainst(rt, re, recv, 0, false);
+        if (m.isNil()) return Value.qnil;
+        return regexp.mdAref(rt, m, name_h.get());
     }
 
     /// `str[other]` — `other` back again if it occurs in `str`, else nil.

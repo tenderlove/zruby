@@ -432,7 +432,7 @@ pub const RNumeric = struct {
         defer scope.release();
         const held = scope.holdRef(v);
         const id_to_int = try rt.intern("to_int");
-        if (try @import("object.zig").RObject.respondTo(rt, held.get(), Value.fromSymbolId(id_to_int), true)) {
+        if (try @import("object.zig").RObject.checkRespondTo(rt, held.get(), Value.fromSymbolId(id_to_int))) {
             const converted = try rt.dispatch(id_to_int, held.get(), &.{});
             if (converted.isFixnum()) return converted.toInt();
             if (converted.isBignum()) return bignumToLong(rt, converted);

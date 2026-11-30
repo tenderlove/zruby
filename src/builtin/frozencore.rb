@@ -2,8 +2,8 @@ class RubyVM::FrozenCore
   # @frozen
   #: (untyped) -> Array
   def coerce_to_ary obj
-    if Primitive.rb_respond_to(obj, :to_ary)
-      res = obj.to_ary
+    if Primitive.rb_check_respond_to(obj, :to_ary)
+      res = Primitive.send(obj, :to_ary)
       if nil.equal?(res)
         [obj]
       elsif Primitive.rb_builtin_is_array(res)
@@ -24,8 +24,8 @@ class RubyVM::FrozenCore
   def coerce_to_a obj
     if nil.equal?(obj)
       []
-    elsif Primitive.rb_respond_to(obj, :to_a)
-      res = obj.to_a
+    elsif Primitive.rb_check_respond_to(obj, :to_a)
+      res = Primitive.send(obj, :to_a)
       if Primitive.rb_builtin_is_array(res)
         res
       else
@@ -39,11 +39,11 @@ class RubyVM::FrozenCore
   # @frozen
   #: (untyped) -> String
   def coerce_to_str obj
-    unless Primitive.rb_respond_to(obj, :to_str)
+    unless Primitive.rb_check_respond_to(obj, :to_str)
       desc = obj.nil? || obj == true || obj == false ? obj.inspect : obj.class
       raise TypeError, "no implicit conversion of #{desc} into String"
     end
-    res = obj.to_str
+    res = Primitive.send(obj, :to_str)
     unless Primitive.rb_builtin_is_string(res)
       raise TypeError, "can't convert #{obj.class} into String (#{obj.class}#to_str gives #{res.class})"
     end
@@ -53,11 +53,11 @@ class RubyVM::FrozenCore
   # @frozen
   #: (untyped) -> Array
   def coerce_to_array obj
-    unless Primitive.rb_respond_to(obj, :to_ary)
+    unless Primitive.rb_check_respond_to(obj, :to_ary)
       desc = obj.nil? || obj == true || obj == false ? obj.inspect : obj.class
       raise TypeError, "no implicit conversion of #{desc} into Array"
     end
-    res = obj.to_ary
+    res = Primitive.send(obj, :to_ary)
     unless Primitive.rb_builtin_is_array(res)
       raise TypeError, "can't convert #{obj.class} into Array (#{obj.class}#to_ary gives #{res.class})"
     end
@@ -67,11 +67,11 @@ class RubyVM::FrozenCore
   # @frozen
   #: (untyped) -> Hash
   def coerce_to_hash obj
-    unless Primitive.rb_respond_to(obj, :to_hash)
+    unless Primitive.rb_check_respond_to(obj, :to_hash)
       desc = obj.nil? || obj == true || obj == false ? obj.inspect : obj.class
       raise TypeError, "no implicit conversion of #{desc} into Hash"
     end
-    res = obj.to_hash
+    res = Primitive.send(obj, :to_hash)
     unless res.is_a?(Hash)
       raise TypeError, "can't convert #{obj.class} into Hash (#{obj.class}#to_hash gives #{res.class})"
     end
@@ -115,11 +115,11 @@ class RubyVM::FrozenCore
       return i
     end
     raise RangeError, "bignum too big to convert into 'long'" if obj.is_a?(Integer)
-    unless Primitive.rb_respond_to(obj, :to_int)
+    unless Primitive.rb_check_respond_to(obj, :to_int)
       desc = obj.nil? || obj == true || obj == false ? obj.inspect : obj.class
       raise TypeError, "no implicit conversion of #{desc} into Integer"
     end
-    res = obj.to_int
+    res = Primitive.send(obj, :to_int)
     unless Primitive.rb_builtin_is_fixnum(res)
       raise TypeError, "can't convert #{obj.class} into Integer (#{obj.class}#to_int gives #{res.class})"
     end

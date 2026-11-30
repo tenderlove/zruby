@@ -287,6 +287,26 @@ class String
   def []= *args
     raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 2..3)" unless args.size == 2 || args.size == 3
     raise FrozenError, "can't modify frozen String: #{inspect}" if frozen?
+    if args[0].is_a?(Regexp)
+      m = args[0].match(self)
+      raise IndexError, "regexp not matched" if m.nil?
+      nth = 0
+      if args.size == 3
+        nth = args[1]
+        nth = Primitive.coerce_to(nth, :long) unless nth.is_a?(String) || nth.is_a?(Symbol)
+      end
+      if nth.is_a?(Integer)
+        n = m.size
+        raise IndexError, "index #{nth} out of regexp" if nth >= n || (nth < 0 && -nth >= n)
+        nth += n if nth < 0
+      end
+      head, stop = m.byteoffset(nth)
+      raise IndexError, "regexp group #{nth} not matched" if head.nil?
+      value = Primitive.coerce_to(args.last, :str)
+      splice_bytes head, stop - head, value
+      return value
+    end
+
     value = Primitive.coerce_to(args.pop, :str)
     len = length
 
@@ -310,8 +330,10 @@ class String
       stop += 1 unless range.end.nil? || range.exclude_end?
       count = stop - start
       count = 0 if count < 0
-    elsif Primitive.rb_builtin_is_string(args[0]) || args[0].is_a?(Regexp)
-      raise NotImplementedError, "String#[]= with a #{args[0].class} index"
+    elsif Primitive.rb_builtin_is_string(args[0])
+      start = index(args[0])
+      raise IndexError, "string not matched" if start.nil?
+      count = args[0].length
     else
       start = Primitive.coerce_to(args[0], :long)
       start += len if start < 0
@@ -321,15 +343,7 @@ class String
     end
     count = len - start if count > len - start
 
-    # Truncate at the cut and append the rest back: the two in-place edits there
-    # are primitives for. `value` may be this very string, so it is copied first.
-    value = value.dup if value.equal?(self)
-    head = self[0, start].bytesize
-    cut = self[start, count].bytesize
-    tail = byteslice(head + cut, bytesize - head - cut)
-    Primitive.rb_str_set_len(self, head)
-    self << value
-    self << tail
+    splice_bytes self[0, start].bytesize, self[start, count].bytesize, value
     value
   end
 
@@ -1174,6 +1188,20 @@ class String
   end
 
   private
+
+  # Truncate at the cut and append the rest back: the two in-place edits there
+  # are primitives for. `value` may be this very string, so it is copied first.
+  #: (Integer, Integer, String) -> void
+  def splice_bytes head, cut, value
+    unless Encoding.compatible?(self, value)
+      raise Encoding::CompatibilityError, "incompatible character encodings: #{encoding} and #{value.encoding}"
+    end
+    value = value.dup if value.equal?(self)
+    tail = byteslice(head + cut, bytesize - head - cut)
+    Primitive.rb_str_set_len(self, head)
+    self << value
+    self << tail
+  end
 
   #: (Integer) -> String
   def undump_codepoint c

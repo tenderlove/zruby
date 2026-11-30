@@ -899,6 +899,21 @@ pub const RObject = struct {
 
     /// `respond_to?(name)` and `Primitive.rb_respond_to(obj, name)`.
     pub fn objRespondTo(rt: *Runtime, recv: Value, name: Value) Error!Value {
+        return respondToChecked(rt, recv, name, false);
+    }
+
+    /// `Primitive.rb_check_respond_to(obj, name)`: the check an implicit conversion
+    /// makes. Private methods count, and an overridden `respond_to?` is asked with
+    /// `include_all` too when it takes a second argument.
+    pub fn builtinCheckRespondTo(rt: *Runtime, recv: Value, name: Value) Error!Value {
+        return Value.fromBool(try checkRespondTo(rt, recv, name));
+    }
+
+    pub fn checkRespondTo(rt: *Runtime, recv: Value, name: Value) Error!bool {
+        return (try respondToChecked(rt, recv, name, true)).isTruthy();
+    }
+
+    fn respondToChecked(rt: *Runtime, recv: Value, name: Value, include_all: bool) Error!Value {
         const scope = rt.newScope();
         defer scope.release();
         const obj = scope.holdRef(recv);
@@ -907,11 +922,16 @@ pub const RObject = struct {
         if (rt.findMethod(obj.get(), id_rt)) |mv| {
             const m = mv.cast(RMethod);
             if (m.iseq != Value.absent or m.owner != rt.mKernel) {
-                const res = try rt.dispatch(id_rt, obj.get(), &.{nm.get()});
+                const ar = m.def.cast(RMethodDef).arity();
+                const two = include_all and (ar.has_rest or ar.required + ar.optional + ar.post >= 2);
+                const res = if (two)
+                    try rt.dispatch(id_rt, obj.get(), &.{ nm.get(), Value.qtrue })
+                else
+                    try rt.dispatch(id_rt, obj.get(), &.{nm.get()});
                 return Value.fromBool(res.isTruthy());
             }
         }
-        return Value.fromBool(try respondTo(rt, obj.get(), nm.get(), false));
+        return Value.fromBool(try respondTo(rt, obj.get(), nm.get(), include_all));
     }
 
     /// `Kernel#respond_to?(name, include_all = false)`.
