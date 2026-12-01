@@ -174,7 +174,7 @@ pub const REncoding = struct {
             }
             return converted;
         }
-        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(held.get())});
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{@import("object.zig").TypeSet.conversionName(rt, held.get())});
     }
 
     pub fn coerce(rt: *Runtime, arg: Value) Error!Index {

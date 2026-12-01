@@ -1,9 +1,6 @@
-fails:CGI.unescapeURIComponent decodes any percent-encoded octets to their corresponding bytes according to RFC 3986
-fails:CGI.unescapeURIComponent disregards case of characters in a percent-encoding triplet
 fails:CGI.unescapeURIComponent creates a String with the specified target Encoding
 fails:CGI.unescapeURIComponent accepts a string name of an Encoding
 fails:CGI.unescapeURIComponent uses CGI's @@accept_charset as the default target encoding
-fails:CGI.unescapeURIComponent has CGI's @@accept_charset as UTF-8 by default
 fails:CGI.unescapeURIComponent raises a TypeError with nil
 fails:CGI.unescapeURIComponent uses implicit type conversion to String
 fails:CGI.unescapeURIComponent when source string specifies octets invalid in target encoding uses source string's encoding

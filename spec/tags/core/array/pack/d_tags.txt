@@ -1,2 +1,0 @@
-fails:Array#pack with format 'D' converts a Rational to a Float
-fails:Array#pack with format 'd' converts a Rational to a Float

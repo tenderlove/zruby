@@ -1,2 +1,0 @@
-fails:String#unpack with format 'R' returns nil for remaining incomplete values after a valid one
-fails:String#unpack with format 'r' returns nil for remaining incomplete values after a valid one

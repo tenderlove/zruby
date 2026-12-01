@@ -7,6 +7,7 @@ const Error = runtime.Error;
 const RString = @import("string.zig").RString;
 const RArray = @import("array.zig").RArray;
 const Local = @import("handle.zig").Local;
+const convName = @import("object.zig").TypeSet.conversionName;
 const bignum = @import("bignum.zig");
 const RBignum = bignum.RBignum;
 const RNumeric = @import("numeric.zig").RNumeric;
@@ -64,7 +65,7 @@ fn nextDirective(rt: *Runtime, mode: []const u8, tmpl: []const u8, i: *usize) Er
     i.* += 1;
 
     const pack = std.mem.eql(u8, mode, "pack");
-    if (!pack and (code == 'x' or code == '@') and i.* < tmpl.len and tmpl[i.*] == '!') {
+    if ((code == 'x' or code == '@') and i.* < tmpl.len and tmpl[i.*] == '!') {
         i.* += 1;
         return .{ .code = code, .count = .{ .fixed = 0 }, .kind = .{ .alignment = try alignmentSize(rt, tmpl, i) } };
     }
@@ -118,22 +119,16 @@ fn nextDirective(rt: *Runtime, mode: []const u8, tmpl: []const u8, i: *usize) Er
         'M' => .qprint,
         'u' => .uu,
         'w' => .{ .varint = .ber },
-        'r' => if (pack) return unknownDirective(rt, mode, code, tmpl) else .{ .varint = .sleb },
-        'R' => if (pack) return unknownDirective(rt, mode, code, tmpl) else .{ .varint = .uleb },
+        'r' => .{ .varint = .sleb },
+        'R' => .{ .varint = .uleb },
         '@' => .at,
         'X' => .back,
-        '^' => .pos,
+        '^' => if (pack) return unknownDirective(rt, mode, code, tmpl) else .pos,
         'p', 'P' => {
             return rt.raisef(rt.eNotImplementedError, "{s} directive '{c}' is not implemented", .{ mode, code });
         },
         else => return unknownDirective(rt, mode, code, tmpl),
     };
-    switch (kind) {
-        .int, .float, .str, .nul, .utf8 => {},
-        else => if (pack) {
-            return rt.raisef(rt.eNotImplementedError, "{s} directive '{c}' is not implemented", .{ mode, code });
-        },
-    }
 
     if (i.* < tmpl.len and tmpl[i.*] == '*') {
         i.* += 1;
@@ -146,7 +141,7 @@ fn nextDirective(rt: *Runtime, mode: []const u8, tmpl: []const u8, i: *usize) Er
         n = std.math.add(usize, n, tmpl[i.*] - '0') catch return rt.raiseWith(rt.eRangeError, "pack length too big");
         any = true;
     }
-    return .{ .code = code, .count = .{ .fixed = if (any) n else @intFromBool(code != '@') }, .kind = kind };
+    return .{ .code = code, .count = .{ .fixed = if (any) n else @intFromBool(pack or code != '@') }, .kind = kind };
 }
 
 fn unknownDirective(rt: *Runtime, mode: []const u8, code: u8, tmpl: []const u8) Error {
@@ -194,21 +189,16 @@ fn alignmentSize(rt: *Runtime, tmpl: []const u8, i: *usize) Error!usize {
     };
 }
 
-/// The low 64 bits of an Integer, two's complement, the way `pack` truncates.
-fn intBits(rt: *Runtime, v: Value) Error!u64 {
-    if (v.isFixnum()) return @bitCast(v.toInt());
-    if (v.isBignum()) {
-        const big = v.cast(RBignum);
-        const low: u64 = if (big.digits().len > 0) big.digits()[0] else 0;
-        return if (big.isNegative()) 0 -% low else low;
-    }
+/// `v` as an Integer, through `to_int` for anything else.
+fn toInteger(rt: *Runtime, v: Value) Error!Value {
+    if (v.isFixnum() or v.isBignum()) return v;
     if (v.isFloat()) {
         const d = v.floatValue();
         if (std.math.isNan(d)) return rt.raiseWith(rt.eFloatDomainError, "NaN");
         if (std.math.isInf(d)) return rt.raiseWith(rt.eFloatDomainError, if (d < 0) "-Infinity" else "Infinity");
         const t = @trunc(d);
-        if (@abs(t) < 0x1p63) return @bitCast(@as(i64, @intFromFloat(t)));
-        return intBits(rt, try bignum.fromF64(rt, t));
+        if (@abs(t) < 0x1p62) return Value.fromInt(@intFromFloat(t));
+        return bignum.fromF64(rt, t);
     }
     const scope = rt.newScope();
     defer scope.release();
@@ -216,12 +206,7 @@ fn intBits(rt: *Runtime, v: Value) Error!u64 {
     const id_to_int = try rt.intern("to_int");
     if (try @import("object.zig").RObject.respondTo(rt, held.get(), Value.fromSymbolId(id_to_int), true)) {
         const converted = try rt.dispatch(id_to_int, held.get(), &.{});
-        if (converted.isFixnum()) return @bitCast(converted.toInt());
-        if (converted.isBignum()) {
-            const big = converted.cast(RBignum);
-            const low: u64 = if (big.digits().len > 0) big.digits()[0] else 0;
-            return if (big.isNegative()) 0 -% low else low;
-        }
+        if (converted.isFixnum() or converted.isBignum()) return converted;
         return rt.raisef(rt.eTypeError, "can't convert {s} into Integer ({s}#to_int gives {s})", .{
             convName(rt, held.get()),
             convName(rt, held.get()),
@@ -231,19 +216,37 @@ fn intBits(rt: *Runtime, v: Value) Error!u64 {
     return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{convName(rt, held.get())});
 }
 
+/// The low 64 bits of an Integer, two's complement, the way `pack` truncates.
+fn intBits(rt: *Runtime, v: Value) Error!u64 {
+    const int = try toInteger(rt, v);
+    if (int.isFixnum()) return @bitCast(int.toInt());
+    const big = int.cast(RBignum);
+    const low: u64 = if (big.digits().len > 0) big.digits()[0] else 0;
+    return if (big.isNegative()) 0 -% low else low;
+}
+
+/// `v` as a Float, through `to_f` for other Numerics.
 fn floatOf(rt: *Runtime, v: Value) Error!f64 {
     if (v.isFloat()) return v.floatValue();
     if (v.isFixnum()) return @floatFromInt(v.toInt());
     if (v.isBignum()) return bignum.toF64(v);
-    return rt.raisef(rt.eTypeError, "can't convert {s} into Float", .{convName(rt, v)});
-}
-
-/// What a conversion error calls `v`: nil, true and false by name, else the class.
-fn convName(rt: *Runtime, v: Value) []const u8 {
-    if (v.isNil()) return "nil";
-    if (v == Value.qtrue) return "true";
-    if (v == Value.qfalse) return "false";
-    return rt.nameOfClassOf(v);
+    if (v.isNil() or v.isTrue() or v.isFalse() or !rt.isKindOf(v, rt.cNumeric)) {
+        return rt.raisef(rt.eTypeError, "can't convert {s} into Float", .{convName(rt, v)});
+    }
+    const scope = rt.newScope();
+    defer scope.release();
+    const held = scope.holdRef(v);
+    const id_to_f = try rt.intern("to_f");
+    if (!try @import("object.zig").RObject.respondTo(rt, held.get(), Value.fromSymbolId(id_to_f), true)) {
+        return rt.raisef(rt.eTypeError, "can't convert {s} into Float", .{convName(rt, held.get())});
+    }
+    const converted = try rt.dispatch(id_to_f, held.get(), &.{});
+    if (converted.isFloat()) return converted.floatValue();
+    return rt.raisef(rt.eTypeError, "can't convert {s} into Float ({s}#to_f gives {s})", .{
+        convName(rt, held.get()),
+        convName(rt, held.get()),
+        convName(rt, converted),
+    });
 }
 
 fn putInt(out: *std.ArrayList(u8), mem: std.mem.Allocator, bits: u64, size: u8, endian: std.builtin.Endian) !void {
@@ -252,8 +255,10 @@ fn putInt(out: *std.ArrayList(u8), mem: std.mem.Allocator, bits: u64, size: u8, 
     try out.appendSlice(mem, if (endian == .little) buf[0..size] else buf[8 - size ..]);
 }
 
-/// `Primitive.rb_ary_pack(ary, fmt, buffer)`: `Array#pack`. Appends to `buffer`
-/// and returns it when one is given.
+const uu_alphabet = "`!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_".*;
+
+/// `Primitive.rb_ary_pack(ary, fmt, buffer)`: `Array#pack`. Writes into `buffer`
+/// and returns it when one is given; `@`, `X` and `x!` see what it already holds.
 pub fn builtinAryPack(rt: *Runtime, ary: Value, fmt: Value, buffer: Value) Error!Value {
     if (!buffer.isNil()) {
         if (!buffer.isString()) return rt.raisef(rt.eTypeError, "buffer must be String, not {s}", .{rt.nameOfClassOf(buffer)});
@@ -265,96 +270,263 @@ pub fn builtinAryPack(rt: *Runtime, ary: Value, fmt: Value, buffer: Value) Error
     const tmpl = scope.hold(RString, fmt);
     const buf = scope.holdRef(buffer);
 
-    // Built off the heap, so the bytes stay put while a Float-to-bignum conversion
-    // allocates. Items are re-read from the held Array each time for the same reason.
+    // Built off the heap, so the bytes stay put while conversions allocate or run
+    // Ruby. Items are re-read from the held Array each time for the same reason.
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(rt.mem);
+    if (!buffer.isNil()) try out.appendSlice(rt.mem, buffer.cast(RString).slice());
+    const base = out.items.len;
+    var enc: enum { binary, ascii, utf8 } = .ascii;
     var idx: usize = 0;
-    var any = false;
-    var is_utf8 = false;
     var i: usize = 0;
     while (try nextDirective(rt, "pack", tmpl.ptr().slice(), &i)) |dir| {
-        any = true;
-        switch (dir.kind) {
-            .nul => {
-                const n = switch (dir.count) {
-                    .star => 0,
-                    .fixed => |n| n,
-                };
-                try out.appendNTimes(rt.mem, 0, n);
+        if (dir.kind != .alignment) switch (dir.code) {
+            'U' => if (enc == .ascii) {
+                enc = .utf8;
             },
-            .str => {
-                if (idx >= items.ptr().len()) return rt.raiseWith(rt.eArgumentError, "too few arguments");
-                const from = items.ptr().slice()[idx];
-                idx += 1;
-                if (!from.isNil() and from == buf.get()) {
-                    return rt.raiseWith(rt.eArgumentError, "cannot pack buffer object into itself");
-                }
-                const s_val = if (from.isNil()) Value.qnil else if (from.isString()) from else try @import("encoding.zig").REncoding.coerceToStr(rt, from);
+            'm', 'M', 'u' => {},
+            else => enc = .binary,
+        };
+        const len: usize = switch (dir.count) {
+            .star => switch (dir.code) {
+                '@', 'X', 'x', 'u' => 0,
+                'M', 'm' => 1,
+                else => items.ptr().len() -| idx,
+            },
+            .fixed => |n| n,
+        };
+        switch (dir.kind) {
+            .alignment => |a| try out.appendNTimes(rt.mem, 0, alignPad(out.items.len - if (dir.code == '@') 0 else base, a)),
+            .nul => try out.appendNTimes(rt.mem, 0, len),
+            .back => {
+                if (len > out.items.len) return rt.raiseWith(rt.eArgumentError, "X outside of string");
+                out.shrinkRetainingCapacity(out.items.len - len);
+            },
+            .at => if (len > out.items.len)
+                try out.appendNTimes(rt.mem, 0, len - out.items.len)
+            else
+                out.shrinkRetainingCapacity(len),
+            .pos => unreachable,
+            .str, .digits => {
+                const from = try nextItem(rt, items, &idx);
+                const s_val = if (from.isNil()) from else try packStr(rt, from, buf.get());
                 const bytes: []const u8 = if (s_val.isNil()) "" else s_val.cast(RString).slice();
-                switch (dir.count) {
-                    .star => {
-                        try out.appendSlice(rt.mem, bytes);
-                        if (dir.code == 'Z') try out.append(rt.mem, 0);
-                    },
-                    .fixed => |n| {
+                const n = if (dir.count == .star) bytes.len else len;
+                switch (dir.kind) {
+                    .str => {
                         const take = @min(n, bytes.len);
                         try out.appendSlice(rt.mem, bytes[0..take]);
+                        if (dir.count == .star and dir.code == 'Z') try out.append(rt.mem, 0);
                         try out.appendNTimes(rt.mem, if (dir.code == 'A') ' ' else 0, n - take);
                     },
+                    .digits => |d| try packDigits(rt, &out, bytes, n, d.per_byte, d.high_first),
+                    else => unreachable,
                 }
             },
-            .int, .float => {
-                const n = switch (dir.count) {
-                    .star => items.ptr().len() -| idx,
-                    .fixed => |n| n,
-                };
-                for (0..n) |_| {
-                    if (idx >= items.ptr().len()) return rt.raiseWith(rt.eArgumentError, "too few arguments");
-                    const from = items.ptr().slice()[idx];
-                    idx += 1;
-                    switch (dir.kind) {
-                        .int => |k| try putInt(&out, rt.mem, try intBits(rt, from), k.size, k.endian),
-                        .float => |k| {
-                            const d = try floatOf(rt, from);
-                            const bits: u64 = if (k.size == 8) @bitCast(d) else @as(u32, @bitCast(@as(f32, @floatCast(d))));
-                            try putInt(&out, rt.mem, bits, k.size, k.endian);
-                        },
-                        else => unreachable,
-                    }
+            .int, .float, .utf8, .varint => for (0..len) |_| {
+                const from = try nextItem(rt, items, &idx);
+                switch (dir.kind) {
+                    .int => |k| try putInt(&out, rt.mem, try intBits(rt, from), k.size, k.endian),
+                    .float => |k| {
+                        const d = try floatOf(rt, from);
+                        const bits: u64 = if (k.size == 8) @bitCast(d) else @as(u32, @bitCast(@as(f32, @floatCast(d))));
+                        try putInt(&out, rt.mem, bits, k.size, k.endian);
+                    },
+                    .utf8 => {
+                        const int = try toInteger(rt, from);
+                        if (!int.isFixnum()) return rt.raiseWith(rt.eRangeError, "bignum too big to convert into 'long'");
+                        const cp = int.toInt();
+                        if (cp < 0 or cp > 0x7fff_ffff) return rt.raiseWith(rt.eRangeError, "pack(U): value out of range");
+                        try putUv(rt, &out, @intCast(cp));
+                    },
+                    .varint => |v| try packVarint(rt, &out, try toInteger(rt, from), v),
+                    else => unreachable,
                 }
             },
-            .utf8 => {
-                is_utf8 = true;
-                const n = switch (dir.count) {
-                    .star => items.ptr().len() -| idx,
-                    .fixed => |n| n,
-                };
-                for (0..n) |_| {
-                    if (idx >= items.ptr().len()) return rt.raiseWith(rt.eArgumentError, "too few arguments");
-                    const from = items.ptr().slice()[idx];
-                    idx += 1;
-                    const bits = try intBits(rt, from);
-                    const cp = std.math.cast(u21, @as(i64, @bitCast(bits))) orelse
-                        return rt.raiseWith(rt.eRangeError, "pack(U): value out of range");
-                    var ubuf: [4]u8 = undefined;
-                    const ulen = std.unicode.utf8Encode(cp, &ubuf) catch
-                        return rt.raiseWith(rt.eRangeError, "pack(U): value out of range");
-                    try out.appendSlice(rt.mem, ubuf[0..ulen]);
+            .base64, .uu => {
+                const from = try packStr(rt, try nextItem(rt, items, &idx), buf.get());
+                const bytes = from.cast(RString).slice();
+                const uu = dir.kind == .uu;
+                if (len == 0 and !uu) {
+                    try encodeLine(rt, &out, bytes, false, false);
+                    continue;
+                }
+                const line = if (len <= 2) 45 else if (len > 63 and dir.kind == .uu) 63 else len / 3 * 3;
+                var rest = bytes;
+                while (rest.len > 0) {
+                    const take = @min(line, rest.len);
+                    try encodeLine(rt, &out, rest[0..take], uu, true);
+                    rest = rest[take..];
                 }
             },
-            else => unreachable,
+            .qprint => {
+                const from = try nextItem(rt, items, &idx);
+                const s_val = try objAsString(rt, from);
+                if (s_val == buf.get()) return rt.raiseWith(rt.eArgumentError, "cannot pack buffer object into itself");
+                try qpencode(rt, &out, s_val.cast(RString).slice(), if (len <= 1) 72 else len);
+            },
         }
     }
 
-    const enc: @import("encoding.zig").Enc = if (any and !is_utf8) .ascii_8bit else .utf_8;
-    if (buf.get().isNil()) {
-        return RString.initIn(rt, out.items, rt.cString, enc);
-    }
+    const result_enc: @import("encoding.zig").Enc = if (enc == .binary) .ascii_8bit else .utf_8;
+    if (buf.get().isNil()) return RString.initIn(rt, out.items, rt.cString, result_enc);
+    try RString.setLen(rt, buf.get(), 0);
     try RString.appendRaw(rt, buf.get(), out.items);
-    if (!any or is_utf8) buf.get().setEncodingIndex(enc);
+    if (enc != .binary) buf.get().setEncodingIndex(result_enc);
     return buf.get();
 }
+
+fn nextItem(rt: *Runtime, items: Local(RArray), idx: *usize) Error!Value {
+    if (idx.* >= items.ptr().len()) return rt.raiseWith(rt.eArgumentError, "too few arguments");
+    defer idx.* += 1;
+    return items.ptr().slice()[idx.*];
+}
+
+/// A String argument, through `to_str`, that must not be the buffer itself.
+fn packStr(rt: *Runtime, from: Value, buf: Value) Error!Value {
+    const s = if (from.isString()) from else try @import("encoding.zig").REncoding.coerceToStr(rt, from);
+    if (s == buf) return rt.raiseWith(rt.eArgumentError, "cannot pack buffer object into itself");
+    return s;
+}
+
+/// `to_s`, falling back to the default `#<Foo:0x...>` form when it returns something else.
+fn objAsString(rt: *Runtime, v: Value) Error!Value {
+    if (v.isString()) return v;
+    const scope = rt.newScope();
+    defer scope.release();
+    const held = scope.holdRef(v);
+    const s = try rt.dispatch(try rt.intern("to_s"), held.get(), &.{});
+    if (s.isString()) return s;
+    return RString.anyToS(rt, held.get());
+}
+
+/// `b`/`B`/`h`/`H`: the low bit or nibble of each of `n` characters, then padding.
+fn packDigits(rt: *Runtime, out: *std.ArrayList(u8), bytes: []const u8, n: usize, per_byte: u4, high_first: bool) Error!void {
+    const take = @min(n, bytes.len);
+    const width: usize = 8 / @as(usize, per_byte);
+    const start = out.items.len;
+    try out.appendNTimes(rt.mem, 0, (take + per_byte - 1) / per_byte);
+    for (bytes[0..take], 0..) |c, k| {
+        const v: u8 = if (per_byte == 8) c & 1 else if (std.ascii.isAlphabetic(c)) ((c & 15) + 9) & 15 else c & 15;
+        const slot = k % per_byte;
+        const shift: u3 = @intCast(if (high_first) 8 - width * (slot + 1) else width * slot);
+        out.items[start + k / per_byte] |= v << shift;
+    }
+    // Past the end of the string, padding is counted oddly, but that is what Ruby writes.
+    if (n > bytes.len) {
+        const pad = if (per_byte == 8) (n - bytes.len + 1) / 2 else (n + 1) / 2 - (bytes.len + 1) / 2;
+        try out.appendNTimes(rt.mem, 0, pad);
+    }
+}
+
+/// `U`: up to the old six-byte forms, so not std.unicode.
+fn putUv(rt: *Runtime, out: *std.ArrayList(u8), uv: u32) Error!void {
+    if (uv < 0x80) return out.append(rt.mem, @intCast(uv));
+    const n: u5 = if (uv < 0x800) 2 else if (uv < 0x10000) 3 else if (uv < 0x200000) 4 else if (uv < 0x4000000) 5 else 6;
+    const lead = [_]u8{ 0, 0, 0xc0, 0xe0, 0xf0, 0xf8, 0xfc };
+    try out.append(rt.mem, lead[n] | @as(u8, @intCast(uv >> (6 * (n - 1)))));
+    var k: u5 = n - 1;
+    while (k > 0) {
+        k -= 1;
+        try out.append(rt.mem, 0x80 | @as(u8, @intCast((uv >> (6 * k)) & 0x3f)));
+    }
+}
+
+/// `w` and `r`/`R`: 7 bits a byte, the top bit set on all but the last.
+fn packVarint(rt: *Runtime, out: *std.ArrayList(u8), int: Value, kind: @FieldType(Kind, "varint")) Error!void {
+    var small: [1]bignum.Digit = undefined;
+    const negative, const mag: []const bignum.Digit = if (int.isFixnum()) blk: {
+        const v = int.toInt();
+        small[0] = @abs(v);
+        break :blk .{ v < 0, &small };
+    } else .{ int.cast(RBignum).isNegative(), int.cast(RBignum).digits() };
+    if (negative) switch (kind) {
+        .ber => return rt.raiseWith(rt.eArgumentError, "can't compress negative numbers"),
+        .uleb => return rt.raiseWith(rt.eArgumentError, "can't encode negative numbers in ULEB128"),
+        .sleb => {},
+    };
+
+    var top = mag.len;
+    while (top > 0 and mag[top - 1] == 0) top -= 1;
+    const bit_len = if (top == 0) 0 else top * 64 - @clz(mag[top - 1]);
+    const groups = @max(1, (bit_len + 6) / 7);
+    // A signed value whose top group is full needs one more for its sign.
+    const extra = kind == .sleb and bit_len > 0 and bit_len % 7 == 0;
+
+    // Two's complement for a negative `r`, with room for every group.
+    const words = try rt.mem.alloc(bignum.Digit, top + 1);
+    defer rt.mem.free(words);
+    @memset(words, 0);
+    @memcpy(words[0..top], mag[0..top]);
+    if (negative) {
+        var carry: u1 = 1;
+        for (words) |*w| {
+            const sum = @addWithOverflow(~w.*, carry);
+            w.* = sum[0];
+            carry = sum[1];
+        }
+    }
+    const start = out.items.len;
+    for (0..groups) |g| {
+        const k = if (kind == .ber) groups - 1 - g else g;
+        const bit = k * 7;
+        var v = words[bit / 64] >> @intCast(bit % 64);
+        if (bit % 64 > 57) v |= words[bit / 64 + 1] << @intCast(64 - bit % 64);
+        try out.append(rt.mem, @as(u8, @truncate(v)) & 0x7f);
+    }
+    if (extra) try out.append(rt.mem, if (negative) 0x7f else 0);
+    for (out.items[start .. out.items.len - 1]) |*b| b.* |= 0x80;
+}
+
+/// One line of `m`, or of `u` with its length character first. Not std.base64:
+/// uuencoding pads with '`', which is also in its alphabet.
+fn encodeLine(rt: *Runtime, out: *std.ArrayList(u8), bytes: []const u8, uu: bool, newline: bool) Error!void {
+    const table = if (uu) uu_alphabet else std.base64.standard_alphabet_chars;
+    const pad: u8 = if (uu) '`' else '=';
+    if (uu) try out.append(rt.mem, @intCast(bytes.len + ' '));
+    var k: usize = 0;
+    while (k < bytes.len) : (k += 3) {
+        const b0 = bytes[k];
+        const b1: u8 = if (k + 1 < bytes.len) bytes[k + 1] else 0;
+        const b2: u8 = if (k + 2 < bytes.len) bytes[k + 2] else 0;
+        try out.appendSlice(rt.mem, &.{
+            table[b0 >> 2],
+            table[((b0 << 4) & 0o60) | (b1 >> 4)],
+            if (k + 1 < bytes.len) table[((b1 << 2) & 0o74) | (b2 >> 6)] else pad,
+            if (k + 2 < bytes.len) table[b2 & 0o77] else pad,
+        });
+    }
+    if (newline) try out.append(rt.mem, '\n');
+}
+
+/// `M`: quoted-printable, a soft line break once a line passes `width`.
+fn qpencode(rt: *Runtime, out: *std.ArrayList(u8), bytes: []const u8, width: usize) Error!void {
+    var n: usize = 0;
+    var prev: ?u8 = null;
+    for (bytes) |c| {
+        if (c > 126 or (c < 32 and c != '\n' and c != '\t') or c == '=') {
+            try out.appendSlice(rt.mem, &.{ '=', "0123456789ABCDEF"[c >> 4], "0123456789ABCDEF"[c & 15] });
+            n += 3;
+            prev = null;
+        } else if (c == '\n') {
+            if (prev == ' ' or prev == '\t') try out.appendSlice(rt.mem, "=\n");
+            try out.append(rt.mem, c);
+            n = 0;
+            prev = c;
+        } else {
+            try out.append(rt.mem, c);
+            n += 1;
+            prev = c;
+        }
+        if (n > width) {
+            try out.appendSlice(rt.mem, "=\n");
+            n = 0;
+            prev = '\n';
+        }
+    }
+    if (n > 0) try out.appendSlice(rt.mem, "=\n");
+}
+
 
 fn readBits(bytes: []const u8, size: u8, endian: std.builtin.Endian) u64 {
     var buf: [8]u8 = @splat(0);
@@ -822,6 +994,26 @@ test "pack raises on a bad directive, a missing item, or an item of the wrong ki
     try testing.expectEqualStrings(
         \\[[ArgumentError, "unknown pack directive 'y' in 'y'"], [ArgumentError, "'!' allowed only after types sSiIlLqQjJ"], [ArgumentError, "too few arguments"], [RangeError, "Can't use both '<' and '>'"], [TypeError, "no implicit conversion of nil into Integer"], [TypeError, "no implicit conversion of String into Integer"], [TypeError, "can't convert nil into Float"], [TypeError, "no implicit conversion of Integer into String"], [ArgumentError, "cannot pack buffer object into itself"]]
     , v.cast(RString).slice());
+}
+
+test "pack encodes bits, hex, base64, uuencode, quoted-printable, varints and moves" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\[[["1010", "a1"], "B*H*"], [["hello"], "m"], [["hello"], "u"], [["a=\tb \n"], "M"],
+        \\ [[128, -64, 2**64], "wrR"], [[0x3042], "U"], [[1, 2, 3], "CCX2C@5"]].map do |a, f|
+        \\  a.pack(f)
+        \\end.inspect
+    );
+    try testing.expectEqualStrings(
+        \\["\xA0\xA1", "aGVsbG8=\n", "%:&5L;&\\`\n", "a=3D\tb =\n\n", "\x81\x00\xC0\x7F\x80\x80\x80\x80\x80\x80\x80\x80\x80\x02", "あ", "\x03\x00\x00\x00\x00"]
+    , v.cast(RString).slice());
+
+    // `@` is absolute in the buffer, so it cuts what was there.
+    const at = try vm.evalString(mem, "[1].pack(\"@2C\", buffer: +\"abcd\").inspect");
+    try testing.expectEqualStrings("\"ab\\u0001\"", at.cast(RString).slice());
 }
 
 test "String#unpack decodes the string, encoding and moving directives" {

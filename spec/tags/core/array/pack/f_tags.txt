@@ -1,2 +1,0 @@
-fails:Array#pack with format 'F' encodes a rational as a float
-fails:Array#pack with format 'f' encodes a rational as a float
