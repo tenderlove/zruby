@@ -1,2 +1,0 @@
-fails:String#+@ if file has "frozen_string_literal: true" magic comment returns mutable copy of a literal
-fails:String#+@ if file has no frozen_string_literal magic comment returns mutable copy of a literal

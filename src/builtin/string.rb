@@ -58,6 +58,7 @@ class String
     Primitive.coerce_to(capacity, :long) unless capacity.nil?
     replace(str) unless unspecified
     force_encoding(encoding) unless encoding.nil?
+    self
   end
 
   # @frozen

@@ -1169,6 +1169,29 @@ pub fn objCloneSingletonClass(rt: *Runtime, dest_val: Value, orig_val: Value) Er
         const ct = try om.ptr().constTable().cast(IdTable).clone(rt);
         rt.heap.publishRef(dest_meta.get(), &dest_meta.ptr().constants, ct);
     }
+
+    // Modules mixed into the singleton class, nearest first; prepends sit above its
+    // origin iclass.
+    const prepends = scope.holdRef(try rt.newArray(0));
+    const includes = scope.holdRef(try rt.newArray(0));
+    var past_origin = !om.ptr().getOrigin().isHeapObject();
+    var p = om.ptr().getSuper();
+    while (p.isIClass()) : (p = p.cast(class.RClass).getSuper()) {
+        const mod = p.resolveIClass();
+        if (mod == om.get()) {
+            past_origin = true;
+            continue;
+        }
+        const list = if (past_origin) includes else prepends;
+        // Holds `p` across the push, which can move it.
+        const node = scope.holdRef(p);
+        try list.get().cast(RArray).push(rt, mod);
+        p = node.get();
+    }
+    var i = prepends.get().cast(RArray).len();
+    while (i > 0) : (i -= 1) try rt.prependModule(dest_meta.get(), prepends.get().cast(RArray).slice()[i - 1]);
+    i = includes.get().cast(RArray).len();
+    while (i > 0) : (i -= 1) try rt.includeModule(dest_meta.get(), includes.get().cast(RArray).slice()[i - 1]);
     return dest.get();
 }
 

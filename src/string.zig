@@ -829,8 +829,11 @@ pub const RString = extern struct {
         const scope = rt.newScope();
         defer scope.release();
         const held_dst = scope.holdRef(dst);
-        const held_src = scope.holdRef(src);
-        try RString.appendRaw(rt, held_dst.get(), held_src.get().cast(RString).slice());
+        // `appendRaw` can allocate before it copies, which would move `src` out from
+        // under a slice of it.
+        const bytes = try rt.mem.dupe(u8, src.cast(RString).slice());
+        defer rt.mem.free(bytes);
+        try RString.appendRaw(rt, held_dst.get(), bytes);
         if (held_dst.get().cachedCoderange() != .unknown) held_dst.get().setCoderange(.unknown);
         return held_dst.get();
     }
@@ -1278,8 +1281,25 @@ pub const RString = extern struct {
         return Value.fromSymbolId(try rt.internWithEncoding(recv.cast(RString).slice(), recv.encodingIndex()));
     }
 
-    fn strDup(rt: *Runtime, recv: Value) Error!Value {
+    fn strCopy(rt: *Runtime, recv: Value) Error!Value {
         return try RString.initFrom(rt, recv, rt.realClassOf(recv));
+    }
+
+    /// A subclass or a string with ivars goes the `Object#dup` way, through
+    /// `initialize_dup`.
+    fn strDup(rt: *Runtime, recv: Value) Error!Value {
+        const shape = recv.header().shape();
+        const bare = rt.realClassOf(recv) == rt.cString and
+            (shape.layout == .none or rt.shared.shapes.at(shape.id).field_count == 0);
+        if (bare) return strCopy(rt, recv);
+        const id = try rt.intern("initialize_dup");
+        const scope = rt.newScope();
+        defer scope.release();
+        const orig = scope.holdRef(recv);
+        const d = scope.holdRef(try RClass.classAllocate(rt, rt.realClassOf(orig.get())));
+        _ = try object.objInitCopy(rt, d.get(), orig.get());
+        _ = try rt.funcall(d.get(), id, &.{orig.get()});
+        return d.get();
     }
 
     /// `String#+@`: a mutable version of the string — a copy when it is frozen, and
@@ -1288,7 +1308,7 @@ pub const RString = extern struct {
     /// no analogue here.
     fn strUplus(rt: *Runtime, recv: Value) Error!Value {
         if (!recv.isFrozen()) return recv;
-        return strDup(rt, recv);
+        return strCopy(rt, recv);
     }
 
     /// `String#-@`: a frozen version, the string itself when it already is one. CRuby
@@ -1297,7 +1317,7 @@ pub const RString = extern struct {
         if (recv.isFrozen()) return recv;
         const scope = rt.newScope();
         defer scope.release();
-        const copy = scope.holdRef(try strDup(rt, recv));
+        const copy = scope.holdRef(try strCopy(rt, recv));
         try object.freeze(rt, copy.get());
         return copy.get();
     }
@@ -1905,6 +1925,31 @@ test "String's alias names share one method, and bytes and chars yield to a bloc
     );
     try testing.expectEqualStrings(
         \\[true, true, true, [97, 98, "a", "b"], [97, 98], ["a", "b"]]
+    , out.cast(RString).slice());
+}
+
+test "String#dup of a subclass or a string with ivars goes through initialize_dup, and clone keeps singleton mixins" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\module M; def m = :m; end
+        \\module P; def m = [:p, super]; end
+        \\class S < String
+        \\  def initialize_copy o
+        \\    @copied = o
+        \\  end
+        \\end
+        \\s = S.new "abc"
+        \\class << s; include M; prepend P; end
+        \\t = +"x"
+        \\t.instance_variable_set :@a, 1
+        \\d = s.dup
+        \\[d, d.instance_variable_get(:@copied).equal?(s), t.dup.instance_variable_get(:@a), s.clone.m, "a".freeze.send(:initialize).frozen?].inspect
+    );
+    try testing.expectEqualStrings(
+        \\["", true, 1, [:p, :m], true]
     , out.cast(RString).slice());
 }
 
