@@ -143,18 +143,21 @@ pub const REncoding = struct {
         if (indexOf(arg)) |idx| return of(rt, idx);
         const s = try coerceToStr(rt, arg);
         const n = s.cast(RString).slice();
+        if (special(rt, n)) |enc| return enc;
+        return of(rt, fromName(n) orelse
+            return rt.raisef(rt.eArgumentError, "unknown encoding name - {s}", .{n}));
+    }
+
+    /// The encoding a special name stands for; nil for "internal" when no default is set.
+    fn special(rt: *Runtime, n: []const u8) ?Value {
         if (std.ascii.eqlIgnoreCase(n, "locale")) {
-            const charmap = rt.locale_charmap_str.cast(RString).slice();
-            return of(rt, fromName(charmap) orelse .utf_8);
+            return of(rt, fromName(rt.locale_charmap_str.cast(RString).slice()) orelse .utf_8);
         }
         if (std.ascii.eqlIgnoreCase(n, "external") or std.ascii.eqlIgnoreCase(n, "filesystem")) {
             return rt.shared.defaultExternal();
         }
-        if (std.ascii.eqlIgnoreCase(n, "internal")) {
-            return rt.shared.defaultInternal();
-        }
-        return of(rt, fromName(n) orelse
-            return rt.raisef(rt.eArgumentError, "unknown encoding name - {s}", .{n}));
+        if (std.ascii.eqlIgnoreCase(n, "internal")) return rt.shared.defaultInternal();
+        return null;
     }
 
     pub fn coerceToStr(rt: *Runtime, arg: Value) Error!Value {
@@ -181,6 +184,7 @@ pub const REncoding = struct {
         if (indexOf(arg)) |idx| return idx;
         const s = try coerceToStr(rt, arg);
         const n = s.cast(RString).slice();
+        if (special(rt, n)) |enc| return indexOf(enc) orelse .ascii_8bit;
         return fromName(n) orelse
             rt.raisef(rt.eArgumentError, "unknown encoding name - {s}", .{n});
     }
@@ -397,8 +401,12 @@ pub const REncoding = struct {
         if (recv.isFrozen()) {
             return rt.raisef(rt.eFrozenError, "can't modify frozen String: {s}", .{recv.cast(RString).slice()});
         }
-        recv.forceEncoding(try coerceEnc(rt, arg));
-        return recv;
+        const scope = rt.newScope();
+        defer scope.release();
+        const held = scope.holdRef(recv);
+        const enc = try coerceEnc(rt, arg);
+        held.get().forceEncoding(enc);
+        return held.get();
     }
 
     /// `String#valid_encoding?`
@@ -549,14 +557,7 @@ pub const REncoding = struct {
         if (indexOf(arg)) |idx| return .{ .idx = idx, .name = name(idx) };
         const s = try coerceToStr(rt, arg);
         const n = s.cast(RString).slice();
-        const idx: ?Index = if (std.ascii.eqlIgnoreCase(n, "locale"))
-            fromName(rt.locale_charmap_str.cast(RString).slice()) orelse .utf_8
-        else if (std.ascii.eqlIgnoreCase(n, "external") or std.ascii.eqlIgnoreCase(n, "filesystem"))
-            indexOf(rt.shared.defaultExternal())
-        else if (std.ascii.eqlIgnoreCase(n, "internal"))
-            indexOf(rt.shared.defaultInternal())
-        else
-            fromName(n);
+        const idx: ?Index = if (special(rt, n)) |enc| indexOf(enc) else fromName(n);
         if (idx) |i| return .{ .idx = i, .name = name(i) };
         const owned = try rt.mem.dupe(u8, n);
         return .{ .idx = null, .name = owned, .owned = owned };
@@ -1152,6 +1153,22 @@ test "force_encoding accepts only UTF-8 and binary, and US-ASCII means UTF-8" {
     );
     try testing.expectEqualStrings(
         \\[[ArgumentError, "a String is UTF-8 or ASCII-8BIT; convert Shift_JIS bytes with encode(\"UTF-8\", \"Shift_JIS\")"], #<Encoding:UTF-8>, #<Encoding:BINARY (ASCII-8BIT)>, true, "Shift_JIS"]
+    , out.cast(RString).slice());
+}
+
+test "force_encoding resolves the special names, and an unset internal means binary" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\Encoding.default_internal = nil
+        \\unset = (+"a").force_encoding("internal").encoding
+        \\Encoding.default_internal = "UTF-8"
+        \\[unset, (+"a").force_encoding("internal").encoding, (+"a").force_encoding("external").encoding].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[#<Encoding:BINARY (ASCII-8BIT)>, #<Encoding:UTF-8>, #<Encoding:UTF-8>]
     , out.cast(RString).slice());
 }
 

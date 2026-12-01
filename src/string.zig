@@ -111,9 +111,35 @@ pub const RString = extern struct {
         return Value.fromBool(res.isTruthy());
     }
 
-    fn strCmp(_: *Runtime, recv: Value, other: Value) Error!Value {
-        if (!other.isString()) return Value.qnil;
-        return Value.fromInt(switch (std.mem.order(u8, recv.cast(RString).slice(), other.cast(RString).slice())) {
+    fn strCmp(rt: *Runtime, recv: Value, other: Value) Error!Value {
+        if (other.isString()) return byteOrder(recv, other);
+        const scope = rt.newScope();
+        defer scope.release();
+        const self_h = scope.holdRef(recv);
+        const other_h = scope.holdRef(other);
+        const id_to_str = try rt.intern("to_str");
+        if (try object.RObject.respondTo(rt, other_h.get(), Value.fromSymbolId(id_to_str), true)) {
+            const s = try rt.dispatch(id_to_str, other_h.get(), &.{});
+            if (s.isString()) return byteOrder(self_h.get(), s);
+            if (!s.isNil()) {
+                const cname = rt.nameOfClassOf(other_h.get());
+                return rt.raisef(rt.eTypeError, "can't convert {s} into String ({s}#to_str gives {s})", .{ cname, cname, rt.nameOfClassOf(s) });
+            }
+        }
+        const mid = Value.fromSymbolId(try rt.intern("<=>"));
+        if (!try object.RObject.respondTo(rt, other_h.get(), mid, true)) return Value.qnil;
+        // `other <=> self`, negated; an `other` that turns around and asks us again gets nil.
+        const ec = rt.current_thread.cast(@import("thread.zig").RThread).state.?.ec();
+        if (!try ec.recursionPush(rt.mem, mid, self_h.get(), other_h.get())) return Value.qnil;
+        defer ec.recursionPop(mid, self_h.get(), other_h.get());
+        const r = scope.holdRef(try rt.dispatch(mid.toSymbolId(), other_h.get(), &.{self_h.get()}));
+        if (r.get().isNil()) return Value.qnil;
+        const c = try @import("compar.zig").builtinCmpint(rt, r.get(), other_h.get(), self_h.get());
+        return Value.fromInt(-c.toInt());
+    }
+
+    fn byteOrder(a: Value, b: Value) Value {
+        return Value.fromInt(switch (std.mem.order(u8, a.cast(RString).slice(), b.cast(RString).slice())) {
             .lt => -1,
             .eq => 0,
             .gt => 1,
@@ -1844,6 +1870,24 @@ test "String#hash reads the bytes it is given" {
 }
 
 const Process = @import("process.zig").Process;
+
+test "String#<=> converts with to_str or negates the other side's <=>" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\s = Object.new; def s.to_str; "aaa"; end
+        \\c = Object.new; def c.<=> x; -1; end
+        \\inv = Object.new; def inv.<=> x; x <=> self; end
+        \\bad = Object.new; def bad.to_str; 1; end
+        \\err = begin; "abc" <=> bad; rescue => e; e.message; end
+        \\["abc" <=> s, "abc" <=> c, "abc" <=> inv, "abc" <=> Object.new, err].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[1, 1, nil, nil, "can't convert Object into String (Object#to_str gives Integer)"]
+    , out.cast(RString).slice());
+}
 
 test "String#+ derives the result encoding and range from its operands" {
     const mem = testing.allocator;

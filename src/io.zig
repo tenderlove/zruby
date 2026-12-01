@@ -2033,13 +2033,9 @@ pub fn cPath(rt: *Runtime, v: Value, buf: *[std.fs.max_path_bytes]u8) Error![]co
     return buf[0..path.len];
 }
 
-/// One `struct stat` field as a Fixnum. `ino`, `dev` and `size` are 64 bits wide on
-/// some platforms, so the fit is checked rather than assumed.
-fn statNum(rt: *Runtime, comptime name: []const u8, v: anytype) Error!Value {
-    const i = std.math.cast(i64, v) orelse
-        return rt.raiseWith(rt.eNotImplementedError, "stat " ++ name ++ " needs a Bignum");
-    return Value.fromIntChecked(i) orelse
-        rt.raiseWith(rt.eNotImplementedError, "stat " ++ name ++ " needs a Bignum");
+/// One `struct stat` field; `ino` and `dev` can need a Bignum.
+fn statNum(rt: *Runtime, v: anytype) Error!Value {
+    return @import("bignum.zig").RBignum.fromI128(rt, v);
 }
 
 const Timespec = struct { sec: i64, nsec: i64 };
@@ -2287,26 +2283,21 @@ pub fn builtinFileStat(rt: *Runtime, path_arg: Value, follow: Value) Error!Value
         }
     }
 
-    return tuple(rt, &.{
-        try statNum(rt, "dev", st.dev),
-        try statNum(rt, "ino", st.ino),
-        try statNum(rt, "mode", st.mode),
-        try statNum(rt, "nlink", st.nlink),
-        try statNum(rt, "uid", st.uid),
-        try statNum(rt, "gid", st.gid),
-        try statNum(rt, "rdev", st.rdev),
-        try statNum(rt, "size", st.size),
-        try statNum(rt, "blksize", st.blksize),
-        try statNum(rt, "blocks", st.blocks),
-        try statNum(rt, "atime_sec", st.atime.sec),
-        try statNum(rt, "atime_nsec", st.atime.nsec),
-        try statNum(rt, "mtime_sec", st.mtime.sec),
-        try statNum(rt, "mtime_nsec", st.mtime.nsec),
-        try statNum(rt, "ctime_sec", st.ctime.sec),
-        try statNum(rt, "ctime_nsec", st.ctime.nsec),
-        if (st.birthtime) |b| try statNum(rt, "birthtime_sec", b.sec) else Value.qnil,
-        if (st.birthtime) |b| try statNum(rt, "birthtime_nsec", b.nsec) else Value.qnil,
-    });
+    const fields = .{
+        st.dev,       st.ino,        st.mode,       st.nlink,      st.uid,        st.gid,
+        st.rdev,      st.size,       st.blksize,    st.blocks,     st.atime.sec,  st.atime.nsec,
+        st.mtime.sec, st.mtime.nsec, st.ctime.sec,  st.ctime.nsec,
+    };
+    const arr = scope.holdRef(try RArray.init(rt, fields.len + 2, rt.cArray));
+    inline for (fields) |f| {
+        const v = try statNum(rt, f);
+        arr.get().cast(RArray).pushPresized(rt.heap, v);
+    }
+    for ([_]?i64{ if (st.birthtime) |b| b.sec else null, if (st.birthtime) |b| b.nsec else null }) |b| {
+        const v = if (b) |x| try statNum(rt, x) else Value.qnil;
+        arr.get().cast(RArray).pushPresized(rt.heap, v);
+    }
+    return arr.get();
 }
 
 /// `Primitive.rb_file_stat_mode(file, follow)` -> the mode of `file` (of a symlink itself
@@ -2323,7 +2314,7 @@ pub fn builtinFileStatMode(rt: *Runtime, file: Value, follow: Value) Error!Value
         const rio = file.cast(RIO);
         if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
         if (try statBlocking(rt, .{ .fd = rio.fd }, &st) != .SUCCESS) return Value.qnil;
-        return statNum(rt, "mode", st.mode);
+        return statNum(rt, st.mode);
     }
 
     // The type check is `cPath`'s, but not its length check: a path too long to hold
@@ -2338,7 +2329,7 @@ pub fn builtinFileStatMode(rt: *Runtime, file: Value, follow: Value) Error!Value
     const z: [*:0]const u8 = @ptrCast(&pathbuf);
     const target: StatTarget = if (follow.isTruthy()) .{ .path = z } else .{ .lpath = z };
     if (try statBlocking(rt, target, &st) != .SUCCESS) return Value.qnil;
-    return statNum(rt, "mode", st.mode);
+    return statNum(rt, st.mode);
 }
 
 /// `Primitive.rb_process_ids` -> `[uid, euid, gid, egid]`. The permission predicates
@@ -2347,10 +2338,10 @@ pub fn builtinFileStatMode(rt: *Runtime, file: Value, follow: Value) Error!Value
 /// the answer.
 pub fn builtinProcessIds(rt: *Runtime) Error!Value {
     return tuple(rt, &.{
-        try statNum(rt, "uid", std.c.getuid()),
-        try statNum(rt, "euid", std.c.geteuid()),
-        try statNum(rt, "gid", std.c.getgid()),
-        try statNum(rt, "egid", std.c.getegid()),
+        try statNum(rt, std.c.getuid()),
+        try statNum(rt, std.c.geteuid()),
+        try statNum(rt, std.c.getgid()),
+        try statNum(rt, std.c.getegid()),
     });
 }
 
@@ -2362,7 +2353,7 @@ pub fn builtinProcessGroups(rt: *Runtime) Error!Value {
     const n = getgroups(list.len, &list);
     if (n < 0) return errno.raise(rt, std.c.errno(n), "getgroups", null);
     var vals: [256]Value = undefined;
-    for (list[0..@intCast(n)], 0..) |g, i| vals[i] = try statNum(rt, "gid", g);
+    for (list[0..@intCast(n)], 0..) |g, i| vals[i] = try statNum(rt, g);
     return tuple(rt, vals[0..@intCast(n)]);
 }
 
@@ -2965,7 +2956,7 @@ pub fn builtinDevSplit(rt: *Runtime, dev_arg: Value) Error!Value {
         },
         else => .{ (dev >> 24) & 0xff, dev & 0xffffff },
     };
-    return tuple(rt, &.{ try statNum(rt, "dev", major), try statNum(rt, "dev", minor) });
+    return tuple(rt, &.{ try statNum(rt, major), try statNum(rt, minor) });
 }
 
 pub fn builtinFileUmask(rt: *Runtime, mask_arg: Value) Error!Value {
@@ -3660,6 +3651,20 @@ test "File.stat raises for a path that is not there" {
     try testing.expectEqualStrings(
         \\[Errno::ENOENT, 2, "No such file or directory @ rb_file_s_stat - /nonexistent/zruby/path"]
     , v.cast(RString).slice());
+}
+
+test "stat on a pipe returns its inode even past the Fixnum range" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // macOS hands pipes inode numbers above 2**62.
+    const v = try vm.evalString(mem,
+        \\r, w = IO.pipe
+        \\st = r.stat
+        \\[st.pipe?, st.ino.is_a?(Integer), st.ino > 0].inspect
+    );
+    try testing.expectEqualStrings("[true, true, true]", v.cast(RString).slice());
 }
 
 test "a stat compares against a stat, and against nothing else" {

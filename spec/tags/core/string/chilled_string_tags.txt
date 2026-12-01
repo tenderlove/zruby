@@ -1,6 +1,0 @@
-fails:chilled String chilled string literals #+@ returns a different instance
-fails:chilled String chilled string literals #clone preserves chilled status
-fails:chilled String chilled string literals mutation emits a warning
-fails:chilled String chilled string literals mutation emits a warning for concatenated strings
-fails:chilled String chilled string literals mutation emits a warning on singleton_class creation
-fails:chilled String chilled string literals mutation emits a warning on instance variable assignment
