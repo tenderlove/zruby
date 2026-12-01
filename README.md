@@ -20,11 +20,30 @@ Expect it to be VERY compatible with commonly used code and idioms, and incompat
 
 ZRuby is slower than CRuby today, but I plan on making it faster over time!
 
-## Compiling and Running Tests
+## Getting Started
 
-ZRuby depends on Ruby to generate Prism templates, so you need a Ruby installation.
-A stock Ruby is enough.
-MMtk uses Rust, so you need cargo if you want to use the mmtk GC.
+### Requirements
+
+* [Zig](https://ziglang.org/download/) master.  ZRuby tracks Zig's development branch, so a tagged release probably won't work.
+* Ruby, to generate the Prism templates at build time.
+* Rust and cargo, but only if you want the MMTk collector.
+
+ZRuby is developed on macOS (arm64), and CI also runs on x86_64 Linux.
+Other platforms probably don't work yet.
+
+### Building
+
+```
+$ git clone --recursive https://github.com/tenderlove/zruby.git
+$ cd zruby
+$ zig build -Doptimize=ReleaseFast
+```
+
+If you already cloned without `--recursive`, run `git submodule update --recursive --init`.
+
+The binary ends up in `zig-out/bin/zruby`.
+
+### Running Tests
 
 I recommend running tests like this:
 
@@ -32,7 +51,7 @@ I recommend running tests like this:
 $ zig build test -Doptimize=ReleaseSafe
 ```
 
-The interpreter boot process will use a Zig allocator when allocating a Ruby object, and since the boot process allocates tons of Ruby objects, running without `-Doptimize=ReleaseSafe` will make the tests extremely slow.
+Boot allocates a lot of Ruby objects, so Debug builds make the tests several times slower.
 
 CRuby's bootstrap tests run against ZRuby too, from the `test/cruby` submodule:
 
@@ -45,13 +64,19 @@ Assertions listed in `test/btest/known_failures.txt` are skipped, so the step fa
 
 ## Running Code
 
-You can run code with the "run" command like this:
+`zruby` runs code like `ruby` does:
 
 ```
-$ zig build run -- run -e'puts :hi'
+$ zruby file.rb
+$ zruby -e 'puts :hi'
 ```
 
-ZRuby also has a "compile" command that will output HIR, LIR, and control flow graphs in ASCII or IONGraph (which you can graph [here](https://mozilla-spidermonkey.github.io/iongraph/)).
+It also has a few subcommands:
+
+* `zruby run`: run a file or `-e` script.
+* `zruby compile`: print the HIR, LIR, and control flow graphs in ASCII or IONGraph (which you can graph [here](https://mozilla-spidermonkey.github.io/iongraph/)), for example `zruby compile --hir file.rb`.
+* `zruby profile`: run a script under the sampling profiler.
+* `zruby fmt`: format Ruby code (see below).
 
 ## Formatting Code
 
@@ -148,6 +173,26 @@ If you want them to not be frozen, you need to opt in by adding `# frozen_string
 
 ZRuby doesn't support `ruby2_keywords`.  You can call `ruby2_keywords`, but it doesn't do anything.
 
+### RBS comments are enforced
+
+RBS comments (`#: (Integer) -> String`) in your code are enforced.
+When possible, RBS types are enforced at compile time, otherwise they will be checked at runtime, and a failed check is a fatal error that can't be rescued.
+In CRuby these comments do nothing, so a gem with a wrong annotation works fine there and crashes in ZRuby.
+See [Types](#types) for details.
+
+### Builtin methods can't be redefined
+
+Most core methods can't be monkey patched.
+I'm starting conservatively and annotating most methods as "not redefinable", but I think this restriction can be loosened.
+The reason for disallowing monkey patching is so that the compiler can make optimizations based on assumptions about what will happen at runtime.
+For example, ZRuby can do constant folding because it doesn't allow `Integer#+` to be redefined.
+See [Monkey Patch Restrictions](#monkey-patch-restrictions).
+
+### C extensions
+
+C extension support is experimental, but seems to be working.
+Extensions have to be compiled against ZRuby's own `ruby.h`, and extensions built for CRuby won't load.
+
 ## Architecture
 
 ### Interpreter
@@ -156,7 +201,7 @@ ZRuby has a bytecode interpreter that uses a stack and registers with an RTL rep
 When possible, the interpreter tries to emulate a real CPU, so registers are reused between frames (unlike Lua).
 
 The interpreter uses 19 registers (16 allocatable, 3 scratch), all of them are caller saved (at the moment).
-I may add caller saved registers at some point, I just haven't bothered for now.
+I may add callee saved registers at some point, I just haven't bothered for now.
 
 Instructions are fixed width, 64 bit integers.
 
@@ -188,8 +233,9 @@ end
 
 All methods in the builtin classes should have RBS comments.
 
-If you add types to your code, they will be enforced at runtime.
-For example, the following code will raise an exception:
+If you add types to your code, they will be enforced at compile time if possible, otherwise they will be enforced at runtime.
+A failed check is a fatal error, not an exception, so it can't be rescued.
+For example, the following code is a fatal error:
 
 ```ruby
 class Person
@@ -204,6 +250,8 @@ Person.new.name
 
 If you declare parameter types and return types, they will be enforced.
 If you don't declare types, then it behaves like normal Ruby and nothing is enforced.
+
+### Frozen and Final methods
 
 You can specify that certain methods can't be monkeypatched by using `@frozen`.
 For example the following code will raise an exception when you try to redefine the `name` method:
@@ -258,28 +306,33 @@ If you really want to redefine built-ins, you can, but you have to pass an envir
 
 ### GC
 
-As mentioned above, there is a dummy GC but also an MMTk integration too.
+ZRuby has two collectors, and both of them move objects.
+The default is a simple semi-space copying collector written in Zig, meant for testing.
+The real collector is [MMTk](https://www.mmtk.io).
 To build with MMTk, do `zig build -Dgc=mmtk`.
-
-### Regular Expressions
-
-I didn't want to build my own regular expression engine, so ZRuby embeds Onigmo from CRuby.
 
 ### Threads
 
 ZRuby doesn't have a GVL.
-Instead, it is single threaded and uses green threads.
-The plan (it's not fully implemented) is to make all IO operations non-blocking and have them call in to the thread scheduler.
-User code will look blocking (so calling `file.read` will look like a blocking operation), but should yield back to the thread scheduler.
+Instead, Ruby threads are green threads, and each Ractor runs its threads on a single OS thread.
+IO is non-blocking under the hood (kqueue on macOS, epoll on Linux) and calls in to the thread scheduler.
+User code looks blocking (so calling `file.read` looks like a blocking operation), but it yields to other threads while it waits.
 
-When Ractors are supported, they will be the only thing that provides true CPU parallelization.
-Until Ractors are implemented, ZRuby will be more like Node.
+Ractors are the only way to get true CPU parallelism.
 
-## Getting started
+### Regular Expressions
 
-First, clone this repo, then
+I didn't want to build my own regular expression engine, so ZRuby embeds Onigmo from CRuby.
+ZRuby's garbage collector allows objects (including strings) to move, but Onigmo depends on the string buffer being stable.
+Because of this, doing a regular expression match in ZRuby will block all green threads on that Ractor.
+Eventually I would like to rewrite Onigmo in Zig so that we can make it "movable object aware" and unblock green threads.
 
-```
-$ git submodule update --recursive --init
-$ zig build test -Doptimize=ReleaseSafe
-```
+## Contributing
+
+Pull requests are only accepted from vouched contributors.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for how to get vouched, and please follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+
+## License
+
+ZRuby is licensed under the [Apache License 2.0](LICENSE).
+Bundled third-party code (Prism, Onigmo, MMTk, and parts of CRuby) keeps its own license.
