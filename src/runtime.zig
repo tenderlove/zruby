@@ -180,7 +180,6 @@ pub const Runtime = struct {
     /// `ZRUBY_ALLOW_REDEF`, read once at boot. Off, a method that existed at boot
     /// can't be redefined on a class that did, so compiled code binds to it.
     allow_redef: bool = false,
-    any_ivar_types: bool = false,
     /// `--enable-frozen-string-literal` or `--disable-frozen-string-literal`
     frozen_string_literal: ?bool = null,
     shared: *Shared,
@@ -1557,6 +1556,19 @@ pub const Runtime = struct {
         return false;
     }
 
+    /// `A::B::C` as written in source: the first name looked up from `from` (a cref
+    /// or a class), the rest scoped. A leading `::` starts at `Object`. Interning can
+    /// allocate, so `path` must not live in the object heap.
+    pub fn constLookupPath(self: *Runtime, from: Value, path: []const u8) Error!Value {
+        const scope = self.newScope();
+        defer scope.release();
+        const rooted = std.mem.startsWith(u8, path, "::");
+        const owner = scope.holdRef(if (rooted) self.cObject else from);
+        var names = std.mem.splitSequence(u8, if (rooted) path[2..] else path, "::");
+        while (names.next()) |name| owner.set(try self.constLookup(owner.get(), try self.intern(name)));
+        return owner.get();
+    }
+
     pub fn constLookup(self: *Runtime, owner_in: Value, id: SymbolId) Error!Value {
         const scope = self.newScope();
         defer scope.release();
@@ -2506,6 +2518,19 @@ pub const Runtime = struct {
     /// Is `mod` in the receiver's ancestry?
     pub fn isKindOf(self: *const Runtime, recv: Value, mod: Value) bool {
         return chainNodeFor(self.classOf(recv), mod) != null;
+    }
+
+    /// A declared type's test: `val` has one of `atoms` or is a kind of `class`.
+    pub fn fitsDeclared(self: *const Runtime, val: Value, atoms: object.TypeSet.Bits, class: ?Value) bool {
+        return object.TypeSet.atomIn(val, atoms) or (class != null and self.isKindOf(val, class.?));
+    }
+
+    /// The `TypeError` for a value that doesn't fit its declared type. Callers make
+    /// it fatal.
+    pub fn raiseDeclaredMismatch(self: *Runtime, val: Value, atoms: object.TypeSet.Bits, class: ?Value) Error {
+        var buf: [256]u8 = undefined;
+        const expected = object.TypeSet.declaredName(&buf, atoms, class);
+        return self.raisef(self.eTypeError, "expected {s}, got {s}", .{ expected, object.TypeSet.conversionName(self, val) });
     }
 
     /// `class <= mod`: `mod` is `class` or one of its ancestors.

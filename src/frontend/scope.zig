@@ -921,12 +921,20 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .allocate = .{ .class = class } });
     }
 
+    pub fn pushGetIvarType(self: *Scope, recv: *Insn, name: []const u8) !*Insn {
+        return try self.pushInsn(.{ .getivtype = .{ .recv = recv, .name = name } });
+    }
+
     pub fn pushDemote(self: *Scope, in: *Insn) !*Insn {
         return try self.pushInsn(.{ .demote = .{ .in = in } });
     }
 
     pub fn pushCheckDecl(self: *Scope, in: *Insn, types: TypeSet, class: ?*Insn) !*Insn {
         return try self.pushInsn(.{ .checkdecl = .{ .in = in, .types = types, .class = class } });
+    }
+
+    pub fn pushCheckIvar(self: *Scope, in: *Insn, ivtype: *Insn) !*Insn {
+        return try self.pushInsn(.{ .checkivar = .{ .in = in, .ivtype = ivtype } });
     }
 
     pub fn pushCheckType(self: *Scope, in: *Insn, types: TypeSet) !*Insn {

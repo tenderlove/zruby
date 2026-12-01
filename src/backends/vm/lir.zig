@@ -139,6 +139,7 @@ pub const LirInsn = union(enum) {
     checktype: struct { dst: Reg, src: Reg, types: object.TypeSet },
     checkcmp: struct { dst: Reg, src: Reg, lhs: Reg, rhs: Reg },
     checkdecl: struct { dst: Reg, src: Reg, class: ?Reg, types: object.TypeSet },
+    checkivar: struct { dst: Reg, src: Reg, ivtype: Reg },
     add: struct { dst: Reg, lhs: Reg, rhs: Reg },
     sub: struct { dst: Reg, lhs: Reg, rhs: Reg },
     mul: struct { dst: Reg, lhs: Reg, rhs: Reg },
@@ -194,6 +195,7 @@ pub const LirInsn = union(enum) {
     alias: struct { cref: Reg, new_name: Reg, old_name: Reg },
     strivar: struct { recv: Reg, name: []const u8, src: Reg },
     ldrivar: struct { dst: Reg, recv: Reg, name: []const u8 },
+    ldrivtype: struct { dst: Reg, recv: Reg, name: []const u8 },
     /// `strivar` and `ldrivar` on the frame's `self`.
     strselfivar: struct { name: []const u8, src: Reg },
     ldrselfivar: struct { dst: Reg, name: []const u8 },
@@ -285,6 +287,10 @@ pub const LirInsn = union(enum) {
                 op.read(x.recv);
                 op.writes(x.dst);
             },
+            .ldrivtype => |x| {
+                op.read(x.recv);
+                op.writes(x.dst);
+            },
             .strglobal => |x| op.read(x.src),
             .strselfivar => |x| op.read(x.src),
             .ldrselfivar => |x| op.writes(x.dst),
@@ -353,6 +359,11 @@ pub const LirInsn = union(enum) {
             .checkdecl => |x| {
                 op.read(x.src);
                 if (x.class) |k| op.read(k);
+                op.writes(x.dst);
+            },
+            .checkivar => |x| {
+                op.read(x.src);
+                op.read(x.ivtype);
                 op.writes(x.dst);
             },
             .fixsign => |x| {
@@ -1108,6 +1119,11 @@ const LirAssembler = struct {
                 .name = x.name,
                 .owner = x.owner,
             } }),
+            .getivtype => |x| try self.append(mem, insn, .{ .ldrivtype = .{
+                .dst = site.write(insn),
+                .recv = try site.read(x.recv),
+                .name = x.name,
+            } }),
             .tst => |x| try self.append(mem, insn, .{ .tst = .{
                 .dst = site.write(insn),
                 .src = try site.read(x.in),
@@ -1148,6 +1164,15 @@ const LirAssembler = struct {
                     .src = src,
                     .class = if (x.class) |k| try site.read(k) else null,
                     .types = x.types,
+                } });
+            },
+            .checkivar => |x| {
+                const dst = site.write(insn);
+                const src = try site.read(x.in);
+                try self.append(mem, insn, .{ .checkivar = .{
+                    .dst = dst,
+                    .src = src,
+                    .ivtype = try site.read(x.ivtype),
                 } });
             },
             .fixsign => |x| try self.append(mem, insn, .{ .fixsign = .{
@@ -2794,6 +2819,13 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
                 try writeReg(k, w);
             }
         },
+        .checkivar => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", ", .{});
+            try writeReg(x.src, w);
+            try w.print(", ", .{});
+            try writeReg(x.ivtype, w);
+        },
         .fixsign => |x| {
             try writeReg(x.dst, w);
             try w.print(", ", .{});
@@ -3010,6 +3042,12 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try w.print(", ", .{});
             try writeReg(x.recv, w);
             try w.print(" (\"{s}\", {t})", .{ x.name, x.owner });
+        },
+        .ldrivtype => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", ", .{});
+            try writeReg(x.recv, w);
+            try w.print(" (\"{s}\")", .{x.name});
         },
         .strselfivar => |x| {
             try writeReg(x.src, w);
@@ -3404,7 +3442,8 @@ test "an ivar of self is read and written through the frame" {
 
     _ = try indexOf(insns, .strselfivar);
     _ = try indexOf(insns, .ldrselfivar);
-    try std.testing.expectError(error.TagNotFound, indexOf(insns, .ldrself));
+    // Only the declared-type lookup takes `self` in a register.
+    try std.testing.expectEqual(.ldrivtype, std.meta.activeTag(insns[(try indexOf(insns, .ldrself)) + 1]));
 }
 
 test "self used as a value is loaded from the frame" {

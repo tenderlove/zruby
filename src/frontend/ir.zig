@@ -96,6 +96,7 @@ pub const InstructionName = enum {
     getselfiv,
     setselfiv,
     getclassiv,
+    getivtype,
     setclassiv,
     cond,
     jump,
@@ -139,6 +140,7 @@ pub const InstructionName = enum {
     checktype,
     checkcmp,
     checkdecl,
+    checkivar,
     gte,
     gt,
     lte,
@@ -450,6 +452,12 @@ pub const Instruction = union(InstructionName) {
         name: []const u8,
     },
 
+    /// The declared type of `recv`'s ivar `name`, nil when it has none.
+    getivtype: struct {
+        recv: *Insn,
+        name: []const u8,
+    },
+
     setclassiv: struct {
         recv: *Insn,
         name: []const u8,
@@ -670,6 +678,12 @@ pub const Instruction = union(InstructionName) {
         class: ?*Insn = null,
     },
 
+    /// `checkdecl` against a `getivtype`, which passes anything when nil.
+    checkivar: struct {
+        in: *Insn,
+        ivtype: *Insn,
+    },
+
     gte: struct {
         lhs: *Insn,
         rhs: *Insn,
@@ -881,6 +895,7 @@ pub const Instruction = union(InstructionName) {
             .aset, .hset, .setiv, .setselfiv, .setclassiv => Effect.promote(.Heap),
             .getiv, .getselfiv => Effect.readOnly(.Heap),
             .getclassiv => Effect.readOnly(.Heap),
+            .getivtype => Effect.readOnly(.Heap),
             .aget => Effect.readOnly(.Heap),
             .alen => Effect.readOnly(.Heap),
 
@@ -902,6 +917,8 @@ pub const Instruction = union(InstructionName) {
             .checktype, .checkcmp => Effect.writeOnly(.Raise),
             // The same, and `kind_of?` reads the class's ancestry.
             .checkdecl => .{ .read = .{ .b = effect.bits.Heap }, .write = .{ .b = effect.bits.Raise } },
+            // The same, and the declared class is a constant path looked up at the check.
+            .checkivar => .{ .read = .{ .b = effect.bits.Heap | effect.bits.Constant }, .write = .{ .b = effect.bits.Raise } },
             .istype => |x| if (x.class == null) .Empty else Effect.readOnly(.Heap),
             .isbuiltin => Effect.readOnly(.Heap),
 

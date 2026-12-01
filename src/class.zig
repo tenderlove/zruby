@@ -45,6 +45,26 @@ pub const RIvarType = struct {
         return Value.fromHeapPtr(it);
     }
 
+    /// The class the path names, looked up from where the declaration was written.
+    pub fn resolveClass(self: *RIvarType, rt: *Runtime) Error!?Value {
+        if (!self.class_path.isHeapObject()) return null;
+        const path = try rt.mem.dupe(u8, self.class_path.cast(RString).slice());
+        defer rt.mem.free(path);
+        return try rt.constLookupPath(self.cref, path);
+    }
+
+    /// A fatal `TypeError` when `val` doesn't fit.
+    pub fn check(self: *RIvarType, rt: *Runtime, val: Value) Error!void {
+        const scope = rt.newScope();
+        defer scope.release();
+        const it = scope.hold(RIvarType, Value.fromHeapPtr(self));
+        const held = scope.holdRef(val);
+        const class = try self.resolveClass(rt);
+        if (rt.fitsDeclared(held.get(), it.ptr().atoms, class)) return;
+        const err = rt.raiseDeclaredMismatch(held.get(), it.ptr().atoms, class);
+        return if (err == error.RubyException) rt.raiseFatal() else err;
+    }
+
     pub fn format(self: *const RIvarType, buf: []u8) []const u8 {
         const path = if (self.class_path.isHeapObject()) self.class_path.cast(RString).slice() else null;
         return object.TypeSet.declaredNameWithPath(buf, self.atoms, path);
@@ -256,7 +276,6 @@ pub const RClass = struct {
                 grown.cast(IdTable).put(rt.heap, name, it_val.get()) catch unreachable;
             },
         };
-        rt.any_ivar_types = true;
     }
 
     pub fn getIvarType(self_val: Value, name: SymbolId) ?*RIvarType {

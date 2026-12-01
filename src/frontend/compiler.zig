@@ -3445,9 +3445,18 @@ pub const Compiler = struct {
     }
 
     fn writeSelfIvar(cc: *Compiler, scope: *Scope, name: []const u8, value: *Insn) !*Insn {
-        const checked = if (cc.declaredIvarCheck(name)) |ck| try cc.checkDeclared(scope, value, ck) else value;
+        const declared = if (cc.declaredIvarCheck(name)) |ck| try cc.checkDeclared(scope, value, ck) else value;
+        const checked = try cc.checkIvarType(scope, name, declared);
         _ = try scope.pushSelfInstanceVariableWrite(name, checked);
         return checked;
+    }
+
+    /// The type declared for the ivar on `self`'s class, which can be one no
+    /// enclosing class body shows.
+    fn checkIvarType(cc: *Compiler, scope: *Scope, name: []const u8, value: *Insn) !*Insn {
+        if (cc.builtin_table != null) return value;
+        const ivtype = try scope.pushGetIvarType(try scope.readSelf(), name);
+        return scope.pushCheckIvar(value, ivtype);
     }
 
     fn checkDeclared(cc: *Compiler, scope: *Scope, val: *Insn, check: rbs.Check) !*Insn {
@@ -5837,8 +5846,7 @@ pub const Compiler = struct {
             },
             c.PM_INSTANCE_VARIABLE_TARGET_NODE => {
                 const t: *const c.pm_instance_variable_target_node_t = @ptrCast(@alignCast(target));
-                const name = self.stringFromId(t.*.name);
-                _ = try scope.pushSelfInstanceVariableWrite(name, value);
+                _ = try self.writeSelfIvar(scope, self.stringFromId(t.*.name), value);
             },
             c.PM_CLASS_VARIABLE_TARGET_NODE => {
                 const t: *const c.pm_class_variable_target_node_t = @ptrCast(@alignCast(target));

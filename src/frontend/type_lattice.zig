@@ -355,6 +355,7 @@ fn transfer(insn: *Insn, types: []const TypeSet, returns: ReturnTable, bind: Bin
             const in = types[x.in.resolve().id];
             return if (x.class == null) in.intersect(x.types) else in;
         },
+        .checkivar => |x| return types[x.in.resolve().id],
 
         // `loadblock` reads the frame's block slot, which is nil when the caller
         // passed no block. `param_layout` is not a Ruby value at all — it is a
@@ -391,6 +392,7 @@ fn transfer(insn: *Insn, types: []const TypeSet, returns: ReturnTable, bind: Bin
         .setselfiv,
         .getclassiv,
         .setclassiv,
+        .getivtype,
         .cond,
         .jump,
         .leave,

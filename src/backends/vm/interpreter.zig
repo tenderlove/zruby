@@ -92,6 +92,7 @@ const RFloat = @import("../../numeric.zig").RFloat;
 const numeric = @import("../../numeric.zig").RNumeric;
 const compareReal = numeric.compare;
 const RClass = @import("../../class.zig").RClass;
+const RIvarType = @import("../../class.zig").RIvarType;
 const RHash = @import("../../hash.zig").RHash;
 const RArray = @import("../../array.zig").RArray;
 const RException = @import("../../exception.zig").RException;
@@ -767,6 +768,15 @@ pub const VM = struct {
         }
         returnSaved(self.ec.stack, at.sp, &self.ec.regs, savedBefore(at.v, at.pc.*));
         self.ec.sp = at.sp.*;
+    }
+
+    /// Fatal, so the method's caller can't rescue its way past a broken contract.
+    /// The `TypeError` it carries has the backtrace, which says where.
+    fn declaredMismatch(self: *VM, val: Value, atoms: object.TypeSet.Bits, class: ?Value, fp: usize, pc: usize) Error {
+        const err = self.rt.raiseDeclaredMismatch(val, atoms, class);
+        if (err != error.RubyException) return err;
+        self.captureBacktrace(fp, pc) catch {};
+        return self.rt.raiseFatal();
     }
 
     fn captureBacktrace(self: *VM, fp0: usize, pc0: usize) !void {
@@ -2433,24 +2443,34 @@ pub const VM = struct {
             .checkdecl => {
                 const x: CheckDecl = @bitCast(v.words[pc]);
                 const src = regs[x.src];
-                const ok = object.TypeSet.atomIn(src, x.types) or
-                    (x.class != CheckDecl.no_class and self.rt.isKindOf(src, regs[x.class]));
-                if (!ok) {
+                const class = if (x.class == CheckDecl.no_class) null else regs[x.class];
+                if (!self.rt.fitsDeclared(src, x.types, class)) {
                     self.ec.sp = sp;
-                    var buf: [256]u8 = undefined;
-                    const class = if (x.class == CheckDecl.no_class) null else regs[x.class];
-                    const expected = object.TypeSet.declaredName(&buf, x.types, class);
-                    // Fatal, so the method's caller can't rescue its way past a broken
-                    // contract. The `TypeError` it carries has the backtrace, which says where.
-                    const err = self.rt.raisef(self.rt.eTypeError, "expected {s}, got {s}", .{ expected, object.TypeSet.conversionName(self.rt, src) });
-                    const fatal = if (err == error.RubyException) blk: {
-                        self.captureBacktrace(fp, pc) catch {};
-                        break :blk self.rt.raiseFatal();
-                    } else err;
-                    try self.intoHandler(fatal, cursor, entry_sp);
+                    try self.intoHandler(self.declaredMismatch(src, x.types, class, fp, pc), cursor, entry_sp);
                     continue :vm v.step(publish, pc);
                 }
                 regs[x.dst] = src;
+                pc += 1;
+                continue :vm v.step(publish, pc);
+            },
+            .checkivar => {
+                const x: CheckIvar = @bitCast(v.words[pc]);
+                if (!regs[x.ivtype].isNil()) {
+                    // Resolving the class path can autoload.
+                    self.ec.sp = sp;
+                    const class = regs[x.ivtype].cast(RIvarType).resolveClass(self.rt) catch |err| {
+                        try self.intoHandler(err, cursor, entry_sp);
+                        continue :vm v.step(publish, pc);
+                    };
+                    v.reload();
+                    const src = regs[x.src];
+                    const atoms = regs[x.ivtype].cast(RIvarType).atoms;
+                    if (!self.rt.fitsDeclared(src, atoms, class)) {
+                        try self.intoHandler(self.declaredMismatch(src, atoms, class, fp, pc), cursor, entry_sp);
+                        continue :vm v.step(publish, pc);
+                    }
+                }
+                regs[x.dst] = regs[x.src];
                 pc += 1;
                 continue :vm v.step(publish, pc);
             },
@@ -3847,7 +3867,7 @@ pub const VM = struct {
             .strivar => {
                 const x: SetIvar = @bitCast(v.words[pc]);
                 self.ec.sp = sp;
-                regs[x.recv].writeIvar(self.rt, v.iseq.symbolIds()[x.sym], regs[x.src]) catch |err| {
+                regs[x.recv].writeIvarUnchecked(self.rt, v.iseq.symbolIds()[x.sym], regs[x.src]) catch |err| {
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.step(publish, pc);
                 };
@@ -3873,10 +3893,17 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.step(publish, pc);
             },
+            .ldrivtype => {
+                const x: GetIvar = @bitCast(v.words[pc]);
+                const it = RClass.getIvarType(self.rt.classOf(regs[x.recv]), v.iseq.symbolIds()[x.sym]);
+                regs[x.dst] = if (it) |t| Value.fromHeapPtr(t) else Value.qnil;
+                pc += 1;
+                continue :vm v.step(publish, pc);
+            },
             .strselfivar => {
                 const x: SetGlobal = @bitCast(v.words[pc]);
                 self.ec.sp = sp;
-                self.ec.stack[fp + frame_self].writeIvar(self.rt, v.iseq.symbolIds()[x.sym], regs[x.src]) catch |err| {
+                self.ec.stack[fp + frame_self].writeIvarUnchecked(self.rt, v.iseq.symbolIds()[x.sym], regs[x.src]) catch |err| {
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.step(publish, pc);
                 };
@@ -4491,6 +4518,7 @@ pub const CheckDecl = bitpack struct(u64) {
     pub const no_class: u8 = 0xff;
 };
 pub const IsType = CheckDecl;
+pub const CheckIvar = bitpack struct(u64) { op: Op, dst: u8, src: u8, ivtype: u8, _pad: u32 = 0 };
 pub const IsBuiltin = bitpack struct(u64) { op: Op, dst: u8, recv: u8, sym: u16, owner: ir.BuiltinOwner, _pad: u16 = 0 };
 
 /// Whether `v` has one of the atoms in `bits`. Deliberately `noinline`: `run` is one huge
@@ -4648,6 +4676,7 @@ pub const Encoded = union(Op) {
     checktype: CheckType,
     checkcmp: CheckCmp,
     checkdecl: CheckDecl,
+    checkivar: CheckIvar,
     add: Eql,
     sub: Eql,
     mul: Eql,
@@ -4695,6 +4724,7 @@ pub const Encoded = union(Op) {
     alias: Alias,
     strivar: SetIvar,
     ldrivar: GetIvar,
+    ldrivtype: GetIvar,
     strselfivar: SetGlobal,
     ldrselfivar: GetGlobal,
     strclsivar: SetIvar,
@@ -4765,6 +4795,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .checktype => .{ .checktype = @bitCast(word) },
         .checkcmp => .{ .checkcmp = @bitCast(word) },
         .checkdecl => .{ .checkdecl = @bitCast(word) },
+        .checkivar => .{ .checkivar = @bitCast(word) },
         .add => .{ .add = @bitCast(word) },
         .sub => .{ .sub = @bitCast(word) },
         .mul => .{ .mul = @bitCast(word) },
@@ -4820,6 +4851,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .alias => .{ .alias = @bitCast(word) },
         .strivar => .{ .strivar = @bitCast(word) },
         .ldrivar => .{ .ldrivar = @bitCast(word) },
+        .ldrivtype => .{ .ldrivtype = @bitCast(word) },
         .strselfivar => .{ .strselfivar = @bitCast(word) },
         .ldrselfivar => .{ .ldrselfivar = @bitCast(word) },
         .strclsivar => .{ .strclsivar = @bitCast(word) },
@@ -5048,6 +5080,12 @@ const Pools = struct {
                 .class = if (x.class) |k| try p.reg(k) else CheckDecl.no_class,
                 .types = x.types.toBits(),
             }),
+            .checkivar => |x| @bitCast(CheckIvar{
+                .op = .checkivar,
+                .dst = try p.reg(x.dst),
+                .src = try p.reg(x.src),
+                .ivtype = try p.reg(x.ivtype),
+            }),
             .fixsign => |x| @bitCast(Mov{ .op = .fixsign, .dst = try p.reg(x.dst), .src = try p.reg(x.src) }),
             inline .add, .sub, .mul, .div => |x, tag| @bitCast(Eql{
                 .op = @field(Op, @tagName(tag)),
@@ -5115,6 +5153,12 @@ const Pools = struct {
             }),
             .ldrivar => |x| @bitCast(GetIvar{
                 .op = .ldrivar,
+                .dst = try p.reg(x.dst),
+                .recv = try p.reg(x.recv),
+                .sym = try p.symbolIndex(x.name),
+            }),
+            .ldrivtype => |x| @bitCast(GetIvar{
+                .op = .ldrivtype,
                 .dst = try p.reg(x.dst),
                 .recv = try p.reg(x.recv),
                 .sym = try p.symbolIndex(x.name),
@@ -5994,6 +6038,7 @@ pub fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir
             .class = if (x.class == CheckDecl.no_class) null else x.class,
             .types = .fromBits(x.types),
         } },
+        .checkivar => |x| .{ .checkivar = .{ .dst = x.dst, .src = x.src, .ivtype = x.ivtype } },
         .fixsign => |x| .{ .fixsign = .{ .dst = x.dst, .src = x.src } },
         inline .add, .sub, .mul, .div => |x, tag| @unionInit(lir.LirInsn, @tagName(tag), .{ .dst = x.dst, .lhs = x.lhs, .rhs = x.rhs }),
         .satadd => |x| .{ .satadd = .{ .dst = x.dst, .src = x.src, .imm = x.imm } },
@@ -6107,6 +6152,11 @@ pub fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir
             .src = x.src,
         } },
         .ldrivar => |x| .{ .ldrivar = .{
+            .dst = x.dst,
+            .recv = x.recv,
+            .name = try symbolAt(rt, iseq, x.sym),
+        } },
+        .ldrivtype => |x| .{ .ldrivtype = .{
             .dst = x.dst,
             .recv = x.recv,
             .name = try symbolAt(rt, iseq, x.sym),
@@ -6613,6 +6663,7 @@ test "every instruction survives a trip through the ISeq" {
         .{ .checkcmp = .{ .dst = 1, .src = 2, .lhs = 3, .rhs = 4 } },
         .{ .checkdecl = .{ .dst = 1, .src = 2, .class = 3, .types = types } },
         .{ .checkdecl = .{ .dst = 1, .src = 2, .class = null, .types = types } },
+        .{ .checkivar = .{ .dst = 1, .src = 2, .ivtype = 3 } },
         .{ .fixsign = .{ .dst = 1, .src = 2 } },
         .{ .add = .{ .dst = 1, .lhs = 2, .rhs = 3 } },
         .{ .sub = .{ .dst = 1, .lhs = 2, .rhs = 3 } },
@@ -6679,6 +6730,7 @@ test "every instruction survives a trip through the ISeq" {
         .{ .alias = .{ .cref = 1, .new_name = 2, .old_name = 3 } },
         .{ .strivar = .{ .recv = 1, .name = "@ivar", .src = 2 } },
         .{ .ldrivar = .{ .dst = 1, .recv = 2, .name = "@ivar" } },
+        .{ .ldrivtype = .{ .dst = 1, .recv = 2, .name = "@ivar" } },
         .{ .strselfivar = .{ .name = "@ivar", .src = 2 } },
         .{ .ldrselfivar = .{ .dst = 1, .name = "@ivar" } },
         .{ .strclsivar = .{ .recv = 1, .name = "@@ivar", .src = 2 } },
