@@ -3342,9 +3342,10 @@ test "saturating_succ lowers to a saturating_add with no dispatch left" {
 test "equal? in a builtin lowers to an eql with no dispatch left" {
     const allocator = std.testing.allocator;
 
+    // `b` isn't a constant, so the eql survives constant folding.
     const cfg = try compileBuiltinScope(allocator, "<primitive:test>",
         \\ a = 1
-        \\ b = 2
+        \\ b = $b
         \\ a.equal?(b)
     );
     defer cfg.deinit();
@@ -3727,6 +3728,45 @@ test "a loop counter's own arithmetic types the phi that feeds it, so the loop f
     }
     try std.testing.expectEqual(1, countInsnsOf(cfg, .lt));
     try std.testing.expectEqual(2, countInsnsOf(cfg, .add));
+}
+
+test "Integer arithmetic on constants folds to a constant" {
+    const allocator = std.testing.allocator;
+    const cfg = try compileSealedScope(allocator, "<constfold:test>", "1 + 2 * 3 - 8 / 3");
+    defer cfg.deinit();
+
+    for ([_]ir.InstructionName{ .add, .sub, .mul, .div }) |name| {
+        try std.testing.expectEqual(0, countInsnsOf(cfg, name));
+    }
+    try std.testing.expectEqual(1, countInsnsOf(cfg, .loadi));
+}
+
+test "constant arithmetic that leaves the Fixnum range or divides by zero is left for the runtime" {
+    const allocator = std.testing.allocator;
+    const overflow = try compileSealedScope(allocator, "<constfold:test>", "4611686018427387903 + 1");
+    defer overflow.deinit();
+    try std.testing.expectEqual(1, countInsnsOf(overflow, .add));
+
+    const zero = try compileSealedScope(allocator, "<constfold:test>", "1 / 0");
+    defer zero.deinit();
+    try std.testing.expectEqual(1, countInsnsOf(zero, .div));
+}
+
+test "a comparison of constants folds, and the branch it decides goes with it" {
+    const allocator = std.testing.allocator;
+    const cfg = try compileSealedScope(allocator, "<constfold:test>",
+        \\ if 1 < 2
+        \\   :a
+        \\ else
+        \\   :b
+        \\ end
+    );
+    defer cfg.deinit();
+
+    for ([_]ir.InstructionName{ .lt, .cond, .phi }) |name| {
+        try std.testing.expectEqual(0, countInsnsOf(cfg, name));
+    }
+    try std.testing.expectEqual(1, countInsnsOf(cfg, .loadsym));
 }
 
 test "a self call only a final method answers is checked against its return, so its arithmetic folds" {

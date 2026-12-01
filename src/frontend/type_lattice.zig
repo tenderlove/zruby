@@ -701,6 +701,23 @@ fn newGuard(arena: std.mem.Allocator, branch: *BasicBlock, value: *Insn, types: 
     return guard;
 }
 
+fn intConst(insn: *Insn) ?i64 {
+    const r = insn.resolve();
+    return if (r.data == .loadi) @bitCast(r.data.loadi.val) else null;
+}
+
+/// Null on overflow
+fn foldArith(comptime op: ir.InstructionName, a: i64, b: i64) ?i64 {
+    const r = switch (op) {
+        .add => std.math.add(i64, a, b) catch return null,
+        .sub => std.math.sub(i64, a, b) catch return null,
+        .mul => std.math.mul(i64, a, b) catch return null,
+        .div => if (b == 0) return null else @divFloor(a, b),
+        else => comptime unreachable,
+    };
+    return if (Value.fixnumFits(r)) r else null;
+}
+
 /// `arena` is the function's instruction arena, for the constants a fold adds.
 pub fn fold(arena: std.mem.Allocator, rpo: []const *BasicBlock, types: []const TypeSet, bind: Binding) !usize {
     const trusted = bind.trusted;
@@ -848,6 +865,24 @@ pub fn fold(arena: std.mem.Allocator, rpo: []const *BasicBlock, types: []const T
                             folded += 1;
                         },
                     }
+                },
+                inline .add, .sub, .mul, .div => |x, tag| if (intConst(x.lhs)) |a| if (intConst(x.rhs)) |b| {
+                    if (foldArith(tag, a, b)) |r| {
+                        insn.data = .{ .loadi = .{ .val = @bitCast(r) } };
+                        folded += 1;
+                    }
+                },
+                inline .lt, .lte, .gt, .gte, .eql => |x, tag| if (intConst(x.lhs)) |a| if (intConst(x.rhs)) |b| {
+                    const r = switch (tag) {
+                        .lt => a < b,
+                        .lte => a <= b,
+                        .gt => a > b,
+                        .gte => a >= b,
+                        .eql => a == b,
+                        else => comptime unreachable,
+                    };
+                    insn.data = if (r) .{ .loadtrue = .{} } else .{ .loadfalse = .{} };
+                    folded += 1;
                 },
                 .cond => |c| {
                     // Identical targets are `cleanPass`'s job; this only handles a
