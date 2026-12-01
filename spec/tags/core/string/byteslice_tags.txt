@@ -1,3 +1,2 @@
 incompatible(utf8-only):String#byteslice with index, length returns a string with the same encoding as self
-fails:String#byteslice with Range calls to_int on range arguments
 incompatible(utf8-only):String#byteslice on non ASCII strings returns a String in the same encoding as self

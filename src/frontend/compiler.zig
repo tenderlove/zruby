@@ -4390,7 +4390,30 @@ pub const Compiler = struct {
         const begin = if (node.*.left) |l| try cc.compileNode(scope, l) else try scope.pushLoadNil();
         const end = if (node.*.right) |r| try cc.compileNode(scope, r) else try scope.pushLoadNil();
         const exclude = (node.*.base.flags & c.PM_RANGE_FLAGS_EXCLUDE_END) != 0;
+        if (node.*.left != null and node.*.right != null) try cc.checkRange(scope, begin, end);
         return try scope.pushNewRange(begin, end, exclude);
+    }
+
+    /// Two Fixnums always compare; any other pair goes through the FrozenCore check.
+    fn checkRange(cc: *Compiler, scope: *Scope, begin: *Insn, end: *Insn) !void {
+        _ = cc;
+        const end_test = try scope.newBlock();
+        const slow = try scope.newBlock();
+        const done = try scope.newBlock();
+        try scope.pushCond(try scope.pushIsType(begin, .fixnum), end_test, slow);
+        try scope.sealBlock(end_test);
+
+        scope.setCurrentBlock(end_test);
+        try scope.pushCond(try scope.pushIsType(end, .fixnum), done, slow);
+        try scope.sealBlock(slow);
+
+        scope.setCurrentBlock(slow);
+        const fcore = try scope.pushLoadFrozenCore();
+        _ = try scope.pushCall(fcore, "check_range", &.{ begin, end });
+        try scope.pushJump(done);
+
+        try scope.sealBlock(done);
+        scope.setCurrentBlock(done);
     }
 
     fn compileFlipFlopNode(cc: *Compiler, scope: *Scope, node: *const c.pm_flip_flop_node_t) !*Insn {

@@ -1,1 +1,0 @@
-fails:String#size is an alias of String#length

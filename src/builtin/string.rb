@@ -124,6 +124,20 @@ class String
   alias initialize_copy replace
 
   # @frozen
+  #: () ?{ (Integer) -> void } -> (Array[Integer] | String)
+  def bytes &blk
+    return each_byte(&blk) unless blk.nil?
+    Primitive.rb_str_bytes(self)
+  end
+
+  # @frozen
+  #: () ?{ (String) -> void } -> (Array[String] | String)
+  def chars &blk
+    return each_char(&blk) unless blk.nil?
+    Primitive.rb_str_chars(self)
+  end
+
+  # @frozen
   #: () ?{ (String) -> void } -> (String | Enumerator)
   def each_char
     return to_enum(:each_char) { length } unless block_given?
@@ -232,10 +246,17 @@ class String
 
   #: (Integer) -> String
   def * times
-    n = Primitive.coerce_to(times, :long)
+    # A long is 64 bits, wider than a Fixnum.
+    n = if times.is_a?(Integer) && times.between?(-0x8000_0000_0000_0000, 0x7fff_ffff_ffff_ffff)
+      times
+    else
+      Primitive.coerce_to(times, :long)
+    end
     raise ArgumentError, "negative argument" if n < 0
+    raise ArgumentError, "argument too big" if n > 0 && bytesize > 0x7fff_ffff_ffff_ffff / n
     # Sliced rather than `+""`, so the copies keep this string's encoding.
     out = byteslice(0, 0)
+    return out if empty?
     i = 0
     while i < n
       out << self

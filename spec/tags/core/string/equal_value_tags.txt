@@ -1,4 +1,3 @@
-fails:String#== returns obj == self if obj responds to to_str
 incompatible(utf8-only):String#== ignores encoding difference of compatible string
 incompatible(utf8-only):String#== considers encoding difference of incompatible string
 incompatible(utf8-only):String#== considers encoding compatibility

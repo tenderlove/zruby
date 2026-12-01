@@ -59,15 +59,23 @@ pub const RRange = struct {
 
     pub const BegLen = struct { beg: i64, len: i64 };
 
-    pub fn begLen(rt: *Runtime, range: *const RRange, len: i64) Error!?BegLen {
-        var beg: i64 = if (range.begin.isNil()) 0 else try RNumeric.toLong(rt, range.begin);
-        var end: i64 = if (range.end.isNil()) -1 else try RNumeric.toLong(rt, range.end);
+    pub fn begLen(rt: *Runtime, range: Value, len: i64) Error!?BegLen {
+        const scope = rt.newScope();
+        defer scope.release();
+        // `to_int` on the begin can move the range before the end is read.
+        const held = scope.holdRef(range);
+        const b = held.get().cast(RRange).begin;
+        var beg: i64 = if (b.isNil()) 0 else try RNumeric.toLong(rt, b);
+        const e = held.get().cast(RRange).end;
+        var end: i64 = if (e.isNil()) -1 else try RNumeric.toLong(rt, e);
+        const open_end = e.isNil();
+        const exclude_end = held.get().cast(RRange).exclude_end;
         if (beg < 0) {
             beg += len;
             if (beg < 0) return null;
         }
         if (end < 0) end += len;
-        if (range.end.isNil() or !range.exclude_end) end +|= 1;
+        if (open_end or !exclude_end) end +|= 1;
         if (beg > len) return null;
         return .{ .beg = beg, .len = @max(@min(end, len) - beg, 0) };
     }
@@ -195,6 +203,22 @@ test "Range is Enumerable over each, counting Integers and walking anything else
     try testing.expectEqualStrings(
         \\[[1, 2, 3, 4], true, [1, 2, 3], [1, 2], [], [1, 2, 3], [2, 4, 6, 8, 10], [2, 4, 6, 8], 10, 1, 4, [v1, v2, v3], [v1, v2], [], [1, 2, 3], 1, [], [RangeError, "cannot get the first element of beginless range"], [TypeError, "can't iterate from Float"], [RangeError, "cannot convert endless range to an array"], [TypeError, "can't iterate from NilClass"]]
     , v.cast(RString).slice());
+}
+
+test "a range literal checks that its ends compare, unless both are Fixnums" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\def mk a, b; a..b; end
+        \\bad = begin; mk(1, "a"); rescue ArgumentError => e; e.message; end
+        \\nometh = begin; mk(BasicObject.new, 1); rescue NoMethodError => e; e.message; end
+        \\[bad, nometh, mk(1, 3), mk("a", "c").to_a, mk(nil, "a")].inspect
+    );
+    try testing.expectEqualStrings(
+        \\["bad value for range", "undefined method '<=>' for an instance of BasicObject", 1..3, ["a", "b", "c"], .."a"]
+    , out.cast(RString).slice());
 }
 
 test "Range#inspect drops a nil bound unless both are, and to_s uses each bound's to_s" {

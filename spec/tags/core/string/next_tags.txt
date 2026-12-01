@@ -1,2 +1,0 @@
-fails:String#next is an alias of String#succ
-fails:String#next! is an alias of String#succ!

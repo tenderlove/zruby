@@ -1,2 +1,0 @@
-fails:Range#frozen? is true for Range.new
-fails:Range#frozen? is false for instances of a subclass of Range

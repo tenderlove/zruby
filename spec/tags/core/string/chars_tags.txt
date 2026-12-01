@@ -1,5 +1,3 @@
-fails:String#chars passes each char in self to the given block
-fails:String#chars returns self
 incompatible(utf8-only):String#chars returns characters in the same encoding as self
 incompatible(utf8-only):String#chars returns a different character if the String is transcoded
 incompatible(utf8-only):String#chars uses the String's encoding to determine what characters it contains

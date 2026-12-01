@@ -106,6 +106,15 @@ class RubyVM::FrozenCore
     hash.empty? ? ary : ary_push(ary, hash)
   end
 
+  # A range literal's ends have to compare, as in `Range.new`.
+  # @frozen
+  #: (untyped, untyped) -> nil
+  def check_range b, e
+    return nil if nil.equal?(b) || nil.equal?(e)
+    raise ArgumentError, "bad value for range" if (b <=> e).nil?
+    nil
+  end
+
   # @frozen
   #: (untyped) -> fix
   def coerce_to_long obj

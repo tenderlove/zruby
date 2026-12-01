@@ -1,2 +1,1 @@
 incompatible(utf8-only):String#[] with index, length returns a string with the same encoding as self
-fails:String#[] with Range calls to_int on range arguments

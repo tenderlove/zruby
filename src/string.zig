@@ -373,19 +373,22 @@ pub const RString = extern struct {
         }
         if (args.len == 1 and args[0].isString()) return strArefStr(rt, recv, args[0]);
         if (args.len == 1 and regexp.isRegexp(args[0])) return strArefRe(rt, recv, args[0], 0);
+        const scope = rt.newScope();
+        defer scope.release();
+        // `to_int` on an index can allocate, so the receiver is read back afterwards.
+        const held = scope.holdRef(recv);
         if (args.len == 2 and regexp.isRegexp(args[0])) {
             if (args[1].isString() or args[1].isSymbol()) return strArefReName(rt, recv, args[0], args[1]);
-            return strArefRe(rt, recv, args[0], try toIndex(rt, args[1]));
+            const group = try toIndex(rt, args[1]);
+            return strArefRe(rt, held.get(), args[0], group);
         }
 
-        const w = encoding.chars.Walker.init(recv.encodingIndex(), recv.coderange());
-        const bytes = recv.cast(RString).slice();
-        const total: i64 = @intCast(w.count(bytes));
+        const total: i64 = @intCast(encoding.chars.Walker.init(recv.encodingIndex(), recv.coderange()).count(recv.cast(RString).slice()));
 
         var start: i64 = undefined;
         var want: i64 = 1;
         if (args.len == 1 and args[0].isLayout(.range)) {
-            const bl = try RRange.begLen(rt, args[0].cast(RRange), total) orelse return Value.qnil;
+            const bl = try RRange.begLen(rt, args[0], total) orelse return Value.qnil;
             start = bl.beg;
             want = bl.len;
         } else {
@@ -401,10 +404,13 @@ pub const RString = extern struct {
             } else if (start == total) return Value.qnil;
         }
 
+        const str = held.get();
+        const w = encoding.chars.Walker.init(str.encodingIndex(), str.coderange());
+        const bytes = str.cast(RString).slice();
         const off = w.offsetOf(bytes, @intCast(start));
         const take: usize = @intCast(@min(want, total - start));
         const len = w.offsetOf(bytes[off..], take);
-        return substr(rt, recv, off, len);
+        return substr(rt, str, off, len);
     }
 
     fn toIndex(rt: *Runtime, v: Value) Error!i64 {
@@ -589,12 +595,12 @@ pub const RString = extern struct {
             return rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 1..2)", .{args.len});
         }
         const total: i64 = @intCast(recv.cast(RString).slice().len);
+        const scope = rt.newScope();
+        defer scope.release();
+        const held = scope.holdRef(recv);
 
         if (args.len == 1 and args[0].isLayout(.range)) {
-            const scope = rt.newScope();
-            defer scope.release();
-            const held = scope.holdRef(recv);
-            const bl = try RRange.begLen(rt, args[0].cast(RRange), total) orelse return Value.qnil;
+            const bl = try RRange.begLen(rt, args[0], total) orelse return Value.qnil;
             return substr(rt, held.get(), @intCast(bl.beg), @intCast(bl.len));
         }
 
@@ -612,7 +618,7 @@ pub const RString = extern struct {
 
         const off: usize = @intCast(start);
         const len: usize = @intCast(@min(want, total - start));
-        return substr(rt, recv, off, len);
+        return substr(rt, held.get(), off, len);
     }
 
     /// `str[re]` / `str[re, group]` — the matched text, and `$~` set either way.
@@ -881,20 +887,14 @@ pub const RString = extern struct {
         try rt.defineFrozenMethod(rt.cString, "+", strPlus);
         try rt.defineFrozenMethod(rt.cString, "+@", strUplus);
         try rt.defineFrozenMethod(rt.cString, "-@", strUminus);
-        try rt.defineFrozenMethod(rt.cString, "dedup", strUminus);
         try rt.defineFrozenMethod(rt.cString, "succ", strSucc);
-        try rt.defineFrozenMethod(rt.cString, "next", strSucc);
         try rt.defineFrozenMethod(rt.cString, "succ!", strSuccBang);
-        try rt.defineFrozenMethod(rt.cString, "next!", strSuccBang);
         try rt.defineFrozenMethod(rt.cString, "length", strLength);
-        try rt.defineFrozenMethod(rt.cString, "size", strLength);
         try rt.defineFrozenMethod(rt.cString, "bytesize", strBytesize);
         try rt.defineFrozenMethod(rt.cString, "[]", strAref);
         try rt.defineFrozenMethod(rt.cString, "<<", strAppend);
         try rt.defineFrozenMethod(rt.cString, "byteslice", strByteslice);
         try rt.defineFrozenMethod(rt.cString, "to_i", strToI);
-        try rt.defineFrozenMethod(rt.cString, "bytes", strBytes);
-        try rt.defineFrozenMethod(rt.cString, "chars", strChars);
         try rt.defineFrozenMethod(rt.cString, "upcase", strUpcase);
         try rt.defineFrozenMethod(rt.cString, "upcase!", strUpcaseBang);
         try rt.defineFrozenMethod(rt.cString, "downcase", strDowncase);
@@ -910,11 +910,13 @@ pub const RString = extern struct {
         try rt.defineFrozenMethod(rt.cString, "gsub", strGsub);
         try rt.defineFrozenMethod(rt.cString, "dup", strDup);
         try rt.defineFrozenMethod(rt.cString, "to_sym", strToSym);
-        try rt.defineFrozenMethod(rt.cString, "intern", strToSym);
         try rt.defineFrozenMethod(rt.cString, "inspect", strInspect);
         try rt.defineFrozenMethod(rt.cString, "dump", strDump);
         try rt.defineFrozenMethod(rt.cString, "getbyte", strGetByte);
         try rt.defineFrozenMethod(rt.cString, "ord", strOrd);
+        inline for (.{ .{ "===", "==" }, .{ "dedup", "-@" }, .{ "next", "succ" }, .{ "next!", "succ!" }, .{ "size", "length" }, .{ "intern", "to_sym" } }) |pair| {
+            try rt.aliasMethod(rt.cString, try rt.intern(pair[0]), try rt.intern(pair[1]));
+        }
     }
 
     const TrRange = struct { lo: u21, hi: u21 };
@@ -1886,6 +1888,37 @@ test "String#<=> converts with to_str or negates the other side's <=>" {
     );
     try testing.expectEqualStrings(
         \\[1, 1, nil, nil, "can't convert Object into String (Object#to_str gives Integer)"]
+    , out.cast(RString).slice());
+}
+
+test "String's alias names share one method, and bytes and chars yield to a block" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\pairs = [[:===, :==], [:dedup, :-@], [:next, :succ], [:next!, :succ!], [:size, :length], [:intern, :to_sym]]
+        \\same = pairs.all? { |a, b| String.instance_method(a) == String.instance_method(b) }
+        \\s = +"ab"
+        \\seen = []
+        \\[same, s.bytes { |b| seen << b }.equal?(s), s.chars { |c| seen << c }.equal?(s), seen, s.bytes, s.chars].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[true, true, true, [97, 98, "a", "b"], [97, 98], ["a", "b"]]
+    , out.cast(RString).slice());
+}
+
+test "String#* takes any long count and refuses a result too long to hold" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\errs = [-(2**63), 2**62, 2**64].map { |n| begin; "abc" * n; rescue => e; [e.class, e.message]; end }
+        \\["" * (2**63 - 1), "ab" * 2, errs].inspect
+    );
+    try testing.expectEqualStrings(
+        \\["", "abab", [[ArgumentError, "negative argument"], [ArgumentError, "argument too big"], [RangeError, "bignum too big to convert into 'long'"]]]
     , out.cast(RString).slice());
 }
 

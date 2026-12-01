@@ -1,2 +1,1 @@
 fails:Range#dup duplicates the range
-fails:Range#dup creates an unfrozen range

@@ -213,6 +213,8 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_str_bitwise", RString.builtinStrBitwise, .initOne(.string)).leaf(),
     Builtin.of("rb_ary_pack", @import("pack.zig").builtinAryPack, .initOne(.string)),
     Builtin.of("rb_str_unpack", @import("pack.zig").builtinStrUnpack, .top),
+    Builtin.of("rb_str_bytes", RString.strBytes, .initOne(.array)),
+    Builtin.of("rb_str_chars", RString.strChars, .initOne(.array)),
     Builtin.of("rb_str_index", RString.builtinStrIndex, .initMany(&.{ .fixnum, .nil })).leaf(),
     Builtin.of("rb_str_rindex", RString.builtinStrRindex, .initMany(&.{ .fixnum, .nil })).leaf(),
     Builtin.of("rb_str_byterindex", RString.builtinStrByterindex, .initMany(&.{ .fixnum, .nil })).leaf(),

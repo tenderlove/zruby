@@ -49,7 +49,7 @@ pub const RArray = struct {
     }
 
     pub fn arrayGet(rt: *Runtime, recv: Value, index: Value) Error!Value {
-        if (index.isLayout(.range)) return sliceRange(rt, recv, index.cast(RRange));
+        if (index.isLayout(.range)) return sliceRange(rt, recv, index);
         const scope = rt.newScope();
         defer scope.release();
         const ary = scope.hold(Self, recv);
@@ -59,10 +59,13 @@ pub const RArray = struct {
 
     /// `a[b..e]`: a new Array of the elements the range covers, or nil when it starts
     /// past the end. A nil bound is open — `a[1..]` runs to the end, `a[..2]` from 0.
-    fn sliceRange(rt: *Runtime, recv: Value, range: *RRange) Error!Value {
+    fn sliceRange(rt: *Runtime, recv: Value, range: Value) Error!Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const ary = scope.holdRef(recv);
         const n: i64 = @intCast(recv.cast(Self).len());
         const bl = try RRange.begLen(rt, range, n) orelse return Value.qnil;
-        return copyRun(rt, recv, @intCast(bl.beg), @intCast(bl.len));
+        return copyRun(rt, ary.get(), @intCast(bl.beg), @intCast(bl.len));
     }
 
     fn subseq(rt: *Runtime, recv: Value, start: i64, want: i64) Error!Value {
