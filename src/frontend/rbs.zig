@@ -43,7 +43,10 @@ pub const IvarAnnotations = struct {
     warnings: []const IvarWarning = &.{},
 };
 
-pub const CommentLine = struct {
+/// A `#: Type` comment giving ivar `name` its type: one above `attr_reader :x`, or
+/// one after `@x = ...` in `initialize`.
+pub const IvarComment = struct {
+    name: []const u8,
     text: []const u8,
     line: i32,
 };
@@ -371,16 +374,13 @@ pub fn read(arena: std.mem.Allocator, comments: []const []const u8, shape: Shape
     return .{ .params = params.items, .ret = ret, .shapes = shapes, .lock = lock, .warnings = warnings.items };
 }
 
-pub fn readIvars(arena: std.mem.Allocator, comments: []const CommentLine) Error!IvarAnnotations {
+pub fn readIvars(arena: std.mem.Allocator, comments: []const IvarComment) Error!IvarAnnotations {
     var decls: std.ArrayList(IvarDecl) = .empty;
     var warnings: std.ArrayList(IvarWarning) = .empty;
 
     for (comments) |cm| {
         const body = if (cm.text.len > 0 and cm.text[0] == '#') cm.text[1..] else continue;
-        const trimmed = std.mem.trimStart(u8, body, " \t");
-        if (!isRbsAnnotation(trimmed)) continue;
-        const after_tag = std.mem.trimStart(u8, trimmed[4..], " \t");
-        if (!std.mem.startsWith(u8, after_tag, "@")) continue;
+        if (!std.mem.startsWith(u8, body, ":")) continue;
 
         const src = try arena.dupeSentinel(u8, body, 0);
         const parser = c.rbs_parser_new(c.rbs_string_new(src.ptr, src.ptr + src.len), c.RBS_ENCODING_UTF_8_ENTRY, 0, @intCast(src.len)) orelse {
@@ -390,7 +390,7 @@ pub fn readIvars(arena: std.mem.Allocator, comments: []const CommentLine) Error!
         defer c.rbs_parser_free(parser);
 
         var annotation: ?*c.rbs_ast_ruby_annotations_t = null;
-        _ = c.rbs_parse_inline_leading_annotation(parser, @ptrCast(&annotation));
+        _ = c.rbs_parse_inline_trailing_annotation(parser, @ptrCast(&annotation));
         if (parser.*.@"error") |err| {
             try warnings.append(arena, .{
                 .line = cm.line,
@@ -400,28 +400,22 @@ pub fn readIvars(arena: std.mem.Allocator, comments: []const CommentLine) Error!
         }
 
         const node: *c.rbs_node_t = @ptrCast(annotation orelse continue);
-        if (node.type != c.RBS_AST_RUBY_ANNOTATIONS_INSTANCE_VARIABLE_ANNOTATION) continue;
+        if (node.type != c.RBS_AST_RUBY_ANNOTATIONS_NODE_TYPE_ASSERTION) continue;
 
         var reader_warnings: std.ArrayList([]const u8) = .empty;
         const r: Reader = .{ .arena = arena, .src = src, .warnings = &reader_warnings };
-        const a = as(c.rbs_ast_ruby_annotations_instance_variable_annotation_t, node);
-        const name = r.text(a.ivar_name_location);
-        const ck = (try r.check(a.type)) orelse {
-            for (reader_warnings.items) |w| try warnings.append(arena, .{ .line = cm.line, .message = w });
-            continue;
-        };
+        const ck = try r.check(as(c.rbs_ast_ruby_annotations_node_type_assertion_t, node).type);
         for (reader_warnings.items) |w| try warnings.append(arena, .{ .line = cm.line, .message = w });
+        const new = ck orelse continue;
 
-        var updated = false;
-        for (decls.items) |*d| {
-            if (std.mem.eql(u8, d.name, name)) {
-                d.check = ck;
-                d.line = cm.line;
-                updated = true;
-                break;
-            }
-        }
-        if (!updated) try decls.append(arena, .{ .name = name, .check = ck, .line = cm.line });
+        for (decls.items) |d| {
+            if (!std.mem.eql(u8, d.name, cm.name)) continue;
+            if (!sameCheck(d.check, new)) try warnings.append(arena, .{
+                .line = cm.line,
+                .message = try std.fmt.allocPrint(arena, "`{s}` already has a different type, declared on line {d}", .{ cm.name, d.line }),
+            });
+            break;
+        } else try decls.append(arena, .{ .name = cm.name, .check = new, .line = cm.line });
     }
 
     return .{ .decls = decls.items, .warnings = warnings.items };
@@ -779,15 +773,15 @@ test "rdoc directives are treated as prose" {
     try testing.expect(a.ret == null);
 }
 
-test "instance variable annotations are parsed from class body comments" {
+test "instance variable types are read from #: comments" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const parsed = try readIvars(arena.allocator(), &.{
-        .{ .text = "# @rbs @n: Integer", .line = 2 },
-        .{ .text = "# @rbs @name: String?", .line = 3 },
-        .{ .text = "# @rbs @node: A::B", .line = 4 },
-        .{ .text = "# @rbs x: Integer", .line = 5 },
-        .{ .text = "# just prose", .line = 6 },
+        .{ .name = "@n", .text = "#: Integer", .line = 2 },
+        .{ .name = "@name", .text = "#: String?", .line = 3 },
+        .{ .name = "@node", .text = "#: A::B", .line = 4 },
+        .{ .name = "@n", .text = "#: Integer", .line = 5 },
+        .{ .name = "@prose", .text = "# just prose", .line = 6 },
     });
 
     try testing.expectEqual(0, parsed.warnings.len);
@@ -798,4 +792,17 @@ test "instance variable annotations are parsed from class body comments" {
     try testing.expect(parsed.decls[1].check.atoms.eql(.initMany(&.{ .string, .nil })));
     try testing.expectEqualStrings("@node", parsed.decls[2].name);
     try testing.expectEqualStrings("A::B", parsed.decls[2].check.class.?);
+}
+
+test "an ivar given two different types keeps the first and warns" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const parsed = try readIvars(arena.allocator(), &.{
+        .{ .name = "@n", .text = "#: Integer", .line = 2 },
+        .{ .name = "@n", .text = "#: String", .line = 7 },
+    });
+
+    try testing.expectEqual(1, parsed.decls.len);
+    try testing.expect(parsed.decls[0].check.atoms.eql(.initMany(&.{ .fixnum, .bignum })));
+    try testing.expectEqualStrings("`@n` already has a different type, declared on line 2", parsed.warnings[0].message);
 }

@@ -3352,7 +3352,8 @@ test "a test of one ivar read narrows the later reads of it" {
 
     const cfg = try compileSealedScope(allocator, "<test>",
         \\ class Foo
-        \\   # @rbs @n: Integer?
+        \\   #: Integer?
+        \\   attr_reader :n
         \\
         \\   def foo
         \\     if @n then @n + 123 else 0 end
@@ -3368,7 +3369,8 @@ test "a declared return type an ivar read already proves leaves one guard" {
 
     const cfg = try compileSealedScope(allocator, "<test>",
         \\ class Foo
-        \\   # @rbs @n: Integer?
+        \\   #: Integer?
+        \\   attr_reader :n
         \\
         \\   #: () -> Integer?
         \\   def foo
@@ -3879,7 +3881,8 @@ test "declared ivar types narrow reads and fold proven writes" {
     const allocator = std.testing.allocator;
     const cfg = try compileSealedScope(allocator, "<test>",
         \\ class C
-        \\   # @rbs @n: Integer
+        \\   #: Integer
+        \\   attr_reader :n
         \\   def inc
         \\     @n + 1
         \\   end

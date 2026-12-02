@@ -4047,7 +4047,8 @@ test "RBS annotations aren't checked when ZRUBY_ALLOW_REDEF is set" {
 
     const v = try vm.evalString(mem,
         \\class Unchecked
-        \\  # @rbs @n: Integer
+        \\  #: Integer
+        \\  attr_reader :n
         \\
         \\  #: (Integer) -> String
         \\  #: (String) -> Integer

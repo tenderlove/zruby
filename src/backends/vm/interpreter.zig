@@ -8779,13 +8779,12 @@ test "declared instance variable types are checked on writes and across GC" {
         \\   class Bar; end
         \\ end
         \\ class Foo
-        \\   # @rbs @n: Integer
-        \\   # @rbs @s: String?
-        \\   # @rbs @b: M::Bar
+        \\   #: String?
+        \\   attr_reader :s
         \\
         \\   def initialize(n, b)
-        \\     @n = n
-        \\     @b = b
+        \\     @n = n #: Integer
+        \\     @b = b #: M::Bar
         \\   end
         \\
         \\   def bump
@@ -8866,9 +8865,12 @@ test "ZRuby::Types.of introspects ivar and method types in debug builds" {
         \\   class Bar; end
         \\ end
         \\ class Foo
-        \\   # @rbs @n: Integer
-        \\   # @rbs @s: String?
-        \\   # @rbs @b: M::Bar
+        \\   #: Integer
+        \\   attr_writer :n
+        \\   #: String?
+        \\   attr_writer :s
+        \\   #: M::Bar
+        \\   attr_writer :b
         \\
         \\   # @final
         \\   #: (Integer, ?String) -> M::Bar
@@ -8898,7 +8900,8 @@ test "compile-time type checking rejects static type errors before running" {
 
     const e1 = try vm.expectRaises(mem, vm.eTypeError(),
         \\ class Foo
-        \\   # @rbs @n: Integer
+        \\   #: Integer
+        \\   attr_reader :n
         \\   def bump
         \\     @n += "hello"
         \\   end
@@ -8908,7 +8911,8 @@ test "compile-time type checking rejects static type errors before running" {
 
     const e2 = try vm.expectRaises(mem, vm.eTypeError(),
         \\ class Foo
-        \\   # @rbs @n: Integer
+        \\   #: Integer
+        \\   attr_reader :n
         \\   def bad
         \\     @n = "hello"
         \\   end

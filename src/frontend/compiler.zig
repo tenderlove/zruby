@@ -2284,7 +2284,7 @@ pub const Compiler = struct {
         defer cc.enclosing_ivar_decls = saved_ivar_decls;
         var ivar_arena: std.heap.ArenaAllocator = .init(cc.allocator);
         defer ivar_arena.deinit();
-        cc.enclosing_ivar_decls = try cc.collectIvarDecls(ivar_arena.allocator(), node.*.body, node.*.base.location.start, prism.locEnd(node.*.base.location));
+        cc.enclosing_ivar_decls = try cc.collectIvarDecls(ivar_arena.allocator(), node.*.body);
 
         const scope_node = try prism.pmNewScopeNode(@ptrCast(node));
         const class_scope = try cc.compileScopeNode(scope, &scope_node);
@@ -3399,21 +3399,68 @@ pub const Compiler = struct {
         return cc.builtin_table == null and cc.sealed;
     }
 
-    fn collectIvarDecls(cc: *Compiler, arena: std.mem.Allocator, body: ?*const c.pm_node_t, start: u32, end: u32) ![]const rbs.IvarDecl {
+    /// The ivar types a class body declares, as Sorbet reads them: a `#:` above
+    /// `attr_reader`/`attr_writer`/`attr_accessor`, or after an `@x = ...` at the top
+    /// of `initialize`.
+    fn collectIvarDecls(cc: *Compiler, arena: std.mem.Allocator, body: ?*const c.pm_node_t) ![]const rbs.IvarDecl {
         if (!cc.checksTypes()) return &.{};
-        const raw_comments = try prism.classBodyComments(cc.allocator, cc.parser, body, start, end);
-        defer cc.allocator.free(raw_comments);
-        if (raw_comments.len == 0) return &.{};
-
-        const lines = try cc.allocator.alloc(rbs.CommentLine, raw_comments.len);
-        defer cc.allocator.free(lines);
-        for (raw_comments, 0..) |cm, i| {
-            lines[i] = .{ .text = cm.text, .line = prism.lineAt(cc.parser, cm.start) };
-        }
-
-        const parsed = try rbs.readIvars(arena, lines);
+        var comments: std.ArrayList(rbs.IvarComment) = .empty;
+        for (statementsOf(body)) |stmt| switch (c.PM_NODE_TYPE(stmt)) {
+            c.PM_CALL_NODE => try cc.attrTypeComments(arena, @ptrCast(@alignCast(stmt)), &comments),
+            c.PM_DEF_NODE => try cc.initializeTypeComments(arena, @ptrCast(@alignCast(stmt)), &comments),
+            else => {},
+        };
+        const parsed = try rbs.readIvars(arena, comments.items);
         for (parsed.warnings) |w| try cc.addWarning(w.line, w.message);
         return parsed.decls;
+    }
+
+    fn statementsOf(node: ?*const c.pm_node_t) []const *c.pm_node_t {
+        const n = node orelse return &.{};
+        if (c.PM_NODE_TYPE(n) != c.PM_STATEMENTS_NODE) return &.{};
+        const stmts: *const c.pm_statements_node_t = @ptrCast(@alignCast(n));
+        if (stmts.*.body.size == 0) return &.{};
+        return @ptrCast(stmts.*.body.nodes[0..stmts.*.body.size]);
+    }
+
+    fn attrTypeComments(cc: *Compiler, arena: std.mem.Allocator, call: *const c.pm_call_node_t, out: *std.ArrayList(rbs.IvarComment)) !void {
+        if (call.*.receiver != null) return;
+        const name = cc.stringFromId(call.*.name);
+        const attrs = [_][]const u8{ "attr_reader", "attr_writer", "attr_accessor" };
+        for (attrs) |a| {
+            if (std.mem.eql(u8, name, a)) break;
+        } else return;
+        const argnode = call.*.arguments orelse return;
+
+        var it = prism.leadingComments(cc.parser, @ptrCast(call));
+        const cm = while (it.next()) |cm| {
+            if (std.mem.startsWith(u8, cm.text, "#:")) break cm;
+        } else return;
+        for (argnode.*.arguments.nodes[0..argnode.*.arguments.size]) |arg| {
+            if (c.PM_NODE_TYPE(arg) != c.PM_SYMBOL_NODE) continue;
+            const ivar = try std.fmt.allocPrint(arena, "@{s}", .{prism.Prism.unwrapSymbol(@ptrCast(@alignCast(arg)))});
+            try out.append(arena, .{ .name = ivar, .text = cm.text, .line = prism.lineAt(cc.parser, cm.start) });
+        }
+    }
+
+    /// A `#:` after an ivar write anywhere but `initialize` would be a second place
+    /// to declare the type, so it only warns.
+    fn initializeTypeComments(cc: *Compiler, arena: std.mem.Allocator, def: *const c.pm_def_node_t, out: *std.ArrayList(rbs.IvarComment)) !void {
+        if (def.*.receiver != null) return;
+        const in_initialize = std.mem.eql(u8, cc.stringFromId(def.*.name), "initialize");
+        for (statementsOf(def.*.body)) |stmt| {
+            if (c.PM_NODE_TYPE(stmt) != c.PM_INSTANCE_VARIABLE_WRITE_NODE) continue;
+            const cm = prism.trailingComment(cc.parser, stmt) orelse continue;
+            if (!std.mem.startsWith(u8, cm.text, "#:")) continue;
+            const line = prism.lineAt(cc.parser, cm.start);
+            const write: *const c.pm_instance_variable_write_node_t = @ptrCast(@alignCast(stmt));
+            const ivar = cc.stringFromId(write.*.name);
+            if (!in_initialize) {
+                try cc.addWarning(line, try std.fmt.allocPrint(arena, "the type of `{s}` is declared only in `initialize` or on an attr_*", .{ivar}));
+                continue;
+            }
+            try out.append(arena, .{ .name = ivar, .text = cm.text, .line = line });
+        }
     }
 
     /// The warning outlives the compile, and the source table holding the path does not.
@@ -5690,7 +5737,7 @@ pub const Compiler = struct {
         defer cc.enclosing_ivar_decls = saved_ivar_decls;
         var ivar_arena: std.heap.ArenaAllocator = .init(cc.allocator);
         defer ivar_arena.deinit();
-        cc.enclosing_ivar_decls = try cc.collectIvarDecls(ivar_arena.allocator(), node.*.body, node.*.base.location.start, prism.locEnd(node.*.base.location));
+        cc.enclosing_ivar_decls = try cc.collectIvarDecls(ivar_arena.allocator(), node.*.body);
 
         const scope_node = try prism.pmNewScopeNode(@ptrCast(node));
         const module_scope = try cc.compileScopeNode(scope, &scope_node);
