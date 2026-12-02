@@ -2104,7 +2104,7 @@ pub const VM = struct {
 
     /// `run`'s loop from `start_pc` in the frame at `self.ec.fp`.
     fn runLoop(self: *VM, comptime publish: bool, entry_sp: usize, start_pc: usize) (Error || error{Respecialize})!Value {
-        @setEvalBranchQuota(4000);
+        @setEvalBranchQuota(8000);
         const regs = &self.ec.regs;
         var fp = self.ec.fp.?;
         var sp = self.ec.sp;
@@ -2871,6 +2871,30 @@ pub const VM = struct {
                     }
                 }
 
+                if (def.kind == .block_call and missing == null and info.argc <= lir.max_args and
+                    !info.flags.has_forward and !info.flags.has_splat and !info.flags.has_kw and !info.flags.has_kwsplat)
+                {
+                    const blk = regs[lir.arg(0)];
+                    const b = blk.cast(RBlock);
+                    const iseq = b.iseq.cast(RISeq);
+                    const given: usize = info.argc - 1;
+                    if (isSimpleBlockCall(iseq.arity, b.isLambda(), given)) {
+                        if (iseq.leaf.kind != .none) {
+                            regs[lir.ret] = leafBlockValue(iseq, b, regs);
+                            returnSaved(self.ec.stack, &sp, regs, x.saved);
+                            pc += 1;
+                            continue :vm v.step(publish, pc);
+                        }
+                        const passed_blk = if (info.flags.has_block) regs[lir.blk_transfer] else .qnil;
+                        self.enterFrame(.{ .pc = @intCast(pc + 1), .argc = info.argc }, blk, passed_blk, cursor) catch |err| {
+                            try self.intoHandler(err, cursor, entry_sp);
+                            continue :vm v.step(publish, pc);
+                        };
+                        regs[lir.arg(0)] = b.self;
+                        continue :vm v.step(publish, pc);
+                    }
+                }
+
                 var cc = CallConv.init(self, sp, info.argc - 1);
 
                 if (info.flags.has_forward) {
@@ -3386,10 +3410,29 @@ pub const VM = struct {
                 const x: InvokeBlock = @bitCast(v.words[pc]);
                 self.ec.sp = sp;
 
-                const bar = regs[lir.blk_transfer].cast(RBlock).arity();
-                const lambda = regs[lir.blk_transfer].cast(RBlock).isLambda();
+                const blk0 = regs[lir.blk_transfer];
+                const b0 = blk0.cast(RBlock);
+                const iseq0 = b0.iseq.cast(RISeq);
+                const bar = iseq0.arity;
+                const lambda = b0.isLambda();
 
                 var given: usize = x.argc - 1;
+                if (x.splat == 0 and x.kwsplat == 0 and x.argc <= lir.max_args and
+                    (x.pair == 0 or (!lambda and bar.takesPairApart())) and
+                    isSimpleBlockCall(bar, lambda, given))
+                {
+                    if (iseq0.leaf.kind != .none) {
+                        regs[lir.ret] = leafBlockValue(iseq0, b0, regs);
+                        returnSaved(self.ec.stack, &sp, regs, x.saved);
+                        pc += 1;
+                        continue :vm v.step(publish, pc);
+                    }
+                    self.enterFrame(.{ .pc = @intCast(pc + 1), .argc = x.argc }, blk0, .qnil, cursor) catch |err| {
+                        try self.intoHandler(err, cursor, entry_sp);
+                        continue :vm v.step(publish, pc);
+                    };
+                    continue :vm v.step(publish, pc);
+                }
 
                 if (x.splat == 1) {
                     // The compiler hands over a fresh Array, so its elements can be
@@ -5356,6 +5399,23 @@ fn bindFinal(rt: *Runtime, v: *Views, x: Call, given: usize, target: Value) void
     // inherits is the one every one of them finds.
     if (!Runtime.chainHas(class, entry.owner)) return;
     rt.heap.writeRef(v.iseq.consts, &v.iseq.constSlice()[k + 1], target);
+}
+
+inline fn isSimpleBlockCall(ar: Arity, lambda: bool, given: usize) bool {
+    if (ar.optional != 0 or ar.post != 0 or ar.has_rest or ar.kw_rest or
+        ar.keywords() != 0 or ar.packs or ar.forwards) return false;
+    return if (lambda) given == ar.required else given >= ar.required;
+}
+
+inline fn leafBlockValue(iseq: *RISeq, b: *const RBlock, regs: []const Value) Value {
+    return switch (iseq.leaf.kind) {
+        .imm => iseq.leaf_val,
+        .const0 => iseq.constSlice()[0],
+        .sym0 => Value.fromSymbolId(iseq.symbolIds()[0]),
+        .self_ => b.self,
+        .param => regs[iseq.leaf.param],
+        .none => unreachable,
+    };
 }
 
 /// A Ruby method whose parameters are exactly `given` required positionals, so a call
@@ -8460,6 +8520,49 @@ test "an annotation's class names resolve the way the method body's would" {
         \\   end
         \\ end
         \\ A::C.new.m(A::B.new, A::B.new) == :ok
+    ));
+}
+
+test "simple block calls handle procs, lambdas, autosplat, yield, and leaf blocks" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\# frozen_string_literal: true
+        \\class Host
+        \\  def make_self_proc = proc { self }
+        \\  def run_yield
+        \\    [yield, yield(1), yield(1, 2)]
+        \\  end
+        \\end
+        \\h = Host.new
+        \\p0 = proc {}
+        \\p_int = proc { 42 }
+        \\p_str = proc { "ok" }
+        \\p_self = h.make_self_proc
+        \\p1 = proc { |x| x }
+        \\p2 = proc { |a, b| [a, b] }
+        \\p_blk = proc { |&b| b.call }
+        \\l1 = ->(x) { x }
+        \\l2 = ->(a, b) { a + b }
+        \\bad_l1 = begin; l1.call; rescue ArgumentError; :arg; end
+        \\bad_l2 = begin; l2.call(1, 2, 3); rescue ArgumentError; :arg; end
+        \\sum = 0
+        \\{ a: 1, b: 2 }.each { |k, v| sum += v }
+        \\pairs = []
+        \\{ a: 1, b: 2 }.each { |pair| pairs << pair }
+        \\p0.call.nil? && p0.call(1, 2).nil? &&
+        \\  p_int.call == 42 && p_str.call == "ok" && p_self.call.equal?(h) &&
+        \\  p1.call(7) == 7 && p1.call([1, 2]) == [1, 2] && p1.call.nil? && p1.call(8, 9) == 8 &&
+        \\  p2.call(1, 2) == [1, 2] && p2.call(1, 2, 3) == [1, 2] &&
+        \\  p2.call(1) == [1, nil] && p2.call([3, 4]) == [3, 4] &&
+        \\  p_blk.call { :hi } == :hi &&
+        \\  l1.call(5) == 5 && l2.call(2, 3) == 5 &&
+        \\  bad_l1 == :arg && bad_l2 == :arg &&
+        \\  h.run_yield { |x| x } == [nil, 1, 1] &&
+        \\  h.run_yield { :c } == [:c, :c, :c] &&
+        \\  sum == 3 && pairs == [[:a, 1], [:b, 2]]
     ));
 }
 
