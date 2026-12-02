@@ -529,6 +529,29 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
             try printOpnd(i.in, w);
             try w.print(", ", .{});
             try printOpnd(i.ivtype, w);
+            try w.print(", ", .{});
+            try printOpnd(i.recv, w);
+        },
+        .gettypearg => |i| {
+            try printOpnd(insn, w);
+            try w.print(" = gettypearg ", .{});
+            try printOpnd(i.recv, w);
+            try w.print(", {d}", .{i.index});
+        },
+        .getselftypearg => |i| {
+            try printOpnd(insn, w);
+            try w.print(" = getselftypearg {d}", .{i.index});
+        },
+        .getselfivtype => |i| {
+            try printOpnd(insn, w);
+            try w.print(" = getselfivtype {s}", .{i.name});
+        },
+        .checkselfivar => |i| {
+            try printOpnd(insn, w);
+            try w.print(" = checkselfivar ", .{});
+            try printOpnd(i.in, w);
+            try w.print(", ", .{});
+            try printOpnd(i.ivtype, w);
         },
         .setiv => |i| {
             try w.print("setiv ", .{});
@@ -552,6 +575,10 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
                 try w.print(", ", .{});
                 try printOpnd(k, w);
             }
+            if (comptime tag == .checkdecl) if (i.typearg) |t| {
+                try w.print(", ", .{});
+                try printOpnd(t, w);
+            };
             try w.print(", {f}", .{i.types});
         },
         .guardtype => |i| {

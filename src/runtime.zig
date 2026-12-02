@@ -2525,6 +2525,15 @@ pub const Runtime = struct {
         return object.TypeSet.atomIn(val, atoms) or (class != null and self.isKindOf(val, class.?));
     }
 
+    /// `isKindOf` for the class whose `type_id` a type argument names.
+    pub fn isKindOfTypeId(self: *const Runtime, val: Value, type_id: u32) bool {
+        var c = self.classOf(val);
+        while (c.isHeapObject()) : (c = c.cast(RClass).getSuper()) {
+            if (c.resolveIClass().cast(RClass).type_id == type_id) return true;
+        }
+        return false;
+    }
+
     /// The `TypeError` for a value that doesn't fit its declared type. Callers make
     /// it fatal.
     pub fn raiseDeclaredMismatch(self: *Runtime, val: Value, atoms: object.TypeSet.Bits, class: ?Value) Error {

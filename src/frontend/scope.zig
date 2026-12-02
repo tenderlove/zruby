@@ -933,12 +933,28 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .demote = .{ .in = in } });
     }
 
-    pub fn pushCheckDecl(self: *Scope, in: *Insn, types: TypeSet, class: ?*Insn) !*Insn {
-        return try self.pushInsn(.{ .checkdecl = .{ .in = in, .types = types, .class = class } });
+    pub fn pushCheckDecl(self: *Scope, in: *Insn, types: TypeSet, class: ?*Insn, typearg: ?*Insn) !*Insn {
+        return try self.pushInsn(.{ .checkdecl = .{ .in = in, .types = types, .class = class, .typearg = typearg } });
     }
 
-    pub fn pushCheckIvar(self: *Scope, in: *Insn, ivtype: *Insn) !*Insn {
-        return try self.pushInsn(.{ .checkivar = .{ .in = in, .ivtype = ivtype } });
+    pub fn pushCheckIvar(self: *Scope, in: *Insn, ivtype: *Insn, recv: *Insn) !*Insn {
+        return try self.pushInsn(.{ .checkivar = .{ .in = in, .ivtype = ivtype, .recv = recv } });
+    }
+
+    pub fn pushGetTypeArg(self: *Scope, recv: *Insn, index: u8) !*Insn {
+        return try self.pushInsn(.{ .gettypearg = .{ .recv = recv, .index = index } });
+    }
+
+    pub fn pushGetSelfTypeArg(self: *Scope, index: u8) !*Insn {
+        return try self.pushInsn(.{ .getselftypearg = .{ .index = index } });
+    }
+
+    pub fn pushGetSelfIvarType(self: *Scope, name: []const u8) !*Insn {
+        return try self.pushInsn(.{ .getselfivtype = .{ .name = name } });
+    }
+
+    pub fn pushCheckSelfIvar(self: *Scope, in: *Insn, ivtype: *Insn) !*Insn {
+        return try self.pushInsn(.{ .checkselfivar = .{ .in = in, .ivtype = ivtype } });
     }
 
     pub fn pushCheckType(self: *Scope, in: *Insn, types: TypeSet) !*Insn {

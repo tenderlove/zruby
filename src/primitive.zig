@@ -848,10 +848,12 @@ fn excRescuable(rt: *Runtime, exc: Value) Error!Value {
     return Value.fromBool(class != rt.cThrowData and class != rt.cFatal and class != rt.cThreadKill and class != rt.cClassBreak and class != rt.cClassNext);
 }
 
-fn defineIvarType(rt: *Runtime, cls: Value, name: Value, atoms: Value, class_path: Value) Error!Value {
+fn defineIvarType(rt: *Runtime, cls: Value, name: Value, atoms: Value, class_path: Value, param: Value) Error!Value {
+    const RIvarType = @import("class.zig").RIvarType;
     const bits: @import("object.zig").TypeSet.Bits = @intCast(atoms.toInt());
     const path = if (class_path.isNil()) Value.absent else class_path;
-    try @import("class.zig").RClass.setIvarType(cls, rt, name.toSymbolId(), bits, path, rt.currentCref());
+    const p: u8 = if (param.isNil()) RIvarType.no_param else @intCast(param.toInt());
+    try @import("class.zig").RClass.setIvarType(cls, rt, name.toSymbolId(), bits, p, path, rt.currentCref());
     return Value.qnil;
 }
 
@@ -902,7 +904,7 @@ fn defineMethodType(
     const ret_it = scope.holdRef(if (ret_atoms_or_nil.isNil())
         Value.absent
     else
-        try class_mod.RIvarType.init(rt, @intCast(ret_atoms_or_nil.toInt()), ret_path.get(), cr.get()));
+        try class_mod.RIvarType.init(rt, @intCast(ret_atoms_or_nil.toInt()), class_mod.RIvarType.no_param, ret_path.get(), cr.get()));
 
     var pnames = scope.holdRef(Value.absent);
     var ptypes = scope.holdRef(Value.absent);
@@ -915,7 +917,7 @@ fn defineMethodType(
             const pname = slice[i * 3];
             const patoms: @import("object.zig").TypeSet.Bits = @intCast(slice[i * 3 + 1].toInt());
             const ppath = if (slice[i * 3 + 2].isNil()) Value.absent else slice[i * 3 + 2];
-            const pit = try class_mod.RIvarType.init(rt, patoms, ppath, cr.get());
+            const pit = try class_mod.RIvarType.init(rt, patoms, class_mod.RIvarType.no_param, ppath, cr.get());
             try ptypes.get().cast(RArray).push(rt, pit);
             try pnames.get().cast(RArray).push(rt, pname);
         }

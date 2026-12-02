@@ -1019,20 +1019,24 @@ pub const Compiler = struct {
         defer type_arena.deinit();
         const ta = type_arena.allocator();
         const m_lock = method_scope.lock;
-        const m_ret: ?rbs.Check = if (method_scope.return_check) |r| .{
+        // A type parameter's check depends on the receiver, which nothing reading
+        // these has, so those are left out.
+        const m_ret: ?rbs.Check = if (method_scope.return_check) |r| if (r.param == null) .{
             .atoms = r.atoms,
             .class = if (r.class) |cpath| try ta.dupe(u8, cpath) else null,
-        } else null;
-        const m_params = try ta.alloc(rbs.Param, method_scope.param_checks.len);
-        for (method_scope.param_checks, m_params) |src, *dst| {
-            dst.* = .{
+        } else null else null;
+        var m_param_list: std.ArrayList(rbs.Param) = .empty;
+        for (method_scope.param_checks) |src| {
+            if (src.check.param != null) continue;
+            try m_param_list.append(ta, .{
                 .name = try ta.dupe(u8, src.name),
                 .check = .{
                     .atoms = src.check.atoms,
                     .class = if (src.check.class) |cpath| try ta.dupe(u8, cpath) else null,
                 },
-            };
+            });
         }
+        const m_params = m_param_list.items;
 
         const method_cfg = try method_scope.cfg(cc.allocator);
 
@@ -1763,7 +1767,7 @@ pub const Compiler = struct {
                 // `def` took, and then nothing else can answer. It checks its own
                 // return, so the caller can just assume it.
                 if (scope.is_method and scope.lock == .final and std.mem.eql(u8, scope.name, name)) {
-                    const checked = if (check.class == null) try scope.pushGuardType(call, check.atoms) else call;
+                    const checked = if (check.class == null and check.param == null) try scope.pushGuardType(call, check.atoms) else call;
                     return assigned orelse checked;
                 }
                 const checked = try cc.checkDeclared(scope, call, check);
@@ -3237,7 +3241,8 @@ pub const Compiler = struct {
                     const sym = try scope.pushLoadSymbol(decl.name);
                     const atoms = try scope.pushLoadi(@intCast(decl.check.atoms.toBits()));
                     const path = if (decl.check.class) |p| try scope.pushLoadString(p, .utf_8) else try scope.pushLoadNil();
-                    _ = try scope.pushInvokeBuiltin(def_ivar_idx, "rb_define_ivar_type", &.{ self_insn, sym, atoms, path });
+                    const param = if (decl.check.param) |i| try scope.pushLoadi(i) else try scope.pushLoadNil();
+                    _ = try scope.pushInvokeBuiltin(def_ivar_idx, "rb_define_ivar_type", &.{ self_insn, sym, atoms, path, param });
                 }
             }
         }
@@ -3566,7 +3571,7 @@ pub const Compiler = struct {
     fn readSelfIvar(cc: *Compiler, scope: *Scope, name: []const u8) !*Insn {
         const read = try scope.pushSelfInstanceVariableRead(name);
         if (cc.declaredIvarCheck(name)) |ck| {
-            if (!ck.atoms.contains(.nil)) return try cc.checkDeclared(scope, read, ck);
+            if (!ck.atoms.contains(.nil) or ck.param != null) return try cc.checkDeclared(scope, read, ck);
             if (ck.class == null) return try scope.pushGuardType(read, ck.atoms);
         }
         return read;
@@ -3583,13 +3588,14 @@ pub const Compiler = struct {
     /// enclosing class body shows.
     fn checkIvarType(cc: *Compiler, scope: *Scope, name: []const u8, value: *Insn) !*Insn {
         if (!cc.checksTypes()) return value;
-        const ivtype = try scope.pushGetIvarType(try scope.readSelf(), name);
-        return scope.pushCheckIvar(value, ivtype);
+        const ivtype = try scope.pushGetSelfIvarType(name);
+        return scope.pushCheckSelfIvar(value, ivtype);
     }
 
     fn checkDeclared(cc: *Compiler, scope: *Scope, val: *Insn, check: rbs.Check) !*Insn {
         const class = if (check.class) |path| try cc.annotationConstant(scope, path) else null;
-        return scope.pushCheckDecl(val, check.atoms, class);
+        const typearg = if (check.param) |i| try scope.pushGetSelfTypeArg(i) else null;
+        return scope.pushCheckDecl(val, check.atoms, class, typearg);
     }
 
     /// A class path from an annotation, looked up when the check runs, the way the

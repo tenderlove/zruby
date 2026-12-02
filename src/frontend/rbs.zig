@@ -8,6 +8,10 @@ pub const Check = struct {
     atoms: TypeSet = .bottom,
     /// A class or module path as written: `Foo`, `A::B`, `::C`.
     class: ?[]const u8 = null,
+    /// The enclosing class's type parameter, by position, which `self` binds. With
+    /// one, `atoms` and `class` are only what the check takes besides it, so
+    /// nothing may read them as all it takes.
+    param: ?u8 = null,
 };
 
 pub const Param = struct {
@@ -108,7 +112,7 @@ fn sameParams(a: []const Param, b: []const Param) bool {
 pub fn sameCheck(a: ?Check, b: ?Check) bool {
     const x = a orelse return b == null;
     const y = b orelse return false;
-    if (!x.atoms.eql(y.atoms)) return false;
+    if (!x.atoms.eql(y.atoms) or x.param != y.param) return false;
     const xc = x.class orelse return y.class == null;
     const yc = y.class orelse return false;
     return std.mem.eql(u8, xc, yc);
@@ -116,8 +120,9 @@ pub fn sameCheck(a: ?Check, b: ?Check) bool {
 
 /// What passes either check, or null when one check can't say it.
 fn unionCheck(a: Check, b: Check) ?Check {
+    if (a.param != b.param) return null;
     const class = if (a.class) |x| (if (b.class) |y| (if (std.mem.eql(u8, x, y)) x else return null) else x) else b.class;
-    return .{ .atoms = a.atoms.meet(b.atoms), .class = class };
+    return .{ .atoms = a.atoms.meet(b.atoms), .class = class, .param = a.param };
 }
 
 /// A check being widened over several overloads: nothing yet, a check, or a type no
@@ -337,16 +342,19 @@ pub fn read(arena: std.mem.Allocator, comments: []const []const u8, shape: Shape
         }
 
         const node: *c.rbs_node_t = @ptrCast(annotation orelse continue);
-        const r: Reader = .{ .arena = arena, .src = src, .warnings = &warnings };
+        const r: Reader = .{ .arena = arena, .src = src, .warnings = &warnings, .type_params = shape.type_params };
         switch (node.type) {
             c.RBS_AST_RUBY_ANNOTATIONS_COLON_METHOD_TYPE_ANNOTATION => {
                 method_types += 1;
                 const a = as(c.rbs_ast_ruby_annotations_colon_method_type_annotation_t, node);
                 if (method_types == 1) {
-                    const first: Reader = .{ .arena = arena, .src = src, .warnings = &first_warnings };
+                    const first: Reader = .{ .arena = arena, .src = src, .warnings = &first_warnings, .type_params = shape.type_params };
                     try first.methodType(a.method_type, shape, &params, &ret);
                 }
-                try overloads.append(arena, try r.overload(a.method_type));
+                // An overload is picked by testing its types, which a type
+                // parameter can't be yet, so one reads as untyped there.
+                const untyped_params: Reader = .{ .arena = arena, .src = src, .warnings = &warnings };
+                try overloads.append(arena, try untyped_params.overload(a.method_type));
             },
             c.RBS_AST_RUBY_ANNOTATIONS_PARAM_TYPE_ANNOTATION => {
                 const a = as(c.rbs_ast_ruby_annotations_param_type_annotation_t, node);
@@ -407,7 +415,7 @@ pub fn readIvars(arena: std.mem.Allocator, comments: []const IvarComment, type_p
         if (node.type != c.RBS_AST_RUBY_ANNOTATIONS_NODE_TYPE_ASSERTION) continue;
 
         var reader_warnings: std.ArrayList([]const u8) = .empty;
-        const r: Reader = .{ .arena = arena, .src = src, .warnings = &reader_warnings };
+        const r: Reader = .{ .arena = arena, .src = src, .warnings = &reader_warnings, .type_params = type_params };
         const ck = try r.check(as(c.rbs_ast_ruby_annotations_node_type_assertion_t, node).type);
         for (reader_warnings.items) |w| try warnings.append(arena, .{ .line = cm.line, .message = w });
         const new = ck orelse continue;
@@ -553,6 +561,8 @@ const Reader = struct {
     arena: std.mem.Allocator,
     src: [:0]const u8,
     warnings: *std.ArrayList([]const u8),
+    /// The type variables a check may name, which read as untyped when empty.
+    type_params: []const []const u8 = &.{},
 
     fn text(self: Reader, range: c.rbs_location_range) []const u8 {
         return self.src[@intCast(range.start_byte)..@intCast(range.end_byte)];
@@ -692,6 +702,15 @@ const Reader = struct {
                 while (it) |n| : (it = n.*.next) {
                     if (!try self.add(ck, n.*.node)) return false;
                 }
+            },
+            c.RBS_TYPES_VARIABLE => {
+                const name = self.text(ty.location);
+                const index = for (self.type_params, 0..) |p, i| {
+                    if (std.mem.eql(u8, p, name)) break i;
+                } else return false;
+                // One parameter per check.
+                if (ck.param != null and ck.param.? != index) return false;
+                ck.param = @intCast(index);
             },
             else => return false,
         }
@@ -880,18 +899,23 @@ test "type parameters are read from #: [...] above a class" {
     try testing.expectEqualStrings("bad RBS annotation `#: [e]`: expected a token `tUIDENT`", (try readTypeParams(arena.allocator(), &.{"#: [e]"})).warning.?);
 }
 
-test "a type parameter names a type, not a constant, and isn't checked yet" {
+test "a type parameter is read as its position, beside what else the check takes" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const shape: Shape = .{ .requireds = &.{"x"}, .optionals = &.{}, .posts = &.{}, .keywords = &.{}, .type_params = &.{"E"} };
-    const a = try read(arena.allocator(), &.{"#: (E) -> E?"}, shape);
+    const shape: Shape = .{ .requireds = &.{"x"}, .optionals = &.{}, .posts = &.{}, .keywords = &.{}, .type_params = &.{ "K", "V" } };
+    const a = try read(arena.allocator(), &.{"#: (V) -> V?"}, shape);
     try testing.expectEqual(0, a.warnings.len);
-    try testing.expectEqual(0, a.params.len);
-    try testing.expect(a.ret == null);
+    try testing.expectEqual(1, a.params[0].check.param.?);
+    try testing.expect(a.params[0].check.atoms.isBottom());
+    try testing.expectEqual(1, a.ret.?.param.?);
+    try testing.expect(a.ret.?.atoms.isOnly(.nil));
 
-    const ivars = try readIvars(arena.allocator(), &.{.{ .name = "@x", .text = "#: E", .line = 1 }}, &.{"E"});
-    try testing.expectEqual(0, ivars.decls.len);
-    try testing.expectEqual(0, ivars.warnings.len);
+    // An overload is picked by testing its types, so there a parameter is untyped.
+    const two = try read(arena.allocator(), &.{ "#: (V) -> V", "#: (Integer) -> V" }, shape);
+    try testing.expect(two.ret == null);
+
+    const ivars = try readIvars(arena.allocator(), &.{.{ .name = "@x", .text = "#: K", .line = 1 }}, &.{ "K", "V" });
+    try testing.expectEqual(0, ivars.decls[0].check.param.?);
 }
 
 test "a type application is read from a #: after new" {

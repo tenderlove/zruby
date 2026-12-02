@@ -773,8 +773,10 @@ pub const VM = struct {
 
     /// Fatal, so the method's caller can't rescue its way past a broken contract.
     /// The `TypeError` it carries has the backtrace, which says where.
-    fn declaredMismatch(self: *VM, val: Value, atoms: object.TypeSet.Bits, class: ?Value, fp: usize, pc: usize) Error {
-        const err = self.rt.raiseDeclaredMismatch(val, atoms, class);
+    /// `raiseDeclaredMismatch`, or `raiseTypeArgMismatch` when the check also took
+    /// type argument `arg`, made fatal.
+    fn declaredMismatch(self: *VM, val: Value, atoms: object.TypeSet.Bits, class: ?Value, arg: ?shape_mod.TypeArg, fp: usize, pc: usize) Error {
+        const err = if (arg) |a| shape_mod.raiseTypeArgMismatch(self.rt, val, atoms, class, a) else self.rt.raiseDeclaredMismatch(val, atoms, class);
         if (err != error.RubyException) return err;
         self.captureBacktrace(fp, pc) catch {};
         return self.rt.raiseFatal();
@@ -2460,16 +2462,20 @@ pub const VM = struct {
                 const x: CheckDecl = @bitCast(v.words[pc]);
                 const src = regs[x.src];
                 const class = if (x.class == CheckDecl.no_class) null else regs[x.class];
-                if (!self.rt.fitsDeclared(src, x.types, class)) {
+                const typearg = if (x.typearg == CheckDecl.no_class) null else regs[x.typearg];
+                // An unbound object's parameter takes anything.
+                const unbound = typearg != null and typearg.?.isNil();
+                const arg = if (typearg != null and !unbound) shape_mod.typeArgFromValue(typearg.?) else null;
+                if (!unbound and !self.rt.fitsDeclared(src, x.types, class) and !(arg != null and shape_mod.fitsTypeArg(self.rt, src, arg.?))) {
                     self.ec.sp = sp;
-                    try self.intoHandler(self.declaredMismatch(src, x.types, class, fp, pc), cursor, entry_sp);
+                    try self.intoHandler(self.declaredMismatch(src, x.types, class, arg, fp, pc), cursor, entry_sp);
                     continue :vm v.step(publish, pc);
                 }
                 regs[x.dst] = src;
                 pc += 1;
                 continue :vm v.step(publish, pc);
             },
-            .checkivar => {
+            .checkivar, .checkselfivar => {
                 const x: CheckIvar = @bitCast(v.words[pc]);
                 if (!regs[x.ivtype].isNil()) {
                     // Resolving the class path can autoload.
@@ -2480,9 +2486,13 @@ pub const VM = struct {
                     };
                     v.reload();
                     const src = regs[x.src];
-                    const atoms = regs[x.ivtype].cast(RIvarType).atoms;
-                    if (!self.rt.fitsDeclared(src, atoms, class)) {
-                        try self.intoHandler(self.declaredMismatch(src, atoms, class, fp, pc), cursor, entry_sp);
+                    const it = regs[x.ivtype].cast(RIvarType);
+                    const recv = if (x.op == .checkselfivar) self.ec.stack[fp + frame_self] else regs[x.recv];
+                    const typearg = if (it.param == RIvarType.no_param) null else shape_mod.typeArgOf(self.rt, recv, it.param);
+                    const unbound = typearg != null and typearg.?.isNil();
+                    const arg = if (typearg != null and !unbound) shape_mod.typeArgFromValue(typearg.?) else null;
+                    if (!unbound and !self.rt.fitsDeclared(src, it.atoms, class) and !(arg != null and shape_mod.fitsTypeArg(self.rt, src, arg.?))) {
+                        try self.intoHandler(self.declaredMismatch(src, it.atoms, class, arg, fp, pc), cursor, entry_sp);
                         continue :vm v.step(publish, pc);
                     }
                 }
@@ -3909,9 +3919,17 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.step(publish, pc);
             },
-            .ldrivtype => {
+            .ldrtypearg, .ldrselftypearg => {
+                const x: TypeArgLoad = @bitCast(v.words[pc]);
+                const recv = if (x.op == .ldrselftypearg) self.ec.stack[fp + frame_self] else regs[x.recv];
+                regs[x.dst] = shape_mod.typeArgOf(self.rt, recv, x.index);
+                pc += 1;
+                continue :vm v.step(publish, pc);
+            },
+            .ldrivtype, .ldrselfivtype => {
                 const x: GetIvar = @bitCast(v.words[pc]);
-                const it = RClass.getIvarType(self.rt.classOf(regs[x.recv]), v.iseq.symbolIds()[x.sym]);
+                const recv = if (x.op == .ldrselfivtype) self.ec.stack[fp + frame_self] else regs[x.recv];
+                const it = RClass.getIvarType(self.rt.classOf(recv), v.iseq.symbolIds()[x.sym]);
                 regs[x.dst] = if (it) |t| Value.fromHeapPtr(t) else Value.qnil;
                 pc += 1;
                 continue :vm v.step(publish, pc);
@@ -4528,13 +4546,15 @@ pub const CheckDecl = bitpack struct(u64) {
     dst: u8,
     src: u8,
     class: u8,
+    typearg: u8 = no_class,
     types: object.TypeSet.Bits,
-    _pad: @Int(.unsigned, 64 - 8 * 4 - @bitSizeOf(object.TypeSet.Bits)) = 0,
+    _pad: @Int(.unsigned, 64 - 8 * 5 - @bitSizeOf(object.TypeSet.Bits)) = 0,
 
     pub const no_class: u8 = 0xff;
 };
 pub const IsType = CheckDecl;
-pub const CheckIvar = bitpack struct(u64) { op: Op, dst: u8, src: u8, ivtype: u8, _pad: u32 = 0 };
+pub const CheckIvar = bitpack struct(u64) { op: Op, dst: u8, src: u8, ivtype: u8, recv: u8, _pad: u24 = 0 };
+pub const TypeArgLoad = bitpack struct(u64) { op: Op, dst: u8, recv: u8, index: u8, _pad: u32 = 0 };
 pub const BindTypeArg = bitpack struct(u64) {
     op: Op,
     obj: u8,
@@ -4705,6 +4725,7 @@ pub const Encoded = union(Op) {
     checkcmp: CheckCmp,
     checkdecl: CheckDecl,
     checkivar: CheckIvar,
+    checkselfivar: CheckIvar,
     add: Eql,
     sub: Eql,
     mul: Eql,
@@ -4753,6 +4774,9 @@ pub const Encoded = union(Op) {
     strivar: SetIvar,
     ldrivar: GetIvar,
     ldrivtype: GetIvar,
+    ldrselfivtype: GetIvar,
+    ldrtypearg: TypeArgLoad,
+    ldrselftypearg: TypeArgLoad,
     strselfivar: SetGlobal,
     ldrselfivar: GetGlobal,
     strclsivar: SetIvar,
@@ -4825,6 +4849,10 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .checkcmp => .{ .checkcmp = @bitCast(word) },
         .checkdecl => .{ .checkdecl = @bitCast(word) },
         .checkivar => .{ .checkivar = @bitCast(word) },
+        .ldrtypearg => .{ .ldrtypearg = @bitCast(word) },
+        .ldrselftypearg => .{ .ldrselftypearg = @bitCast(word) },
+        .ldrselfivtype => .{ .ldrselfivtype = @bitCast(word) },
+        .checkselfivar => .{ .checkselfivar = @bitCast(word) },
         .add => .{ .add = @bitCast(word) },
         .sub => .{ .sub = @bitCast(word) },
         .mul => .{ .mul = @bitCast(word) },
@@ -5115,6 +5143,7 @@ const Pools = struct {
                 .dst = try p.reg(x.dst),
                 .src = try p.reg(x.src),
                 .class = if (x.class) |k| try p.reg(k) else CheckDecl.no_class,
+                .typearg = if (x.typearg) |t| try p.reg(t) else CheckDecl.no_class,
                 .types = x.types.toBits(),
             }),
             .checkivar => |x| @bitCast(CheckIvar{
@@ -5122,6 +5151,33 @@ const Pools = struct {
                 .dst = try p.reg(x.dst),
                 .src = try p.reg(x.src),
                 .ivtype = try p.reg(x.ivtype),
+                .recv = try p.reg(x.recv),
+            }),
+            .ldrtypearg => |x| @bitCast(TypeArgLoad{
+                .op = .ldrtypearg,
+                .dst = try p.reg(x.dst),
+                .recv = try p.reg(x.recv),
+                .index = x.index,
+            }),
+            // The self forms share their word with the receiver forms, `recv` unused.
+            .ldrselftypearg => |x| @bitCast(TypeArgLoad{
+                .op = .ldrselftypearg,
+                .dst = try p.reg(x.dst),
+                .recv = 0,
+                .index = x.index,
+            }),
+            .ldrselfivtype => |x| @bitCast(GetIvar{
+                .op = .ldrselfivtype,
+                .dst = try p.reg(x.dst),
+                .recv = 0,
+                .sym = try p.symbolIndex(x.name),
+            }),
+            .checkselfivar => |x| @bitCast(CheckIvar{
+                .op = .checkselfivar,
+                .dst = try p.reg(x.dst),
+                .src = try p.reg(x.src),
+                .ivtype = try p.reg(x.ivtype),
+                .recv = 0,
             }),
             .fixsign => |x| @bitCast(Mov{ .op = .fixsign, .dst = try p.reg(x.dst), .src = try p.reg(x.src) }),
             inline .add, .sub, .mul, .div => |x, tag| @bitCast(Eql{
@@ -6080,9 +6136,14 @@ pub fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir
             .dst = x.dst,
             .src = x.src,
             .class = if (x.class == CheckDecl.no_class) null else x.class,
+            .typearg = if (x.typearg == CheckDecl.no_class) null else x.typearg,
             .types = .fromBits(x.types),
         } },
-        .checkivar => |x| .{ .checkivar = .{ .dst = x.dst, .src = x.src, .ivtype = x.ivtype } },
+        .checkivar => |x| .{ .checkivar = .{ .dst = x.dst, .src = x.src, .ivtype = x.ivtype, .recv = x.recv } },
+        .ldrtypearg => |x| .{ .ldrtypearg = .{ .dst = x.dst, .recv = x.recv, .index = x.index } },
+        .ldrselftypearg => |x| .{ .ldrselftypearg = .{ .dst = x.dst, .index = x.index } },
+        .ldrselfivtype => |x| .{ .ldrselfivtype = .{ .dst = x.dst, .name = try symbolAt(rt, iseq, x.sym) } },
+        .checkselfivar => |x| .{ .checkselfivar = .{ .dst = x.dst, .src = x.src, .ivtype = x.ivtype } },
         .fixsign => |x| .{ .fixsign = .{ .dst = x.dst, .src = x.src } },
         inline .add, .sub, .mul, .div => |x, tag| @unionInit(lir.LirInsn, @tagName(tag), .{ .dst = x.dst, .lhs = x.lhs, .rhs = x.rhs }),
         .satadd => |x| .{ .satadd = .{ .dst = x.dst, .src = x.src, .imm = x.imm } },
@@ -6709,7 +6770,12 @@ test "every instruction survives a trip through the ISeq" {
         .{ .checkcmp = .{ .dst = 1, .src = 2, .lhs = 3, .rhs = 4 } },
         .{ .checkdecl = .{ .dst = 1, .src = 2, .class = 3, .types = types } },
         .{ .checkdecl = .{ .dst = 1, .src = 2, .class = null, .types = types } },
-        .{ .checkivar = .{ .dst = 1, .src = 2, .ivtype = 3 } },
+        .{ .checkdecl = .{ .dst = 1, .src = 2, .class = 3, .typearg = 4, .types = types } },
+        .{ .checkivar = .{ .dst = 1, .src = 2, .ivtype = 3, .recv = 4 } },
+        .{ .ldrtypearg = .{ .dst = 1, .recv = 2, .index = 3 } },
+        .{ .ldrselftypearg = .{ .dst = 1, .index = 3 } },
+        .{ .ldrselfivtype = .{ .dst = 1, .name = "@ivar" } },
+        .{ .checkselfivar = .{ .dst = 1, .src = 2, .ivtype = 3 } },
         .{ .fixsign = .{ .dst = 1, .src = 2 } },
         .{ .add = .{ .dst = 1, .lhs = 2, .rhs = 3 } },
         .{ .sub = .{ .dst = 1, .lhs = 2, .rhs = 3 } },
@@ -8869,7 +8935,53 @@ test "new binds the type arguments a #: names before initialize runs" {
     try testing.expect(std.mem.endsWith(u8, other.getMessage().?.slice(), "`#: Account[...]` names a class other than `Pair`"));
 }
 
-test "a generic class's type parameters parse and check nothing yet" {
+test "a bound object's type arguments check its parameters, returns and ivars" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\#: [K, V]
+        \\class Pair
+        \\  #: K
+        \\  attr_accessor :key
+        \\
+        \\  #: (K, V?) -> void
+        \\  def initialize(key, value)
+        \\    @key = key
+        \\    @value = value #: V?
+        \\  end
+        \\
+        \\  #: (V) -> void
+        \\  def value=(v)
+        \\    @value = v
+        \\  end
+        \\
+        \\  #: () -> V
+        \\  def bogus = 42
+        \\end
+        \\class Account; end
+        \\class Savings < Account; end
+        \\
+        \\PAIR = Pair.new(:id, nil) #: Pair[Symbol, Account]
+        \\GC.start
+        \\PAIR.value = Savings.new
+        \\ANY = Pair.new("x", 1)
+        \\ANY.value = "s"
+        \\ANY.key = 3
+        \\SORTED = Pair.new(:id, nil) #: Pair[Symbol, Comparable]
+        \\SORTED.value = 1
+        \\ANY.bogus == 42
+    ));
+    try testing.expectEqualStrings("expected Account, got String", try declFailure(vm, mem, "PAIR.value = 'nope'"));
+    try testing.expectEqualStrings("expected Symbol, got String", try declFailure(vm, mem, "x = Pair.new('id', nil) #: Pair[Symbol, Account]"));
+    try testing.expectEqualStrings("expected Symbol, got Integer", try declFailure(vm, mem, "PAIR.key = 1"));
+    try testing.expectEqualStrings("expected Account | nil, got Integer", try declFailure(vm, mem, "PAIR.instance_variable_set(:@value, 3)"));
+    try testing.expectEqualStrings("expected Account, got Integer", try declFailure(vm, mem, "PAIR.bogus"));
+    try testing.expectEqualStrings("expected Comparable, got Array", try declFailure(vm, mem, "SORTED.value = []"));
+}
+
+test "an unbound generic object's type parameters take anything" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);

@@ -353,9 +353,10 @@ fn transfer(insn: *Insn, types: []const TypeSet, returns: ReturnTable, bind: Bin
         // A kind of a class can have any layout, so only a check without one narrows.
         .checkdecl => |x| {
             const in = types[x.in.resolve().id];
-            return if (x.class == null) in.intersect(x.types) else in;
+            return if (x.class == null and x.typearg == null) in.intersect(x.types) else in;
         },
         .checkivar => |x| return types[x.in.resolve().id],
+        .checkselfivar => |x| return types[x.in.resolve().id],
 
         // `loadblock` reads the frame's block slot, which is nil when the caller
         // passed no block. `param_layout` is not a Ruby value at all — it is a
@@ -394,6 +395,9 @@ fn transfer(insn: *Insn, types: []const TypeSet, returns: ReturnTable, bind: Bin
         .getclassiv,
         .setclassiv,
         .getivtype,
+        .getselfivtype,
+        .gettypearg,
+        .getselftypearg,
         .cond,
         .jump,
         .leave,
@@ -424,7 +428,7 @@ pub fn checkTypes(mem: std.mem.Allocator, rpo: []const *BasicBlock, types: []con
         var it = bb.instructionIter(.{});
         while (it.next()) |insn| {
             switch (insn.data) {
-                .checkdecl => |x| if (x.class == null) {
+                .checkdecl => |x| if (x.class == null and x.typearg == null) {
                     const in = types[x.in.resolve().id];
                     if (!in.isBottom() and in.intersect(x.types).isBottom()) {
                         var exp_buf: [256]u8 = undefined;

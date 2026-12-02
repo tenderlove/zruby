@@ -25,10 +25,14 @@ const SymbolTable = symbol.SymbolTable;
 pub const RIvarType = struct {
     header: ObjectHeader,
     atoms: object.TypeSet.Bits,
+    /// A type parameter the declaration also takes, `no_param` for none.
+    param: u8 = no_param,
     class_path: Value,
     cref: Value,
 
-    pub fn init(rt: *Runtime, atoms: object.TypeSet.Bits, class_path: Value, cref: Value) !Value {
+    pub const no_param: u8 = 0xff;
+
+    pub fn init(rt: *Runtime, atoms: object.TypeSet.Bits, param: u8, class_path: Value, cref: Value) !Value {
         const scope = rt.newScope();
         defer scope.release();
         const path = scope.holdRef(class_path);
@@ -39,6 +43,7 @@ pub const RIvarType = struct {
         it.* = .{
             .header = .{ .bits = .{ .layout = .ivar_type } },
             .atoms = atoms,
+            .param = param,
             .class_path = path.get(),
             .cref = cr.get(),
         };
@@ -53,15 +58,25 @@ pub const RIvarType = struct {
         return try rt.constLookupPath(self.cref, path);
     }
 
-    /// A fatal `TypeError` when `val` doesn't fit.
-    pub fn check(self: *RIvarType, rt: *Runtime, val: Value) Error!void {
+    /// A fatal `TypeError` when `val`, written to `recv`, doesn't fit.
+    pub fn check(self: *RIvarType, rt: *Runtime, recv: Value, val: Value) Error!void {
+        const shape = @import("shape.zig");
         const scope = rt.newScope();
         defer scope.release();
         const it = scope.hold(RIvarType, Value.fromHeapPtr(self));
+        const obj = scope.holdRef(recv);
         const held = scope.holdRef(val);
         const class = try self.resolveClass(rt);
+        const typearg = if (it.ptr().param == no_param) null else shape.typeArgOf(rt, obj.get(), it.ptr().param);
+        // An unbound object's parameter takes anything.
+        if (typearg) |t| if (t.isNil()) return;
+        const arg = if (typearg) |t| shape.typeArgFromValue(t) else null;
         if (rt.fitsDeclared(held.get(), it.ptr().atoms, class)) return;
-        const err = rt.raiseDeclaredMismatch(held.get(), it.ptr().atoms, class);
+        if (arg != null and shape.fitsTypeArg(rt, held.get(), arg.?)) return;
+        const err = if (arg) |a|
+            shape.raiseTypeArgMismatch(rt, held.get(), it.ptr().atoms, class, a)
+        else
+            rt.raiseDeclaredMismatch(held.get(), it.ptr().atoms, class);
         return if (err == error.RubyException) rt.raiseFatal() else err;
     }
 
@@ -260,14 +275,14 @@ pub const RClass = struct {
         heap.writeRef(Value.fromHeapPtr(self), &self.classpath, classpath);
     }
 
-    pub fn setIvarType(self_val: Value, rt: *Runtime, name: SymbolId, atoms: object.TypeSet.Bits, class_path: Value, cref: Value) !void {
+    pub fn setIvarType(self_val: Value, rt: *Runtime, name: SymbolId, atoms: object.TypeSet.Bits, param: u8, class_path: Value, cref: Value) !void {
         const scope = rt.newScope();
         defer scope.release();
         const cls = scope.holdRef(self_val);
         const path = scope.holdRef(class_path);
         const cr = scope.holdRef(cref);
 
-        const it_val = scope.holdRef(try RIvarType.init(rt, atoms, path.get(), cr.get()));
+        const it_val = scope.holdRef(try RIvarType.init(rt, atoms, param, path.get(), cr.get()));
 
         if (!cls.get().cast(RClass).ivar_types.isHeapObject()) {
             const tbl = try IdTable.initDefault(rt);

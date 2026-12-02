@@ -823,6 +823,50 @@ pub fn primShapeNode(rt: *Runtime, id: Value) RtError!Value {
     return out;
 }
 
+const atom_bits = @bitSizeOf(TypeSet.Bits);
+const class_flag: i64 = 1 << (atom_bits + 30);
+
+/// A type argument as a Fixnum, what `gettypearg` gives a check: nothing to
+/// allocate, nothing to root.
+pub fn typeArgValue(arg: TypeArg) Value {
+    var bits: i64 = arg.atoms;
+    if (arg.type_id) |id| bits |= class_flag | (@as(i64, id) << atom_bits);
+    return Value.fromInt(bits);
+}
+
+pub fn typeArgFromValue(v: Value) TypeArg {
+    const bits = v.toInt();
+    return .{
+        .atoms = @intCast(bits & ((1 << atom_bits) - 1)),
+        .type_id = if (bits & class_flag != 0) @intCast((bits >> atom_bits) & Edge.max_type_id) else null,
+    };
+}
+
+/// The type argument `recv` was bound with at `index`, nil when it wasn't bound.
+pub fn typeArgOf(rt: *Runtime, recv: Value, index: u8) Value {
+    if (!recv.isHeapObject()) return Value.qnil;
+    var buf: [16]TypeArg = undefined;
+    const args = rt.shared.shapes.typeArgs(recv.header().shape().id, &buf) orelse return Value.qnil;
+    if (index >= args.len) return Value.qnil;
+    return typeArgValue(args[index]);
+}
+
+pub fn fitsTypeArg(rt: *const Runtime, val: Value, arg: TypeArg) bool {
+    return TypeSet.atomIn(val, arg.atoms) or (arg.type_id != null and rt.isKindOfTypeId(val, arg.type_id.?));
+}
+
+/// The `TypeError` for a value that fits neither its declared type nor `arg`.
+/// Callers make it fatal.
+pub fn raiseTypeArgMismatch(rt: *Runtime, val: Value, atoms: TypeSet.Bits, class: ?Value, arg: TypeArg) RtError {
+    const scope = rt.newScope();
+    defer scope.release();
+    // Finding the class takes a lock that can wait out a collection.
+    const v = scope.holdRef(val);
+    const k = scope.holdRef(class orelse Value.qnil);
+    const named = if (class == null) (if (arg.type_id) |id| typeArgClass(rt, id) else null) else null;
+    return rt.raiseDeclaredMismatch(v.get(), atoms | arg.atoms, if (class != null) k.get() else named);
+}
+
 /// One type argument as written at a binding: its atoms, and the class it names.
 pub const BindArg = struct {
     atoms: TypeSet.Bits,

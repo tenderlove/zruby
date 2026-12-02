@@ -97,6 +97,9 @@ pub const InstructionName = enum {
     setselfiv,
     getclassiv,
     getivtype,
+    getselfivtype,
+    gettypearg,
+    getselftypearg,
     setclassiv,
     cond,
     jump,
@@ -142,6 +145,7 @@ pub const InstructionName = enum {
     checkcmp,
     checkdecl,
     checkivar,
+    checkselfivar,
     gte,
     gt,
     lte,
@@ -459,6 +463,23 @@ pub const Instruction = union(InstructionName) {
         name: []const u8,
     },
 
+    /// `getivtype` on the frame's `self`.
+    getselfivtype: struct {
+        name: []const u8,
+    },
+
+    /// The type argument `recv` was bound with at position `index`, nil when it
+    /// wasn't bound. Only `checkdecl` and `checkivar` read it.
+    gettypearg: struct {
+        recv: *Insn,
+        index: u8,
+    },
+
+    /// `gettypearg` on the frame's `self`.
+    getselftypearg: struct {
+        index: u8,
+    },
+
     setclassiv: struct {
         recv: *Insn,
         name: []const u8,
@@ -687,10 +708,20 @@ pub const Instruction = union(InstructionName) {
         in: *Insn,
         types: TypeSet,
         class: ?*Insn = null,
+        /// A `gettypearg`, which also passes, or passes anything when nil.
+        typearg: ?*Insn = null,
     },
 
-    /// `checkdecl` against a `getivtype`, which passes anything when nil.
+    /// `checkdecl` against a `getivtype`, which passes anything when nil. `recv`
+    /// is whose type arguments a declared type parameter reads.
     checkivar: struct {
+        in: *Insn,
+        ivtype: *Insn,
+        recv: *Insn,
+    },
+
+    /// `checkivar` on the frame's `self`.
+    checkselfivar: struct {
         in: *Insn,
         ivtype: *Insn,
     },
@@ -907,6 +938,7 @@ pub const Instruction = union(InstructionName) {
             .getiv, .getselfiv => Effect.readOnly(.Heap),
             .getclassiv => Effect.readOnly(.Heap),
             .getivtype => Effect.readOnly(.Heap),
+            .gettypearg, .getselftypearg, .getselfivtype => Effect.readOnly(.Heap),
             .aget => Effect.readOnly(.Heap),
             .alen => Effect.readOnly(.Heap),
 
@@ -929,7 +961,7 @@ pub const Instruction = union(InstructionName) {
             // The same, and `kind_of?` reads the class's ancestry.
             .checkdecl => .{ .read = .{ .b = effect.bits.Heap }, .write = .{ .b = effect.bits.Raise } },
             // The same, and the declared class is a constant path looked up at the check.
-            .checkivar => .{ .read = .{ .b = effect.bits.Heap | effect.bits.Constant }, .write = .{ .b = effect.bits.Raise } },
+            .checkivar, .checkselfivar => .{ .read = .{ .b = effect.bits.Heap | effect.bits.Constant }, .write = .{ .b = effect.bits.Raise } },
             .istype => |x| if (x.class == null) .Empty else Effect.readOnly(.Heap),
             .isbuiltin => Effect.readOnly(.Heap),
             // Changes the object's shape, and raises on a count the class doesn't declare.

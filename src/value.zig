@@ -538,7 +538,7 @@ pub const Value = enum(u64) {
             defer scope.release();
             const obj = scope.holdRef(self);
             const held = scope.holdRef(val);
-            try it.check(rt, held.get());
+            try it.check(rt, obj.get(), held.get());
             return obj.get().writeIvarUnchecked(rt, name, held.get());
         }
         return self.writeIvarUnchecked(rt, name, val);
