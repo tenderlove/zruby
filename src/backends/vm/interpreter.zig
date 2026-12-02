@@ -779,9 +779,12 @@ pub const VM = struct {
         return self.rt.raiseFatal();
     }
 
+    /// A fatal error's carrier has a backtrace of its own, so this fills in the
+    /// exception it carries, as one raised from a native method has none yet.
     fn captureBacktrace(self: *VM, fp0: usize, pc0: usize) !void {
-        if (!self.rt.isExceptionInstance(self.ec.errinfo)) return;
-        if (!self.ec.errinfo.cast(RException).backtrace.isNil()) return;
+        const target = self.rt.unwrapFatal(self.ec.errinfo);
+        if (!self.rt.isExceptionInstance(target)) return;
+        if (!target.cast(RException).backtrace.isNil()) return;
 
         // Count frames
         var count: usize = 0;
@@ -825,7 +828,7 @@ pub const VM = struct {
 
         // The alloc above may have moved the exception; re-read it, and store through
         // the barrier since it is not a fresh cell.
-        const exc = self.ec.errinfo;
+        const exc = self.rt.unwrapFatal(self.ec.errinfo);
         self.rt.heap.writeRef(exc, &exc.cast(RException).backtrace, buf);
     }
 
@@ -8767,6 +8770,27 @@ test "new skips Class#new only when it is the builtin one" {
         \\  Custom.new(1) == :custom && Struct.new(:x).new(5).x == 5 &&
         \\  Class.new(Foo).new.args == [[], 0, nil]
     ));
+}
+
+test "a declared type failing in an attr_writer points at the caller" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqualStrings("expected String, got Integer", try declFailure(vm, mem,
+        \\class Person
+        \\  #: String
+        \\  attr_accessor :name
+        \\end
+        \\
+        \\Person.new.name = 123
+    ));
+    const rt = vm.runtime();
+    const frames = rt.unwrapFatal(rt.ec().errinfo).cast(RException).backtrace.cast(ArrayBuffer).slice();
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try RException.writeFrame(&w, &rt.shared.symbols, frames[0], frames[1]);
+    try testing.expect(std.mem.endsWith(u8, w.buffered(), ":6:in '<main>'"));
 }
 
 test "declared instance variable types are checked on writes and across GC" {

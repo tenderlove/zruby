@@ -779,6 +779,14 @@ fn writeProfile(io: std.Io, profiler: *Profiler, path: []const u8) !void {
 /// Reads `rt.ec().errinfo`, which is where a raise leaves the object and where it stays
 /// until something clears it. Defensive about the shape only because `errinfo` is a
 /// plain field: nothing but a raise writes it, but nothing enforces that either.
+/// Whether `msg` already starts with `path:<line>:`, as a compile error's does.
+fn locatedIn(msg: []const u8, path: []const u8) bool {
+    if (!std.mem.startsWith(u8, msg, path) or msg.len <= path.len or msg[path.len] != ':') return false;
+    const rest = msg[path.len + 1 ..];
+    const digits = std.mem.indexOfNone(u8, rest, "0123456789") orelse return false;
+    return digits > 0 and rest[digits] == ':';
+}
+
 fn showUncaught(w: *std.Io.Writer, exc: Value, syms: *SymbolTable, path: []const u8) !void {
     var name_buf: [128]u8 = undefined;
     const name = exc.header().class.cast(RClass).class2name(&name_buf);
@@ -795,7 +803,7 @@ fn showUncaught(w: *std.Io.Writer, exc: Value, syms: *SymbolTable, path: []const
     } else if (frames.len >= 3) {
         try RException.writeFrame(w, syms, frames[0], frames[1]);
         try w.print(": ", .{});
-    } else {
+    } else if (!(msg.isHeapObject() and locatedIn(msg.cast(RString).slice(), path))) {
         try w.print("{s}: ", .{path});
     }
     if (msg.isHeapObject() and msg.cast(RString).slice().len == 0) {
