@@ -2788,13 +2788,59 @@ pub const VM = struct {
                 }
 
                 // `target` is not rooted until pushed in a frame; paths that allocate reload it.
-                var target = if (static_target != null) mv else self.rt.resolveZSuper(self.rt.classOf(regs[0]), mv) orelse {
-                    const err = self.rt.raiseNoMethod(regs[0], info.name);
-                    try self.intoHandler(err, cursor, entry_sp);
-                    continue :vm v.step(publish, pc);
-                };
-                if (x.op == .callfinal and static_target == null and missing == null and !has_refs) bindFinal(self.rt, &v, x, info.argc - 1, target);
+                var target = mv;
                 var def = target.cast(RMethod).body();
+                if (static_target == null and def.kind == .zsuper) {
+                    target = self.rt.resolveZSuper(self.rt.classOf(regs[0]), mv) orelse {
+                        const err = self.rt.raiseNoMethod(regs[0], info.name);
+                        try self.intoHandler(err, cursor, entry_sp);
+                        continue :vm v.step(publish, pc);
+                    };
+                    def = target.cast(RMethod).body();
+                }
+                if (x.op == .callfinal and static_target == null and missing == null and !has_refs) bindFinal(self.rt, &v, x, info.argc - 1, target);
+
+                if (def.kind == .native and missing == null and info.argc <= lir.max_args and
+                    !info.flags.has_forward and !info.flags.has_splat and !info.flags.has_kw and !info.flags.has_kwsplat)
+                {
+                    const given: usize = info.argc - 1;
+                    const arity_ok = if (def._arity >= 0)
+                        given == @as(usize, @intCast(def._arity))
+                    else
+                        given >= @as(usize, @intCast(-def._arity - 1));
+                    if (arity_ok) {
+                        if (sp + frame_header_len > self.ec.stack.len) {
+                            self.ec.sp = sp;
+                            try self.intoHandler(self.overflow(), cursor, entry_sp);
+                            continue :vm v.step(publish, pc);
+                        }
+                        self.ec.stack[sp + frame_prev_fp] = Value.fromInt(@intCast(fp));
+                        self.ec.stack[sp + frame_ret_pc] = (FrameCall{ .pc = @intCast(pc + 1), .argc = info.argc }).toValue();
+                        self.ec.stack[sp + frame_method] = target;
+                        self.ec.stack[sp + frame_block] = if (info.flags.has_block) regs[lir.blk_transfer] else .qnil;
+                        self.ec.stack[sp + frame_env] = Value.fromInt(@intCast(sp + frame_header_len));
+                        self.ec.stack[sp + frame_self] = regs[lir.arg(0)];
+                        const nfp = sp;
+                        self.ec.fp = nfp;
+                        self.ec.sp = nfp + frame_header_len;
+                        self.ec.passed_block = self.ec.stack[nfp + frame_block];
+
+                        const func: NativeFn = @ptrFromInt(def.func());
+                        const result = func(self.rt, regs[0], regs[1..info.argc]) catch |err| {
+                            self.ec.fp = fp;
+                            self.ec.sp = sp;
+                            try self.intoHandler(err, cursor, entry_sp);
+                            continue :vm v.step(publish, pc);
+                        };
+                        self.ec.fp = fp;
+                        self.ec.sp = sp;
+                        regs[lir.ret] = result;
+                        returnSaved(self.ec.stack, &sp, regs, x.saved);
+                        v.reload();
+                        pc += 1;
+                        continue :vm v.step(publish, pc);
+                    }
+                }
 
                 var cc = CallConv.init(self, sp, info.argc - 1);
 
