@@ -477,14 +477,10 @@ fn checkIsolated(rt: *Runtime, blk: Value) Error!void {
 fn hasInstanceVars(rt: *const Runtime, v: Value) bool {
     const h = v.header();
     if (h.shape().layout == .none) return false;
-    var cur = h.shape().id;
-    while (rt.shared.shapes.at(cur).parent != .none) {
-        const s = rt.shared.shapes.at(cur);
-        const name = rt.shared.symbols.nameOf(s.edge_name);
-        if (name.len > 1 and name[0] == '@' and name[1] != '@' and h.fieldsBase()[s.field_count - 1] != Value.qundef) {
-            return true;
-        }
-        cur = s.parent;
+    var it = rt.shared.shapes.fields(h.shape().id);
+    while (it.next()) |f| {
+        const name = rt.shared.symbols.nameOf(f.name);
+        if (name.len > 1 and name[0] == '@' and name[1] != '@' and h.fieldsBase()[f.slot] != Value.qundef) return true;
     }
     return false;
 }

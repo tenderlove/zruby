@@ -3678,7 +3678,7 @@ test "the first ivar is embedded, and rebinding it does not advance the shape" {
         \\ o.instance_variable_set(:@a, 2)
         \\ again = RubyVM::Shape.of(o)
         \\ [first.storage, first.field_count, first.edge_name,
-        \\  first.id == again.id, o.instance_variable_get(:@a)]
+        \\  first.id == again.id, o.instance_variable_get(:@a), first.typeargs]
     )).cast(RArray);
 
     try testing.expectEqual(Value.fromSymbolId(try vm.intern("embedded")), try out.get(0));
@@ -3686,6 +3686,7 @@ test "the first ivar is embedded, and rebinding it does not advance the shape" {
     try testing.expectEqual(Value.fromSymbolId(try vm.intern("@a")), try out.get(2));
     try testing.expectEqual(Value.qtrue, try out.get(3));
     try testing.expectEqual(Value.fromInt(2), try out.get(4));
+    try testing.expectEqual(Value.qnil, try out.get(5));
 }
 
 test "the second ivar spills, and takes the first with it" {

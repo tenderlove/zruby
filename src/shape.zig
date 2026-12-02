@@ -70,11 +70,47 @@ pub const read_mask = fieldMask("id") | fieldMask("complex");
 
 pub const private_mask = fieldMask("layout") | fieldMask("capacity");
 
+/// A tuple of type arguments an object was bound with when it was allocated.
+pub const TypeArgsId = enum(u16) {
+    none = 0,
+    _,
+};
+
+/// What a transition adds: an ivar, or with the top bit set, the type arguments
+/// of an object bound at allocation, which take no slot.
+pub const Edge = enum(u32) {
+    _,
+
+    const typeargs_bit: u32 = 1 << 31;
+
+    pub fn ivar(n: SymbolId) Edge {
+        std.debug.assert(@backingInt(n) & typeargs_bit == 0);
+        return @fromBackingInt(@backingInt(n));
+    }
+
+    pub fn typeargs(id: TypeArgsId) Edge {
+        return @fromBackingInt(typeargs_bit | @backingInt(id));
+    }
+
+    pub fn name(self: Edge) ?SymbolId {
+        if (@backingInt(self) & typeargs_bit != 0) return null;
+        return @fromBackingInt(@backingInt(self));
+    }
+
+    pub fn typeArgs(self: Edge) ?TypeArgsId {
+        if (@backingInt(self) & typeargs_bit == 0) return null;
+        return @fromBackingInt(@as(u16, @truncate(@backingInt(self))));
+    }
+};
+
 pub const Shape = struct {
-    edge_name: SymbolId,
+    edge: Edge,
     parent: ShapeId,
     child: std.atomic.Value(u32) = .init(@backingInt(ShapeId.none)),
     field_count: u8,
+    /// Copied down from the one `typeargs` edge on the path, so reading it never
+    /// walks the tree.
+    typeargs: TypeArgsId = .none,
 
     pub fn firstChild(self: *const Shape) ShapeId {
         return @fromBackingInt(@intCast(self.child.load(.acquire)));
@@ -86,7 +122,7 @@ pub const Shape = struct {
 pub const ShapeTree = struct {
     arena: []Shape,
     next: std.atomic.Value(u32) = .init(0),
-    /// `(parent, name)` -> child, for every child but a parent's first.
+    /// `(parent, edge)` -> child, for every child but a parent's first.
     index: std.atomic.Value(?*Index) = .init(null),
     retired: std.ArrayList(*Index) = .empty,
     indexed: u32 = 0,
@@ -137,7 +173,7 @@ pub const ShapeTree = struct {
         // The root has to be offset 0, because that is the shape id a freshly
         // allocated object is born with.
         self.arena[0] = .{
-            .edge_name = @fromBackingInt(@intCast(0)),
+            .edge = @fromBackingInt(0),
             .parent = .none,
             .field_count = 0,
         };
@@ -163,32 +199,44 @@ pub const ShapeTree = struct {
         return self.next.load(.acquire);
     }
 
-    /// The child of `parent` that adds `name`, if it already exists.
-    pub fn find(self: *const Self, parent: ShapeId, name: SymbolId) ?ShapeId {
+    /// The child of `parent` that adds `edge`, if it already exists.
+    pub fn find(self: *const Self, parent: ShapeId, edge: Edge) ?ShapeId {
         const first = self.at(parent).firstChild();
-        if (first != .none and self.at(first).edge_name == name) return first;
+        if (first != .none and self.at(first).edge == edge) return first;
         const index = self.index.load(.acquire) orelse return null;
         const mask = index.slots.len - 1;
-        var i = hashOf(parent, name) & mask;
+        var i = hashOf(parent, edge) & mask;
         while (true) : (i = (i + 1) & mask) {
             const v = index.slots[i].load(.acquire);
             if (v == 0) return null;
             const s = self.at(@fromBackingInt(@intCast(v)));
-            if (s.parent == parent and s.edge_name == name) return @fromBackingInt(@intCast(v));
+            if (s.parent == parent and s.edge == edge) return @fromBackingInt(@intCast(v));
         }
     }
 
     pub fn transition(self: *Self, mem: Allocator, parent: ShapeId, name: SymbolId) !?ShapeId {
-        if (self.find(parent, name)) |existing| return existing;
+        return self.add(mem, parent, .ivar(name));
+    }
+
+    /// The shape an object starts from when it is bound to `id` at allocation, before
+    /// it has any ivars.
+    pub fn transitionTypeArgs(self: *Self, mem: Allocator, id: TypeArgsId) !?ShapeId {
+        std.debug.assert(id != .none);
+        return self.add(mem, .root, .typeargs(id));
+    }
+
+    fn add(self: *Self, mem: Allocator, parent: ShapeId, edge: Edge) !?ShapeId {
+        if (self.find(parent, edge)) |existing| return existing;
 
         while (!self.lock.tryLock()) std.Thread.yield() catch {};
         defer self.lock.unlock();
-        if (self.find(parent, name)) |existing| return existing;
+        if (self.find(parent, edge)) |existing| return existing;
 
         // `field_count` is a u8, so a shape 255 ivars deep stops here and the
         // caller goes complex
         const p = self.at(parent);
-        if (p.field_count == std.math.maxInt(u8)) return null;
+        const typeargs = edge.typeArgs();
+        if (typeargs == null and p.field_count == std.math.maxInt(u8)) return null;
         const n = self.next.raw;
         if (n >= self.limit) return null;
 
@@ -199,9 +247,10 @@ pub const ShapeTree = struct {
 
         const id: ShapeId = @fromBackingInt(@intCast(n));
         self.arena[n] = .{
-            .edge_name = name,
+            .edge = edge,
             .parent = parent,
-            .field_count = p.field_count + 1,
+            .field_count = if (typeargs == null) p.field_count + 1 else p.field_count,
+            .typeargs = typeargs orelse p.typeargs,
         };
         self.next.store(n + 1, .release);
         if (index) |x| {
@@ -214,14 +263,31 @@ pub const ShapeTree = struct {
     }
 
     pub fn indexOf(self: *const Self, id: ShapeId, name: SymbolId) ?u8 {
-        var cur = id;
-        while (self.at(cur).parent != .none) {
-            const s = self.at(cur);
-            if (s.edge_name == name) return s.field_count - 1;
-            cur = s.parent;
-        }
+        var it = self.fields(id);
+        while (it.next()) |f| if (f.name == name) return f.slot;
         return null;
     }
+
+    pub const Field = struct { name: SymbolId, slot: u8 };
+
+    /// The ivars on the path to `id`, newest first.
+    pub fn fields(self: *const Self, id: ShapeId) Fields {
+        return .{ .tree = self, .cur = id };
+    }
+
+    pub const Fields = struct {
+        tree: *const Self,
+        cur: ShapeId,
+
+        pub fn next(self: *Fields) ?Field {
+            while (true) {
+                const s = self.tree.at(self.cur);
+                if (s.parent == .none) return null;
+                self.cur = s.parent;
+                if (s.edge.name()) |n| return .{ .name = n, .slot = s.field_count - 1 };
+            }
+        }
+    };
 
     /// Under `lock`: an index with room for one more child, grown and republished
     /// first if it is half full.
@@ -248,13 +314,13 @@ pub const ShapeTree = struct {
     fn put(self: *const Self, index: *Index, id: ShapeId) void {
         const s = &self.arena[id.index()];
         const mask = index.slots.len - 1;
-        var i = hashOf(s.parent, s.edge_name) & mask;
+        var i = hashOf(s.parent, s.edge) & mask;
         while (index.slots[i].raw != 0) i = (i + 1) & mask;
         index.slots[i].store(@backingInt(id), .release);
     }
 
-    fn hashOf(parent: ShapeId, name: SymbolId) usize {
-        const key = (@as(u64, @backingInt(parent)) << 32) | @backingInt(name);
+    fn hashOf(parent: ShapeId, edge: Edge) usize {
+        const key = (@as(u64, @backingInt(parent)) << 32) | @backingInt(edge);
         return @truncate(std.hash.int(key));
     }
 };
@@ -294,7 +360,7 @@ test "the same (parent, name) always transitions to the same shape" {
     // forever because the second ask cannot produce a different node.
     try testing.expectEqual(a, b);
     try testing.expectEqual(2, tree.count());
-    try testing.expectEqual(x, tree.at(a).edge_name);
+    try testing.expectEqual(Edge.ivar(x), tree.at(a).edge);
     try testing.expectEqual(ShapeId.root, tree.at(a).parent);
     try testing.expectEqual(1, tree.at(a).field_count);
 }
@@ -315,9 +381,9 @@ test "a second child spills to the edge map and both stay findable" {
 
     // The first child lives inline in `root.child`, the second in the index, and
     // lookup has to find either.
-    try testing.expectEqual(sx, tree.find(.root, x).?);
-    try testing.expectEqual(sy, tree.find(.root, y).?);
-    try testing.expectEqual(null, tree.find(.root, @fromBackingInt(@intCast(3))));
+    try testing.expectEqual(sx, tree.find(.root, .ivar(x)).?);
+    try testing.expectEqual(sy, tree.find(.root, .ivar(y)).?);
+    try testing.expectEqual(null, tree.find(.root, .ivar(@fromBackingInt(@intCast(3)))));
 
     // Both are one field deep: they are siblings, not a chain.
     try testing.expectEqual(1, tree.at(sx).field_count);
@@ -350,7 +416,7 @@ const Transitioner = struct {
         for (0..own_names) |i| {
             const name: SymbolId = @fromBackingInt(@intCast(1000 + self.tag * own_names + i));
             const sib = (try self.tree.transition(mem, self.shared[i % shared_names], name)).?;
-            if (self.tree.find(self.shared[i % shared_names], name) != sib) return error.Lost;
+            if (self.tree.find(self.shared[i % shared_names], .ivar(name)) != sib) return error.Lost;
             if (i % 50 == 0) cur = (try self.tree.transition(mem, cur, @fromBackingInt(@backingInt(name) + 1_000_000))).?;
         }
     }
@@ -407,6 +473,69 @@ test "order of definition produces distinct shapes and distinct indices" {
     try testing.expectEqual(null, tree.indexOf(xy, @fromBackingInt(@intCast(3))));
 }
 
+test "a typeargs edge takes no slot, so the ivars below it keep theirs" {
+    var tree = try ShapeTree.init();
+    defer tree.deinit(testing.allocator);
+    const mem = testing.allocator;
+
+    const x: SymbolId = @fromBackingInt(@intCast(1));
+    const ints: TypeArgsId = @fromBackingInt(1);
+    const bound = (try tree.transitionTypeArgs(mem, ints)).?;
+    try testing.expectEqual(0, tree.at(bound).field_count);
+    try testing.expectEqual(ints, tree.at(bound).edge.typeArgs().?);
+    try testing.expectEqual(null, tree.at(bound).edge.name());
+
+    const bound_x = (try tree.transition(mem, bound, x)).?;
+    const plain_x = (try tree.transition(mem, .root, x)).?;
+    try testing.expect(bound_x != plain_x);
+    try testing.expectEqual(tree.indexOf(plain_x, x).?, tree.indexOf(bound_x, x).?);
+    try testing.expectEqual(1, tree.at(bound_x).field_count);
+}
+
+test "type args are copied down every transition and differ by tuple" {
+    var tree = try ShapeTree.init();
+    defer tree.deinit(testing.allocator);
+    const mem = testing.allocator;
+
+    const x: SymbolId = @fromBackingInt(@intCast(1));
+    const y: SymbolId = @fromBackingInt(@intCast(2));
+    const ints: TypeArgsId = @fromBackingInt(1);
+    const strs: TypeArgsId = @fromBackingInt(2);
+
+    const a = (try tree.transitionTypeArgs(mem, ints)).?;
+    try testing.expectEqual(a, (try tree.transitionTypeArgs(mem, ints)).?);
+    const b = (try tree.transitionTypeArgs(mem, strs)).?;
+    try testing.expect(a != b);
+
+    const axy = (try tree.transition(mem, (try tree.transition(mem, a, x)).?, y)).?;
+    try testing.expectEqual(ints, tree.at(axy).typeargs);
+    try testing.expectEqual(strs, tree.at((try tree.transition(mem, b, x)).?).typeargs);
+    try testing.expectEqual(TypeArgsId.none, tree.at((try tree.transition(mem, .root, x)).?).typeargs);
+}
+
+test "fields skips the typeargs edge" {
+    var tree = try ShapeTree.init();
+    defer tree.deinit(testing.allocator);
+    const mem = testing.allocator;
+
+    const x: SymbolId = @fromBackingInt(@intCast(1));
+    const y: SymbolId = @fromBackingInt(@intCast(2));
+    const bound = (try tree.transitionTypeArgs(mem, @fromBackingInt(1))).?;
+    const xy = (try tree.transition(mem, (try tree.transition(mem, bound, x)).?, y)).?;
+
+    var it = tree.fields(xy);
+    try testing.expectEqual(ShapeTree.Field{ .name = y, .slot = 1 }, it.next().?);
+    try testing.expectEqual(ShapeTree.Field{ .name = x, .slot = 0 }, it.next().?);
+    try testing.expectEqual(null, it.next());
+
+    var none = tree.fields(bound);
+    try testing.expectEqual(null, none.next());
+}
+
+test "a shape stays 16 bytes" {
+    try testing.expectEqual(16, @sizeOf(Shape));
+}
+
 test "running out of shapes answers null instead of failing" {
     // A tiny arena so exhaustion is reachable. The root consumes one, leaving
     // three transitions before the tree is full.
@@ -428,7 +557,7 @@ test "running out of shapes answers null instead of failing" {
 
     // And an existing edge still resolves after the arena is full, so a cache
     // hit keeps working once new shapes stop being available.
-    try testing.expectEqual(cur, tree.find(tree.at(cur).parent, tree.at(cur).edge_name).?);
+    try testing.expectEqual(cur, tree.find(tree.at(cur).parent, tree.at(cur).edge).?);
 }
 
 test "a reserved-but-untouched arena does not cost resident memory" {
@@ -595,8 +724,9 @@ pub fn primShapeWordOf(rt: *Runtime, obj: Value) RtError!Value {
     });
 }
 
-/// `Primitive.rb_shape_node(id)` -> `[edge_name, parent_id, field_count]`, the tree
-/// node `id` names. The root has no edge and no parent, so both read as nil there.
+/// `Primitive.rb_shape_node(id)` -> `[edge_name, parent_id, field_count, typeargs]`,
+/// the tree node `id` names. The root has no edge and no parent, so both read as nil
+/// there, and a typeargs edge has no name. `typeargs` is nil on unbound shapes.
 pub fn primShapeNode(rt: *Runtime, id: Value) RtError!Value {
     const raw = id.toInt();
     if (raw < 0 or raw >= rt.shared.shapes.count()) {
@@ -604,10 +734,12 @@ pub fn primShapeNode(rt: *Runtime, id: Value) RtError!Value {
     }
     const node = rt.shared.shapes.at(@fromBackingInt(@intCast(raw)));
     const is_root = node.parent == .none;
+    const name = if (is_root) null else node.edge.name();
     return tuple(rt, &.{
-        if (is_root) Value.qnil else Value.fromSymbolId(node.edge_name),
+        if (name) |n| Value.fromSymbolId(n) else Value.qnil,
         if (is_root) Value.qnil else Value.fromInt(@backingInt(node.parent)),
         Value.fromInt(node.field_count),
+        if (node.typeargs == .none) Value.qnil else Value.fromInt(@backingInt(node.typeargs)),
     });
 }
 

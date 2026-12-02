@@ -71,13 +71,8 @@ fn collectShapeIvars(rt: *Runtime, v: Value, out: *std.ArrayList(IvarEntry)) !vo
 
     var temp: [256]IvarEntry = undefined;
     const base = v.header().fieldsBase();
-    var cur = sw.id;
-    while (rt.shared.shapes.at(cur).parent != .none) {
-        const s = rt.shared.shapes.at(cur);
-        const idx = s.field_count - 1;
-        temp[idx] = .{ .name = s.edge_name, .val = base[idx] };
-        cur = s.parent;
-    }
+    var it = rt.shared.shapes.fields(sw.id);
+    while (it.next()) |f| temp[f.slot] = .{ .name = f.name, .val = base[f.slot] };
     for (temp[0..count]) |entry| {
         if (entry.name == id_E or entry.name == id_encoding or entry.name == id_K) continue;
         if (entry.val == Value.qundef) continue;

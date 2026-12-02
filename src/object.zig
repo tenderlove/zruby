@@ -1047,12 +1047,8 @@ pub const RObject = struct {
 
         const count = rt.shared.shapes.at(word.id).field_count;
         var names: [256]SymbolId = undefined;
-        var cur = word.id;
-        while (cur != .root) {
-            const sh = rt.shared.shapes.at(cur);
-            names[sh.field_count - 1] = sh.edge_name;
-            cur = sh.parent;
-        }
+        var it = rt.shared.shapes.fields(word.id);
+        while (it.next()) |f| names[f.slot] = f.name;
 
         for (0..count) |i| {
             if (names[i] == rt.id_object_id) continue;
