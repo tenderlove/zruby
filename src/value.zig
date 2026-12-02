@@ -531,7 +531,9 @@ pub const Value = enum(u64) {
 
     /// The ivar write Ruby code sees, with the declared-type check.
     pub fn writeIvar(self: Value, rt: *Runtime, name: SymbolId, val: Value) runtime.Error!void {
-        if (RClass.getIvarType(rt.classOf(self), name)) |it| {
+        // Declared types are recorded either way, and enforced only in sealed code.
+        const declared = if (rt.allow_redef) null else RClass.getIvarType(rt.classOf(self), name);
+        if (declared) |it| {
             const scope = rt.newScope();
             defer scope.release();
             const obj = scope.holdRef(self);

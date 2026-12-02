@@ -1479,6 +1479,7 @@ pub fn forEachReference(
             if (cls.refined_class.isHeapObject()) visit(ctx, &cls.refined_class);
             if (cls.defined_at.isHeapObject()) visit(ctx, &cls.defined_at);
             if (cls.ivar_types.isHeapObject()) visit(ctx, &cls.ivar_types);
+            if (cls.type_params.isHeapObject()) visit(ctx, &cls.type_params);
             if (cls.object_id.isHeapObject()) visit(ctx, &cls.object_id);
         },
         .ivar_type => {

@@ -89,6 +89,9 @@ pub const Compiler = struct {
     enclosing_self_class: ?[]const u8 = null,
     enclosing_ivar_decls: []const rbs.IvarDecl = &.{},
     method_ivar_decls: []const rbs.IvarDecl = &.{},
+    /// From `#: [E]` above the class: names annotations here read as types.
+    enclosing_type_params: []const []const u8 = &.{},
+    method_type_params: []const []const u8 = &.{},
     finals: std.StringHashMapUnmanaged(Final) = .empty,
 
     pub fn compileFile(allocator: std.mem.Allocator, rt: *Runtime, io: std.Io, path: []const u8) !Value {
@@ -2282,8 +2285,11 @@ pub const Compiler = struct {
 
         const saved_ivar_decls = cc.enclosing_ivar_decls;
         defer cc.enclosing_ivar_decls = saved_ivar_decls;
+        const saved_type_params = cc.enclosing_type_params;
+        defer cc.enclosing_type_params = saved_type_params;
         var ivar_arena: std.heap.ArenaAllocator = .init(cc.allocator);
         defer ivar_arena.deinit();
+        cc.enclosing_type_params = try cc.classTypeParams(ivar_arena.allocator(), @ptrCast(node));
         cc.enclosing_ivar_decls = try cc.collectIvarDecls(ivar_arena.allocator(), node.*.body);
 
         const scope_node = try prism.pmNewScopeNode(@ptrCast(node));
@@ -2651,16 +2657,21 @@ pub const Compiler = struct {
         defer cc.method_self_type = saved_method_self_type;
         const saved_method_ivar_decls = cc.method_ivar_decls;
         defer cc.method_ivar_decls = saved_method_ivar_decls;
+        const saved_method_type_params = cc.method_type_params;
+        defer cc.method_type_params = saved_method_type_params;
         switch (c.PM_NODE_TYPE(ast_node)) {
             c.PM_BLOCK_NODE, c.PM_LAMBDA_NODE, c.PM_FOR_NODE, c.PM_POST_EXECUTION_NODE => {},
             c.PM_DEF_NODE => {
                 const def_node: *const c.pm_def_node_t = @ptrCast(@alignCast(ast_node));
                 cc.method_self_type = self_types;
-                cc.method_ivar_decls = if (def_node.*.receiver == null) cc.enclosing_ivar_decls else &.{};
+                const instance = def_node.*.receiver == null;
+                cc.method_ivar_decls = if (instance) cc.enclosing_ivar_decls else &.{};
+                cc.method_type_params = if (instance) cc.enclosing_type_params else &.{};
             },
             else => if (!eval_body) {
                 cc.method_self_type = null;
                 cc.method_ivar_decls = &.{};
+                cc.method_type_params = &.{};
             },
         }
 
@@ -3161,8 +3172,16 @@ pub const Compiler = struct {
             scope.setCurrentBlock(done);
         }
 
+        if (c.PM_NODE_TYPE(ast_node) == c.PM_CLASS_NODE and cc.enclosing_type_params.len > 0) {
+            const names = try scope.pushNewArray(try scope.pushLoadi(cc.enclosing_type_params.len));
+            for (cc.enclosing_type_params, 0..) |name, i| {
+                try scope.pushAset(names, try scope.pushLoadi(i), try scope.pushLoadSymbol(name));
+            }
+            const idx = comptime primitive.indexOf(&primitive.table, "rb_define_type_params").?;
+            _ = try scope.pushInvokeBuiltin(idx, "rb_define_type_params", &.{ try scope.readSelf(), names });
+        }
         if (c.PM_NODE_TYPE(ast_node) == c.PM_CLASS_NODE or c.PM_NODE_TYPE(ast_node) == c.PM_MODULE_NODE) {
-            if (cc.builtin_table == null and cc.enclosing_ivar_decls.len > 0) {
+            if (cc.enclosing_ivar_decls.len > 0) {
                 const self_insn = try scope.readSelf();
                 const def_ivar_idx = comptime primitive.indexOf(&primitive.table, "rb_define_ivar_type").?;
                 for (cc.enclosing_ivar_decls) |decl| {
@@ -3215,6 +3234,7 @@ pub const Compiler = struct {
             .keywords = scope.kw_names,
             .optional_keywords = opt_kw_names,
             .variadic = scope.arity.has_rest or scope.arity.kw_rest or scope.arity.forwards,
+            .type_params = cc.method_type_params,
         });
         scope.lock = declared.lock;
         if (!cc.checksTypes()) return .{ .lock = declared.lock };
@@ -3399,18 +3419,26 @@ pub const Compiler = struct {
         return cc.builtin_table == null and cc.sealed;
     }
 
+    fn classTypeParams(cc: *Compiler, arena: std.mem.Allocator, node: *const c.pm_node_t) ![]const []const u8 {
+        var comments: std.ArrayList([]const u8) = .empty;
+        var it = prism.leadingComments(cc.parser, node);
+        while (it.next()) |cm| try comments.append(arena, cm.text);
+        const parsed = try rbs.readTypeParams(arena, comments.items);
+        if (parsed.warning) |w| try cc.addWarning(prism.lineAt(cc.parser, node.location.start), w);
+        return parsed.names;
+    }
+
     /// The ivar types a class body declares, as Sorbet reads them: a `#:` above
     /// `attr_reader`/`attr_writer`/`attr_accessor`, or after an `@x = ...` at the top
     /// of `initialize`.
     fn collectIvarDecls(cc: *Compiler, arena: std.mem.Allocator, body: ?*const c.pm_node_t) ![]const rbs.IvarDecl {
-        if (!cc.checksTypes()) return &.{};
         var comments: std.ArrayList(rbs.IvarComment) = .empty;
         for (statementsOf(body)) |stmt| switch (c.PM_NODE_TYPE(stmt)) {
             c.PM_CALL_NODE => try cc.attrTypeComments(arena, @ptrCast(@alignCast(stmt)), &comments),
             c.PM_DEF_NODE => try cc.initializeTypeComments(arena, @ptrCast(@alignCast(stmt)), &comments),
             else => {},
         };
-        const parsed = try rbs.readIvars(arena, comments.items);
+        const parsed = try rbs.readIvars(arena, comments.items, cc.enclosing_type_params);
         for (parsed.warnings) |w| try cc.addWarning(w.line, w.message);
         if (parsed.conflict) |w| {
             cc.type_error = try std.fmt.allocPrint(cc.allocator, "{s}:{d}: {s}", .{ cc.origins.sources.file(cc.file).path, w.line, w.message });
@@ -3505,7 +3533,7 @@ pub const Compiler = struct {
     /// The type declared for the ivar on `self`'s class, which can be one no
     /// enclosing class body shows.
     fn checkIvarType(cc: *Compiler, scope: *Scope, name: []const u8, value: *Insn) !*Insn {
-        if (cc.builtin_table != null) return value;
+        if (!cc.checksTypes()) return value;
         const ivtype = try scope.pushGetIvarType(try scope.readSelf(), name);
         return scope.pushCheckIvar(value, ivtype);
     }
@@ -5736,6 +5764,9 @@ pub const Compiler = struct {
         defer cc.enclosing_self_class = saved_self_class;
         cc.lexical_path = try cc.nestedPath(path);
         cc.enclosing_self_class = null;
+        const saved_type_params = cc.enclosing_type_params;
+        defer cc.enclosing_type_params = saved_type_params;
+        cc.enclosing_type_params = &.{};
 
         const saved_ivar_decls = cc.enclosing_ivar_decls;
         defer cc.enclosing_ivar_decls = saved_ivar_decls;
@@ -6268,6 +6299,9 @@ pub const Compiler = struct {
         const saved_ivar_decls = self.enclosing_ivar_decls;
         defer self.enclosing_ivar_decls = saved_ivar_decls;
         self.enclosing_ivar_decls = &.{};
+        const saved_type_params = self.enclosing_type_params;
+        defer self.enclosing_type_params = saved_type_params;
+        self.enclosing_type_params = &.{};
 
         const scope_node = try prism.pmNewScopeNode(@ptrCast(node));
         const class_scope = try self.compileScopeNode(scope, &scope_node);

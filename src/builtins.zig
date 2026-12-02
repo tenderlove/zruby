@@ -4048,7 +4048,7 @@ test "RBS annotations aren't checked when ZRUBY_ALLOW_REDEF is set" {
     const v = try vm.evalString(mem,
         \\class Unchecked
         \\  #: Integer
-        \\  attr_reader :n
+        \\  attr_accessor :n
         \\
         \\  #: (Integer) -> String
         \\  #: (String) -> Integer
@@ -4056,7 +4056,10 @@ test "RBS annotations aren't checked when ZRUBY_ALLOW_REDEF is set" {
         \\    @n = x
         \\  end
         \\end
-        \\Unchecked.new.f(:sym).inspect
+        \\u = Unchecked.new
+        \\u.n = "s"
+        \\u.instance_variable_set(:@n, 1.5)
+        \\u.f(:sym).inspect
     );
     try testing.expectEqualStrings(":sym", v.cast(RString).slice());
 }

@@ -8772,6 +8772,42 @@ test "new skips Class#new only when it is the builtin one" {
     ));
 }
 
+test "a generic class's type parameters parse and check nothing yet" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\#: [E, F]
+        \\class Box
+        \\  #: E
+        \\  attr_accessor :value
+        \\
+        \\  #: (E, F) -> void
+        \\  def initialize(value, other)
+        \\    @value = value
+        \\    @other = other #: F
+        \\  end
+        \\
+        \\  #: () -> E?
+        \\  def get = @value
+        \\end
+        \\
+        \\#: [E, F]
+        \\class Box; end
+        \\
+        \\b = Box.new("s", :sym)
+        \\b.value = 1
+        \\b.get == 1
+    ));
+
+    const e = try vm.expectRaises(mem, vm.eTypeError(),
+        \\#: [F]
+        \\class Box; end
+    );
+    try testing.expectEqualStrings("Box already has type parameters [E, F], not [F]", e.getMessage().?.slice());
+}
+
 test "a declared type failing in an attr_writer points at the caller" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);

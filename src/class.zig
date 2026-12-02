@@ -100,6 +100,8 @@ pub const RClass = struct {
     refined_class: Value = Value.absent,
     defined_at: Value = Value.absent,
     ivar_types: Value = Value.absent,
+    /// A frozen Array of the Symbols in `#: [E, F]` above the class body.
+    type_params: Value = Value.absent,
     is_refinement: bool = false,
     /// Kept out of the fields, where adding it would change the shape: any Ractor may
     /// ask, but only the owner may change the shape.
@@ -276,6 +278,40 @@ pub const RClass = struct {
                 grown.cast(IdTable).put(rt.heap, name, it_val.get()) catch unreachable;
             },
         };
+    }
+
+    /// A class reopened with other names is an error: a check reads a parameter by
+    /// its position.
+    pub fn setTypeParams(self_val: Value, rt: *Runtime, names: Value) !void {
+        const cls = self_val.cast(RClass);
+        if (!cls.type_params.isHeapObject()) {
+            names.freeze();
+            rt.heap.writeRef(self_val, &cls.type_params, names);
+            return;
+        }
+        const old = cls.type_params.cast(RArray).slice();
+        const new = names.cast(RArray).slice();
+        if (std.mem.eql(Value, old, new)) return;
+
+        var name_buf: [128]u8 = undefined;
+        var old_buf: [256]u8 = undefined;
+        var new_buf: [256]u8 = undefined;
+        return rt.raisef(rt.eTypeError, "{s} already has type parameters {s}, not {s}", .{
+            cls.class2name(&name_buf),
+            typeParamList(rt, &old_buf, old),
+            typeParamList(rt, &new_buf, new),
+        });
+    }
+
+    fn typeParamList(rt: *Runtime, buf: []u8, names: []const Value) []const u8 {
+        var w: std.Io.Writer = .fixed(buf);
+        w.writeByte('[') catch {};
+        for (names, 0..) |n, i| {
+            if (i > 0) w.writeAll(", ") catch {};
+            w.writeAll(rt.shared.symbols.nameOf(n.toSymbolId())) catch {};
+        }
+        w.writeByte(']') catch {};
+        return w.buffered();
     }
 
     pub fn getIvarType(self_val: Value, name: SymbolId) ?*RIvarType {

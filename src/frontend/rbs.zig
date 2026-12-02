@@ -63,6 +63,8 @@ pub const Shape = struct {
     optional_keywords: []const []const u8 = &.{},
     /// A `*rest`, `**rest` or `...`: overloads aren't checked against these.
     variadic: bool = false,
+    /// The enclosing class's type parameters, which name types, not constants.
+    type_params: []const []const u8 = &.{},
 };
 
 /// A call that filled the first `given` optional positionals, and the optional
@@ -321,7 +323,7 @@ pub fn read(arena: std.mem.Allocator, comments: []const []const u8, shape: Shape
         if (std.mem.startsWith(u8, trimmed, "@rbs!") or std.mem.startsWith(u8, trimmed, "@rbs self:")) continue;
 
         const src = try arena.dupeSentinel(u8, body, 0);
-        const parser = c.rbs_parser_new(c.rbs_string_new(src.ptr, src.ptr + src.len), c.RBS_ENCODING_UTF_8_ENTRY, 0, @intCast(src.len)) orelse {
+        const parser = newParser(src, shape.type_params) orelse {
             try warnings.append(arena, "the RBS parser would not start");
             continue;
         };
@@ -376,7 +378,7 @@ pub fn read(arena: std.mem.Allocator, comments: []const []const u8, shape: Shape
     return .{ .params = params.items, .ret = ret, .shapes = shapes, .lock = lock, .warnings = warnings.items };
 }
 
-pub fn readIvars(arena: std.mem.Allocator, comments: []const IvarComment) Error!IvarAnnotations {
+pub fn readIvars(arena: std.mem.Allocator, comments: []const IvarComment, type_params: []const []const u8) Error!IvarAnnotations {
     var decls: std.ArrayList(IvarDecl) = .empty;
     var warnings: std.ArrayList(IvarWarning) = .empty;
 
@@ -385,7 +387,7 @@ pub fn readIvars(arena: std.mem.Allocator, comments: []const IvarComment) Error!
         if (!std.mem.startsWith(u8, body, ":")) continue;
 
         const src = try arena.dupeSentinel(u8, body, 0);
-        const parser = c.rbs_parser_new(c.rbs_string_new(src.ptr, src.ptr + src.len), c.RBS_ENCODING_UTF_8_ENTRY, 0, @intCast(src.len)) orelse {
+        const parser = newParser(src, type_params) orelse {
             try warnings.append(arena, .{ .line = cm.line, .message = "the RBS parser would not start" });
             continue;
         };
@@ -421,6 +423,52 @@ pub fn readIvars(arena: std.mem.Allocator, comments: []const IvarComment) Error!
     }
 
     return .{ .decls = decls.items, .warnings = warnings.items };
+}
+
+pub const TypeParams = struct {
+    names: []const []const u8 = &.{},
+    warning: ?[]const u8 = null,
+};
+
+/// `#: [E, out F < Numeric]` above a class: its type parameters' names, in order.
+pub fn readTypeParams(arena: std.mem.Allocator, comments: []const []const u8) Error!TypeParams {
+    for (comments) |text| {
+        if (!std.mem.startsWith(u8, text, "#:")) continue;
+        const body = text[2..];
+        if (!std.mem.startsWith(u8, std.mem.trimStart(u8, body, " \t"), "[")) continue;
+
+        const src = try arena.dupeSentinel(u8, body, 0);
+        const parser = newParser(src, &.{}) orelse return .{ .warning = "the RBS parser would not start" };
+        defer c.rbs_parser_free(parser);
+
+        var list: ?*c.rbs_node_list_t = null;
+        _ = c.rbs_parse_type_params(parser, true, @ptrCast(&list));
+        if (parser.*.@"error") |err| {
+            return .{ .warning = try std.fmt.allocPrint(arena, "bad RBS annotation `{s}`: {s}", .{ strip(text), std.mem.span(err.*.message) }) };
+        }
+
+        var names: std.ArrayList([]const u8) = .empty;
+        var it = list.?.head;
+        while (it) |n| : (it = n.*.next) {
+            const range = as(c.rbs_ast_type_param_t, n.*.node).name_range;
+            try names.append(arena, src[@intCast(range.start_byte)..@intCast(range.end_byte)]);
+        }
+        return .{ .names = names.items };
+    }
+    return .{};
+}
+
+/// A parser over `src` that reads `type_params` as type variables.
+fn newParser(src: [:0]const u8, type_params: []const []const u8) ?*c.rbs_parser_t {
+    const parser = c.rbs_parser_new(c.rbs_string_new(src.ptr, src.ptr + src.len), c.RBS_ENCODING_UTF_8_ENTRY, 0, @intCast(src.len)) orelse return null;
+    if (type_params.len == 0) return parser;
+    c.rbs_parser_push_typevar_table(parser, true);
+    for (type_params) |name| {
+        const id = c.rbs_constant_pool_insert_shared(&parser.*.constant_pool, name.ptr, name.len);
+        // The table on top is the empty one just pushed, which always takes an insert.
+        std.debug.assert(c.rbs_parser_insert_typevar(parser, id));
+    }
+    return parser;
 }
 
 /// `# @final` or `# @frozen`, a line of its own beside the method type, as Sorbet
@@ -775,6 +823,33 @@ test "rdoc directives are treated as prose" {
     try testing.expect(a.ret == null);
 }
 
+test "type parameters are read from #: [...] above a class" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = try readTypeParams(arena.allocator(), &.{ "# A box.", "#: [unchecked out E < Numeric, F = Integer]" });
+    try testing.expect(a.warning == null);
+    try testing.expectEqual(2, a.names.len);
+    try testing.expectEqualStrings("E", a.names[0]);
+    try testing.expectEqualStrings("F", a.names[1]);
+
+    try testing.expectEqual(0, (try readTypeParams(arena.allocator(), &.{"#: Integer"})).names.len);
+    try testing.expectEqualStrings("bad RBS annotation `#: [e]`: expected a token `tUIDENT`", (try readTypeParams(arena.allocator(), &.{"#: [e]"})).warning.?);
+}
+
+test "a type parameter names a type, not a constant, and isn't checked yet" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const shape: Shape = .{ .requireds = &.{"x"}, .optionals = &.{}, .posts = &.{}, .keywords = &.{}, .type_params = &.{"E"} };
+    const a = try read(arena.allocator(), &.{"#: (E) -> E?"}, shape);
+    try testing.expectEqual(0, a.warnings.len);
+    try testing.expectEqual(0, a.params.len);
+    try testing.expect(a.ret == null);
+
+    const ivars = try readIvars(arena.allocator(), &.{.{ .name = "@x", .text = "#: E", .line = 1 }}, &.{"E"});
+    try testing.expectEqual(0, ivars.decls.len);
+    try testing.expectEqual(0, ivars.warnings.len);
+}
+
 test "instance variable types are read from #: comments" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -784,7 +859,7 @@ test "instance variable types are read from #: comments" {
         .{ .name = "@node", .text = "#: A::B", .line = 4 },
         .{ .name = "@n", .text = "#: Integer", .line = 5 },
         .{ .name = "@prose", .text = "# just prose", .line = 6 },
-    });
+    }, &.{});
 
     try testing.expectEqual(0, parsed.warnings.len);
     try testing.expectEqual(3, parsed.decls.len);
@@ -802,7 +877,7 @@ test "an ivar given two different types is a conflict" {
     const parsed = try readIvars(arena.allocator(), &.{
         .{ .name = "@n", .text = "#: Integer", .line = 2 },
         .{ .name = "@n", .text = "#: String", .line = 7 },
-    });
+    }, &.{});
 
     try testing.expectEqual(7, parsed.conflict.?.line);
     try testing.expectEqualStrings("`@n` already has a different type, declared on line 2", parsed.conflict.?.message);

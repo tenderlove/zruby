@@ -3442,8 +3442,7 @@ test "an ivar of self is read and written through the frame" {
 
     _ = try indexOf(insns, .strselfivar);
     _ = try indexOf(insns, .ldrselfivar);
-    // Only the declared-type lookup takes `self` in a register.
-    try std.testing.expectEqual(.ldrivtype, std.meta.activeTag(insns[(try indexOf(insns, .ldrself)) + 1]));
+    try std.testing.expectError(error.TagNotFound, indexOf(insns, .ldrself));
 }
 
 test "self used as a value is loaded from the frame" {
