@@ -69,11 +69,13 @@ pub const SerializedMeta = extern struct {
     lock: u8,
     locals_escape: bool,
     is_method: bool,
-    pad: [3]u8 = .{ 0, 0, 0 },
+    leaf: u8 = 0,
+    pad: [2]u8 = .{ 0, 0 },
     self_types_bits: u32,
     self_types_class_str: u32 = 0,
     self_types_exact: bool = false,
     pad2: [3]u8 = .{ 0, 0, 0 },
+    leaf_val: u64 = 0,
 };
 
 pub const ISeqRecord = extern struct {
@@ -392,6 +394,8 @@ pub fn dumpWithTargetHash(alloc: std.mem.Allocator, roots: []const EncodedISeq, 
                 .lock = @intFromEnum(iseq.meta.lock),
                 .locals_escape = iseq.meta.locals_escape,
                 .is_method = iseq.meta.is_method,
+                .leaf = @bitCast(iseq.meta.leaf),
+                .leaf_val = iseq.meta.leaf_val.raw(),
                 .self_types_bits = iseq.meta.self_types.toBits(),
             },
         };
@@ -697,6 +701,8 @@ pub fn deserialize(alloc: std.mem.Allocator, raw_bytes: []const u8) DeserializeE
                 .lock = @enumFromInt(m.lock),
                 .locals_escape = m.locals_escape,
                 .is_method = m.is_method,
+                .leaf = @bitCast(m.leaf),
+                .leaf_val = Value.fromRaw(m.leaf_val),
                 .self_types = TypeSet.fromBits(@truncate(m.self_types_bits)),
             },
         };

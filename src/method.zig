@@ -130,6 +130,18 @@ pub const RMethodDef = struct {
         none: u64,
     };
 
+    pub const LeafKind = enum(u4) {
+        none,
+        constant,
+        self_,
+        param,
+    };
+
+    pub const Leaf = bitpack struct(u8) {
+        kind: LeafKind = .none,
+        param: u4 = 0,
+    };
+
     header: ObjectHeader,
     code: Code,
     /// `.iseq`: the lexical scope the `def` was written in, captured here because a
@@ -139,10 +151,19 @@ pub const RMethodDef = struct {
     ep: Value,
     block: Value,
     method_type: Value = Value.absent,
+    /// Cached return value for `.constant` leaf methods; traced when a heap object.
+    leaf_val: Value = Value.absent,
     _arity: i32,
     original_id: SymbolId,
     kind: Kind,
+    leaf: Leaf = .{},
+    leaf_min: u8 = 0,
+    leaf_max: u8 = 0,
     defined_ractor: u32 = any_ractor,
+
+    comptime {
+        std.debug.assert(@offsetOf(RMethodDef, "header") == 0);
+    }
 
     pub const any_ractor = std.math.maxInt(u32);
 
@@ -207,8 +228,31 @@ pub const RMethodDef = struct {
         const d = try alloc(rt, .iseq, .{ .none = 0 }, 0, original_id);
         // Read back *after* the allocation, which is the whole reason the two
         // reference fields are filled here rather than passed in.
-        d.code = .{ .iseq = seq.get() };
+        const iseq_val = seq.get();
+        d.code = .{ .iseq = iseq_val };
         d.cref = cr.get();
+        const iseq_ptr = iseq_val.cast(RISeq);
+        if (iseq_ptr.leaf.kind != .none) {
+            d.leaf_min = @intCast(iseq_ptr.arity.minPositional());
+            d.leaf_max = if (iseq_ptr.arity.maxPositional()) |m| @intCast(m) else std.math.maxInt(u8);
+            switch (iseq_ptr.leaf.kind) {
+                .imm => {
+                    d.leaf = .{ .kind = .constant };
+                    d.leaf_val = iseq_ptr.leaf_val;
+                },
+                .const0 => {
+                    d.leaf = .{ .kind = .constant };
+                    d.leaf_val = iseq_ptr.constSlice()[0];
+                },
+                .sym0 => {
+                    d.leaf = .{ .kind = .constant };
+                    d.leaf_val = Value.fromSymbolId(iseq_ptr.symbolIds()[0]);
+                },
+                .self_ => d.leaf = .{ .kind = .self_ },
+                .param => d.leaf = .{ .kind = .param, .param = iseq_ptr.leaf.param },
+                .none => unreachable,
+            }
+        }
         return Value.fromHeapPtr(d);
     }
 

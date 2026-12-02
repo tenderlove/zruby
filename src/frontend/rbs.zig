@@ -15,7 +15,7 @@ pub const Param = struct {
     check: Check,
 };
 
-pub const Lock = enum(u2) { none, frozen, final };
+pub const Lock = enum(u8) { none, frozen, final };
 
 pub const Annotations = struct {
     params: []const Param = &.{},

@@ -266,8 +266,9 @@ const Lifter = struct {
         // The entry guard the original's `self` had, which lowering dropped. After
         // every `getparam`, which have to lead the prologue.
         if (self.iseq.self_types != 0) {
-            self.scope.self_types = .fromBits(self.iseq.self_types);
-            self.scope.self_guard = .fromBits(self.iseq.self_types);
+            const bits: object.TypeSet.Bits = @truncate(self.iseq.self_types);
+            self.scope.self_types = .fromBits(bits);
+            self.scope.self_guard = .fromBits(bits);
         }
     }
 
@@ -1219,7 +1220,7 @@ test "what a builtin's self was guarded as survives into the ISeq and back" {
     const held = scope.holdRef(try interpreter.encode(mem, rt, top));
     const iseq = held.get().cast(RISeq).childSlice()[0].cast(RISeq);
     // Lowering dropped the guard; the ISeq keeps what it said.
-    try testing.expect(object.TypeSet.fromBits(iseq.self_types).isOnly(.fixnum));
+    try testing.expect(object.TypeSet.fromBits(@truncate(iseq.self_types)).isOnly(.fixnum));
 
     const back = try lift(mem, rt, iseq);
     defer back.deinit();

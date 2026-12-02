@@ -1,5 +1,10 @@
 class BasicObject
   # @frozen
+  #: () -> void
+  def initialize
+  end
+
+  # @frozen
   #: (untyped) -> bool
   def != other
     !Primitive.send(self, :==, other)

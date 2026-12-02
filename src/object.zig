@@ -745,10 +745,6 @@ pub const RObject = struct {
         return kindOf(rt, recv, other);
     }
 
-    fn objInitialize(_: *Runtime, _: Value) Error!Value {
-        return Value.qnil;
-    }
-
     fn objEqual(_: *Runtime, l: Value, r: Value) Error!Value {
         return if (l == r) Value.qtrue else Value.qfalse;
     }
@@ -1103,8 +1099,6 @@ pub const RObject = struct {
         try rt.defineEntry(rt.mKernel, try rt.intern("public_send"), .{ .frame_special = .{ .kind = .public_send, .arity = -1, .lock = .frozen } }, .public);
         try rt.defineFrameSpecialFrozenMethod(rt.mKernel, "block_given?", .block_given, 0);
         try rt.defineFrameSpecialFrozenMethod(rt.mKernel, "binding", .binding, 0);
-        try rt.defineFrozenMethod(rt.cBasicObject, "initialize", objInitialize);
-        try rt.exportMethod(rt.cBasicObject, rt.id_initialize, .private);
         try rt.defineFrozenMethod(rt.cBasicObject, "==", objEqual);
         try rt.defineFrozenMethod(rt.cBasicObject, "equal?", objEqual);
         try rt.defineFrozenMethod(rt.cBasicObject, "__id__", objObjectId);
@@ -1560,6 +1554,7 @@ pub fn forEachReference(
                 .iseq => {
                     if (d.code.iseq.isHeapObject()) visit(ctx, &d.code.iseq);
                     if (d.cref.isHeapObject()) visit(ctx, &d.cref);
+                    if (d.leaf_val.isHeapObject()) visit(ctx, &d.leaf_val);
                 },
                 .bmethod => {
                     if (d.code.iseq.isHeapObject()) visit(ctx, &d.code.iseq);

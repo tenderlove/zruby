@@ -6,6 +6,7 @@ const ArrayBuffer = @import("array.zig").ArrayBuffer;
 const Gc = @import("gc.zig").Gc;
 const Heap = @import("heap.zig").Heap;
 const Arity = @import("frontend/function.zig").Arity;
+const Leaf = @import("frontend/function.zig").Leaf;
 const Lock = @import("frontend/function.zig").Lock;
 
 const line_program = @import("line_program.zig");
@@ -139,6 +140,8 @@ pub const Meta = struct {
     locals_escape: bool = false,
     /// A `def` body, where an eval'd `yield` or `super` is valid.
     is_method: bool = false,
+    leaf: Leaf = .{},
+    leaf_val: Value = Value.absent,
     trusted: bool = false,
     sealed: bool = false,
     lock: Lock = .none,
@@ -148,7 +151,7 @@ pub const Meta = struct {
 };
 
 /// A compiled instruction sequence.
-pub const RISeq = struct {
+pub const RISeq = extern struct {
     header: ObjectHeader,
     /// `ArrayBuffer` of `ldrimm` operands, or `absent`. Traced — a string literal's
     /// entry is a frozen `RString`, so tracing this is what keeps it alive.
@@ -157,28 +160,35 @@ pub const RISeq = struct {
     children: Value = Value.absent,
     call_infos: Value = Value.absent,
     kw_names: Value = Value.absent,
+    /// Immediate return value for `.imm` leaf bodies (never a heap reference).
+    leaf_val: Value = Value.absent,
+    insn_len: usize,
+    arity: Arity,
     name: SymbolId,
     origin_path: SymbolId,
     sym_len: u32,
     catch_len: u32,
     origin_len: u32,
     node_len: u32,
-    insn_len: usize,
-    arity: Arity,
     local_len: u32,
     outer_len: u32,
     outer_write_len: u32,
     reassigned_len: u32,
+    /// `Meta.self_types`, as atom bits.
+    self_types: u32,
     locals_in_env: bool,
     locals_escape: bool,
     is_method: bool,
     trusted: bool,
     sealed: bool,
     lock: Lock,
-    /// `Meta.self_types`, as atom bits.
-    self_types: object.TypeSet.Bits,
+    leaf: Leaf,
 
     const Self = @This();
+
+    comptime {
+        std.debug.assert(@offsetOf(Self, "header") == 0);
+    }
 
     pub fn init(
         rt: *Runtime,
@@ -231,6 +241,8 @@ pub const RISeq = struct {
             .locals_in_env = meta.locals_in_env,
             .locals_escape = meta.locals_escape,
             .is_method = meta.is_method,
+            .leaf = meta.leaf,
+            .leaf_val = meta.leaf_val,
             .trusted = meta.trusted,
             .sealed = meta.sealed,
             .lock = meta.lock,

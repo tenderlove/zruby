@@ -15,6 +15,7 @@ const type_lattice = @import("type_lattice.zig");
 const TypeSet = type_lattice.TypeSet;
 const dominators = @import("dominators.zig");
 const primitive = @import("../primitive.zig");
+const Value = @import("../value.zig").Value;
 const PassLog = @import("../printers/iongraph.zig").PassLog;
 const BitMap = std.DynamicBitSetUnmanaged;
 
@@ -162,16 +163,35 @@ pub const Interval = struct {
 /// arguments — never re-deriving it from the IR.
 pub const Lock = @import("rbs.zig").Lock;
 
-pub const Arity = struct {
+pub const LeafKind = enum(u4) {
+    none,
+    /// Immediate `Value` (nil, true, false, fixnum, flonum), stored in `leaf_val`.
+    imm,
+    /// `consts[0]` of the `RISeq` (frozen string, heap float).
+    const0,
+    /// `Value.fromSymbolId(symbols[0])` of the `RISeq`.
+    sym0,
+    /// `self` (`regs[0]`).
+    self_,
+    /// Required leading positional parameter `regs[param]` (`1..7`).
+    param,
+};
+
+pub const Leaf = bitpack struct(u8) {
+    kind: LeafKind = .none,
+    param: u4 = 0,
+};
+
+pub const Arity = extern struct {
+    kw_req_mask: u64 = 0,
     required: u16 = 0,
     post: u16 = 0,
     optional: u16 = 0,
+    kw_required: u16 = 0,
+    kw_optional: u16 = 0,
     has_rest: bool = false,
     forwards: bool = false,
     lambda: bool = false,
-    kw_required: u16 = 0,
-    kw_optional: u16 = 0,
-    kw_req_mask: u64 = 0,
     kw_rest: bool = false,
     has_block: bool = false,
     packs: bool = false,
@@ -282,6 +302,62 @@ pub const Function = struct {
 
     pub fn build(mem: std.mem.Allocator, scope: *Scope) !*Function {
         return try scope.cfg(mem);
+    }
+
+    pub const LeafBody = struct { leaf: Leaf = .{}, val: Value = Value.absent };
+
+    /// Detects a simplified single-block side-effect-free body that only returns
+    /// a constant, `self`, or a leading required positional parameter.
+    pub fn leafBody(self: *const Function) LeafBody {
+        const none: LeafBody = .{};
+        if (self.blocks.len != 1) return none;
+        const a = self.arity;
+        if (a.keywords() != 0 or a.kw_rest or a.forwards) return none;
+        if (a.minPositional() >= std.math.maxInt(u8)) return none;
+        if (a.maxPositional()) |m| if (m >= std.math.maxInt(u8)) return none;
+        const bb = self.blocks[0];
+        if (bb.handler != null) return none;
+        var it = bb.instructionIter(.{ .direction = .forward });
+        var first: ?*Insn = null;
+        var ret: ?*Insn = null;
+        while (it.next()) |insn| {
+            switch (insn.data) {
+                .guardtype => continue,
+                .leave => |l| {
+                    if (ret != null) return none;
+                    ret = l.in;
+                },
+                else => {
+                    if (first != null or ret != null) return none;
+                    first = insn;
+                },
+            }
+        }
+        const val_insn = first orelse return none;
+        var ret_val = ret orelse return none;
+        while (ret_val.data == .guardtype) ret_val = ret_val.data.guardtype.in;
+        if (ret_val != val_insn) return none;
+        return switch (val_insn.data) {
+            .loadnil => .{ .leaf = .{ .kind = .imm }, .val = .qnil },
+            .loadtrue => .{ .leaf = .{ .kind = .imm }, .val = .qtrue },
+            .loadfalse => .{ .leaf = .{ .kind = .imm }, .val = .qfalse },
+            .loadi => |x| if (Value.fromIntChecked(@bitCast(x.val))) |v|
+                .{ .leaf = .{ .kind = .imm }, .val = v }
+            else
+                none,
+            .loadfloat => |x| if (Value.flonumFromDouble(x.val)) |v|
+                .{ .leaf = .{ .kind = .imm }, .val = v }
+            else
+                .{ .leaf = .{ .kind = .const0 }, .val = .absent },
+            .loadstr => .{ .leaf = .{ .kind = .const0 }, .val = .absent },
+            .loadsym => .{ .leaf = .{ .kind = .sym0 }, .val = .absent },
+            .loadself => .{ .leaf = .{ .kind = .self_ }, .val = .absent },
+            .getparam => |x| if (x.index >= 1 and x.index <= a.required and x.index < 8)
+                .{ .leaf = .{ .kind = .param, .param = @intCast(x.index) }, .val = .absent }
+            else
+                none,
+            else => none,
+        };
     }
 
     // Sweep unreachable blocks and remove any phi parameters.

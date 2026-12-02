@@ -2723,6 +2723,18 @@ pub const VM = struct {
                 if (x.recv_self and x.op != .cget and x.op != .cset) regs[0] = self.ec.stack[fp + frame_self];
 
                 if (x.simple) if (static_target) |target| {
+                    const simple_def = target.cast(RMethod).body();
+                    if (simple_def.leaf.kind != .none) {
+                        regs[lir.ret] = switch (simple_def.leaf.kind) {
+                            .constant => simple_def.leaf_val,
+                            .self_ => regs[0],
+                            .param => regs[simple_def.leaf.param],
+                            .none => unreachable,
+                        };
+                        returnSaved(self.ec.stack, &sp, regs, x.saved);
+                        pc += 1;
+                        continue :vm v.step(publish, pc);
+                    }
                     self.enterFrame(.{ .pc = @intCast(pc + 1), .argc = info.argc }, target, .qnil, cursor) catch |err| {
                         try self.intoHandler(err, cursor, entry_sp);
                         continue :vm v.step(publish, pc);
@@ -2799,6 +2811,23 @@ pub const VM = struct {
                     def = target.cast(RMethod).body();
                 }
                 if (x.op == .callfinal and static_target == null and missing == null and !has_refs) bindFinal(self.rt, &v, x, info.argc - 1, target);
+
+                if (def.leaf.kind != .none and missing == null and info.argc <= lir.max_args and
+                    !info.flags.has_forward and !info.flags.has_splat and !info.flags.has_kw and !info.flags.has_kwsplat)
+                {
+                    const given: usize = info.argc - 1;
+                    if (given >= def.leaf_min and given <= def.leaf_max) {
+                        regs[lir.ret] = switch (def.leaf.kind) {
+                            .constant => def.leaf_val,
+                            .self_ => regs[0],
+                            .param => regs[def.leaf.param],
+                            .none => unreachable,
+                        };
+                        returnSaved(self.ec.stack, &sp, regs, x.saved);
+                        pc += 1;
+                        continue :vm v.step(publish, pc);
+                    }
+                }
 
                 if (def.kind == .native and missing == null and info.argc <= lir.max_args and
                     !info.flags.has_forward and !info.flags.has_splat and !info.flags.has_kw and !info.flags.has_kwsplat)
@@ -5442,6 +5471,7 @@ pub fn compileISeq(alloc: std.mem.Allocator, func: *Function, regs: usize) !Enco
     const scratch = scratch_arena.allocator();
     const compiled = try lir.compileWithRegs(scratch, func, regs);
 
+    const leaf = func.leafBody();
     return encodeAssembly(alloc, .{
         .name = func.getName(),
         .insns = compiled.insns,
@@ -5463,6 +5493,8 @@ pub fn compileISeq(alloc: std.mem.Allocator, func: *Function, regs: usize) !Enco
             .self_types = func.self_types,
             .locals_escape = func.locals_escape,
             .is_method = func.is_method,
+            .leaf = leaf.leaf,
+            .leaf_val = leaf.val,
         },
     });
 }
@@ -5656,6 +5688,8 @@ fn loadISeqOnce(mem: std.mem.Allocator, rt: *Runtime, encoded: EncodedISeq) !Val
             .locals_in_env = encoded.locals_in_env,
             .locals_escape = encoded.meta.locals_escape,
             .is_method = encoded.meta.is_method,
+            .leaf = encoded.meta.leaf,
+            .leaf_val = encoded.meta.leaf_val,
         },
         rt.cISeq,
     );
@@ -8427,6 +8461,95 @@ test "an annotation's class names resolve the way the method body's would" {
         \\ end
         \\ A::C.new.m(A::B.new, A::B.new) == :ok
     ));
+}
+
+test "leaf methods return constants, self, or params without entering a frame and still check arity and side effects" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\# frozen_string_literal: true
+        \\class Leaf
+        \\  def f0; end
+        \\  def f2 a, b; end
+        \\  def fopt a = 1; end
+        \\  def frest *a; end
+        \\  def fmix a, *r, b; end
+        \\  def fside a = ($leaf_side = true); end
+        \\  #: (Integer) -> void
+        \\  def ftyped a; end
+        \\  def f_true; true; end
+        \\  def f_false; false; end
+        \\  def f_int; 42; end
+        \\  def f_flt; 1.5; end
+        \\  def f_hflt; 1.0e300; end
+        \\  def f_sym; :ok; end
+        \\  def f_str; "frozen"; end
+        \\  def f_self; self; end
+        \\  def f_id x; x; end
+        \\  def f_snd a, b, *r; b; end
+        \\end
+        \\n = Leaf.new
+        \\$leaf_side = false
+        \\n.fside
+        \\GC.start
+        \\bad0 = begin; n.f0(1); rescue ArgumentError; :arg; end
+        \\bad2_lo = begin; n.f2(1); rescue ArgumentError; :arg; end
+        \\bad2_hi = begin; n.f2(1, 2, 3); rescue ArgumentError; :arg; end
+        \\badopt = begin; n.fopt(1, 2); rescue ArgumentError; :arg; end
+        \\badmix = begin; n.fmix(1); rescue ArgumentError; :arg; end
+        \\badkw = begin; n.f0(k: 1); rescue ArgumentError; :arg; end
+        \\badinit = begin; Object.new(1); rescue ArgumentError; :arg; end
+        \\n.f0.nil? && n.f2(1, 2).nil? && n.f2(*[1, 2]).nil? &&
+        \\  n.fopt.nil? && n.fopt(1).nil? && n.fopt(k: 1).nil? &&
+        \\  n.frest.nil? && n.frest(1, 2, 3).nil? &&
+        \\  n.fmix(1, 2).nil? && n.fmix(1, 2, 3, 4).nil? &&
+        \\  n.ftyped(1).nil? && $leaf_side &&
+        \\  n.f_true == true && n.f_false == false &&
+        \\  n.f_int == 42 && n.f_flt == 1.5 && n.f_hflt == 1.0e300 &&
+        \\  n.f_sym == :ok && n.f_str == "frozen" && n.f_str.frozen? &&
+        \\  n.f_self.equal?(n) && n.f_id(99) == 99 && n.f_snd(1, :two, 3, 4) == :two &&
+        \\  bad0 == :arg && bad2_lo == :arg && bad2_hi == :arg &&
+        \\  badopt == :arg && badmix == :arg && badkw == :arg &&
+        \\  badinit == :arg &&
+        \\  BasicObject.private_instance_methods(false).include?(:initialize) &&
+        \\  BasicObject.instance_method(:initialize).arity == 0
+    ));
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\# frozen_string_literal: false
+        \\class Leaf
+        \\  def f_mstr; "mutable"; end
+        \\end
+        \\n = Leaf.new
+        \\a = n.f_mstr
+        \\b = n.f_mstr
+        \\!a.frozen? && !a.equal?(b)
+    ));
+
+    const rt = vm.runtime();
+    const init_m = rt.findInstanceMethod(rt.cBasicObject, rt.id_initialize).?;
+    try testing.expectEqual(RMethodDef.LeafKind.constant, init_m.cast(RMethod).body().leaf.kind);
+    const leaf_c = rt.lookupConstant("Leaf").?;
+    try testing.expectEqual(RMethodDef.LeafKind.constant, rt.findInstanceMethod(leaf_c, try rt.intern("f0")).?.cast(RMethod).body().leaf.kind);
+    try testing.expectEqual(RMethodDef.LeafKind.constant, rt.findInstanceMethod(leaf_c, try rt.intern("f2")).?.cast(RMethod).body().leaf.kind);
+    try testing.expectEqual(RMethodDef.LeafKind.constant, rt.findInstanceMethod(leaf_c, try rt.intern("fopt")).?.cast(RMethod).body().leaf.kind);
+    try testing.expectEqual(RMethodDef.LeafKind.constant, rt.findInstanceMethod(leaf_c, try rt.intern("frest")).?.cast(RMethod).body().leaf.kind);
+    try testing.expectEqual(RMethodDef.LeafKind.constant, rt.findInstanceMethod(leaf_c, try rt.intern("f_true")).?.cast(RMethod).body().leaf.kind);
+    try testing.expectEqual(RMethodDef.LeafKind.constant, rt.findInstanceMethod(leaf_c, try rt.intern("f_false")).?.cast(RMethod).body().leaf.kind);
+    try testing.expectEqual(RMethodDef.LeafKind.constant, rt.findInstanceMethod(leaf_c, try rt.intern("f_int")).?.cast(RMethod).body().leaf.kind);
+    try testing.expectEqual(RMethodDef.LeafKind.constant, rt.findInstanceMethod(leaf_c, try rt.intern("f_flt")).?.cast(RMethod).body().leaf.kind);
+    try testing.expectEqual(RMethodDef.LeafKind.constant, rt.findInstanceMethod(leaf_c, try rt.intern("f_hflt")).?.cast(RMethod).body().leaf.kind);
+    try testing.expectEqual(RMethodDef.LeafKind.constant, rt.findInstanceMethod(leaf_c, try rt.intern("f_sym")).?.cast(RMethod).body().leaf.kind);
+    try testing.expectEqual(RMethodDef.LeafKind.constant, rt.findInstanceMethod(leaf_c, try rt.intern("f_str")).?.cast(RMethod).body().leaf.kind);
+    try testing.expectEqual(RMethodDef.LeafKind.self_, rt.findInstanceMethod(leaf_c, try rt.intern("f_self")).?.cast(RMethod).body().leaf.kind);
+    try testing.expectEqual(RMethodDef.LeafKind.param, rt.findInstanceMethod(leaf_c, try rt.intern("f_id")).?.cast(RMethod).body().leaf.kind);
+    try testing.expectEqual(RMethodDef.LeafKind.param, rt.findInstanceMethod(leaf_c, try rt.intern("f_snd")).?.cast(RMethod).body().leaf.kind);
+    try testing.expectEqual(RMethodDef.LeafKind.none, rt.findInstanceMethod(leaf_c, try rt.intern("f_mstr")).?.cast(RMethod).body().leaf.kind);
+    try testing.expectEqual(RMethodDef.LeafKind.none, rt.findInstanceMethod(leaf_c, try rt.intern("fmix")).?.cast(RMethod).body().leaf.kind);
+    try testing.expectEqual(RMethodDef.LeafKind.none, rt.findInstanceMethod(leaf_c, try rt.intern("fside")).?.cast(RMethod).body().leaf.kind);
+    try testing.expectEqual(RMethodDef.LeafKind.none, rt.findInstanceMethod(leaf_c, try rt.intern("ftyped")).?.cast(RMethod).body().leaf.kind);
 }
 
 test "new skips Class#new only when it is the builtin one" {
