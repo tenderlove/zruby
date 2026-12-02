@@ -133,6 +133,7 @@ pub fn methodMissingDefault(rt: *Runtime, recv: Value, args: []const Value) Erro
 }
 
 pub const AllocFn = *const fn (*Runtime, Value) Error!Value;
+pub const CextAllocFn = *const fn (usize) callconv(.c) usize;
 
 /// Global names that are another name for one global. The compiler stores the
 /// global under the name on the right.
@@ -824,6 +825,11 @@ pub const Runtime = struct {
             self.lockHierarchy();
             defer self.unlockHierarchy();
             try self.appendWeak(cls.get().cast(RClass).getSuper(), "subclasses", cls.get());
+            const c = cls.get().cast(RClass);
+            if (!c.own_alloc_func) {
+                const s = c.getSuper().cast(RClass);
+                c.setAllocFuncs(s.allocFunc(), s.cextAllocFunc());
+            }
         }
         return cls.get();
     }
@@ -2261,27 +2267,62 @@ pub const Runtime = struct {
     }
 
     pub fn defineAllocFunc(self: *Runtime, class: Value, func: AllocFn) !void {
-        _ = self;
-        class.cast(RClass).alloc_func = func;
+        self.lockHierarchy();
+        defer self.unlockHierarchy();
+        const cls = class.cast(RClass);
+        cls.own_alloc_func = true;
+        cls.setAllocFuncs(func, null);
+        propagateAllocFunc(class, func, null);
     }
 
     pub fn undefAllocFunc(self: *Runtime, class: Value) !void {
-        _ = self;
-        class.cast(RClass).alloc_func = undefinedAlloc;
+        try self.defineAllocFunc(class, undefinedAlloc);
     }
 
-    fn undefinedAlloc(rt: *Runtime, class: Value) Error!Value {
+    pub fn defineCextAllocFunc(self: *Runtime, class: Value, adapter: AllocFn, cext_func: ?CextAllocFn) void {
+        self.lockHierarchy();
+        defer self.unlockHierarchy();
+        const cls = class.cast(RClass);
+        if (cext_func != null) {
+            cls.own_alloc_func = true;
+            cls.setAllocFuncs(adapter, cext_func);
+            propagateAllocFunc(class, adapter, cext_func);
+        } else {
+            cls.own_alloc_func = false;
+            const sup = RClass.realSuper(cls.getSuper());
+            const func = if (sup.isClass()) sup.cast(RClass).allocFunc() else undefinedAlloc;
+            const cf = if (sup.isClass()) sup.cast(RClass).cextAllocFunc() else null;
+            cls.setAllocFuncs(func, cf);
+            propagateAllocFunc(class, func, cf);
+        }
+    }
+
+    fn propagateAllocFunc(class: Value, func: AllocFn, cext_func: ?CextAllocFn) void {
+        const subs = class.cast(RClass).weakList("subclasses");
+        if (!subs.isHeapObject()) return;
+        for (subs.cast(WeakList).slots()) |sub| {
+            if (!sub.isHeapObject()) continue;
+            const sc = sub.cast(RClass);
+            if (sc.own_alloc_func) continue;
+            sc.setAllocFuncs(func, cext_func);
+            propagateAllocFunc(sub, func, cext_func);
+        }
+    }
+
+    pub fn undefinedAlloc(rt: *Runtime, class: Value) Error!Value {
         var buf: [128]u8 = undefined;
         return rt.raisef(rt.eTypeError, "allocator undefined for {s}", .{class.cast(RClass).class2name(&buf)});
     }
 
+    pub fn singletonAlloc(rt: *Runtime, _: Value) Error!Value {
+        return rt.raiseWith(rt.eTypeError, "can't create instance of singleton class");
+    }
+
     pub fn allocFuncFor(self: *const Runtime, class: Value) ?AllocFn {
         _ = self;
-        var klass = class;
-        while (klass.isHeapObject()) : (klass = klass.cast(RClass).getSuper()) {
-            if (klass.resolveIClass().cast(RClass).alloc_func) |f| return f;
-        }
-        return null;
+        if (!class.isClass()) return null;
+        const f = class.cast(RClass).allocFunc();
+        return if (f == undefinedAlloc) null else f;
     }
 
     /// Whether `entry` is still the public native `f` was defined as. A redefinition

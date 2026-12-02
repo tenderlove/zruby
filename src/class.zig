@@ -59,8 +59,9 @@ pub const RClass = struct {
     classpath: Value,
     constants: Value = Value.absent,
     method_table: Value = Value.absent,
-    alloc_func: ?runtime.AllocFn = null,
-    cext_alloc_func: ?*const fn (usize) callconv(.c) usize = null,
+    alloc_func: runtime.AllocFn = runtime.Runtime.undefinedAlloc,
+    cext_alloc_func: ?runtime.CextAllocFn = null,
+    own_alloc_func: bool = false,
     attached: Value = Value.absent,
     includers: Value = Value.absent,
     /// Origin iclass holding this class/module's own methods once modules are prepended.
@@ -157,6 +158,22 @@ pub const RClass = struct {
 
         const words = try rt.heap.allocCell(@sizeOf(RClass));
         const cls: *RClass = @ptrCast(words.ptr);
+        var alloc_fn: runtime.AllocFn = runtime.Runtime.undefinedAlloc;
+        var cext_fn: ?runtime.CextAllocFn = null;
+        var own_alloc = false;
+        if (layout == .class) {
+            if (att.get() != Value.absent) {
+                alloc_fn = runtime.Runtime.singletonAlloc;
+                own_alloc = true;
+            } else {
+                const s = realSuper(sup.get());
+                if (s.isClass()) {
+                    const sc = s.cast(RClass);
+                    alloc_fn = sc.allocFunc();
+                    cext_fn = sc.cextAllocFunc();
+                }
+            }
+        }
         cls.* = .{
             // Born `.spilled`: the fields cell is the storage, so there is no
             // embedded stage and no transition to one. `capacity` is the single
@@ -168,6 +185,9 @@ pub const RClass = struct {
             .fields = flds.get(),
             .super = sup.get(),
             .classpath = path.get(),
+            .alloc_func = alloc_fn,
+            .cext_alloc_func = cext_fn,
+            .own_alloc_func = own_alloc,
             .attached = att.get(),
             .refined_class = refined.get(),
             .defined_at = defined_at.get(),
@@ -282,6 +302,25 @@ pub const RClass = struct {
 
     pub fn setSizeEstimate(self: *RClass, n: usize) void {
         @atomicStore(usize, &self.size_estimate, n, .monotonic);
+    }
+
+    pub fn allocFunc(self: *const RClass) runtime.AllocFn {
+        return @atomicLoad(runtime.AllocFn, &self.alloc_func, .acquire);
+    }
+
+    pub fn cextAllocFunc(self: *const RClass) ?runtime.CextAllocFn {
+        return @atomicLoad(?runtime.CextAllocFn, &self.cext_alloc_func, .acquire);
+    }
+
+    pub fn setAllocFuncs(self: *RClass, func: runtime.AllocFn, cext_func: ?runtime.CextAllocFn) void {
+        @atomicStore(?runtime.CextAllocFn, &self.cext_alloc_func, cext_func, .monotonic);
+        @atomicStore(runtime.AllocFn, &self.alloc_func, func, .release);
+    }
+
+    pub fn realSuper(super: Value) Value {
+        var s = super;
+        while (s.isHeapObject() and !s.isClass()) s = s.cast(RClass).getSuper();
+        return s;
     }
 
     /// Set once, by the first prepend, after `super` points at it.
@@ -475,15 +514,12 @@ pub const RClass = struct {
     }
 
     pub fn classAllocate(rt: *Runtime, recv: Value) Error!Value {
-        // Not every class has an allocator, and the ones that do not are answering
-        // correctly rather than missing a step.
-        if (!recv.isClass()) {
-            return rt.raisef(rt.eTypeError, "allocator undefined for {s}", .{rt.nameOfClassOf(recv)});
-        }
-        var buf: [128]u8 = undefined;
-        const alloc = rt.allocFuncFor(recv) orelse
-            return rt.raisef(rt.eTypeError, "allocator undefined for {s}", .{recv.cast(RClass).class2name(&buf)});
-        return alloc(rt, recv);
+        if (!recv.isClass()) return notClassAllocError(rt, recv);
+        return recv.cast(RClass).allocFunc()(rt, recv);
+    }
+
+    noinline fn notClassAllocError(rt: *Runtime, recv: Value) Error!Value {
+        return rt.raisef(rt.eTypeError, "allocator undefined for {s}", .{rt.nameOfClassOf(recv)});
     }
 
     pub fn primitiveModInitCopy(rt: *Runtime, dest: Value, orig: Value) Error!Value {
@@ -500,13 +536,14 @@ pub const RClass = struct {
         d.ptr().setSuper(rt.heap, (if (origin.isHeapObject()) origin else o.get()).cast(RClass).getSuper());
 
         if (o.get().isClass()) {
-            d.ptr().alloc_func = o.ptr().alloc_func;
-            d.ptr().cext_alloc_func = o.ptr().cext_alloc_func;
+            d.ptr().own_alloc_func = o.ptr().own_alloc_func;
+            d.ptr().setAllocFuncs(o.ptr().allocFunc(), o.ptr().cextAllocFunc());
             d.ptr().setSizeEstimate(o.ptr().sizeEstimate());
-            if (d.ptr().getSuper().isClass()) {
+            const sup = realSuper(d.ptr().getSuper());
+            if (sup.isClass()) {
                 rt.lockHierarchy();
                 defer rt.unlockHierarchy();
-                try rt.appendWeak(d.ptr().getSuper(), "subclasses", d.get());
+                try rt.appendWeak(sup, "subclasses", d.get());
             }
         }
 
@@ -2655,4 +2692,53 @@ test "Module.nesting lists the enclosing scopes, innermost first" {
         \\[$n, Module.nesting].inspect
     );
     try testing.expectEqualStrings("[[A::B, A], []]", out.cast(RString).slice());
+}
+
+test "alloc_func bubbles down to subclasses without clobbering overrides and rejects singleton classes" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\module M; end
+        \\class A; end
+        \\class B < A; include M; end
+        \\class C < B; end
+        \\class D < C; end
+        \\E = B.dup
+        \\[
+        \\  D.new.class == D,
+        \\  E.new.class == E,
+        \\  (Object.new.singleton_class.allocate rescue [$!.class, $!.message]),
+        \\  (Object.singleton_class.allocate rescue [$!.class, $!.message]),
+        \\  (Integer.allocate rescue $!.class),
+        \\].inspect
+    );
+    try testing.expectEqualStrings(
+        "[true, true, [TypeError, \"can't create instance of singleton class\"], [TypeError, \"can't create instance of singleton class\"], TypeError]",
+        out.cast(RString).slice(),
+    );
+
+    // Late allocator changes on A bubble to B and E, but stop at C which defines its own.
+    const rt = vm.runtime();
+    const a = rt.cObject.cast(RClass).constGet(try rt.intern("A")).?;
+    const c = rt.cObject.cast(RClass).constGet(try rt.intern("C")).?;
+    const custom = struct {
+        fn alloc(r: *Runtime, klass: Value) Error!Value {
+            return r.newString(klass.cast(RClass).classpath.cast(RString).slice());
+        }
+    }.alloc;
+    try rt.defineAllocFunc(c, custom);
+    try rt.undefAllocFunc(a);
+
+    const after = try vm.evalString(mem,
+        \\[
+        \\  (A.allocate rescue $!.class),
+        \\  (B.allocate rescue $!.class),
+        \\  (E.allocate rescue $!.class),
+        \\  C.allocate,
+        \\  D.allocate,
+        \\].inspect
+    );
+    try testing.expectEqualStrings("[TypeError, TypeError, TypeError, \"C\", \"D\"]", after.cast(RString).slice());
 }

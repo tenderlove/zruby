@@ -635,15 +635,8 @@ pub export fn rb_gc_register_mark_object(c_val: usize) callconv(.c) void {
 // ============================================================================
 
 fn cextAllocAdapter(rt: *Runtime, klass: Value) Error!Value {
-    var k = klass;
-    var c_func: ?*const fn (usize) callconv(.c) usize = null;
-    while (k.isHeapObject()) : (k = k.cast(RClass).getSuper()) {
-        if (k.resolveIClass().cast(RClass).cext_alloc_func) |f| {
-            c_func = f;
-            break;
-        }
-    }
-    const func = c_func orelse return rt.raisef(rt.eTypeError, "allocator undefined for {s}", .{rt.nameOfClassOf(klass)});
+    const func = klass.cast(RClass).cextAllocFunc() orelse
+        return rt.raisef(rt.eTypeError, "allocator undefined for {s}", .{rt.nameOfClassOf(klass)});
     const prev_rt = active_rt;
     setActiveRuntime(rt);
     defer setActiveRuntime(prev_rt);
@@ -672,15 +665,13 @@ pub export fn rb_define_alloc_func(c_klass: usize, func: ?*const fn (usize) call
     const rt = getActiveRuntime();
     const klass = toVal(rt, c_klass);
     if (!klass.isClass()) return;
-    klass.cast(RClass).cext_alloc_func = func;
-    klass.cast(RClass).alloc_func = if (func != null) cextAllocAdapter else null;
+    rt.defineCextAllocFunc(klass, cextAllocAdapter, func);
 }
 
 pub export fn rb_undef_alloc_func(c_klass: usize) callconv(.c) void {
     const rt = getActiveRuntime();
     const klass = toVal(rt, c_klass);
     if (!klass.isClass()) return;
-    klass.cast(RClass).cext_alloc_func = null;
     unwrapVoid(rt, rt.undefAllocFunc(klass));
 }
 
