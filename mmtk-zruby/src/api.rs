@@ -4,6 +4,7 @@
 
 
 use mmtk::memory_manager;
+use mmtk::util::alloc::AllocatorInfo;
 use mmtk::util::options::GCTriggerSelector;
 use mmtk::util::opaque_pointer::*;
 use mmtk::util::{Address, ObjectReference};
@@ -102,6 +103,33 @@ pub extern "C" fn mmtk_zruby_destroy_mutator(m: *mut Mutator<ZRubyVM>) {
 #[no_mangle]
 pub extern "C" fn mmtk_zruby_collect_stopped() {
     crate::world_stopped_until_gc_done();
+}
+
+/// Byte offset from `*mut Mutator<ZRubyVM>` to its `BumpPointer` for default
+/// allocations, or `usize::MAX` if no bump-pointer fast path applies.
+/// The Zig fast path skips `post_alloc`, which is a no-op for `ImmixSpace` while
+/// `mmtk`'s `vo_bit` feature is disabled.
+#[no_mangle]
+pub extern "C" fn mmtk_zruby_bump_pointer_offset() -> usize {
+    let selector = memory_manager::get_allocator_mapping(
+        mmtk_instance(),
+        AllocationSemantics::Default,
+    );
+    match AllocatorInfo::new::<ZRubyVM>(selector) {
+        AllocatorInfo::BumpPointer {
+            bump_pointer_offset,
+        } => bump_pointer_offset,
+        _ => usize::MAX,
+    }
+}
+
+/// Largest allocation (in bytes) the default allocator handles before routing to LOS.
+#[no_mangle]
+pub extern "C" fn mmtk_zruby_max_non_los_bytes() -> usize {
+    mmtk_instance()
+        .get_plan()
+        .constraints()
+        .max_non_los_default_alloc_bytes
 }
 
 /// Allocate `size` bytes aligned to `align` and return the object start. The

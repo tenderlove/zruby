@@ -717,7 +717,12 @@ pub const RObject = struct {
             .layout = .object,
             .shape = .{ .id = .root, .layout = .embedded, .capacity = room },
         }, .class = cls.get() } };
-        @memset(obj.slots(), Value.qundef);
+        const fields = obj.slots();
+        if (room == 1) {
+            fields[0] = Value.qundef;
+        } else {
+            @memset(fields, Value.qundef);
+        }
         return Value.fromHeapPtr(obj);
     }
 

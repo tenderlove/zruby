@@ -22,6 +22,9 @@
 //! `forceGc` (the `GC.start` hook, and how tests drive a deterministic
 //! collection).
 
+const std = @import("std");
+pub const BumpPointer = @import("../heap.zig").BumpPointer;
+
 // The C entry points exported by mmtk-zruby/src/api.rs. Signatures are authored
 // Zig-friendly (plain `usize`/pointer) rather than MMTk's `VMThread`-typed
 // template versions. A mutator is opaque here: one per Ractor, held by its `Heap`.
@@ -30,6 +33,8 @@ extern fn mmtk_zruby_init(heap_size: usize) void;
 extern fn mmtk_zruby_bind_mutator(tls: usize) *Mutator;
 extern fn mmtk_zruby_destroy_mutator(m: *Mutator) void;
 extern fn mmtk_zruby_collect_stopped() void;
+extern fn mmtk_zruby_bump_pointer_offset() usize;
+extern fn mmtk_zruby_max_non_los_bytes() usize;
 extern fn mmtk_zruby_alloc(m: *Mutator, size: usize, alignment: usize) [*]u8;
 extern fn mmtk_zruby_gc(m: *Mutator) void;
 extern fn mmtk_zruby_used_bytes() usize;
@@ -68,13 +73,23 @@ pub const alignment: usize = 8;
 // guard suffices: the main Ractor binds its mutator, which initializes, before
 // any other Ractor's thread exists.
 var initialized = false;
+var bump_pointer_offset: ?usize = null;
+pub var max_non_los_bytes: usize = 0;
 
 /// Initialize MMTk exactly once per process. Idempotent and cheap after the
 /// first call, so allocation sites may call it freely.
 pub fn ensureInit() void {
     if (initialized) return;
     mmtk_zruby_init(heap_size);
+    const offset = mmtk_zruby_bump_pointer_offset();
+    bump_pointer_offset = if (offset == std.math.maxInt(usize)) null else offset;
+    max_non_los_bytes = mmtk_zruby_max_non_los_bytes();
     initialized = true;
+}
+
+pub fn bumpPointer(m: *Mutator) ?*BumpPointer {
+    const offset = bump_pointer_offset orelse return null;
+    return @ptrFromInt(@intFromPtr(m) + offset);
 }
 
 /// Allocate one object cell of `size` bytes from MMTk's mutator. Returns the

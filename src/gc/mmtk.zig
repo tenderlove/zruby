@@ -63,18 +63,37 @@ pub const Gc = struct {
     /// collects synchronously on this path and does. See `Heap.allocCell`.
     pub fn alloc(_: *Gc, heap: *Heap, size: usize) ![]u64 {
         const nwords = (size + 7) / 8;
-        const base: [*]u64 = @ptrCast(@alignCast(mmtk.alloc(mutatorOf(heap), size)));
+        const aligned = nwords * 8;
+        if (heap.bump_pointer) |bp| {
+            const cursor = bp.cursor;
+            const limit = bp.limit;
+            std.debug.assert(cursor <= limit);
+            if (aligned > 0 and aligned <= mmtk.max_non_los_bytes and limit - cursor >= aligned) {
+                std.debug.assert(cursor & (mmtk.alignment - 1) == 0);
+                bp.cursor = cursor + aligned;
+                const base: [*]u64 = @ptrFromInt(cursor);
+                return base[0..nwords];
+            }
+        }
+        const base: [*]u64 = @ptrCast(@alignCast(allocSlow(heap, aligned)));
         return base[0..nwords];
+    }
+
+    noinline fn allocSlow(heap: *Heap, aligned: usize) [*]u8 {
+        return mmtk.alloc(mutatorOf(heap), aligned);
     }
 
     /// `heap`'s Ractor gets its own MMTk mutator. Not during a pause.
     pub fn bindMutator(_: *Gc, heap: *Heap) void {
-        heap.mutator = mmtk.bindMutator(@intFromPtr(heap));
+        const m = mmtk.bindMutator(@intFromPtr(heap));
+        heap.mutator = m;
+        heap.bump_pointer = mmtk.bumpPointer(m);
     }
 
     pub fn destroyMutator(_: *Gc, heap: *Heap) void {
         mmtk.destroyMutator(mutatorOf(heap));
         heap.mutator = null;
+        heap.bump_pointer = null;
     }
 
     fn mutatorOf(heap: *Heap) *mmtk.Mutator {

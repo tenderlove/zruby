@@ -7,12 +7,20 @@ const Runtime = runtime.Runtime;
 const Error = runtime.Error;
 const RNumeric = @import("numeric.zig").RNumeric;
 
+/// Matches MMTk's `#[repr(C)] pub struct BumpPointer`.
+pub const BumpPointer = extern struct {
+    cursor: usize,
+    limit: usize,
+};
+
 /// One Ractor's way into the shared `Gc`.
 pub const Heap = struct {
     gc: *Gc,
     rt: *Runtime,
     /// This Ractor's MMTk mutator, once bound. Unused by the Zig collector.
     mutator: ?*anyopaque = null,
+    /// This Ractor's MMTk bump-pointer fast path, once bound. Unused by the Zig collector.
+    bump_pointer: ?*BumpPointer = null,
 
     allocation_count: u64 = 0,
 
