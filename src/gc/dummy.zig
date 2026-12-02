@@ -408,6 +408,10 @@ pub const Gc = struct {
     /// to-space is full: that is the safepoint `Heap.scope` is documented against,
     /// where anything the caller means to keep is already held. Collecting after the
     /// cell is handed out would lose it, since nothing roots it yet.
+    pub inline fn tryFastAlloc(_: *Gc, _: *Heap, _: usize) ?[]u64 {
+        return null;
+    }
+
     pub fn alloc(self: *Gc, heap: *Heap, size: usize) ![]u64 {
         self.lockHeap(heap.rt);
         defer self.unlockHeap(heap.rt);

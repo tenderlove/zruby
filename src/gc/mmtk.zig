@@ -61,7 +61,7 @@ pub const Gc = struct {
     /// the handle stack across the C ABI (`gc_roots.zruby_scan_roots`), so it
     /// never needs one handed in. The parameter is the Zig collector's, which
     /// collects synchronously on this path and does. See `Heap.allocCell`.
-    pub fn alloc(_: *Gc, heap: *Heap, size: usize) ![]u64 {
+    pub inline fn tryFastAlloc(_: *Gc, heap: *Heap, size: usize) ?[]u64 {
         const nwords = (size + 7) / 8;
         const aligned = nwords * 8;
         if (heap.bump_pointer) |bp| {
@@ -75,7 +75,13 @@ pub const Gc = struct {
                 return base[0..nwords];
             }
         }
-        const base: [*]u64 = @ptrCast(@alignCast(allocSlow(heap, aligned)));
+        return null;
+    }
+
+    pub fn alloc(self: *Gc, heap: *Heap, size: usize) ![]u64 {
+        if (self.tryFastAlloc(heap, size)) |words| return words;
+        const nwords = (size + 7) / 8;
+        const base: [*]u64 = @ptrCast(@alignCast(allocSlow(heap, nwords * 8)));
         return base[0..nwords];
     }
 

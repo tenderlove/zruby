@@ -361,6 +361,7 @@ fn transfer(insn: *Insn, types: []const TypeSet, returns: ReturnTable, bind: Bin
         // packed CallInfo, and nothing asks it for a type.
         .loadblock,
         .param_layout,
+        .allocate,
         .aset,
         .aget,
         .hset,

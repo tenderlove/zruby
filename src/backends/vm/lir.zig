@@ -132,6 +132,7 @@ pub const LirInsn = union(enum) {
     lt: struct { dst: Reg, lhs: Reg, rhs: Reg },
     not: struct { dst: Reg, src: Reg },
     intern: struct { dst: Reg, src: Reg },
+    allocate: struct { dst: Reg, src: Reg },
     eql: struct { dst: Reg, lhs: Reg, rhs: Reg },
     istype: struct { dst: Reg, src: Reg, class: ?Reg = null, types: object.TypeSet },
     isbuiltin: struct { dst: Reg, recv: Reg, name: []const u8, owner: ir.BuiltinOwner },
@@ -327,6 +328,10 @@ pub const LirInsn = union(enum) {
                 op.writes(x.dst);
             },
             .intern => |x| {
+                op.read(x.src);
+                op.writes(x.dst);
+            },
+            .allocate => |x| {
                 op.read(x.src);
                 op.writes(x.dst);
             },
@@ -1031,6 +1036,10 @@ const LirAssembler = struct {
             .intern => |x| try self.append(mem, insn, .{ .intern = .{
                 .dst = site.write(insn),
                 .src = try site.read(x.recv),
+            } }),
+            .allocate => |x| try self.append(mem, insn, .{ .allocate = .{
+                .dst = site.write(insn),
+                .src = try site.read(x.class),
             } }),
             .loadsym => |x| try self.append(mem, insn, .{ .ldrsym = .{
                 .dst = site.write(insn),
@@ -2741,6 +2750,11 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try writeReg(x.src, w);
         },
         .intern => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", ", .{});
+            try writeReg(x.src, w);
+        },
+        .allocate => |x| {
             try writeReg(x.dst, w);
             try w.print(", ", .{});
             try writeReg(x.src, w);

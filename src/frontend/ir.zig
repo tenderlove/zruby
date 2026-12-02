@@ -145,6 +145,7 @@ pub const InstructionName = enum {
     lt,
     not,
     intern,
+    allocate,
 };
 
 /// Forward iterator over an instruction's value inputs. Up to three fixed
@@ -697,6 +698,11 @@ pub const Instruction = union(InstructionName) {
         recv: *Insn,
     },
 
+    /// Allocate an instance of `class` (already proven a Class by `isbuiltin`).
+    allocate: struct {
+        class: *Insn,
+    },
+
     pub fn inputIter(self: *const Instruction) InputIter {
         var iter: InputIter = .{};
         switch (self.*) {
@@ -911,6 +917,10 @@ pub const Instruction = union(InstructionName) {
 
             // A leaf primitive is assumed to touch everything a call can, except
             // that it never runs Ruby and so leaves the register file alone.
+            .allocate => .{
+                .read = .Any,
+                .write = effect.AbstractHeap.Any.exclude(.Reenter),
+            },
             .invokebuiltin => |x| if (primitive.all_table[x.index].reenters) .Any else .{
                 .read = .Any,
                 .write = effect.AbstractHeap.Any.exclude(.Reenter),

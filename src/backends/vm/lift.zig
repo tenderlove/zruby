@@ -607,6 +607,7 @@ const Lifter = struct {
             .tst => try scope.pushTest(args[0]),
             .not => try scope.pushNot(args[0]),
             .intern => try scope.pushIntern(args[0]),
+            .allocate => try scope.pushAllocate(args[0]),
             .eql => try scope.pushEql(args[0], args[1]),
             .gte => try scope.pushGte(args[0], args[1]),
             .gt => try scope.pushGt(args[0], args[1]),

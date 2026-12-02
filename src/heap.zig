@@ -62,6 +62,12 @@ pub const Heap = struct {
     /// (`RString.init`, `RArray.init`, ...) live in `object.zig` and allocate
     /// through this seam; they are the disciplined callers that always stamp a
     /// valid `Layout` before the cell is visible to the collector.
+    pub inline fn tryFastAllocCell(self: *Heap, size: usize) ?[]u64 {
+        const words = self.gc.tryFastAlloc(self, size) orelse return null;
+        self.allocation_count += 1;
+        return words;
+    }
+
     pub fn allocCell(self: *Heap, size: usize) ![]u64 {
         self.allocation_count += 1;
         return self.gc.alloc(self, size);

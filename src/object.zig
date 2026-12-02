@@ -702,21 +702,12 @@ pub const RObject = struct {
         return initCapacity(rt, min_capacity, klass);
     }
 
-    /// `cap` is a hint about how many ivars this object will take, clamped up to
-    /// `min_capacity`. `Runtime.ivarEstimateOf` is where the hint comes from for
-    /// `Class#new`
-    pub fn initCapacity(rt: *Runtime, cap: u8, klass: Value) !Value {
-        const scope = rt.newScope();
-        defer scope.release();
-        const cls = scope.holdRef(klass);
-
-        const room = @max(cap, min_capacity);
-        const words = try rt.heap.allocCell(RObject.cellSize(room));
+    pub inline fn initCell(words: []u64, room: u8, klass: Value) Value {
         const obj: *RObject = @ptrCast(words.ptr);
         obj.* = .{ .header = .{ .bits = .{
             .layout = .object,
             .shape = .{ .id = .root, .layout = .embedded, .capacity = room },
-        }, .class = cls.get() } };
+        }, .class = klass } };
         const fields = obj.slots();
         if (room == 1) {
             fields[0] = Value.qundef;
@@ -726,7 +717,27 @@ pub const RObject = struct {
         return Value.fromHeapPtr(obj);
     }
 
-    fn objectAlloc(rt: *Runtime, klass: Value) Error!Value {
+    /// `cap` is a hint about how many ivars this object will take, clamped up to
+    /// `min_capacity`. `Runtime.ivarEstimateOf` is where the hint comes from for
+    /// `Class#new`
+    pub fn initCapacity(rt: *Runtime, cap: u8, klass: Value) !Value {
+        const room = @max(cap, min_capacity);
+        if (rt.heap.tryFastAllocCell(RObject.cellSize(room))) |words| {
+            return initCell(words, room, klass);
+        }
+        return initCapacitySlow(rt, room, klass);
+    }
+
+    noinline fn initCapacitySlow(rt: *Runtime, room: u8, klass: Value) !Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const cls = scope.holdRef(klass);
+
+        const words = try rt.heap.allocCell(RObject.cellSize(room));
+        return initCell(words, room, cls.get());
+    }
+
+    pub fn objectAlloc(rt: *Runtime, klass: Value) Error!Value {
         const size = klass.cast(RClass).sizeEstimate();
         return RObject.initCapacity(rt, @intCast(size), klass);
     }

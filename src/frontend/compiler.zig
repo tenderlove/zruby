@@ -1786,8 +1786,7 @@ pub const Compiler = struct {
         try scope.sealBlock(slow);
 
         scope.setCurrentBlock(fast);
-        const alloc = comptime primitive.indexOf(&primitive.table, "rb_class_alloc").?;
-        const obj = try scope.pushInvokeBuiltin(alloc, "rb_class_alloc", &.{recv});
+        const obj = try scope.pushAllocate(recv);
         // What `Primitive.send` makes: `initialize` is private, and whatever the
         // object's class defines.
         var init_flags = flags;
@@ -6440,7 +6439,7 @@ test "a call to new tests for the builtin Class#new and inlines it" {
     defer cfg.deinit();
     // `&.new` too, past its nil test, but not with a block, and `allocate` isn't `new`.
     try testing.expectEqual(2, countInsn(cfg, .isbuiltin));
-    try testing.expectEqual(2, countInsn(cfg, .invokebuiltin));
+    try testing.expectEqual(2, countInsn(cfg, .allocate));
 }
 
 /// How many instructions of the given kind the whole CFG holds.

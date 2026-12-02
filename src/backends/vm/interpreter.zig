@@ -2354,6 +2354,31 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.step(publish, pc);
             },
+            .allocate => {
+                const x: Mov = @bitCast(v.words[pc]);
+                const src = regs[x.src];
+                std.debug.assert(src.isClass());
+                const cls = src.cast(RClass);
+                const alloc = cls.allocFunc();
+                if (alloc == &object.RObject.objectAlloc) {
+                    const room = @max(@as(u8, @intCast(cls.sizeEstimate())), object.RObject.min_capacity);
+                    if (self.rt.heap.tryFastAllocCell(object.RObject.cellSize(room))) |words| {
+                        regs[x.dst] = object.RObject.initCell(words, room, src);
+                        v.syncAlloc();
+                        pc += 1;
+                        continue :vm v.step(publish, pc);
+                    }
+                }
+                self.ec.sp = sp;
+                self.ec.fp = fp;
+                regs[x.dst] = alloc(self.rt, src) catch |err| {
+                    try self.intoHandler(err, cursor, entry_sp);
+                    continue :vm v.step(publish, pc);
+                };
+                v.reload();
+                pc += 1;
+                continue :vm v.step(publish, pc);
+            },
             .istype => {
                 const x: IsType = @bitCast(v.words[pc]);
                 const src = regs[x.src];
@@ -4321,6 +4346,11 @@ const Views = struct {
         if (check) v.allocation_count = v.heap.allocation_count;
     }
 
+    /// Record a bump-pointer allocation that cannot collect and therefore cannot move `v.iseq`.
+    inline fn syncAlloc(v: *Views) void {
+        if (check) v.allocation_count = v.heap.allocation_count;
+    }
+
     inline fn opAt(v: *const Views, pc: usize) Op {
         if (check) std.debug.assert(v.allocation_count == v.heap.allocation_count);
         return opOf(v.words[pc]);
@@ -4611,6 +4641,7 @@ pub const Encoded = union(Op) {
     lt: Eql,
     not: Mov,
     intern: Mov,
+    allocate: Mov,
     eql: Eql,
     istype: IsType,
     isbuiltin: IsBuiltin,
@@ -4728,6 +4759,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .lt => .{ .lt = @bitCast(word) },
         .not => .{ .not = @bitCast(word) },
         .intern => .{ .intern = @bitCast(word) },
+        .allocate => .{ .allocate = @bitCast(word) },
         .istype => .{ .istype = @bitCast(word) },
         .isbuiltin => .{ .isbuiltin = @bitCast(word) },
         .checktype => .{ .checktype = @bitCast(word) },
@@ -4956,6 +4988,7 @@ const Pools = struct {
             .tst => |x| @bitCast(Mov{ .op = .tst, .dst = try p.reg(x.dst), .src = try p.reg(x.src) }),
             .not => |x| @bitCast(Mov{ .op = .not, .dst = try p.reg(x.dst), .src = try p.reg(x.src) }),
             .intern => |x| @bitCast(Mov{ .op = .intern, .dst = try p.reg(x.dst), .src = try p.reg(x.src) }),
+            .allocate => |x| @bitCast(Mov{ .op = .allocate, .dst = try p.reg(x.dst), .src = try p.reg(x.src) }),
             .eql => |x| @bitCast(Eql{
                 .op = .eql,
                 .dst = try p.reg(x.dst),
@@ -5940,6 +5973,7 @@ pub fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir
         .lt => |x| .{ .lt = .{ .dst = x.dst, .lhs = x.lhs, .rhs = x.rhs } },
         .not => |x| .{ .not = .{ .dst = x.dst, .src = x.src } },
         .intern => |x| .{ .intern = .{ .dst = x.dst, .src = x.src } },
+        .allocate => |x| .{ .allocate = .{ .dst = x.dst, .src = x.src } },
         .istype => |x| .{ .istype = .{
             .dst = x.dst,
             .src = x.src,
@@ -6570,6 +6604,7 @@ test "every instruction survives a trip through the ISeq" {
         .{ .lt = .{ .dst = 1, .lhs = 2, .rhs = 3 } },
         .{ .not = .{ .dst = 1, .src = 2 } },
         .{ .intern = .{ .dst = 1, .src = 2 } },
+        .{ .allocate = .{ .dst = 1, .src = 2 } },
         .{ .eql = .{ .dst = 1, .lhs = 2, .rhs = 3 } },
         .{ .istype = .{ .dst = 1, .src = 2, .types = types } },
         .{ .istype = .{ .dst = 1, .src = 2, .class = 3, .types = types } },

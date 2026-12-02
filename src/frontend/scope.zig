@@ -917,6 +917,10 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .isbuiltin = .{ .recv = recv, .name = name, .owner = owner } });
     }
 
+    pub fn pushAllocate(self: *Scope, class: *Insn) !*Insn {
+        return try self.pushInsn(.{ .allocate = .{ .class = class } });
+    }
+
     pub fn pushDemote(self: *Scope, in: *Insn) !*Insn {
         return try self.pushInsn(.{ .demote = .{ .in = in } });
     }

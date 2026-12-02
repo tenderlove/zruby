@@ -497,6 +497,7 @@ fn storeTarget(insn: *Insn) ?StoreTarget {
         .lt,
         .not,
         .intern,
+        .allocate,
         => null,
     };
 }
