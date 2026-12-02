@@ -502,6 +502,12 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
             try w.print("setselfiv {s}, ", .{i.name});
             try printOpnd(i.value, w);
         },
+        .isbuiltin => |i| {
+            try printOpnd(insn, w);
+            try w.print(" = isbuiltin ", .{});
+            try printOpnd(i.recv, w);
+            try w.print(", {s}, {t}", .{ i.name, i.owner });
+        },
         .setiv => |i| {
             try w.print("setiv ", .{});
             try printOpnd(i.recv, w);

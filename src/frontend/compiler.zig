@@ -1718,7 +1718,8 @@ pub const Compiler = struct {
             // sum = 0
             // list.each { sum += 1 }
             try cc.spillLocals(scope);
-            const call = try scope.pushSend(recv_op, name, params.items, block_op, flags);
+            const call = (try cc.optNew(scope, recv_op, name, params.items, block_op, flags)) orelse
+                try scope.pushSend(recv_op, name, params.items, block_op, flags);
             try cc.reloadLocals(scope);
             return call;
         }
@@ -1733,6 +1734,8 @@ pub const Compiler = struct {
         if (block_op == null and recv_op == .value) {
             if (try pushIndexOp(scope, recv_op.value, name, params.items, flags)) |value| return value;
         }
+
+        if (try cc.optNew(scope, recv_op, name, params.items, block_op, flags)) |obj| return assigned orelse obj;
 
         if (is_self_call and block_op == null and !flags.super and !flags.has_splat and
             !flags.has_forward and !flags.has_kwsplat and flags.kw_names.len == 0)
@@ -1763,6 +1766,46 @@ pub const Compiler = struct {
             }
         }
         return assigned orelse call;
+    }
+
+    /// `recv.new(args)` as `allocate` and a call to `initialize` when `new` is the
+    /// builtin `Class#new`, which leaves its frame out. Any other `new` is called.
+    fn optNew(cc: *Compiler, scope: *Scope, recv_op: Scope.Receiver, name: []const u8, params: []const *Insn, block_op: ?*Insn, flags: ir.CallFlags) !?*Insn {
+        if (!std.mem.eql(u8, name, "new") or flags.super) return null;
+        const recv = switch (recv_op) {
+            .self => try scope.readSelf(),
+            .value => |v| v,
+        };
+        const fast = try scope.newBlock();
+        const slow = try scope.newBlock();
+        const done = try scope.newBlock();
+        try scope.pushCond(try scope.pushIsBuiltin(recv, "new", .Class), fast, slow);
+        try scope.sealBlock(fast);
+        try scope.sealBlock(slow);
+
+        scope.setCurrentBlock(fast);
+        const alloc = comptime primitive.indexOf(&primitive.table, "rb_class_alloc").?;
+        const obj = try scope.pushInvokeBuiltin(alloc, "rb_class_alloc", &.{recv});
+        // What `Primitive.send` makes: `initialize` is private, and whatever the
+        // object's class defines.
+        var init_flags = flags;
+        init_flags.self_call = true;
+        init_flags.dispatch = true;
+        init_flags.static = null;
+        init_flags.final = null;
+        init_flags.simple = false;
+        _ = try scope.pushCallWithBlock(obj, "initialize", params, block_op, init_flags);
+        try scope.pushJump(done);
+
+        scope.setCurrentBlock(slow);
+        const called = try scope.pushSend(recv_op, name, params, block_op, flags);
+        try scope.pushJump(done);
+
+        try scope.sealBlock(done);
+        scope.setCurrentBlock(done);
+        var phi_params: std.ArrayList(*Insn) = .empty;
+        try phi_params.appendSlice(cc.allocator, &.{ obj, called });
+        return try scope.pushPhi(phi_params);
     }
 
     /// `recv[k]` and `recv[k] = v` in their plain form, as `cget`/`cset`. Answers the
@@ -6383,6 +6426,18 @@ fn findInsn(cfg: *function.Function, name: ir.InstructionName) ?*Insn {
         }
     }
     return null;
+}
+
+test "a call to new tests for the builtin Class#new and inlines it" {
+    const cfg = try compileString(testing.allocator,
+        \\Foo.new(1) { 2 }
+        \\foo&.new
+        \\Foo.allocate
+    );
+    defer cfg.deinit();
+    // `&.new` too, past its nil test, but `allocate` isn't `new`.
+    try testing.expectEqual(2, countInsn(cfg, .isbuiltin));
+    try testing.expectEqual(2, countInsn(cfg, .invokebuiltin));
 }
 
 /// How many instructions of the given kind the whole CFG holds.

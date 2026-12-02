@@ -313,7 +313,7 @@ fn transfer(insn: *Insn, types: []const TypeSet, returns: ReturnTable, bind: Bin
         .loadtrue => .initOne(.true_),
         .loadfalse => .initOne(.false_),
         // Both go through `Value.fromBool`.
-        .not, .lt, .lte, .gt, .gte, .tst, .eql, .istype, .param_given, .block_given => .initMany(&.{ .true_, .false_ }),
+        .not, .lt, .lte, .gt, .gte, .tst, .eql, .istype, .isbuiltin, .param_given, .block_given => .initMany(&.{ .true_, .false_ }),
         .defined => .initMany(&.{ .string, .nil }),
         .new_array, .gather_rest => TypeSet.initOne(.array).withExactClass("Array"),
         .new_hash => TypeSet.initOne(.hash).withExactClass("Hash"),

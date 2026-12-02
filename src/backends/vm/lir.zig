@@ -134,6 +134,7 @@ pub const LirInsn = union(enum) {
     intern: struct { dst: Reg, src: Reg },
     eql: struct { dst: Reg, lhs: Reg, rhs: Reg },
     istype: struct { dst: Reg, src: Reg, class: ?Reg = null, types: object.TypeSet },
+    isbuiltin: struct { dst: Reg, recv: Reg, name: []const u8, owner: ir.BuiltinOwner },
     checktype: struct { dst: Reg, src: Reg, types: object.TypeSet },
     checkcmp: struct { dst: Reg, src: Reg, lhs: Reg, rhs: Reg },
     checkdecl: struct { dst: Reg, src: Reg, class: ?Reg, types: object.TypeSet },
@@ -276,6 +277,10 @@ pub const LirInsn = union(enum) {
                 op.writes(x.dst);
             },
             .ldrivar => |x| {
+                op.read(x.recv);
+                op.writes(x.dst);
+            },
+            .isbuiltin => |x| {
                 op.read(x.recv);
                 op.writes(x.dst);
             },
@@ -1087,6 +1092,12 @@ const LirAssembler = struct {
                 .dst = site.write(insn),
                 .recv = try site.read(x.recv),
                 .name = x.name,
+            } }),
+            .isbuiltin => |x| try self.append(mem, insn, .{ .isbuiltin = .{
+                .dst = site.write(insn),
+                .recv = try site.read(x.recv),
+                .name = x.name,
+                .owner = x.owner,
             } }),
             .tst => |x| try self.append(mem, insn, .{ .tst = .{
                 .dst = site.write(insn),
@@ -2979,6 +2990,12 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try w.print(", ", .{});
             try writeReg(x.recv, w);
             try w.print(" (\"{s}\")", .{x.name});
+        },
+        .isbuiltin => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", ", .{});
+            try writeReg(x.recv, w);
+            try w.print(" (\"{s}\", {t})", .{ x.name, x.owner });
         },
         .strselfivar => |x| {
             try writeReg(x.src, w);

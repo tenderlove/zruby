@@ -37,6 +37,11 @@ pub const CallFlags = struct {
     dispatch: bool = false,
 };
 
+/// A builtin class an `isbuiltin` can name, each one a field on `Runtime`.
+pub const BuiltinOwner = enum(u8) {
+    Class,
+};
+
 pub const DefinedKind = enum(u8) {
     constant,
     ivar,
@@ -128,6 +133,7 @@ pub const InstructionName = enum {
     phi,
     tst,
     istype,
+    isbuiltin,
     guardtype,
     demote,
     checktype,
@@ -621,6 +627,13 @@ pub const Instruction = union(InstructionName) {
         class: ?*Insn = null,
     },
 
+    /// Whether `recv.name` dispatches to the builtin method `owner` defines.
+    isbuiltin: struct {
+        recv: *Insn,
+        name: []const u8,
+        owner: BuiltinOwner,
+    },
+
     /// Asserts `in` is one of `types`'s atoms. A builtin method's `self` guard also
     /// names the class `in` is an instance of, which nothing checks: only that
     /// class's methods are ever run on it.
@@ -884,6 +897,7 @@ pub const Instruction = union(InstructionName) {
             // The same, and `kind_of?` reads the class's ancestry.
             .checkdecl => .{ .read = .{ .b = effect.bits.Heap }, .write = .{ .b = effect.bits.Raise } },
             .istype => |x| if (x.class == null) .Empty else Effect.readOnly(.Heap),
+            .isbuiltin => Effect.readOnly(.Heap),
 
             // Defining a method allocates the entry and can `Raise` — FrozenError
             // on a frozen class, and the `method_added` hook is arbitrary Ruby, so

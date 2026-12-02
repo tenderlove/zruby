@@ -2362,6 +2362,16 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.step(publish, pc);
             },
+            .isbuiltin => {
+                const x: IsBuiltin = @bitCast(v.words[pc]);
+                const owner = switch (x.owner) {
+                    .Class => self.rt.cClass,
+                };
+                const found = self.rt.findMethod(regs[x.recv], v.iseq.symbolIds()[x.sym]);
+                regs[x.dst] = Value.fromBool(if (found) |m| m.cast(RMethod).builtin and m.cast(RMethod).owner == owner else false);
+                pc += 1;
+                continue :vm v.step(publish, pc);
+            },
             .checktype => {
                 const x: CheckType = @bitCast(v.words[pc]);
                 const src = regs[x.src];
@@ -4333,6 +4343,7 @@ pub const CheckDecl = bitpack struct(u64) {
     pub const no_class: u8 = 0xff;
 };
 pub const IsType = CheckDecl;
+pub const IsBuiltin = bitpack struct(u64) { op: Op, dst: u8, recv: u8, sym: u16, owner: ir.BuiltinOwner, _pad: u16 = 0 };
 
 /// Whether `v` has one of the atoms in `bits`. Deliberately `noinline`: `run` is one huge
 /// function whose Debug stack frame is already huge, and every local inlined into it
@@ -4484,6 +4495,7 @@ pub const Encoded = union(Op) {
     intern: Mov,
     eql: Eql,
     istype: IsType,
+    isbuiltin: IsBuiltin,
     checktype: CheckType,
     checkcmp: CheckCmp,
     checkdecl: CheckDecl,
@@ -4599,6 +4611,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .not => .{ .not = @bitCast(word) },
         .intern => .{ .intern = @bitCast(word) },
         .istype => .{ .istype = @bitCast(word) },
+        .isbuiltin => .{ .isbuiltin = @bitCast(word) },
         .checktype => .{ .checktype = @bitCast(word) },
         .checkcmp => .{ .checkcmp = @bitCast(word) },
         .checkdecl => .{ .checkdecl = @bitCast(word) },
@@ -4854,6 +4867,13 @@ const Pools = struct {
                 .dst = try p.reg(x.dst),
                 .lhs = try p.reg(x.lhs),
                 .rhs = try p.reg(x.rhs),
+            }),
+            .isbuiltin => |x| @bitCast(IsBuiltin{
+                .op = .isbuiltin,
+                .dst = try p.reg(x.dst),
+                .recv = try p.reg(x.recv),
+                .sym = try p.symbolIndex(x.name),
+                .owner = x.owner,
             }),
             .istype => |x| @bitCast(IsType{
                 .op = .istype,
@@ -5786,6 +5806,12 @@ pub fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir
             .class = if (x.class == IsType.no_class) null else x.class,
             .types = .fromBits(x.types),
         } },
+        .isbuiltin => |x| .{ .isbuiltin = .{
+            .dst = x.dst,
+            .recv = x.recv,
+            .name = try symbolAt(rt, iseq, x.sym),
+            .owner = x.owner,
+        } },
         .checktype => |x| .{ .checktype = .{ .dst = x.dst, .src = x.src, .types = .fromBits(x.types) } },
         .checkcmp => |x| .{ .checkcmp = .{ .dst = x.dst, .src = x.src, .lhs = x.lhs, .rhs = x.rhs } },
         .checkdecl => |x| .{ .checkdecl = .{
@@ -6407,6 +6433,7 @@ test "every instruction survives a trip through the ISeq" {
         .{ .eql = .{ .dst = 1, .lhs = 2, .rhs = 3 } },
         .{ .istype = .{ .dst = 1, .src = 2, .types = types } },
         .{ .istype = .{ .dst = 1, .src = 2, .class = 3, .types = types } },
+        .{ .isbuiltin = .{ .dst = 1, .recv = 2, .name = "new", .owner = .Class } },
         .{ .checktype = .{ .dst = 1, .src = 2, .types = types } },
         .{ .checkcmp = .{ .dst = 1, .src = 2, .lhs = 3, .rhs = 4 } },
         .{ .checkdecl = .{ .dst = 1, .src = 2, .class = 3, .types = types } },
@@ -8353,6 +8380,31 @@ test "an annotation's class names resolve the way the method body's would" {
         \\   end
         \\ end
         \\ A::C.new.m(A::B.new, A::B.new) == :ok
+    ));
+}
+
+test "new skips Class#new only when it is the builtin one" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\class Foo
+        \\  attr_reader :args
+        \\  def initialize(*a, k: 0, &b) = @args = [a, k, b&.call]
+        \\end
+        \\class Single
+        \\  private_class_method :new
+        \\  def self.make = new
+        \\end
+        \\class Custom
+        \\  def self.new(*) = :custom
+        \\end
+        \\private_new = begin; Single.new; rescue NoMethodError; :private; end
+        \\Foo.new(1, *[2], k: 3) { 4 }.args == [[1, 2], 3, 4] &&
+        \\  Single.make.class == Single && private_new == :private &&
+        \\  Custom.new(1) == :custom && Struct.new(:x).new(5).x == 5 &&
+        \\  Class.new(Foo).new.args == [[], 0, nil]
     ));
 }
 

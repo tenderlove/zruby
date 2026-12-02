@@ -642,6 +642,7 @@ const Lifter = struct {
             .strconst => |x| try scope.pushSetConstant(args[0], x.name, args[1]),
             .defined => |x| try scope.pushDefinedNode(args[0], args[1], x.what, x.kind),
             .ldrivar => |x| try scope.pushInstanceVariableRead(args[0], x.name),
+            .isbuiltin => |x| try scope.pushIsBuiltin(args[0], x.name, x.owner),
             .strivar => |x| try scope.pushInstanceVariableWrite(args[0], x.name, args[1]),
             .ldrselfivar => |x| try scope.pushSelfInstanceVariableRead(x.name),
             .strselfivar => |x| try scope.pushSelfInstanceVariableWrite(x.name, args[0]),
