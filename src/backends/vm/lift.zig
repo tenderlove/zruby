@@ -647,6 +647,7 @@ const Lifter = struct {
             .ldrivar => |x| try scope.pushInstanceVariableRead(args[0], x.name),
             .ldrivtype => |x| try scope.pushGetIvarType(args[0], x.name),
             .isbuiltin => |x| try scope.pushIsBuiltin(args[0], x.name, x.owner),
+            .bindtypearg => |x| try scope.pushBindTypeArg(args[0], if (x.class != null) args[1] else null, x.atoms, x.index, x.count),
             .strivar => |x| try scope.pushInstanceVariableWrite(args[0], x.name, args[1]),
             .ldrselfivar => |x| try scope.pushSelfInstanceVariableRead(x.name),
             .strselfivar => |x| try scope.pushSelfInstanceVariableWrite(x.name, args[0]),

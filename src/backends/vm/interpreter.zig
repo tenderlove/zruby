@@ -118,6 +118,7 @@ const struct_mod = @import("../../struct.zig");
 const object = @import("../../object.zig");
 const compar = @import("../../compar.zig");
 const FieldLayout = @import("../../shape.zig").FieldLayout;
+const shape_mod = @import("../../shape.zig");
 const runtime_mod = @import("../../runtime.zig");
 const Runtime = @import("../../runtime.zig").Runtime;
 const NativeFn = @import("../../runtime.zig").NativeFn;
@@ -2400,6 +2401,18 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.step(publish, pc);
             },
+            .bindtypearg => {
+                const x: BindTypeArg = @bitCast(v.words[pc]);
+                self.ec.sp = sp;
+                const class = if (x.class == BindTypeArg.no_class) null else regs[x.class];
+                shape_mod.bindTypeArg(self.rt, regs[x.obj], class, x.atoms, x.index, x.count) catch |err| {
+                    try self.intoHandler(err, cursor, entry_sp);
+                    continue :vm v.step(publish, pc);
+                };
+                v.reload();
+                pc += 1;
+                continue :vm v.step(publish, pc);
+            },
             .isbuiltin => {
                 const x: IsBuiltin = @bitCast(v.words[pc]);
                 const owner = switch (x.owner) {
@@ -4522,6 +4535,17 @@ pub const CheckDecl = bitpack struct(u64) {
 };
 pub const IsType = CheckDecl;
 pub const CheckIvar = bitpack struct(u64) { op: Op, dst: u8, src: u8, ivtype: u8, _pad: u32 = 0 };
+pub const BindTypeArg = bitpack struct(u64) {
+    op: Op,
+    obj: u8,
+    class: u8,
+    atoms: object.TypeSet.Bits,
+    index: u8,
+    count: u8,
+    _pad: @Int(.unsigned, 64 - 8 * 5 - @bitSizeOf(object.TypeSet.Bits)) = 0,
+
+    pub const no_class: u8 = 0xff;
+};
 pub const IsBuiltin = bitpack struct(u64) { op: Op, dst: u8, recv: u8, sym: u16, owner: ir.BuiltinOwner, _pad: u16 = 0 };
 
 /// Whether `v` has one of the atoms in `bits`. Deliberately `noinline`: `run` is one huge
@@ -4676,6 +4700,7 @@ pub const Encoded = union(Op) {
     eql: Eql,
     istype: IsType,
     isbuiltin: IsBuiltin,
+    bindtypearg: BindTypeArg,
     checktype: CheckType,
     checkcmp: CheckCmp,
     checkdecl: CheckDecl,
@@ -4795,6 +4820,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .allocate => .{ .allocate = @bitCast(word) },
         .istype => .{ .istype = @bitCast(word) },
         .isbuiltin => .{ .isbuiltin = @bitCast(word) },
+        .bindtypearg => .{ .bindtypearg = @bitCast(word) },
         .checktype => .{ .checktype = @bitCast(word) },
         .checkcmp => .{ .checkcmp = @bitCast(word) },
         .checkdecl => .{ .checkdecl = @bitCast(word) },
@@ -5053,6 +5079,14 @@ const Pools = struct {
                 .dst = try p.reg(x.dst),
                 .lhs = try p.reg(x.lhs),
                 .rhs = try p.reg(x.rhs),
+            }),
+            .bindtypearg => |x| @bitCast(BindTypeArg{
+                .op = .bindtypearg,
+                .obj = try p.reg(x.obj),
+                .class = if (x.class) |k| try p.reg(k) else BindTypeArg.no_class,
+                .atoms = x.atoms.toBits(),
+                .index = x.index,
+                .count = x.count,
             }),
             .isbuiltin => |x| @bitCast(IsBuiltin{
                 .op = .isbuiltin,
@@ -6027,6 +6061,13 @@ pub fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir
             .class = if (x.class == IsType.no_class) null else x.class,
             .types = .fromBits(x.types),
         } },
+        .bindtypearg => |x| .{ .bindtypearg = .{
+            .obj = x.obj,
+            .class = if (x.class == BindTypeArg.no_class) null else x.class,
+            .atoms = .fromBits(x.atoms),
+            .index = x.index,
+            .count = x.count,
+        } },
         .isbuiltin => |x| .{ .isbuiltin = .{
             .dst = x.dst,
             .recv = x.recv,
@@ -6662,6 +6703,8 @@ test "every instruction survives a trip through the ISeq" {
         .{ .istype = .{ .dst = 1, .src = 2, .types = types } },
         .{ .istype = .{ .dst = 1, .src = 2, .class = 3, .types = types } },
         .{ .isbuiltin = .{ .dst = 1, .recv = 2, .name = "new", .owner = .Class } },
+        .{ .bindtypearg = .{ .obj = 1, .atoms = types, .index = 0, .count = 2 } },
+        .{ .bindtypearg = .{ .obj = 1, .class = 3, .atoms = types, .index = 1, .count = 2 } },
         .{ .checktype = .{ .dst = 1, .src = 2, .types = types } },
         .{ .checkcmp = .{ .dst = 1, .src = 2, .lhs = 3, .rhs = 4 } },
         .{ .checkdecl = .{ .dst = 1, .src = 2, .class = 3, .types = types } },
@@ -8770,6 +8813,60 @@ test "new skips Class#new only when it is the builtin one" {
         \\  Custom.new(1) == :custom && Struct.new(:x).new(5).x == 5 &&
         \\  Class.new(Foo).new.args == [[], 0, nil]
     ));
+}
+
+test "new binds the type arguments a #: names before initialize runs" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\#: [K, V]
+        \\class Pair
+        \\  #: (K, V) -> void
+        \\  def initialize(key, value)
+        \\    @key = key
+        \\    @value = value
+        \\  end
+        \\end
+        \\class Account; end
+        \\
+        \\def args_of(obj)
+        \\  args = []
+        \\  n = RubyVM::Shape.find_by_id(RubyVM::Shape.of(obj).typeargs)
+        \\  while n&.typearg
+        \\    args.unshift(n.typearg)
+        \\    n = n.parent
+        \\  end
+        \\  args
+        \\end
+        \\
+        \\pair = Pair.new(:id, Account.new) #: Pair[Symbol, Account?]
+        \\class Holder
+        \\  def initialize
+        \\    @pair = Pair.new(:k, nil) #: Pair[Symbol, Account?]
+        \\  end
+        \\  attr_reader :pair
+        \\end
+        \\PAIR = Pair.new(:a, nil) #: Pair[Symbol, Account?]
+        \\other = Pair.new(1, 2) #: Pair[Integer, untyped]
+        \\shape = RubyVM::Shape.of(pair)
+        \\GC.start
+        \\[args_of(pair), RubyVM::Shape.of(pair).field_count,
+        \\ [pair.dup, Holder.new.pair, PAIR].map { |o| RubyVM::Shape.of(o).typeargs == shape.typeargs },
+        \\ RubyVM::Shape.of(other).typeargs == shape.typeargs,
+        \\ RubyVM::Shape.of(Pair.new(1, 2)).typeargs].inspect
+    );
+    try testing.expectEqualStrings("[[[:symbol], Account, [:nil]], 2, [true, true, true], false, nil]", out.cast(RString).slice());
+
+    const count = try vm.expectRaises(mem, vm.eTypeError(), "x = Pair.new(1, 2) #: Pair[Integer]");
+    try testing.expectEqualStrings("wrong number of type arguments for Pair (given 1, expected 2)", count.getMessage().?.slice());
+    const plain = try vm.expectRaises(mem, vm.eTypeError(), "class Plain; end; x = Plain.new #: Plain[Integer]");
+    try testing.expectEqualStrings("Plain takes no type arguments", plain.getMessage().?.slice());
+    const own = try vm.expectRaises(mem, vm.eTypeError(), "class Own; def self.new(*) = :own; end; x = Own.new #: Own[Integer]");
+    try testing.expectEqualStrings("can't bind type arguments: Own defines its own `new`", own.getMessage().?.slice());
+    const other = try vm.expectRaises(mem, vm.eTypeError(), "x = Pair.new(1, 2) #: Account[Integer, String]");
+    try testing.expect(std.mem.endsWith(u8, other.getMessage().?.slice(), "`#: Account[...]` names a class other than `Pair`"));
 }
 
 test "a generic class's type parameters parse and check nothing yet" {

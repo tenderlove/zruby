@@ -377,6 +377,7 @@ fn transfer(insn: *Insn, types: []const TypeSet, returns: ReturnTable, bind: Bin
         .define_class,
         .define_sclass,
         .checkblock,
+        .bindtypearg,
         .blockself,
         .invokeblock,
         .getparam,

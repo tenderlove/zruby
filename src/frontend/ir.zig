@@ -135,6 +135,7 @@ pub const InstructionName = enum {
     tst,
     istype,
     isbuiltin,
+    bindtypearg,
     guardtype,
     demote,
     checktype,
@@ -643,6 +644,16 @@ pub const Instruction = union(InstructionName) {
         owner: BuiltinOwner,
     },
 
+    /// Type argument `index` of `count` for a fresh `obj`, `Box.new #: Box[...]`:
+    /// moves its shape one argument down the type-argument edges.
+    bindtypearg: struct {
+        obj: *Insn,
+        class: ?*Insn = null,
+        atoms: TypeSet,
+        index: u8,
+        count: u8,
+    },
+
     /// Asserts `in` is one of `types`'s atoms. A builtin method's `self` guard also
     /// names the class `in` is an instance of, which nothing checks: only that
     /// class's methods are ever run on it.
@@ -921,6 +932,8 @@ pub const Instruction = union(InstructionName) {
             .checkivar => .{ .read = .{ .b = effect.bits.Heap | effect.bits.Constant }, .write = .{ .b = effect.bits.Raise } },
             .istype => |x| if (x.class == null) .Empty else Effect.readOnly(.Heap),
             .isbuiltin => Effect.readOnly(.Heap),
+            // Changes the object's shape, and raises on a count the class doesn't declare.
+            .bindtypearg => .{ .read = .{ .b = effect.bits.Heap }, .write = .{ .b = effect.bits.Heap | effect.bits.Raise | effect.bits.Allocator } },
 
             // Defining a method allocates the entry and can `Raise` — FrozenError
             // on a frozen class, and the `method_added` hook is arbitrary Ruby, so

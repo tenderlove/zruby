@@ -1636,12 +1636,12 @@ pub const Compiler = struct {
 
         // A call on `self` names no receiver: it reads the frame's.
         const recv_op: Scope.Receiver = if (is_self_call) .self else .{ .value = try cc.compileNode(scope, node.*.receiver.?) };
-        return try cc.compileCallWithReceiver(scope, node, recv_op, is_self_call);
+        return try cc.compileCallWithReceiver(scope, node, recv_op, is_self_call, null);
     }
 
     fn compileSafeNavCall(cc: *Compiler, scope: *Scope, node: *const c.pm_call_node_t, recv_op: *Insn, is_self_call: bool) !*Insn {
         const skip = try beginNilSkip(scope, recv_op);
-        const called = try cc.compileCallWithReceiver(scope, node, .{ .value = recv_op }, is_self_call);
+        const called = try cc.compileCallWithReceiver(scope, node, .{ .value = recv_op }, is_self_call, null);
         return try cc.endNilSkip(scope, skip, called);
     }
 
@@ -1678,7 +1678,8 @@ pub const Compiler = struct {
     }
 
     /// The arguments, block and dispatch of a call whose receiver is already compiled.
-    fn compileCallWithReceiver(cc: *Compiler, scope: *Scope, node: *const c.pm_call_node_t, recv_op: Scope.Receiver, is_self_call: bool) !*Insn {
+    /// `typeargs` are what a `new` binds, from `typedNew`.
+    fn compileCallWithReceiver(cc: *Compiler, scope: *Scope, node: *const c.pm_call_node_t, recv_op: Scope.Receiver, is_self_call: bool, typeargs: ?rbs.TypeApplication) !*Insn {
         var flags: ir.CallFlags = .{ .self_call = is_self_call };
 
         // `x.y = v` / `a[i] = v` returns `v` regardless of writer returns.
@@ -1738,7 +1739,7 @@ pub const Compiler = struct {
         }
 
         if (block_op == null) {
-            if (try cc.optNew(scope, recv_op, name, params.items, flags)) |obj| return assigned orelse obj;
+            if (try cc.optNew(scope, recv_op, name, params.items, flags, typeargs)) |obj| return assigned orelse obj;
         }
 
         if (is_self_call and block_op == null and !flags.super and !flags.has_splat and
@@ -1772,10 +1773,48 @@ pub const Compiler = struct {
         return assigned orelse call;
     }
 
+    /// The value of an assignment, which `#: Box[...]` after a `Box.new` binds type
+    /// arguments for.
+    fn compileAssigned(cc: *Compiler, scope: *Scope, write: *const c.pm_node_t, value: *const c.pm_node_t) !*Insn {
+        if (try cc.typedNew(scope, write, value)) |call| {
+            const recv = try cc.compileNode(scope, call.call.*.receiver.?);
+            return try cc.compileCallWithReceiver(scope, call.call, .{ .value = recv }, false, call.app);
+        }
+        return try cc.compileNode(scope, value);
+    }
+
+    const TypedNew = struct { call: *const c.pm_call_node_t, app: rbs.TypeApplication };
+
+    /// Anything else under a `#: Box[...]` is an assertion, which isn't checked yet.
+    fn typedNew(cc: *Compiler, scope: *Scope, write: *const c.pm_node_t, value: *const c.pm_node_t) !?TypedNew {
+        const cm = prism.trailingComment(cc.parser, write) orelse return null;
+        const line = prism.lineAt(cc.parser, cm.start);
+        // The instruction arena: the class paths outlive the compile.
+        const read = try rbs.readTypeApplication(scope.arena.allocator(), cm.text, cc.method_type_params);
+        if (read.warning) |w| try cc.addWarning(line, w);
+        const app = read.app orelse return null;
+
+        if (c.PM_NODE_TYPE(value) != c.PM_CALL_NODE) return null;
+        const call: *const c.pm_call_node_t = @ptrCast(@alignCast(value));
+        if (!std.mem.eql(u8, cc.stringFromId(call.*.name), "new")) return null;
+        const recv = call.*.receiver orelse return null;
+        if ((call.*.base.flags & c.PM_CALL_NODE_FLAGS_SAFE_NAVIGATION) != 0) return null;
+        if (call.*.block != null) {
+            try cc.addWarning(line, "type arguments aren't bound by a `new` with a block");
+            return null;
+        }
+        const written = prism.text(cc.parser, recv.*.location);
+        if (!std.mem.eql(u8, written, app.class)) {
+            cc.type_error = try std.fmt.allocPrint(cc.allocator, "{s}:{d}: `#: {s}[...]` names a class other than `{s}`", .{ cc.origins.sources.file(cc.file).path, line, app.class, written });
+            return error.TypeError;
+        }
+        return .{ .call = call, .app = app };
+    }
+
     /// `recv.new(args)` as `allocate` and a call to `initialize` when `new` is the
     /// builtin `Class#new`, which leaves its frame out. Any other `new` is called.
     /// Never with a block: a `break` in it is the value of the whole `new`.
-    fn optNew(cc: *Compiler, scope: *Scope, recv_op: Scope.Receiver, name: []const u8, params: []const *Insn, flags: ir.CallFlags) !?*Insn {
+    fn optNew(cc: *Compiler, scope: *Scope, recv_op: Scope.Receiver, name: []const u8, params: []const *Insn, flags: ir.CallFlags, typeargs: ?rbs.TypeApplication) !?*Insn {
         if (!std.mem.eql(u8, name, "new") or flags.super) return null;
         const recv = switch (recv_op) {
             .self => try scope.readSelf(),
@@ -1790,6 +1829,12 @@ pub const Compiler = struct {
 
         scope.setCurrentBlock(fast);
         const obj = try scope.pushAllocate(recv);
+        // Bound before `initialize`, so its writes are checked against them.
+        if (typeargs) |app| for (app.args, 0..) |arg, i| {
+            const check = arg orelse rbs.Check{ .atoms = .top };
+            const class = if (check.class) |path| try cc.annotationConstant(scope, path) else null;
+            _ = try scope.pushBindTypeArg(obj, class, check.atoms, @intCast(i), @intCast(app.args.len));
+        };
         // What `Primitive.send` makes: `initialize` is private, and whatever the
         // object's class defines.
         var init_flags = flags;
@@ -1802,7 +1847,11 @@ pub const Compiler = struct {
         try scope.pushJump(done);
 
         scope.setCurrentBlock(slow);
-        const called = try scope.pushSend(recv_op, name, params, null, flags);
+        const own_new = comptime primitive.indexOf(&primitive.table, "rb_typeargs_own_new").?;
+        const called = if (typeargs != null)
+            try scope.pushInvokeBuiltin(own_new, "rb_typeargs_own_new", &.{recv})
+        else
+            try scope.pushSend(recv_op, name, params, null, flags);
         try scope.pushJump(done);
 
         try scope.sealBlock(done);
@@ -4198,7 +4247,7 @@ pub const Compiler = struct {
     }
 
     fn compileInstanceVariableWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_instance_variable_write_node_t) !*Insn {
-        const value = try cc.compileNode(scope, @ptrCast(node.*.value));
+        const value = try cc.compileAssigned(scope, @ptrCast(node), @ptrCast(node.*.value));
         return try cc.writeSelfIvar(scope, cc.stringFromId(node.*.name), value);
     }
 
@@ -5193,7 +5242,7 @@ pub const Compiler = struct {
     }
 
     fn compileLocalVariableWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_local_variable_write_node_t) !*Insn {
-        const out = try cc.compileNode(scope, node.*.value);
+        const out = try cc.compileAssigned(scope, @ptrCast(node), node.*.value);
         try cc.writeLocalAt(scope, node.*.name, @intCast(node.*.depth), out);
         return out;
     }
@@ -5549,7 +5598,7 @@ pub const Compiler = struct {
     fn compileConstantWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_constant_write_node_t) !*Insn {
         const cref = try scope.readVariable(.cref, scope.currentBlock());
         const constant_name = cc.stringFromId(node.*.name);
-        const value = try cc.compileNode(scope, @ptrCast(node.*.value));
+        const value = try cc.compileAssigned(scope, @ptrCast(node), @ptrCast(node.*.value));
         _ = try scope.pushSetConstant(cref, constant_name, value);
         return value;
     }
@@ -5640,7 +5689,7 @@ pub const Compiler = struct {
             try cc.compileNode(scope, parent)
         else
             try scope.pushLoadRootCbase();
-        const value = try cc.compileNode(scope, @ptrCast(node.*.value));
+        const value = try cc.compileAssigned(scope, @ptrCast(node), @ptrCast(node.*.value));
         _ = try scope.pushSetConstant(owner, cc.stringFromId(target.*.name), value);
         return value;
     }
@@ -6520,6 +6569,18 @@ fn findInsn(cfg: *function.Function, name: ir.InstructionName) ?*Insn {
         }
     }
     return null;
+}
+
+test "a #: after new binds one type argument at a time before initialize" {
+    const cfg = try compileString(testing.allocator,
+        \\x = Box.new(1) #: Box[Integer, Foo?]
+        \\y = Box.new(1) #: Box
+        \\z = other #: Box[Integer]
+    );
+    defer cfg.deinit();
+    // `y`'s binds nothing and `z`'s isn't a `new`.
+    try testing.expectEqual(2, countInsn(cfg, .bindtypearg));
+    try testing.expect(findInsn(cfg, .bindtypearg).?.data.bindtypearg.class == null);
 }
 
 test "a call to new tests for the builtin Class#new and inlines it" {

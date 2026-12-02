@@ -833,30 +833,58 @@ pub const BindArg = struct {
 pub fn typeArgShape(rt: *Runtime, args: []const BindArg) RtError!ShapeId {
     const scope = rt.newScope();
     defer scope.release();
-    // Remembering a class allocates, so every class is held before the first one is.
+    // A step can allocate, so every class is held before the first one runs.
     var held: [16]@TypeOf(scope.holdRef(Value.qnil)) = undefined;
-    var fresh: [16]bool = @splat(false);
     if (args.len > held.len) return rt.raisef(rt.eTypeError, "more than {d} type arguments", .{held.len});
-    for (args, 0..) |a, i| {
-        if (a.class) |c| held[i] = scope.holdRef(c);
-    }
+    for (args, 0..) |a, i| held[i] = scope.holdRef(a.class orelse Value.qnil);
 
     var cur: ShapeId = .root;
     for (args, 0..) |a, i| {
-        if (a.class) |c| {
-            const type_id = c.cast(@import("class.zig").RClass).type_id;
-            if (type_id > Edge.max_type_id) return rt.raisef(rt.eTypeError, "too many classes for a type argument", .{});
-            const t = try rt.shared.shapes.transitionTypeArg(rt.mem, cur, .typeArgClass(type_id)) orelse return error.NotImplemented;
-            fresh[i] = t.created;
-            cur = t.id;
-        }
-        const t = try rt.shared.shapes.transitionTypeArg(rt.mem, cur, .typeArgAtoms(a.atoms)) orelse return error.NotImplemented;
-        cur = t.id;
-    }
-    for (args, 0..) |a, i| {
-        if (a.class != null and fresh[i]) try rememberTypeArgClass(rt, held[i].get());
+        cur = try typeArgStep(rt, cur, if (a.class != null) held[i].get() else null, a.atoms);
     }
     return cur;
+}
+
+/// Type argument `index` of `count` for a fresh `obj`, from `bindtypearg`. The first
+/// checks the count against what `obj`'s class declares.
+pub fn bindTypeArg(rt: *Runtime, obj_in: Value, class: ?Value, atoms: TypeSet.Bits, index: u8, count: u8) RtError!void {
+    const RClass = @import("class.zig").RClass;
+    const scope = rt.newScope();
+    defer scope.release();
+    const obj = scope.holdRef(obj_in);
+
+    if (index == 0) {
+        const cls = rt.classOf(obj.get()).cast(RClass);
+        const params = cls.type_params;
+        const declared: usize = if (params.isHeapObject()) params.cast(RArray).slice().len else 0;
+        var buf: [128]u8 = undefined;
+        if (declared == 0) return rt.raisef(rt.eTypeError, "{s} takes no type arguments", .{cls.class2name(&buf)});
+        if (count != declared) return rt.raisef(rt.eTypeError, "wrong number of type arguments for {s} (given {d}, expected {d})", .{ cls.class2name(&buf), count, declared });
+    }
+
+    const cur = obj.get().header().shape().id;
+    if (cur != .root and !rt.shared.shapes.at(cur).edge.isTypeArg()) {
+        return rt.raisef(rt.eTypeError, "can't bind type arguments to an object that has instance variables", .{});
+    }
+    const next = try typeArgStep(rt, cur, class, atoms);
+    // Read after the step, which can allocate.
+    const h = obj.get().header();
+    h.setShape(h.shape().withId(next));
+}
+
+/// One argument's edges below `parent`: its class's, if it names one, then its atoms'.
+fn typeArgStep(rt: *Runtime, parent: ShapeId, class_in: ?Value, atoms: TypeSet.Bits) RtError!ShapeId {
+    var cur = parent;
+    if (class_in) |class| {
+        if (!class.isClass() and !class.isModule()) return rt.raisef(rt.eTypeError, "a type argument names a {s}, not a class or module", .{rt.nameOfClassOf(class)});
+        const type_id = class.cast(@import("class.zig").RClass).type_id;
+        if (type_id > Edge.max_type_id) return rt.raisef(rt.eTypeError, "too many classes for a type argument", .{});
+        const t = try rt.shared.shapes.transitionTypeArg(rt.mem, cur, .typeArgClass(type_id)) orelse return error.NotImplemented;
+        cur = t.id;
+        if (t.created) try rememberTypeArgClass(rt, class);
+    }
+    const t = try rt.shared.shapes.transitionTypeArg(rt.mem, cur, .typeArgAtoms(atoms)) orelse return error.NotImplemented;
+    return t.id;
 }
 
 fn rememberTypeArgClass(rt: *Runtime, class: Value) RtError!void {

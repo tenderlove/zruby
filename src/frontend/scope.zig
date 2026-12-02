@@ -913,6 +913,10 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .guardtype = .{ .in = in, .types = types } });
     }
 
+    pub fn pushBindTypeArg(self: *Scope, obj: *Insn, class: ?*Insn, atoms: TypeSet, index: u8, count: u8) !*Insn {
+        return try self.pushInsn(.{ .bindtypearg = .{ .obj = obj, .class = class, .atoms = atoms, .index = index, .count = count } });
+    }
+
     pub fn pushIsBuiltin(self: *Scope, recv: *Insn, name: []const u8, owner: ir.BuiltinOwner) !*Insn {
         return try self.pushInsn(.{ .isbuiltin = .{ .recv = recv, .name = name, .owner = owner } });
     }

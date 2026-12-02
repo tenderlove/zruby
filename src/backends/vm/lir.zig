@@ -136,6 +136,7 @@ pub const LirInsn = union(enum) {
     eql: struct { dst: Reg, lhs: Reg, rhs: Reg },
     istype: struct { dst: Reg, src: Reg, class: ?Reg = null, types: object.TypeSet },
     isbuiltin: struct { dst: Reg, recv: Reg, name: []const u8, owner: ir.BuiltinOwner },
+    bindtypearg: struct { obj: Reg, class: ?Reg = null, atoms: object.TypeSet, index: u8, count: u8 },
     checktype: struct { dst: Reg, src: Reg, types: object.TypeSet },
     checkcmp: struct { dst: Reg, src: Reg, lhs: Reg, rhs: Reg },
     checkdecl: struct { dst: Reg, src: Reg, class: ?Reg, types: object.TypeSet },
@@ -286,6 +287,10 @@ pub const LirInsn = union(enum) {
             .isbuiltin => |x| {
                 op.read(x.recv);
                 op.writes(x.dst);
+            },
+            .bindtypearg => |x| {
+                op.read(x.obj);
+                if (x.class) |k| op.read(k);
             },
             .ldrivtype => |x| {
                 op.read(x.recv);
@@ -1112,6 +1117,13 @@ const LirAssembler = struct {
                 .dst = site.write(insn),
                 .recv = try site.read(x.recv),
                 .name = x.name,
+            } }),
+            .bindtypearg => |x| try self.append(mem, insn, .{ .bindtypearg = .{
+                .obj = try site.read(x.obj),
+                .class = if (x.class) |k| try site.read(k) else null,
+                .atoms = x.atoms,
+                .index = x.index,
+                .count = x.count,
             } }),
             .isbuiltin => |x| try self.append(mem, insn, .{ .isbuiltin = .{
                 .dst = site.write(insn),
@@ -3036,6 +3048,14 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try w.print(", ", .{});
             try writeReg(x.recv, w);
             try w.print(" (\"{s}\")", .{x.name});
+        },
+        .bindtypearg => |x| {
+            try writeReg(x.obj, w);
+            if (x.class) |k| {
+                try w.print(", ", .{});
+                try writeReg(k, w);
+            }
+            try w.print(", {f}, {d}/{d}", .{ x.atoms, x.index, x.count });
         },
         .isbuiltin => |x| {
             try writeReg(x.dst, w);

@@ -458,6 +458,50 @@ pub fn readTypeParams(arena: std.mem.Allocator, comments: []const []const u8) Er
     return .{};
 }
 
+pub const TypeApplication = struct {
+    /// The class as written: `Box`, `A::Box`.
+    class: []const u8,
+    /// One per type argument, null for one that can't be checked, like `untyped`.
+    args: []const ?Check,
+};
+
+pub const TypeApplicationRead = struct {
+    app: ?TypeApplication = null,
+    warning: ?[]const u8 = null,
+};
+
+/// `#: Box[Integer, Foo?]` after `x = Box.new(...)`: the class and its type
+/// arguments. Nothing for a type with no arguments, which binds nothing.
+pub fn readTypeApplication(arena: std.mem.Allocator, text: []const u8, type_params: []const []const u8) Error!TypeApplicationRead {
+    if (!std.mem.startsWith(u8, text, "#:")) return .{};
+    const body = text[1..];
+    const src = try arena.dupeSentinel(u8, body, 0);
+    const parser = newParser(src, type_params) orelse return .{ .warning = "the RBS parser would not start" };
+    defer c.rbs_parser_free(parser);
+
+    var annotation: ?*c.rbs_ast_ruby_annotations_t = null;
+    _ = c.rbs_parse_inline_trailing_annotation(parser, @ptrCast(&annotation));
+    if (parser.*.@"error") |err| {
+        return .{ .warning = try std.fmt.allocPrint(arena, "bad RBS annotation `{s}`: {s}", .{ strip(text), std.mem.span(err.*.message) }) };
+    }
+    const node: *c.rbs_node_t = @ptrCast(annotation orelse return .{});
+    if (node.type != c.RBS_AST_RUBY_ANNOTATIONS_NODE_TYPE_ASSERTION) return .{};
+    const ty = as(c.rbs_ast_ruby_annotations_node_type_assertion_t, node).type;
+    if (ty.*.type != c.RBS_TYPES_CLASS_INSTANCE) return .{};
+    const inst = as(c.rbs_types_class_instance_t, ty);
+    if (inst.args.*.length == 0) return .{};
+
+    var warnings: std.ArrayList([]const u8) = .empty;
+    const r: Reader = .{ .arena = arena, .src = src, .warnings = &warnings };
+    var args: std.ArrayList(?Check) = .empty;
+    var it = inst.args.*.head;
+    while (it) |n| : (it = n.*.next) try args.append(arena, try r.check(n.*.node));
+    return .{
+        .app = .{ .class = r.text(inst.name_range), .args = args.items },
+        .warning = if (warnings.items.len > 0) warnings.items[0] else null,
+    };
+}
+
 /// A parser over `src` that reads `type_params` as type variables.
 fn newParser(src: [:0]const u8, type_params: []const []const u8) ?*c.rbs_parser_t {
     const parser = c.rbs_parser_new(c.rbs_string_new(src.ptr, src.ptr + src.len), c.RBS_ENCODING_UTF_8_ENTRY, 0, @intCast(src.len)) orelse return null;
@@ -848,6 +892,22 @@ test "a type parameter names a type, not a constant, and isn't checked yet" {
     const ivars = try readIvars(arena.allocator(), &.{.{ .name = "@x", .text = "#: E", .line = 1 }}, &.{"E"});
     try testing.expectEqual(0, ivars.decls.len);
     try testing.expectEqual(0, ivars.warnings.len);
+}
+
+test "a type application is read from a #: after new" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = (try readTypeApplication(arena.allocator(), "#: A::Box[Integer, Foo?, untyped]", &.{})).app.?;
+    try testing.expectEqualStrings("A::Box", a.class);
+    try testing.expectEqual(3, a.args.len);
+    try testing.expect(a.args[0].?.atoms.eql(.initMany(&.{ .fixnum, .bignum })));
+    try testing.expectEqualStrings("Foo", a.args[1].?.class.?);
+    try testing.expect(a.args[1].?.atoms.isOnly(.nil));
+    try testing.expect(a.args[2] == null);
+
+    try testing.expect((try readTypeApplication(arena.allocator(), "#: Box", &.{})).app == null);
+    try testing.expect((try readTypeApplication(arena.allocator(), "# Box[Integer]", &.{})).app == null);
+    try testing.expect((try readTypeApplication(arena.allocator(), "#: Box[", &.{})).warning != null);
 }
 
 test "instance variable types are read from #: comments" {
