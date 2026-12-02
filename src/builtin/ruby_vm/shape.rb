@@ -43,6 +43,7 @@ module RubyVM
       @parent_id = n[1]
       @field_count = n[2]
       @typeargs = n[3]
+      @typearg = n[4]
     end
 
     # @frozen
@@ -70,16 +71,22 @@ module RubyVM
     #: () -> bool
     def has_object_id?; @has_object_id; end
 
-    # The ivar this shape adds to its parent; nil at the root and on a typeargs edge.
+    # The ivar this shape adds to its parent; nil at the root and on a type-argument edge.
     # @frozen
     #: () -> Symbol?
     def edge_name; @edge_name; end
 
-    # The id of the type arguments objects of this shape were bound with; nil when
-    # unbound. A typeargs edge is the child of the root that sets it.
+    # The last type-argument node above this shape, where reading the arguments an
+    # object of this shape was bound with starts; nil when unbound.
     # @frozen
     #: () -> Integer?
     def typeargs; @typeargs; end
+
+    # What a type-argument edge adds: a class, or an Array of atoms; nil on any other
+    # shape. A class that has been collected shows as its id.
+    # @frozen
+    #: () -> untyped
+    def typearg; @typearg; end
 
     # How many ivars an object of this shape has. CRuby calls it `next_field_index`.
     # @frozen

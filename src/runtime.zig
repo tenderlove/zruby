@@ -3689,6 +3689,38 @@ test "the first ivar is embedded, and rebinding it does not advance the shape" {
     try testing.expectEqual(Value.qnil, try out.get(5));
 }
 
+test "a type-argument shape names its class by id, and the id finds the class again" {
+    const shape = @import("shape.zig");
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+    const rt = vm.runtime();
+
+    const ints = object.TypeSet.initMany(&.{ .fixnum, .bignum }).toBits();
+    const nil = object.TypeSet.initOne(.nil).toBits();
+    // `[Integer, TFoo?]`
+    const bound = try shape.typeArgShape(rt, &.{
+        .{ .atoms = ints },
+        .{ .atoms = nil, .class = try vm.evalString(mem, "class TFoo; end; TFoo") },
+    });
+    try testing.expectEqual(bound, try shape.typeArgShape(rt, &.{
+        .{ .atoms = ints },
+        .{ .atoms = nil, .class = try vm.evalString(mem, "TFoo") },
+    }));
+
+    _ = try vm.evalString(mem, "GC.start");
+    const foo = try vm.evalString(mem, "TFoo");
+    try testing.expectEqual(foo, shape.typeArgClass(rt, foo.cast(RClass).type_id).?);
+    try testing.expectEqual(null, shape.typeArgClass(rt, foo.cast(RClass).type_id + 1_000_000));
+
+    var src: [256]u8 = undefined;
+    const out = try vm.evalString(mem, try std.fmt.bufPrint(&src,
+        \\ s = RubyVM::Shape.find_by_id({d})
+        \\ [s.typeargs == s.id, s.edge_name, s.field_count, s.typearg, s.parent.typearg, s.parent.parent.typearg].inspect
+    , .{@backingInt(bound)}));
+    try testing.expectEqualStrings("[true, nil, 0, [:nil], TFoo, [:fixnum, :bignum]]", out.cast(RString).slice());
+}
+
 test "the second ivar spills, and takes the first with it" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);

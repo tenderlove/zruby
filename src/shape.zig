@@ -5,6 +5,8 @@ const Runtime = @import("runtime.zig").Runtime;
 const RtError = @import("runtime.zig").Error;
 const Value = @import("value.zig").Value;
 const RArray = @import("array.zig").RArray;
+const TypeSet = @import("object.zig").TypeSet;
+const WeakList = @import("weak_list.zig").WeakList;
 
 pub const id_bits = 19;
 
@@ -70,37 +72,56 @@ pub const read_mask = fieldMask("id") | fieldMask("complex");
 
 pub const private_mask = fieldMask("layout") | fieldMask("capacity");
 
-/// A tuple of type arguments an object was bound with when it was allocated.
-pub const TypeArgsId = enum(u16) {
-    none = 0,
-    _,
-};
-
-/// What a transition adds: an ivar, or with the top bit set, the type arguments
-/// of an object bound at allocation, which take no slot.
+/// What a transition adds: an ivar, or with the top bit set, part of a type argument
+/// an object was bound with at allocation, which takes no slot. An argument is an
+/// atoms edge, after a class edge when it names a class, so `Foo?` is two edges and
+/// `Integer` one.
 pub const Edge = enum(u32) {
     _,
 
-    const typeargs_bit: u32 = 1 << 31;
+    const typearg_bit: u32 = 1 << 31;
+    const class_bit: u32 = 1 << 30;
+    pub const max_type_id: u32 = class_bit - 1;
 
     pub fn ivar(n: SymbolId) Edge {
-        std.debug.assert(@backingInt(n) & typeargs_bit == 0);
+        std.debug.assert(@backingInt(n) & typearg_bit == 0);
         return @fromBackingInt(@backingInt(n));
     }
 
-    pub fn typeargs(id: TypeArgsId) Edge {
-        return @fromBackingInt(typeargs_bit | @backingInt(id));
+    pub fn typeArgClass(type_id: u32) Edge {
+        std.debug.assert(type_id <= max_type_id);
+        return @fromBackingInt(typearg_bit | class_bit | type_id);
+    }
+
+    pub fn typeArgAtoms(atoms: TypeSet.Bits) Edge {
+        return @fromBackingInt(typearg_bit | @as(u32, atoms));
     }
 
     pub fn name(self: Edge) ?SymbolId {
-        if (@backingInt(self) & typeargs_bit != 0) return null;
+        if (@backingInt(self) & typearg_bit != 0) return null;
         return @fromBackingInt(@backingInt(self));
     }
 
-    pub fn typeArgs(self: Edge) ?TypeArgsId {
-        if (@backingInt(self) & typeargs_bit == 0) return null;
-        return @fromBackingInt(@as(u16, @truncate(@backingInt(self))));
+    pub fn isTypeArg(self: Edge) bool {
+        return @backingInt(self) & typearg_bit != 0;
     }
+
+    /// The class's `type_id`, on a class edge.
+    pub fn typeArgClassId(self: Edge) ?u32 {
+        if (@backingInt(self) & (typearg_bit | class_bit) != typearg_bit | class_bit) return null;
+        return @backingInt(self) & max_type_id;
+    }
+
+    pub fn typeArgAtomsOf(self: Edge) ?TypeSet.Bits {
+        if (@backingInt(self) & (typearg_bit | class_bit) != typearg_bit) return null;
+        return @intCast(@backingInt(self) & max_type_id);
+    }
+};
+
+/// A type argument read back off the edges.
+pub const TypeArg = struct {
+    atoms: TypeSet.Bits,
+    type_id: ?u32 = null,
 };
 
 pub const Shape = struct {
@@ -108,12 +129,20 @@ pub const Shape = struct {
     parent: ShapeId,
     child: std.atomic.Value(u32) = .init(@backingInt(ShapeId.none)),
     field_count: u8,
-    /// Copied down from the one `typeargs` edge on the path, so reading it never
-    /// walks the tree.
-    typeargs: TypeArgsId = .none,
+    /// The last type-argument node on the path, copied down so reading the
+    /// arguments starts there. Three bytes, in what would be padding.
+    typeargs_node: [3]u8 = std.mem.toBytes(@as(u24, @backingInt(ShapeId.none)))[0..3].*,
 
     pub fn firstChild(self: *const Shape) ShapeId {
         return @fromBackingInt(@intCast(self.child.load(.acquire)));
+    }
+
+    pub fn typeArgsNode(self: *const Shape) ShapeId {
+        return @fromBackingInt(@intCast(std.mem.readInt(u24, &self.typeargs_node, .little)));
+    }
+
+    fn setTypeArgsNode(self: *Shape, id: ShapeId) void {
+        std.mem.writeInt(u24, &self.typeargs_node, @backingInt(id), .little);
     }
 };
 
@@ -215,28 +244,33 @@ pub const ShapeTree = struct {
     }
 
     pub fn transition(self: *Self, mem: Allocator, parent: ShapeId, name: SymbolId) !?ShapeId {
-        return self.add(mem, parent, .ivar(name));
+        const t = try self.add(mem, parent, .ivar(name)) orelse return null;
+        return t.id;
     }
 
-    /// The shape an object starts from when it is bound to `id` at allocation, before
-    /// it has any ivars.
-    pub fn transitionTypeArgs(self: *Self, mem: Allocator, id: TypeArgsId) !?ShapeId {
-        std.debug.assert(id != .none);
-        return self.add(mem, .root, .typeargs(id));
+    pub const Added = struct { id: ShapeId, created: bool };
+
+    /// One type-argument edge below `parent`, which is `root` or the edge before
+    /// it: an object is bound before it has any ivars. `created` says the edge is
+    /// new, which a class edge's caller needs to know.
+    pub fn transitionTypeArg(self: *Self, mem: Allocator, parent: ShapeId, edge: Edge) !?Added {
+        std.debug.assert(edge.isTypeArg());
+        std.debug.assert(parent == .root or self.at(parent).edge.isTypeArg());
+        return self.add(mem, parent, edge);
     }
 
-    fn add(self: *Self, mem: Allocator, parent: ShapeId, edge: Edge) !?ShapeId {
-        if (self.find(parent, edge)) |existing| return existing;
+    fn add(self: *Self, mem: Allocator, parent: ShapeId, edge: Edge) !?Added {
+        if (self.find(parent, edge)) |existing| return .{ .id = existing, .created = false };
 
         while (!self.lock.tryLock()) std.Thread.yield() catch {};
         defer self.lock.unlock();
-        if (self.find(parent, edge)) |existing| return existing;
+        if (self.find(parent, edge)) |existing| return .{ .id = existing, .created = false };
 
         // `field_count` is a u8, so a shape 255 ivars deep stops here and the
         // caller goes complex
         const p = self.at(parent);
-        const typeargs = edge.typeArgs();
-        if (typeargs == null and p.field_count == std.math.maxInt(u8)) return null;
+        const typearg = edge.isTypeArg();
+        if (!typearg and p.field_count == std.math.maxInt(u8)) return null;
         const n = self.next.raw;
         if (n >= self.limit) return null;
 
@@ -249,9 +283,9 @@ pub const ShapeTree = struct {
         self.arena[n] = .{
             .edge = edge,
             .parent = parent,
-            .field_count = if (typeargs == null) p.field_count + 1 else p.field_count,
-            .typeargs = typeargs orelse p.typeargs,
+            .field_count = if (typearg) p.field_count else p.field_count + 1,
         };
+        self.arena[n].setTypeArgsNode(if (typearg) id else p.typeArgsNode());
         self.next.store(n + 1, .release);
         if (index) |x| {
             self.put(x, id);
@@ -259,7 +293,26 @@ pub const ShapeTree = struct {
         } else {
             p.child.store(@backingInt(id), .release);
         }
-        return id;
+        return .{ .id = id, .created = true };
+    }
+
+    /// The type arguments objects of shape `id` were bound with, in order, or an
+    /// empty slice when they weren't. Null when `out` is too short.
+    pub fn typeArgs(self: *const Self, id: ShapeId, out: []TypeArg) ?[]TypeArg {
+        var cur = self.at(id).typeArgsNode();
+        var n: usize = 0;
+        // Upward, each argument is its atoms edge, then its class edge if any.
+        while (cur != .none and cur != .root) {
+            const s = self.at(cur);
+            if (s.edge.typeArgAtomsOf()) |atoms| {
+                if (n == out.len) return null;
+                out[n] = .{ .atoms = atoms };
+                n += 1;
+            } else out[n - 1].type_id = s.edge.typeArgClassId().?;
+            cur = s.parent;
+        }
+        std.mem.reverse(TypeArg, out[0..n]);
+        return out[0..n];
     }
 
     pub fn indexOf(self: *const Self, id: ShapeId, name: SymbolId) ?u8 {
@@ -473,62 +526,74 @@ test "order of definition produces distinct shapes and distinct indices" {
     try testing.expectEqual(null, tree.indexOf(xy, @fromBackingInt(@intCast(3))));
 }
 
-test "a typeargs edge takes no slot, so the ivars below it keep theirs" {
+test "a type-argument edge takes no slot, so the ivars below it keep theirs" {
     var tree = try ShapeTree.init();
     defer tree.deinit(testing.allocator);
     const mem = testing.allocator;
 
     const x: SymbolId = @fromBackingInt(@intCast(1));
-    const ints: TypeArgsId = @fromBackingInt(1);
-    const bound = (try tree.transitionTypeArgs(mem, ints)).?;
-    try testing.expectEqual(0, tree.at(bound).field_count);
-    try testing.expectEqual(ints, tree.at(bound).edge.typeArgs().?);
-    try testing.expectEqual(null, tree.at(bound).edge.name());
+    const ints = TypeSet.initMany(&.{ .fixnum, .bignum }).toBits();
+    const bound = (try tree.transitionTypeArg(mem, .root, .typeArgAtoms(ints))).?;
+    try testing.expect(bound.created);
+    try testing.expectEqual(0, tree.at(bound.id).field_count);
+    try testing.expectEqual(null, tree.at(bound.id).edge.name());
 
-    const bound_x = (try tree.transition(mem, bound, x)).?;
+    const bound_x = (try tree.transition(mem, bound.id, x)).?;
     const plain_x = (try tree.transition(mem, .root, x)).?;
     try testing.expect(bound_x != plain_x);
     try testing.expectEqual(tree.indexOf(plain_x, x).?, tree.indexOf(bound_x, x).?);
     try testing.expectEqual(1, tree.at(bound_x).field_count);
 }
 
-test "type args are copied down every transition and differ by tuple" {
+test "type arguments read back in order from any shape below them" {
     var tree = try ShapeTree.init();
     defer tree.deinit(testing.allocator);
     const mem = testing.allocator;
 
     const x: SymbolId = @fromBackingInt(@intCast(1));
-    const y: SymbolId = @fromBackingInt(@intCast(2));
-    const ints: TypeArgsId = @fromBackingInt(1);
-    const strs: TypeArgsId = @fromBackingInt(2);
+    const ints = TypeSet.initMany(&.{ .fixnum, .bignum }).toBits();
+    const nil = TypeSet.initOne(.nil).toBits();
 
-    const a = (try tree.transitionTypeArgs(mem, ints)).?;
-    try testing.expectEqual(a, (try tree.transitionTypeArgs(mem, ints)).?);
-    const b = (try tree.transitionTypeArgs(mem, strs)).?;
-    try testing.expect(a != b);
+    // `[Integer, Foo?]`, with `Foo` the class whose id is 812.
+    const first = (try tree.transitionTypeArg(mem, .root, .typeArgAtoms(ints))).?;
+    const class = (try tree.transitionTypeArg(mem, first.id, .typeArgClass(812))).?;
+    const last = (try tree.transitionTypeArg(mem, class.id, .typeArgAtoms(nil))).?;
+    try testing.expect(class.created);
+    const with_x = (try tree.transition(mem, last.id, x)).?;
 
-    const axy = (try tree.transition(mem, (try tree.transition(mem, a, x)).?, y)).?;
-    try testing.expectEqual(ints, tree.at(axy).typeargs);
-    try testing.expectEqual(strs, tree.at((try tree.transition(mem, b, x)).?).typeargs);
-    try testing.expectEqual(TypeArgsId.none, tree.at((try tree.transition(mem, .root, x)).?).typeargs);
+    var buf: [4]TypeArg = undefined;
+    const args = tree.typeArgs(with_x, &buf).?;
+    try testing.expectEqual(2, args.len);
+    try testing.expectEqual(TypeArg{ .atoms = ints }, args[0]);
+    try testing.expectEqual(TypeArg{ .atoms = nil, .type_id = 812 }, args[1]);
+    try testing.expectEqual(null, tree.typeArgs(with_x, buf[0..1]));
+    try testing.expectEqual(0, tree.typeArgs((try tree.transition(mem, .root, x)).?, &buf).?.len);
+
+    // The same arguments find the same shapes, which is all the interning there is.
+    const again = (try tree.transitionTypeArg(mem, first.id, .typeArgClass(812))).?;
+    try testing.expectEqual(class.id, again.id);
+    try testing.expect(!again.created);
+    const other = (try tree.transitionTypeArg(mem, first.id, .typeArgClass(813))).?;
+    try testing.expect(other.id != class.id);
 }
 
-test "fields skips the typeargs edge" {
+test "fields skips type-argument edges" {
     var tree = try ShapeTree.init();
     defer tree.deinit(testing.allocator);
     const mem = testing.allocator;
 
     const x: SymbolId = @fromBackingInt(@intCast(1));
     const y: SymbolId = @fromBackingInt(@intCast(2));
-    const bound = (try tree.transitionTypeArgs(mem, @fromBackingInt(1))).?;
-    const xy = (try tree.transition(mem, (try tree.transition(mem, bound, x)).?, y)).?;
+    const class = (try tree.transitionTypeArg(mem, .root, .typeArgClass(7))).?;
+    const bound = (try tree.transitionTypeArg(mem, class.id, .typeArgAtoms(0))).?;
+    const xy = (try tree.transition(mem, (try tree.transition(mem, bound.id, x)).?, y)).?;
 
     var it = tree.fields(xy);
     try testing.expectEqual(ShapeTree.Field{ .name = y, .slot = 1 }, it.next().?);
     try testing.expectEqual(ShapeTree.Field{ .name = x, .slot = 0 }, it.next().?);
     try testing.expectEqual(null, it.next());
 
-    var none = tree.fields(bound);
+    var none = tree.fields(bound.id);
     try testing.expectEqual(null, none.next());
 }
 
@@ -724,23 +789,112 @@ pub fn primShapeWordOf(rt: *Runtime, obj: Value) RtError!Value {
     });
 }
 
-/// `Primitive.rb_shape_node(id)` -> `[edge_name, parent_id, field_count, typeargs]`,
-/// the tree node `id` names. The root has no edge and no parent, so both read as nil
-/// there, and a typeargs edge has no name. `typeargs` is nil on unbound shapes.
+/// `Primitive.rb_shape_node(id)` -> `[edge_name, parent_id, field_count, typeargs,
+/// typearg]`, the tree node `id` names. The root has no edge and no parent, so both
+/// read as nil there, and a type-argument edge has no name. `typeargs` is the last
+/// type-argument node, nil on unbound shapes. `typearg` is what a type-argument edge
+/// adds: its class (or the class's id once it's collected), or its atoms.
 pub fn primShapeNode(rt: *Runtime, id: Value) RtError!Value {
     const raw = id.toInt();
     if (raw < 0 or raw >= rt.shared.shapes.count()) {
         return rt.raisef(rt.eIndexError, "no shape with id {d}", .{raw});
     }
+    const scope = rt.newScope();
+    defer scope.release();
     const node = rt.shared.shapes.at(@fromBackingInt(@intCast(raw)));
     const is_root = node.parent == .none;
     const name = if (is_root) null else node.edge.name();
-    return tuple(rt, &.{
+    const typearg = scope.holdRef(if (node.edge.typeArgClassId()) |type_id|
+        typeArgClass(rt, type_id) orelse Value.fromInt(type_id)
+    else if (node.edge.typeArgAtomsOf()) |atoms|
+        try atomNames(rt, atoms)
+    else
+        Value.qnil);
+    const out = try RArray.init(rt, 5, rt.cArray);
+    // Read after the allocation, which can move the held `typearg`.
+    const items = [_]Value{
         if (name) |n| Value.fromSymbolId(n) else Value.qnil,
         if (is_root) Value.qnil else Value.fromInt(@backingInt(node.parent)),
         Value.fromInt(node.field_count),
-        if (node.typeargs == .none) Value.qnil else Value.fromInt(@backingInt(node.typeargs)),
-    });
+        if (node.typeArgsNode() == .none) Value.qnil else Value.fromInt(@backingInt(node.typeArgsNode())),
+        typearg.get(),
+    };
+    for (items) |v| out.cast(RArray).pushPresized(rt.heap, v);
+    return out;
+}
+
+/// One type argument as written at a binding: its atoms, and the class it names.
+pub const BindArg = struct {
+    atoms: TypeSet.Bits,
+    class: ?Value = null,
+};
+
+/// The shape an object bound with `args` starts from, before it has any ivars.
+pub fn typeArgShape(rt: *Runtime, args: []const BindArg) RtError!ShapeId {
+    const scope = rt.newScope();
+    defer scope.release();
+    // Remembering a class allocates, so every class is held before the first one is.
+    var held: [16]@TypeOf(scope.holdRef(Value.qnil)) = undefined;
+    var fresh: [16]bool = @splat(false);
+    if (args.len > held.len) return rt.raisef(rt.eTypeError, "more than {d} type arguments", .{held.len});
+    for (args, 0..) |a, i| {
+        if (a.class) |c| held[i] = scope.holdRef(c);
+    }
+
+    var cur: ShapeId = .root;
+    for (args, 0..) |a, i| {
+        if (a.class) |c| {
+            const type_id = c.cast(@import("class.zig").RClass).type_id;
+            if (type_id > Edge.max_type_id) return rt.raisef(rt.eTypeError, "too many classes for a type argument", .{});
+            const t = try rt.shared.shapes.transitionTypeArg(rt.mem, cur, .typeArgClass(type_id)) orelse return error.NotImplemented;
+            fresh[i] = t.created;
+            cur = t.id;
+        }
+        const t = try rt.shared.shapes.transitionTypeArg(rt.mem, cur, .typeArgAtoms(a.atoms)) orelse return error.NotImplemented;
+        cur = t.id;
+    }
+    for (args, 0..) |a, i| {
+        if (a.class != null and fresh[i]) try rememberTypeArgClass(rt, held[i].get());
+    }
+    return cur;
+}
+
+fn rememberTypeArgClass(rt: *Runtime, class: Value) RtError!void {
+    rt.lockHierarchy();
+    defer rt.unlockHierarchy();
+    const scope = rt.newScope();
+    defer scope.release();
+    const c = scope.holdRef(class);
+    if (!rt.shared.typearg_classes.isHeapObject()) {
+        rt.shared.typearg_classes = try WeakList.initDefault(rt);
+    }
+    rt.shared.typearg_classes = try WeakList.append(rt, rt.shared.typearg_classes, c.get());
+}
+
+/// The class a type-argument edge names, for an error. A linear search: it only
+/// runs when a check has already failed.
+pub fn typeArgClass(rt: *Runtime, type_id: u32) ?Value {
+    rt.lockHierarchy();
+    defer rt.unlockHierarchy();
+    if (!rt.shared.typearg_classes.isHeapObject()) return null;
+    for (rt.shared.typearg_classes.cast(WeakList).slots()) |c| {
+        if (c.isHeapObject() and c.cast(@import("class.zig").RClass).type_id == type_id) return c;
+    }
+    return null;
+}
+
+fn atomNames(rt: *Runtime, atoms: TypeSet.Bits) RtError!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const set = TypeSet.fromBits(atoms);
+    const arr = scope.hold(RArray, try RArray.init(rt, 0, rt.cArray));
+    inline for (@typeInfo(@import("object.zig").Atom).@"enum".field_names) |n| {
+        if (set.contains(@field(@import("object.zig").Atom, n))) {
+            const sym = Value.fromSymbolId(try rt.intern(n));
+            try arr.ptr().push(rt, sym);
+        }
+    }
+    return arr.get();
 }
 
 /// `Primitive.rb_shape_tree_info` -> `[used, limit]`. `Shape.shapes_available` is the

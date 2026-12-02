@@ -95,6 +95,9 @@ pub const RClass = struct {
     /// The Ractor that made it, and the only one that may change its method and
     /// constant tables. See `Runtime.checkClassOwner`.
     owner: u32 = 0,
+    // Stable ID used for doing type checks. This id is referenced from the
+    // shape tree so we don't have to trace and update it.
+    type_id: u32 = 0,
     refinements: Value = Value.absent,
     activated_refinements: Value = Value.absent,
     refined_class: Value = Value.absent,
@@ -216,6 +219,7 @@ pub const RClass = struct {
             .is_refinement = refines != null,
             .builtin = rt.booting,
             .owner = owner,
+            .type_id = rt.shared.next_type_id.fetchAdd(1, .monotonic),
         };
         return Value.fromHeapPtr(cls);
     }

@@ -25,6 +25,8 @@ pub const Shared = struct {
 
     symbols: symbol.SymbolTable = .{ .preset = &symbol.builtin_preset },
     shapes: ShapeTree,
+    // A `WeakList` of the classes used in the shape tree.
+    typearg_classes: Value = Value.absent,
 
     profiler: ?*Profiler = null,
 
@@ -54,6 +56,7 @@ pub const Shared = struct {
     global_variables: Value = Value.absent,
 
     next_object_id: std.atomic.Value(u64) = .init(1),
+    next_type_id: std.atomic.Value(u32) = .init(1),
     /// Held to change a superclass chain or a `subclasses`/`includers` list: an
     /// include can splice into classes other Ractors own. Readers take no lock.
     hierarchy: @import("barrier.zig").RecursiveLock = .{},
