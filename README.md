@@ -251,6 +251,39 @@ Person.new.name
 If you declare parameter types and return types, they will be enforced.
 If you don't declare types, then it behaves like normal Ruby and nothing is enforced.
 
+Instance variable types use [Sorbet's RBS comment syntax](https://sorbet.org/docs/rbs-support).
+Put a `#:` comment above an `attr_reader`, `attr_writer`, or `attr_accessor`, or after an assignment in `initialize`.
+The type applies to every method in the class, so the following code is an error:
+
+```ruby
+class Person
+  #: String
+  attr_accessor :name
+
+  def initialize(name, age)
+    @name = name
+    @age = age #: Integer
+  end
+
+  def birthday
+    @age = "old" # boom
+  end
+end
+```
+
+Each instance variable gets one type, and declaring it twice with different types is an error:
+
+```ruby
+class Person
+  #: String
+  attr_reader :name
+
+  def initialize(name)
+    @name = name #: Symbol # boom
+  end
+end
+```
+
 ### Frozen and Final methods
 
 You can specify that certain methods can't be monkeypatched by using `@frozen`.

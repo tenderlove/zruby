@@ -3412,6 +3412,10 @@ pub const Compiler = struct {
         };
         const parsed = try rbs.readIvars(arena, comments.items);
         for (parsed.warnings) |w| try cc.addWarning(w.line, w.message);
+        if (parsed.conflict) |w| {
+            cc.type_error = try std.fmt.allocPrint(cc.allocator, "{s}:{d}: {s}", .{ cc.origins.sources.file(cc.file).path, w.line, w.message });
+            return error.TypeError;
+        }
         return parsed.decls;
     }
 

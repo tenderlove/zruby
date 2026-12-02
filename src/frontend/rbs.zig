@@ -41,6 +41,8 @@ pub const IvarWarning = struct {
 pub const IvarAnnotations = struct {
     decls: []const IvarDecl = &.{},
     warnings: []const IvarWarning = &.{},
+    /// An ivar declared twice with different types, which stops the read.
+    conflict: ?IvarWarning = null,
 };
 
 /// A `#: Type` comment giving ivar `name` its type: one above `attr_reader :x`, or
@@ -410,10 +412,10 @@ pub fn readIvars(arena: std.mem.Allocator, comments: []const IvarComment) Error!
 
         for (decls.items) |d| {
             if (!std.mem.eql(u8, d.name, cm.name)) continue;
-            if (!sameCheck(d.check, new)) try warnings.append(arena, .{
+            if (!sameCheck(d.check, new)) return .{ .decls = decls.items, .warnings = warnings.items, .conflict = .{
                 .line = cm.line,
                 .message = try std.fmt.allocPrint(arena, "`{s}` already has a different type, declared on line {d}", .{ cm.name, d.line }),
-            });
+            } };
             break;
         } else try decls.append(arena, .{ .name = cm.name, .check = new, .line = cm.line });
     }
@@ -794,7 +796,7 @@ test "instance variable types are read from #: comments" {
     try testing.expectEqualStrings("A::B", parsed.decls[2].check.class.?);
 }
 
-test "an ivar given two different types keeps the first and warns" {
+test "an ivar given two different types is a conflict" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const parsed = try readIvars(arena.allocator(), &.{
@@ -802,7 +804,6 @@ test "an ivar given two different types keeps the first and warns" {
         .{ .name = "@n", .text = "#: String", .line = 7 },
     });
 
-    try testing.expectEqual(1, parsed.decls.len);
-    try testing.expect(parsed.decls[0].check.atoms.eql(.initMany(&.{ .fixnum, .bignum })));
-    try testing.expectEqualStrings("`@n` already has a different type, declared on line 2", parsed.warnings[0].message);
+    try testing.expectEqual(7, parsed.conflict.?.line);
+    try testing.expectEqualStrings("`@n` already has a different type, declared on line 2", parsed.conflict.?.message);
 }

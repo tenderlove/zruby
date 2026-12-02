@@ -8927,6 +8927,17 @@ test "compile-time type checking rejects static type errors before running" {
         \\ end
     );
     try testing.expect(std.mem.indexOf(u8, e3.getMessage().?.slice(), "expected Integer, got String") != null);
+
+    const e4 = try vm.expectRaises(mem, vm.eTypeError(),
+        \\ class Twice
+        \\   #: Integer
+        \\   attr_reader :n
+        \\   def initialize
+        \\     @n = "s" #: String
+        \\   end
+        \\ end
+    );
+    try testing.expect(std.mem.indexOf(u8, e4.getMessage().?.slice(), ":5: `@n` already has a different type, declared on line 2") != null);
 }
 
 test "Float#>= compares against Floats and Integers" {
