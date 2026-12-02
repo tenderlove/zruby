@@ -1718,8 +1718,7 @@ pub const Compiler = struct {
             // sum = 0
             // list.each { sum += 1 }
             try cc.spillLocals(scope);
-            const call = (try cc.optNew(scope, recv_op, name, params.items, block_op, flags)) orelse
-                try scope.pushSend(recv_op, name, params.items, block_op, flags);
+            const call = try scope.pushSend(recv_op, name, params.items, block_op, flags);
             try cc.reloadLocals(scope);
             return call;
         }
@@ -1735,7 +1734,9 @@ pub const Compiler = struct {
             if (try pushIndexOp(scope, recv_op.value, name, params.items, flags)) |value| return value;
         }
 
-        if (try cc.optNew(scope, recv_op, name, params.items, block_op, flags)) |obj| return assigned orelse obj;
+        if (block_op == null) {
+            if (try cc.optNew(scope, recv_op, name, params.items, flags)) |obj| return assigned orelse obj;
+        }
 
         if (is_self_call and block_op == null and !flags.super and !flags.has_splat and
             !flags.has_forward and !flags.has_kwsplat and flags.kw_names.len == 0)
@@ -1770,7 +1771,8 @@ pub const Compiler = struct {
 
     /// `recv.new(args)` as `allocate` and a call to `initialize` when `new` is the
     /// builtin `Class#new`, which leaves its frame out. Any other `new` is called.
-    fn optNew(cc: *Compiler, scope: *Scope, recv_op: Scope.Receiver, name: []const u8, params: []const *Insn, block_op: ?*Insn, flags: ir.CallFlags) !?*Insn {
+    /// Never with a block: a `break` in it is the value of the whole `new`.
+    fn optNew(cc: *Compiler, scope: *Scope, recv_op: Scope.Receiver, name: []const u8, params: []const *Insn, flags: ir.CallFlags) !?*Insn {
         if (!std.mem.eql(u8, name, "new") or flags.super) return null;
         const recv = switch (recv_op) {
             .self => try scope.readSelf(),
@@ -1794,11 +1796,11 @@ pub const Compiler = struct {
         init_flags.static = null;
         init_flags.final = null;
         init_flags.simple = false;
-        _ = try scope.pushCallWithBlock(obj, "initialize", params, block_op, init_flags);
+        _ = try scope.pushCallWithBlock(obj, "initialize", params, null, init_flags);
         try scope.pushJump(done);
 
         scope.setCurrentBlock(slow);
-        const called = try scope.pushSend(recv_op, name, params, block_op, flags);
+        const called = try scope.pushSend(recv_op, name, params, null, flags);
         try scope.pushJump(done);
 
         try scope.sealBlock(done);
@@ -6430,12 +6432,13 @@ fn findInsn(cfg: *function.Function, name: ir.InstructionName) ?*Insn {
 
 test "a call to new tests for the builtin Class#new and inlines it" {
     const cfg = try compileString(testing.allocator,
-        \\Foo.new(1) { 2 }
+        \\Foo.new(1)
         \\foo&.new
+        \\Foo.new { 2 }
         \\Foo.allocate
     );
     defer cfg.deinit();
-    // `&.new` too, past its nil test, but `allocate` isn't `new`.
+    // `&.new` too, past its nil test, but not with a block, and `allocate` isn't `new`.
     try testing.expectEqual(2, countInsn(cfg, .isbuiltin));
     try testing.expectEqual(2, countInsn(cfg, .invokebuiltin));
 }

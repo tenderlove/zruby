@@ -8402,6 +8402,8 @@ test "new skips Class#new only when it is the builtin one" {
         \\end
         \\private_new = begin; Single.new; rescue NoMethodError; :private; end
         \\Foo.new(1, *[2], k: 3) { 4 }.args == [[1, 2], 3, 4] &&
+        \\  Foo.new(1, *[2], k: 3).args == [[1, 2], 3, nil] &&
+        \\  Class.new { def initialize = yield }.new { break 42 } == 42 &&
         \\  Single.make.class == Single && private_new == :private &&
         \\  Custom.new(1) == :custom && Struct.new(:x).new(5).x == 5 &&
         \\  Class.new(Foo).new.args == [[], 0, nil]
