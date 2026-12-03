@@ -86,7 +86,9 @@ pub const RIvarType = struct {
     }
 };
 
-pub const RClass = struct {
+/// `extern`, so the fields stay in the order written: the header first, then
+/// `fields` where an `RObject`'s spilled fields are.
+pub const RClass = extern struct {
     header: ObjectHeader,
     /// Own ivars (`RFields`), placed at the spilled `RObject` fields offset so `object.zig` accessors work unchanged.
     fields: Value,
@@ -94,7 +96,8 @@ pub const RClass = struct {
     classpath: Value,
     constants: Value = Value.absent,
     method_table: Value = Value.absent,
-    alloc_func: runtime.AllocFn = runtime.Runtime.undefinedAlloc,
+    /// A `runtime.AllocFn`, which an `extern struct` can't hold as one. See `allocFunc`.
+    alloc_func: *const anyopaque = @ptrCast(&runtime.Runtime.undefinedAlloc),
     cext_alloc_func: ?runtime.CextAllocFn = null,
     own_alloc_func: bool = false,
     attached: Value = Value.absent,
@@ -227,7 +230,7 @@ pub const RClass = struct {
             .fields = flds.get(),
             .super = sup.get(),
             .classpath = path.get(),
-            .alloc_func = alloc_fn,
+            .alloc_func = @ptrCast(alloc_fn),
             .cext_alloc_func = cext_fn,
             .own_alloc_func = own_alloc,
             .attached = att.get(),
@@ -455,7 +458,7 @@ pub const RClass = struct {
     }
 
     pub fn allocFunc(self: *const RClass) runtime.AllocFn {
-        return @atomicLoad(runtime.AllocFn, &self.alloc_func, .acquire);
+        return @ptrCast(@alignCast(@atomicLoad(*const anyopaque, &self.alloc_func, .acquire)));
     }
 
     pub fn cextAllocFunc(self: *const RClass) ?runtime.CextAllocFn {
@@ -464,7 +467,7 @@ pub const RClass = struct {
 
     pub fn setAllocFuncs(self: *RClass, func: runtime.AllocFn, cext_func: ?runtime.CextAllocFn) void {
         @atomicStore(?runtime.CextAllocFn, &self.cext_alloc_func, cext_func, .monotonic);
-        @atomicStore(runtime.AllocFn, &self.alloc_func, func, .release);
+        @atomicStore(*const anyopaque, &self.alloc_func, @ptrCast(func), .release);
     }
 
     pub fn realSuper(super: Value) Value {
