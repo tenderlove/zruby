@@ -91,6 +91,7 @@ pub const Compiler = struct {
     method_ivar_decls: []const rbs.IvarDecl = &.{},
     /// From `#: [E]` above the class: names annotations here read as types.
     enclosing_type_params: []const []const u8 = &.{},
+    enclosing_type_constraints: []const rbs.TypeParamConstraints = &.{},
     method_type_params: []const []const u8 = &.{},
     finals: std.StringHashMapUnmanaged(Final) = .empty,
 
@@ -2340,9 +2341,13 @@ pub const Compiler = struct {
         defer cc.enclosing_ivar_decls = saved_ivar_decls;
         const saved_type_params = cc.enclosing_type_params;
         defer cc.enclosing_type_params = saved_type_params;
+        const saved_type_constraints = cc.enclosing_type_constraints;
+        defer cc.enclosing_type_constraints = saved_type_constraints;
         var ivar_arena: std.heap.ArenaAllocator = .init(cc.allocator);
         defer ivar_arena.deinit();
-        cc.enclosing_type_params = try cc.classTypeParams(ivar_arena.allocator(), @ptrCast(node));
+        const type_params = try cc.classTypeParams(ivar_arena.allocator(), @ptrCast(node));
+        cc.enclosing_type_params = type_params.names;
+        cc.enclosing_type_constraints = type_params.constraints;
         cc.enclosing_ivar_decls = try cc.collectIvarDecls(ivar_arena.allocator(), node.*.body);
 
         const scope_node = try prism.pmNewScopeNode(@ptrCast(node));
@@ -3230,8 +3235,11 @@ pub const Compiler = struct {
             for (cc.enclosing_type_params, 0..) |name, i| {
                 try scope.pushAset(names, try scope.pushLoadi(i), try scope.pushLoadSymbol(name));
             }
+            const params = try scope.pushNewArray(try scope.pushLoadi(2));
+            try scope.pushAset(params, try scope.pushLoadi(0), names);
+            try scope.pushAset(params, try scope.pushLoadi(1), try cc.typeParamConstraints(scope));
             const idx = comptime primitive.indexOf(&primitive.table, "rb_define_type_params").?;
-            _ = try scope.pushInvokeBuiltin(idx, "rb_define_type_params", &.{ try scope.readSelf(), names });
+            _ = try scope.pushInvokeBuiltin(idx, "rb_define_type_params", &.{ try scope.readSelf(), params });
         }
         if (c.PM_NODE_TYPE(ast_node) == c.PM_CLASS_NODE or c.PM_NODE_TYPE(ast_node) == c.PM_MODULE_NODE) {
             if (cc.enclosing_ivar_decls.len > 0) {
@@ -3473,13 +3481,33 @@ pub const Compiler = struct {
         return cc.builtin_table == null and cc.sealed;
     }
 
-    fn classTypeParams(cc: *Compiler, arena: std.mem.Allocator, node: *const c.pm_node_t) ![]const []const u8 {
+    fn classTypeParams(cc: *Compiler, arena: std.mem.Allocator, node: *const c.pm_node_t) !rbs.TypeParams {
         var comments: std.ArrayList([]const u8) = .empty;
         var it = prism.leadingComments(cc.parser, node);
         while (it.next()) |cm| try comments.append(arena, cm.text);
         const parsed = try rbs.readTypeParams(arena, comments.items);
         if (parsed.warning) |w| try cc.addWarning(prism.lineAt(cc.parser, node.location.start), w);
-        return parsed.names;
+        return parsed;
+    }
+
+    /// `rb_define_type_params`' constraints: per parameter, the atoms and class of
+    /// its upper bound, lower bound and fixed type, each nil when it has none. Nil
+    /// when no parameter has any.
+    fn typeParamConstraints(cc: *Compiler, scope: *Scope) !*Insn {
+        for (cc.enclosing_type_constraints) |ct| {
+            if (ct.any()) break;
+        } else return try scope.pushLoadNil();
+        const slots = 6;
+        const info = try scope.pushNewArray(try scope.pushLoadi(cc.enclosing_type_constraints.len * slots));
+        for (cc.enclosing_type_constraints, 0..) |ct, i| {
+            for ([_]?rbs.Check{ ct.upper, ct.lower, ct.fixed }, 0..) |ck, j| {
+                const atoms = if (ck) |k| try scope.pushLoadi(@intCast(k.atoms.toBits())) else try scope.pushLoadNil();
+                const class = if (ck) |k| (if (k.class) |p| try cc.annotationConstant(scope, p) else try scope.pushLoadNil()) else try scope.pushLoadNil();
+                try scope.pushAset(info, try scope.pushLoadi(i * slots + j * 2), atoms);
+                try scope.pushAset(info, try scope.pushLoadi(i * slots + j * 2 + 1), class);
+            }
+        }
+        return info;
     }
 
     /// The ivar types a class body declares, as Sorbet reads them: a `#:` above

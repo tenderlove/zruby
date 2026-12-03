@@ -435,7 +435,21 @@ pub fn readIvars(arena: std.mem.Allocator, comments: []const IvarComment, type_p
 
 pub const TypeParams = struct {
     names: []const []const u8 = &.{},
+    /// One per name, in the same order.
+    constraints: []const TypeParamConstraints = &.{},
     warning: ?[]const u8 = null,
+};
+
+/// What a type parameter's argument must be: within `upper` (`E < Numeric`), take
+/// in `lower` (`E > Integer`), or be `fixed` (`E = Integer`, as Sorbet reads it).
+pub const TypeParamConstraints = struct {
+    upper: ?Check = null,
+    lower: ?Check = null,
+    fixed: ?Check = null,
+
+    pub fn any(self: TypeParamConstraints) bool {
+        return self.upper != null or self.lower != null or self.fixed != null;
+    }
 };
 
 /// `#: [E, out F < Numeric]` above a class: its type parameters' names, in order.
@@ -455,13 +469,26 @@ pub fn readTypeParams(arena: std.mem.Allocator, comments: []const []const u8) Er
             return .{ .warning = try std.fmt.allocPrint(arena, "bad RBS annotation `{s}`: {s}", .{ strip(text), std.mem.span(err.*.message) }) };
         }
 
+        var warnings: std.ArrayList([]const u8) = .empty;
+        // A bound naming a parameter can't be checked, so it reads as untyped.
+        const r: Reader = .{ .arena = arena, .src = src, .warnings = &warnings };
         var names: std.ArrayList([]const u8) = .empty;
+        var constraints: std.ArrayList(TypeParamConstraints) = .empty;
         var it = list.?.head;
         while (it) |n| : (it = n.*.next) {
-            const range = as(c.rbs_ast_type_param_t, n.*.node).name_range;
-            try names.append(arena, src[@intCast(range.start_byte)..@intCast(range.end_byte)]);
+            const p = as(c.rbs_ast_type_param_t, n.*.node);
+            try names.append(arena, r.text(p.name_range));
+            try constraints.append(arena, .{
+                .upper = if (p.upper_bound) |b| try r.check(b) else null,
+                .lower = if (p.lower_bound) |b| try r.check(b) else null,
+                .fixed = if (p.default_type) |b| try r.check(b) else null,
+            });
         }
-        return .{ .names = names.items };
+        return .{
+            .names = names.items,
+            .constraints = constraints.items,
+            .warning = if (warnings.items.len > 0) warnings.items[0] else null,
+        };
     }
     return .{};
 }
@@ -894,6 +921,10 @@ test "type parameters are read from #: [...] above a class" {
     try testing.expectEqual(2, a.names.len);
     try testing.expectEqualStrings("E", a.names[0]);
     try testing.expectEqualStrings("F", a.names[1]);
+    try testing.expectEqualStrings("Numeric", a.constraints[0].upper.?.class.?);
+    try testing.expect(a.constraints[0].lower == null and a.constraints[0].fixed == null);
+    try testing.expect(a.constraints[1].fixed.?.atoms.eql(.initMany(&.{ .fixnum, .bignum })));
+    try testing.expect(!(try readTypeParams(arena.allocator(), &.{"#: [T > Integer]"})).constraints[0].lower.?.atoms.isBottom());
 
     try testing.expectEqual(0, (try readTypeParams(arena.allocator(), &.{"#: Integer"})).names.len);
     try testing.expectEqualStrings("bad RBS annotation `#: [e]`: expected a token `tUIDENT`", (try readTypeParams(arena.allocator(), &.{"#: [e]"})).warning.?);

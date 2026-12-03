@@ -842,13 +842,20 @@ pub fn typeArgFromValue(v: Value) TypeArg {
     };
 }
 
-/// The type argument `recv` was bound with at `index`, nil when it wasn't bound.
+/// The type argument `recv` was bound with at `index`, or its class's fixed type
+/// there; nil when it has neither.
 pub fn typeArgOf(rt: *Runtime, recv: Value, index: u8) Value {
+    const RClass = @import("class.zig").RClass;
     if (!recv.isHeapObject()) return Value.qnil;
     var buf: [16]TypeArg = undefined;
-    const args = rt.shared.shapes.typeArgs(recv.header().shape().id, &buf) orelse return Value.qnil;
-    if (index >= args.len) return Value.qnil;
-    return typeArgValue(args[index]);
+    if (rt.shared.shapes.typeArgs(recv.header().shape().id, &buf)) |args| {
+        if (index < args.len) return typeArgValue(args[index]);
+    }
+    const owner = RClass.typeParamsOwner(rt.classOf(recv)) orelse return Value.qnil;
+    const fixed = owner.typeConstraint(index, .fixed) orelse return Value.qnil;
+    const type_id = if (fixed.class) |k| k.cast(RClass).type_id else null;
+    if (type_id != null and type_id.? > Edge.max_type_id) return Value.qnil;
+    return typeArgValue(.{ .atoms = fixed.atoms, .type_id = type_id });
 }
 
 pub fn fitsTypeArg(rt: *const Runtime, val: Value, arg: TypeArg) bool {
@@ -897,14 +904,23 @@ pub fn bindTypeArg(rt: *Runtime, obj_in: Value, class: ?Value, atoms: TypeSet.Bi
     defer scope.release();
     const obj = scope.holdRef(obj_in);
 
+    const cls = rt.classOf(obj.get()).cast(RClass);
+    var buf: [128]u8 = undefined;
+    const owner = RClass.typeParamsOwner(rt.classOf(obj.get())) orelse
+        return rt.raisef(rt.eTypeError, "{s} takes no type arguments", .{cls.class2name(&buf)});
     if (index == 0) {
-        const cls = rt.classOf(obj.get()).cast(RClass);
-        const params = cls.type_params;
-        const declared: usize = if (params.isHeapObject()) params.cast(RArray).slice().len else 0;
-        var buf: [128]u8 = undefined;
-        if (declared == 0) return rt.raisef(rt.eTypeError, "{s} takes no type arguments", .{cls.class2name(&buf)});
-        if (count != declared) return rt.raisef(rt.eTypeError, "wrong number of type arguments for {s} (given {d}, expected {d})", .{ cls.class2name(&buf), count, declared });
+        const declared = owner.typeParamNames().len;
+        const fewest = declared - owner.omittableTypeParams();
+        if (count > declared or count < fewest) {
+            var want_buf: [32]u8 = undefined;
+            const want = if (fewest == declared)
+                std.fmt.bufPrint(&want_buf, "{d}", .{declared}) catch unreachable
+            else
+                std.fmt.bufPrint(&want_buf, "{d}..{d}", .{ fewest, declared }) catch unreachable;
+            return rt.raisef(rt.eTypeError, "wrong number of type arguments for {s} (given {d}, expected {s})", .{ cls.class2name(&buf), count, want });
+        }
     }
+    try checkConstraints(rt, cls, owner, index, class, atoms);
 
     const cur = obj.get().header().shape().id;
     if (cur != .root and !rt.shared.shapes.at(cur).edge.isTypeArg()) {
@@ -914,6 +930,58 @@ pub fn bindTypeArg(rt: *Runtime, obj_in: Value, class: ?Value, atoms: TypeSet.Bi
     // Read after the step, which can allocate.
     const h = obj.get().header();
     h.setShape(h.shape().withId(next));
+}
+
+/// `untyped` meets any constraint, as it does any check.
+fn checkConstraints(rt: *Runtime, cls: *@import("class.zig").RClass, owner: *@import("class.zig").RClass, index: u8, class: ?Value, atoms: TypeSet.Bits) RtError!void {
+    if (class == null and atoms == TypeSet.top.toBits()) return;
+    if (class) |k| if (!k.isClass() and !k.isModule()) return;
+    const arg: @import("class.zig").RClass.TypeConstraint = .{ .atoms = atoms, .class = class };
+    if (owner.typeConstraint(index, .fixed)) |f| {
+        const same = f.atoms == atoms and (if (f.class) |fk| class != null and fk == class.? else class == null);
+        if (!same) return raiseConstraint(rt, cls, owner, index, "is fixed to", f, arg);
+        return;
+    }
+    if (owner.typeConstraint(index, .upper)) |u| {
+        if (!within(rt, arg, u)) return raiseConstraint(rt, cls, owner, index, "must be <", u, arg);
+    }
+    if (owner.typeConstraint(index, .lower)) |l| {
+        if (!within(rt, l, arg)) return raiseConstraint(rt, cls, owner, index, "must be >", l, arg);
+    }
+}
+
+/// Whether every value of type `sub` is of type `sup`.
+fn within(rt: *Runtime, sub: @import("class.zig").RClass.TypeConstraint, sup: @import("class.zig").RClass.TypeConstraint) bool {
+    const Atom = @import("object.zig").Atom;
+    const sub_set = TypeSet.fromBits(sub.atoms);
+    const sup_set = TypeSet.fromBits(sup.atoms);
+    inline for (@typeInfo(Atom).@"enum".field_names) |n| {
+        const a = @field(Atom, n);
+        if (sub_set.contains(a) and !sup_set.contains(a)) {
+            const k = sup.class orelse return false;
+            const name = a.className() orelse return false;
+            if (!rt.inheritsFrom(rt.resolveConstant(name), k)) return false;
+        }
+    }
+    if (sub.class) |c| {
+        const k = sup.class orelse return false;
+        if (!rt.inheritsFrom(c, k)) return false;
+    }
+    return true;
+}
+
+fn raiseConstraint(rt: *Runtime, cls: *@import("class.zig").RClass, owner: *@import("class.zig").RClass, index: u8, what: []const u8, bound: @import("class.zig").RClass.TypeConstraint, arg: @import("class.zig").RClass.TypeConstraint) RtError {
+    var cls_buf: [128]u8 = undefined;
+    var bound_buf: [256]u8 = undefined;
+    var arg_buf: [256]u8 = undefined;
+    const param = rt.shared.symbols.nameOf(owner.typeParamNames()[index].toSymbolId());
+    return rt.raisef(rt.eTypeError, "{s}'s {s} {s} {s}, not {s}", .{
+        cls.class2name(&cls_buf),
+        param,
+        what,
+        TypeSet.declaredName(&bound_buf, bound.atoms, bound.class),
+        TypeSet.declaredName(&arg_buf, arg.atoms, arg.class),
+    });
 }
 
 /// One argument's edges below `parent`: its class's, if it names one, then its atoms'.
@@ -931,7 +999,7 @@ fn typeArgStep(rt: *Runtime, parent: ShapeId, class_in: ?Value, atoms: TypeSet.B
     return t.id;
 }
 
-fn rememberTypeArgClass(rt: *Runtime, class: Value) RtError!void {
+pub fn rememberTypeArgClass(rt: *Runtime, class: Value) RtError!void {
     rt.lockHierarchy();
     defer rt.unlockHierarchy();
     const scope = rt.newScope();

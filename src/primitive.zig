@@ -865,8 +865,8 @@ fn typeArgsOwnNew(rt: *Runtime, cls: Value) Error!Value {
     return rt.raisef(rt.eTypeError, "can't bind type arguments: {s} defines its own `new`", .{name});
 }
 
-fn defineTypeParams(rt: *Runtime, cls: Value, names: Value) Error!Value {
-    try @import("class.zig").RClass.setTypeParams(cls, rt, names);
+fn defineTypeParams(rt: *Runtime, cls: Value, params: Value) Error!Value {
+    try @import("class.zig").RClass.setTypeParams(cls, rt, params);
     return Value.qnil;
 }
 

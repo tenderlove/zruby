@@ -118,7 +118,9 @@ pub const RClass = struct {
     refined_class: Value = Value.absent,
     defined_at: Value = Value.absent,
     ivar_types: Value = Value.absent,
-    /// A frozen Array of the Symbols in `#: [E, F]` above the class body.
+    /// From `#: [E, F < Numeric]` above the class body, a frozen `[names, constraints]`:
+    /// the Symbols, then per parameter the atoms and class of its upper bound, lower
+    /// bound and fixed type, nil where it has none, or nil when no parameter has any.
     type_params: Value = Value.absent,
     is_refinement: bool = false,
     /// Kept out of the fields, where adding it would change the shape: any Ractor may
@@ -300,26 +302,100 @@ pub const RClass = struct {
     }
 
     /// A class reopened with other names is an error: a check reads a parameter by
-    /// its position.
-    pub fn setTypeParams(self_val: Value, rt: *Runtime, names: Value) !void {
+    /// its position. So is a subclass whose names don't start with its superclass's.
+    pub fn setTypeParams(self_val: Value, rt: *Runtime, params: Value) !void {
         const cls = self_val.cast(RClass);
-        if (!cls.type_params.isHeapObject()) {
-            names.freeze();
-            rt.heap.writeRef(self_val, &cls.type_params, names);
-            return;
-        }
-        const old = cls.type_params.cast(RArray).slice();
-        const new = names.cast(RArray).slice();
-        if (std.mem.eql(Value, old, new)) return;
-
         var name_buf: [128]u8 = undefined;
         var old_buf: [256]u8 = undefined;
         var new_buf: [256]u8 = undefined;
-        return rt.raisef(rt.eTypeError, "{s} already has type parameters {s}, not {s}", .{
-            cls.class2name(&name_buf),
-            typeParamList(rt, &old_buf, old),
-            typeParamList(rt, &new_buf, new),
-        });
+        const names = params.cast(RArray).slice()[0];
+        const constraints = params.cast(RArray).slice()[1];
+        const new = names.cast(RArray).slice();
+        if (cls.type_params.isHeapObject()) {
+            const old = cls.typeParamNames();
+            if (std.mem.eql(Value, old, new)) return;
+            return rt.raisef(rt.eTypeError, "{s} already has type parameters {s}, not {s}", .{
+                cls.class2name(&name_buf),
+                typeParamList(rt, &old_buf, old),
+                typeParamList(rt, &new_buf, new),
+            });
+        }
+        if (typeParamsOwner(cls.getSuper())) |parent| {
+            const inherited = parent.typeParamNames();
+            if (new.len < inherited.len or !std.mem.eql(Value, new[0..inherited.len], inherited)) {
+                var parent_buf: [128]u8 = undefined;
+                return rt.raisef(rt.eTypeError, "{s}'s type parameters {s} don't start with {s}'s {s}", .{
+                    cls.class2name(&name_buf),
+                    typeParamList(rt, &new_buf, new),
+                    parent.class2name(&parent_buf),
+                    typeParamList(rt, &old_buf, inherited),
+                });
+            }
+        }
+        if (constraints.isHeapObject()) {
+            for (constraints.cast(RArray).slice(), 0..) |v, i| {
+                if (i % 2 == 0 or v.isNil() or v.isClass() or v.isModule()) continue;
+                return rt.raisef(rt.eTypeError, "a type parameter of {s} is bounded by a {s}, not a class or module", .{ cls.class2name(&name_buf), rt.nameOfClassOf(v) });
+            }
+        }
+        names.freeze();
+        if (constraints.isHeapObject()) constraints.freeze();
+        params.freeze();
+        rt.heap.writeRef(self_val, &cls.type_params, params);
+        if (constraints.isHeapObject()) try rememberFixedClasses(rt, self_val);
+    }
+
+    /// A fixed type's class, so an error can name it as it names a bound argument's.
+    fn rememberFixedClasses(rt: *Runtime, self_val: Value) !void {
+        const scope = rt.newScope();
+        defer scope.release();
+        const cls = scope.holdRef(self_val);
+        var i: usize = 0;
+        // Re-read every time round: remembering one allocates.
+        while (i < cls.get().cast(RClass).typeParamNames().len) : (i += 1) {
+            const f = cls.get().cast(RClass).typeConstraint(i, .fixed) orelse continue;
+            if (f.class) |k| try @import("shape.zig").rememberTypeArgClass(rt, k);
+        }
+    }
+
+    /// The class whose `#: [...]` binds an instance of `cls_val`: it, or the nearest
+    /// superclass that declares type parameters.
+    pub fn typeParamsOwner(cls_val: Value) ?*RClass {
+        var c = cls_val;
+        while (c.isHeapObject()) : (c = c.cast(RClass).getSuper()) {
+            if (c.cast(RClass).type_params.isHeapObject()) return c.cast(RClass);
+        }
+        return null;
+    }
+
+    pub const TypeConstraint = struct {
+        atoms: object.TypeSet.Bits,
+        class: ?Value,
+    };
+
+    pub const ConstraintKind = enum(u2) { upper, lower, fixed };
+
+    /// On a class that declares type parameters.
+    pub fn typeParamNames(self: *const RClass) []Value {
+        return self.type_params.cast(RArray).slice()[0].cast(RArray).slice();
+    }
+
+    pub fn typeConstraint(self: *const RClass, index: usize, kind: ConstraintKind) ?TypeConstraint {
+        const constraints = self.type_params.cast(RArray).slice()[1];
+        if (!constraints.isHeapObject()) return null;
+        const items = constraints.cast(RArray).slice();
+        const at = index * 6 + @as(usize, @intFromEnum(kind)) * 2;
+        if (at + 1 >= items.len or items[at].isNil()) return null;
+        return .{ .atoms = @intCast(items[at].toInt()), .class = if (items[at + 1].isNil()) null else items[at + 1] };
+    }
+
+    /// How many type parameters an instance's binding may leave off: the fixed ones
+    /// at the end.
+    pub fn omittableTypeParams(self: *const RClass) usize {
+        var i = self.typeParamNames().len;
+        var n: usize = 0;
+        while (i > 0 and self.typeConstraint(i - 1, .fixed) != null) : (i -= 1) n += 1;
+        return n;
     }
 
     fn typeParamList(rt: *Runtime, buf: []u8, names: []const Value) []const u8 {

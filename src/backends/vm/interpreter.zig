@@ -8981,6 +8981,79 @@ test "a bound object's type arguments check its parameters, returns and ivars" {
     try testing.expectEqualStrings("expected Comparable, got Array", try declFailure(vm, mem, "SORTED.value = []"));
 }
 
+test "subclasses share their parent's type parameters, and bindings meet bounds and fixed types" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\#: [E]
+        \\class Box
+        \\  #: (E) -> void
+        \\  def initialize(v) = @v = v
+        \\  #: (E) -> void
+        \\  def put(v) = @v = v
+        \\end
+        \\class SubBox < Box; end
+        \\#: [E, F]
+        \\class Wide < Box
+        \\  #: (E, F) -> void
+        \\  def initialize(v, f)
+        \\    super(v)
+        \\    @f = f #: F
+        \\  end
+        \\end
+        \\#: [N < Numeric]
+        \\class Num
+        \\  #: (N) -> void
+        \\  def initialize(n) = @n = n
+        \\end
+        \\#: [T > Integer]
+        \\class Holder
+        \\  #: (T) -> void
+        \\  def initialize(t) = @t = t
+        \\end
+        \\#: [K, V = Integer]
+        \\class Counted
+        \\  #: (K, V) -> void
+        \\  def initialize(k, v)
+        \\    @k = k
+        \\    @v = v
+        \\  end
+        \\  #: (V) -> void
+        \\  def bump(v) = @v = v
+        \\end
+        \\
+        \\SUB = SubBox.new(1) #: SubBox[Integer]
+        \\WIDE = Wide.new(1, :a) #: Wide[Integer, Symbol]
+        \\FLOAT = Num.new(1.5) #: Num[Float]
+        \\WIDER = Holder.new(1) #: Holder[Numeric]
+        \\SHORT = Counted.new(:a, 1) #: Counted[Symbol]
+        \\FULL = Counted.new(:a, 2) #: Counted[Symbol, Integer]
+        \\LOOSE = Counted.new("anything", 3)
+        \\GC.start
+        \\SUB.put(2)
+        \\WIDE.put(3)
+        \\SHORT.bump(5)
+        \\true
+    ));
+    try testing.expectEqualStrings("expected Integer, got String", try declFailure(vm, mem, "SUB.put('x')"));
+    try testing.expectEqualStrings("expected Integer, got String", try declFailure(vm, mem, "WIDE.put('x')"));
+    try testing.expectEqualStrings("expected Integer, got String", try declFailure(vm, mem, "LOOSE.bump('s')"));
+
+    const cases = [_]struct { src: []const u8, message: []const u8 }{
+        .{ .src = "#: [F]\nclass Bad < Box; end", .message = "Bad's type parameters [F] don't start with Box's [E]" },
+        .{ .src = "x = Num.new('s') #: Num[String]", .message = "Num's N must be < Numeric, not String" },
+        .{ .src = "x = Holder.new(1) #: Holder[String]", .message = "Holder's T must be > Integer, not String" },
+        .{ .src = "x = Counted.new(:a, 1) #: Counted[Symbol, String]", .message = "Counted's V is fixed to Integer, not String" },
+        .{ .src = "x = Counted.new(:a, 1) #: Counted[Symbol, Integer, Integer]", .message = "wrong number of type arguments for Counted (given 3, expected 1..2)" },
+    };
+    for (cases) |case| {
+        const e = try vm.expectRaises(mem, vm.eTypeError(), case.src);
+        try testing.expectEqualStrings(case.message, e.getMessage().?.slice());
+    }
+}
+
 test "an unbound generic object's type parameters take anything" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
