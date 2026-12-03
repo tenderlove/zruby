@@ -2721,11 +2721,13 @@ test "alloc_func bubbles down to subclasses without clobbering overrides and rej
 
     // Late allocator changes on A bubble to B and E, but stop at C which defines its own.
     const rt = vm.runtime();
-    const a = rt.cObject.cast(RClass).constGet(try rt.intern("A")).?;
-    const c = rt.cObject.cast(RClass).constGet(try rt.intern("C")).?;
+    const id_a = try rt.intern("A");
+    const id_c = try rt.intern("C");
+    const a = rt.cObject.cast(RClass).constGet(id_a).?;
+    const c = rt.cObject.cast(RClass).constGet(id_c).?;
     const custom = struct {
-        fn alloc(r: *Runtime, klass: Value) Error!Value {
-            return r.newString(klass.cast(RClass).classpath.cast(RString).slice());
+        fn alloc(_: *Runtime, klass: Value) Error!Value {
+            return klass.cast(RClass).classpath;
         }
     }.alloc;
     try rt.defineAllocFunc(c, custom);
