@@ -1114,6 +1114,7 @@ pub const Runtime = struct {
 
         // The chain just grew, so a module's `initialize` may now be on it.
         self.recomputeIvarEstimate(cls.get());
+        try RClass.rebuildStarts(cls.get(), self);
     }
 
     fn spliceAfter(self: *Runtime, ic_in: Value, mod: Value) !void {
@@ -1202,6 +1203,7 @@ pub const Runtime = struct {
             }
         }
         self.recomputeIvarEstimate(cls.get());
+        try RClass.rebuildStarts(cls.get(), self);
     }
 
     fn spliceBefore(self: *Runtime, ic_in: Value, mod: Value) !void {
@@ -1256,6 +1258,7 @@ pub const Runtime = struct {
     /// Add `item` to `owner`'s `WeakList` named `field`, making the list if need be.
     /// Under `lockHierarchy`.
     pub fn appendWeak(self: *Runtime, owner_in: Value, comptime field: []const u8, item_in: Value) !void {
+        std.debug.assert(self.shared.hierarchy.heldBy(self));
         const scope = self.newScope();
         defer scope.release();
         const owner = scope.holdRef(owner_in);

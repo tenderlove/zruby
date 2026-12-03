@@ -19,6 +19,8 @@ const Runtime = runtime.Runtime;
 const Error = runtime.Error;
 
 const symbol = @import("symbol.zig");
+const shape = @import("shape.zig");
+const WeakList = @import("weak_list.zig").WeakList;
 const SymbolId = symbol.SymbolId;
 const SymbolTable = symbol.SymbolTable;
 
@@ -29,6 +31,8 @@ pub const RIvarType = struct {
     param: u8 = no_param,
     class_path: Value,
     cref: Value,
+    /// Its entry in the shape tree's `decls`, when it types an ivar.
+    decl: u32 = 0,
 
     pub const no_param: u8 = 0xff;
 
@@ -60,7 +64,6 @@ pub const RIvarType = struct {
 
     /// A fatal `TypeError` when `val`, written to `recv`, doesn't fit.
     pub fn check(self: *RIvarType, rt: *Runtime, recv: Value, val: Value) Error!void {
-        const shape = @import("shape.zig");
         const scope = rt.newScope();
         defer scope.release();
         const it = scope.hold(RIvarType, Value.fromHeapPtr(self));
@@ -121,6 +124,9 @@ pub const RClass = extern struct {
     refined_class: Value = Value.absent,
     defined_at: Value = Value.absent,
     ivar_types: Value = Value.absent,
+    /// The `ShapeId` a new instance has: a declaration edge per ivar type declared
+    /// on the ancestor chain. See `rebuildStarts`.
+    start: u32 = @backingInt(shape.ShapeId.root),
     /// From `#: [E, F < Numeric]` above the class body, a frozen `[names, constraints]`:
     /// the Symbols, then per parameter the atoms and class of its upper bound, lower
     /// bound and fixed type, nil where it has none, or nil when no parameter has any.
@@ -241,6 +247,10 @@ pub const RClass = extern struct {
             .owner = owner,
             .type_id = rt.shared.next_type_id.fetchAdd(1, .monotonic),
         };
+        if (layout == .class) {
+            const s = realSuper(sup.get());
+            if (s.isClass()) cls.start = s.cast(RClass).start;
+        }
         return Value.fromHeapPtr(cls);
     }
 
@@ -287,7 +297,17 @@ pub const RClass = extern struct {
         const path = scope.holdRef(class_path);
         const cr = scope.holdRef(cref);
 
+        var key: shape.Decl.Key = .{ .name = name, .atoms = atoms, .param = param };
+        if (path.get().isHeapObject()) {
+            // Copied out: interning can allocate, and the String can move.
+            const copy = try rt.mem.dupe(u8, path.get().cast(RString).slice());
+            defer rt.mem.free(copy);
+            key.path = try rt.intern(copy);
+            key.cref = cls.get().cast(RClass).type_id;
+        }
+        const decl = try rt.shared.shapes.decls.intern(rt.mem, key) orelse return raiseTooManyDecls(rt);
         const it_val = scope.holdRef(try RIvarType.init(rt, atoms, param, path.get(), cr.get()));
+        it_val.get().cast(RIvarType).decl = decl;
 
         if (!cls.get().cast(RClass).ivar_types.isHeapObject()) {
             const tbl = try IdTable.initDefault(rt);
@@ -302,6 +322,81 @@ pub const RClass = extern struct {
                 grown.cast(IdTable).put(rt.heap, name, it_val.get()) catch unreachable;
             },
         };
+        rt.lockHierarchy();
+        defer rt.unlockHierarchy();
+        try rebuildStarts(cls.get(), rt);
+    }
+
+    pub fn startShape(self: *const RClass) shape.ShapeId {
+        return @fromBackingInt(@intCast(@atomicLoad(u32, &self.start, .acquire)));
+    }
+
+    /// Sets where instances of `class` and of everything below it start, after its
+    /// declared ivar types or its ancestors changed. Under `Runtime.lockHierarchy`.
+    pub fn rebuildStarts(class: Value, rt: *Runtime) Error!void {
+        std.debug.assert(rt.shared.hierarchy.heldBy(rt));
+        if (rt.allow_redef) return;
+        const start = try buildStart(class, rt);
+        const cls = class.cast(RClass);
+        if (start == cls.startShape()) return;
+        @atomicStore(u32, &cls.start, @backingInt(start), .release);
+
+        const subs = cls.weakList("subclasses");
+        if (subs.isHeapObject()) {
+            for (subs.cast(WeakList).slots()) |sub| {
+                if (sub.isHeapObject()) try rebuildStarts(sub, rt);
+            }
+        }
+        const includers = cls.weakList("includers");
+        if (includers.isHeapObject()) {
+            for (includers.cast(WeakList).slots()) |ic| {
+                if (ic.isHeapObject()) try rebuildStarts(ic.cast(RClass).attached, rt);
+            }
+        }
+    }
+
+    /// `node` is a class, a module, or an iclass on the way up to the next class,
+    /// whose start already covers everything above it.
+    fn buildStart(node: Value, rt: *Runtime) Error!shape.ShapeId {
+        const shapes = &rt.shared.shapes;
+        const sup = node.cast(RClass).getSuper();
+        var cur: shape.ShapeId = if (!sup.isHeapObject())
+            .root
+        else if (sup.isIClass())
+            try buildStart(sup, rt)
+        else
+            sup.cast(RClass).startShape();
+
+        const owner = node.resolveIClass();
+        const tbl = owner.cast(RClass).ivar_types;
+        if (!tbl.isHeapObject()) return cur;
+        var types = tbl.cast(IdTable).valueIterator();
+        while (types.next()) |v| {
+            const own = shapes.decls.at(v.cast(RIvarType).decl);
+            if (shapes.lookup(cur, own.key.name).decl) |above| {
+                if (above.key.atoms == own.key.atoms and above.key.param == own.key.param and above.key.path == own.key.path) continue;
+                return raiseRedeclared(rt, owner, above.key, own.key);
+            }
+            cur = try shapes.addDecl(rt.mem, cur, v.cast(RIvarType).decl) orelse return raiseTooManyDecls(rt);
+        }
+        return cur;
+    }
+
+    fn raiseTooManyDecls(rt: *Runtime) Error {
+        return rt.raisef(rt.eTypeError, "too many instance variable type declarations", .{});
+    }
+
+    fn raiseRedeclared(rt: *Runtime, cls: Value, above: shape.Decl.Key, own: shape.Decl.Key) Error {
+        var cls_buf: [128]u8 = undefined;
+        var above_buf: [256]u8 = undefined;
+        var own_buf: [256]u8 = undefined;
+        const symbols = &rt.shared.symbols;
+        return rt.raisef(rt.eTypeError, "{s} declares `{s}` as {s}, and an ancestor declares it as {s}", .{
+            cls.cast(RClass).class2name(&cls_buf),
+            symbols.nameOf(own.name),
+            object.TypeSet.declaredNameWithPath(&own_buf, own.atoms, if (own.path) |p| symbols.nameOf(p) else null),
+            object.TypeSet.declaredNameWithPath(&above_buf, above.atoms, if (above.path) |p| symbols.nameOf(p) else null),
+        });
     }
 
     /// A class reopened with other names is an error: a check reads a parameter by
@@ -691,6 +786,11 @@ pub const RClass = extern struct {
 
         const origin = o.ptr().getOrigin();
         d.ptr().setSuper(rt.heap, (if (origin.isHeapObject()) origin else o.get()).cast(RClass).getSuper());
+        {
+            rt.lockHierarchy();
+            defer rt.unlockHierarchy();
+            try rebuildStarts(d.get(), rt);
+        }
 
         if (o.get().isClass()) {
             d.ptr().own_alloc_func = o.ptr().own_alloc_func;
@@ -2900,4 +3000,143 @@ test "alloc_func bubbles down to subclasses without clobbering overrides and rej
         \\].inspect
     );
     try testing.expectEqualStrings("[TypeError, TypeError, TypeError, \"C\", \"D\"]", after.cast(RString).slice());
+}
+
+test "a class's instances start below its declared ivar types, and a subclass with none starts where its parent does" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+    const rt = vm.runtime();
+
+    _ = try vm.evalString(mem,
+        \\class StartPlain; end
+        \\class StartParent
+        \\  #: Integer
+        \\  attr_reader :n
+        \\end
+        \\class StartChild < StartParent; end
+        \\class StartGrandchild < StartChild
+        \\  #: StartPlain?
+        \\  attr_reader :plain
+        \\  #: Integer
+        \\  attr_reader :n
+        \\end
+        \\class StartTwin
+        \\  #: Integer
+        \\  attr_reader :n
+        \\end
+    );
+    const shapes = &rt.shared.shapes;
+    const ints = object.TypeSet.initMany(&.{ .fixnum, .bignum }).toBits();
+    const n = try rt.intern("@n");
+
+    try testing.expectEqual(shape.ShapeId.root, (try vm.evalString(mem, "StartPlain")).cast(RClass).startShape());
+    const parent = (try vm.evalString(mem, "StartParent")).cast(RClass).startShape();
+    try testing.expect(parent != .root);
+    try testing.expectEqual(ints, shapes.lookup(parent, n).decl.?.key.atoms);
+    try testing.expectEqual(0, shapes.at(parent).fieldCount());
+    try testing.expectEqual(parent, (try vm.evalString(mem, "StartChild")).cast(RClass).startShape());
+    try testing.expectEqual(parent, (try vm.evalString(mem, "StartTwin")).cast(RClass).startShape());
+
+    const grandchild = (try vm.evalString(mem, "StartGrandchild")).cast(RClass).startShape();
+    try testing.expectEqual(parent, shapes.at(grandchild).parent);
+    const plain = shapes.lookup(grandchild, try rt.intern("@plain")).decl.?;
+    try testing.expectEqualStrings("StartPlain", rt.shared.symbols.nameOf(plain.key.path.?));
+    try testing.expectEqual((try vm.evalString(mem, "StartGrandchild")).cast(RClass).type_id, plain.key.cref);
+}
+
+test "a late declaration or include moves where every class below starts" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+    const rt = vm.runtime();
+
+    _ = try vm.evalString(mem,
+        \\class LateParent; end
+        \\class LateChild < LateParent; end
+        \\module LateNamed
+        \\  #: String
+        \\  attr_reader :name
+        \\end
+        \\module LateOuter; end
+        \\class LateHost; include LateOuter; end
+    );
+    const shapes = &rt.shared.shapes;
+    try testing.expectEqual(shape.ShapeId.root, (try vm.evalString(mem, "LateChild")).cast(RClass).startShape());
+    try testing.expectEqual(shape.ShapeId.root, (try vm.evalString(mem, "LateHost")).cast(RClass).startShape());
+
+    _ = try vm.evalString(mem,
+        \\class LateParent
+        \\  #: Integer
+        \\  attr_reader :n
+        \\end
+        \\module LateOuter; include LateNamed; end
+    );
+    const child = (try vm.evalString(mem, "LateChild")).cast(RClass).startShape();
+    try testing.expect(shapes.lookup(child, try rt.intern("@n")).decl != null);
+    try testing.expectEqual(child, (try vm.evalString(mem, "LateParent")).cast(RClass).startShape());
+    const host = (try vm.evalString(mem, "LateHost")).cast(RClass).startShape();
+    try testing.expect(shapes.lookup(host, try rt.intern("@name")).decl != null);
+
+    _ = try vm.evalString(mem, "class LateChild; include LateNamed; end");
+    const both = (try vm.evalString(mem, "LateChild")).cast(RClass).startShape();
+    try testing.expect(shapes.lookup(both, try rt.intern("@n")).decl != null);
+    try testing.expect(shapes.lookup(both, try rt.intern("@name")).decl != null);
+}
+
+test "declaring an ancestor's ivar as another type raises at the declaration" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectError(error.RubyException, vm.evalString(mem,
+        \\class ClashParent
+        \\  #: Integer
+        \\  attr_reader :n
+        \\end
+        \\class ClashChild < ClashParent
+        \\  #: String
+        \\  attr_reader :n
+        \\end
+    ));
+    const raised = vm.vm.ec.errinfo.cast(@import("exception.zig").RException);
+    try testing.expectEqualStrings("ClashChild declares `@n` as String, and an ancestor declares it as Integer", raised.getMessage().?.slice());
+}
+
+test "an ancestor declaring a descendant's ivar as another type raises at the declaration" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectError(error.RubyException, vm.evalString(mem,
+        \\class LateClashParent; end
+        \\class LateClashChild < LateClashParent
+        \\  #: String
+        \\  attr_reader :n
+        \\end
+        \\class LateClashParent
+        \\  #: Integer
+        \\  attr_reader :n
+        \\end
+    ));
+    const raised = vm.vm.ec.errinfo.cast(@import("exception.zig").RException);
+    try testing.expectEqualStrings("LateClashChild declares `@n` as String, and an ancestor declares it as Integer", raised.getMessage().?.slice());
+}
+
+test "a copy of a class starts where the original's superclass does" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    _ = try vm.evalString(mem,
+        \\class CopyParent
+        \\  #: Integer
+        \\  attr_reader :n
+        \\end
+        \\class CopyChild < CopyParent; end
+        \\CopyDup = CopyChild.dup
+    );
+    const parent = (try vm.evalString(mem, "CopyParent")).cast(RClass).startShape();
+    try testing.expect(parent != .root);
+    try testing.expectEqual(parent, (try vm.evalString(mem, "CopyDup")).cast(RClass).startShape());
 }

@@ -111,8 +111,12 @@ pub const RecursiveLock = struct {
         self.depth = 1;
     }
 
+    pub fn heldBy(self: *const RecursiveLock, rt: *const Runtime) bool {
+        return self.owner.load(.monotonic) == rt.ractor_id;
+    }
+
     pub fn unlock(self: *RecursiveLock, rt: *Runtime) void {
-        std.debug.assert(self.owner.load(.monotonic) == rt.ractor_id);
+        std.debug.assert(self.heldBy(rt));
         self.depth -= 1;
         if (self.depth > 0) return;
         self.owner.store(none, .monotonic);

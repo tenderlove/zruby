@@ -190,6 +190,24 @@ pub const IdTable = struct {
         }
     }
 
+    pub const ValueIterator = struct {
+        table: *IdTable,
+        i: u32 = 0,
+
+        pub fn next(self: *ValueIterator) ?Value {
+            while (self.i < self.table.capacity()) {
+                defer self.i += 1;
+                const key = self.table.keyAt(self.i);
+                if (key != empty_key and key != removed_key) return self.table.values()[self.i];
+            }
+            return null;
+        }
+    };
+
+    pub fn valueIterator(self: *IdTable) ValueIterator {
+        return .{ .table = self };
+    }
+
     pub fn forEachKey(self: *IdTable, ctx: anytype, comptime visit: fn (@TypeOf(ctx), SymbolId) void) void {
         for (0..self.capacity()) |i| {
             const key = self.keyAt(@intCast(i));

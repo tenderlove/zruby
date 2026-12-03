@@ -412,8 +412,13 @@ pub const ShapeTree = struct {
     /// One declaration edge below `parent`, which is `root` or another declaration:
     /// they come before everything else on a path.
     pub fn transitionDecl(self: *Self, mem: Allocator, parent: ShapeId, key: Decl.Key) !?ShapeId {
-        std.debug.assert(parent == .root or self.at(parent).edge.declIndex() != null);
         const index = try self.decls.intern(mem, key) orelse return null;
+        return self.addDecl(mem, parent, index);
+    }
+
+    /// A declaration edge for an entry already in `decls`.
+    pub fn addDecl(self: *Self, mem: Allocator, parent: ShapeId, index: u32) !?ShapeId {
+        std.debug.assert(parent == .root or self.at(parent).edge.declIndex() != null);
         const t = try self.add(mem, parent, .decl(index)) orelse return null;
         return t.id;
     }
