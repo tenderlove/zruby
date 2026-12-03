@@ -631,7 +631,7 @@ fn reserveObjectIdField(rt: *Runtime, obj: handle.Local(ObjectHeader)) Error!voi
         if (!obj.ptr().canPrepareFields()) return;
         try obj.ptr().prepareFields(rt);
     }
-    const index = rt.shared.shapes.at(obj.ptr().shape().id).field_count;
+    const index = rt.shared.shapes.at(obj.ptr().shape().id).fieldCount();
     if (index < obj.ptr().fieldsBase().len) return;
     if (index == 255) return;
     try growFields(rt, obj, index + 1);
@@ -647,7 +647,7 @@ pub fn hasObjectIdRoom(rt: *Runtime, v: Value) bool {
         // Only blocks and methods allocate to get field storage.
         .none => h.bits.layout != .block and h.bits.layout != .method,
         .embedded, .spilled => blk: {
-            const n = rt.shared.shapes.at(word.id).field_count;
+            const n = rt.shared.shapes.at(word.id).fieldCount();
             break :blk n == 255 or n < h.fieldsBase().len;
         },
     };
@@ -812,7 +812,7 @@ pub const RObject = struct {
         if (word.has_object_id) return obj.ptr().fieldsBase()[rt.shared.shapes.indexOf(word.id, rt.id_object_id).?];
         if (word.layout != .embedded and word.layout != .spilled) return null;
         const next_shape = (try rt.shared.shapes.transition(rt.mem, word.id, rt.id_object_id)) orelse return null;
-        const index = rt.shared.shapes.at(next_shape).field_count - 1;
+        const index = rt.shared.shapes.at(next_shape).fieldCount() - 1;
         const fields = obj.ptr().fieldsBase();
         if (index >= fields.len) return null;
         if (@cmpxchgStrong(Value, &fields[index], Value.qundef, id_val, .acq_rel, .acquire)) |winner| return winner;
@@ -881,7 +881,7 @@ pub const RObject = struct {
         const cur_shape = obj.ptr().shape().id;
         const next_shape = (try rt.shared.shapes.transition(rt.mem, cur_shape, rt.id_object_id)) orelse
             return error.NotImplemented;
-        const index = rt.shared.shapes.at(next_shape).field_count - 1;
+        const index = rt.shared.shapes.at(next_shape).fieldCount() - 1;
 
         // `freeze` reserved this slot.
         std.debug.assert(!obj.ptr().shape().frozen or index < obj.ptr().fieldsBase().len);
@@ -1045,7 +1045,7 @@ pub const RObject = struct {
         const word = obj.get().header().shape();
         if (word.layout == .none or word.id == .root) return out.get();
 
-        const count = rt.shared.shapes.at(word.id).field_count;
+        const count = rt.shared.shapes.at(word.id).fieldCount();
         var names: [256]SymbolId = undefined;
         var it = rt.shared.shapes.fields(word.id);
         while (it.next()) |f| names[f.slot] = f.name;
@@ -1131,7 +1131,7 @@ pub fn objInitCopy(rt: *Runtime, dest_val: Value, orig_val: Value) Error!Value {
     }
     const orig_shape = orig_val.header().shape();
     if (orig_shape.layout == .none) return dest_val;
-    const count = rt.shared.shapes.at(orig_shape.id).field_count;
+    const count = rt.shared.shapes.at(orig_shape.id).fieldCount();
     if (count == 0) return dest_val;
 
     const scope = rt.newScope();

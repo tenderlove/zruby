@@ -67,14 +67,14 @@ pub const RIvarType = struct {
         const obj = scope.holdRef(recv);
         const held = scope.holdRef(val);
         const class = try self.resolveClass(rt);
-        const typearg = if (it.ptr().param == no_param) null else shape.typeArgOf(rt, obj.get(), it.ptr().param);
+        const bound_type = if (it.ptr().param == no_param) null else shape.boundTypeOf(rt, obj.get(), it.ptr().param);
         // An unbound object's parameter takes anything.
-        if (typearg) |t| if (t.isNil()) return;
-        const arg = if (typearg) |t| shape.typeArgFromValue(t) else null;
+        if (bound_type) |t| if (t.isNil()) return;
+        const arg = if (bound_type) |t| shape.boundTypeFromValue(t) else null;
         if (rt.fitsDeclared(held.get(), it.ptr().atoms, class)) return;
-        if (arg != null and shape.fitsTypeArg(rt, held.get(), arg.?)) return;
+        if (arg != null and shape.fitsBoundType(rt, held.get(), arg.?)) return;
         const err = if (arg) |a|
-            shape.raiseTypeArgMismatch(rt, held.get(), it.ptr().atoms, class, a)
+            shape.raiseBoundTypeMismatch(rt, held.get(), it.ptr().atoms, class, a)
         else
             rt.raiseDeclaredMismatch(held.get(), it.ptr().atoms, class);
         return if (err == error.RubyException) rt.raiseFatal() else err;
@@ -314,7 +314,7 @@ pub const RClass = extern struct {
         const names = params.cast(RArray).slice()[0];
         const constraints = params.cast(RArray).slice()[1];
         const new = names.cast(RArray).slice();
-        const most = @import("shape.zig").max_type_args;
+        const most = @import("shape.zig").max_bound_types;
         if (new.len > most) {
             return rt.raisef(rt.eTypeError, "{s} has {d} type parameters, and the most a class can have is {d}", .{ cls.class2name(&name_buf), new.len, most });
         }
@@ -361,7 +361,7 @@ pub const RClass = extern struct {
         // Re-read every time round: remembering one allocates.
         while (i < cls.get().cast(RClass).typeParamNames().len) : (i += 1) {
             const f = cls.get().cast(RClass).typeConstraint(i, .fixed) orelse continue;
-            if (f.class) |k| try @import("shape.zig").rememberTypeArgClass(rt, k);
+            if (f.class) |k| try @import("shape.zig").rememberBoundTypeClass(rt, k);
         }
     }
 

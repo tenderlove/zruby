@@ -899,7 +899,7 @@ fn pushChildren(rt: *Runtime, v: Value, stack: *std.ArrayList(Value), comptime p
     switch (h.shape().layout) {
         .none, .side_table => {},
         .embedded, .spilled => {
-            const n = rt.shared.shapes.at(h.shape().id).field_count;
+            const n = rt.shared.shapes.at(h.shape().id).fieldCount();
             try stack.appendSlice(rt.mem, h.fieldsBase()[0..n]);
         },
     }
@@ -1120,7 +1120,7 @@ fn relink(rt: *Runtime, sources: []const Value, copies: []const Value, staged: [
         const h = c.header();
         switch (h.shape().layout) {
             .none, .side_table => {},
-            .embedded, .spilled => r.slots(h.fieldsOwner(), h.fieldsBase()[0..rt.shared.shapes.at(h.shape().id).field_count]),
+            .embedded, .spilled => r.slots(h.fieldsOwner(), h.fieldsBase()[0..rt.shared.shapes.at(h.shape().id).fieldCount()]),
         }
         switch (h.bits.layout) {
             .array => r.slots(c.cast(RArray).buf, c.cast(RArray).slice()),

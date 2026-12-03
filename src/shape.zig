@@ -72,54 +72,90 @@ pub const read_mask = fieldMask("id") | fieldMask("complex");
 
 pub const private_mask = fieldMask("layout") | fieldMask("capacity");
 
-/// What a transition adds: an ivar, or with the top bit set, part of a type argument
-/// an object was bound with at allocation, which takes no slot. An argument is an
-/// atoms edge, after a class edge when it names a class, so `Foo?` is two edges and
-/// `Integer` one.
-pub const Edge = enum(u32) {
-    _,
+/// What a transition adds. An ivar takes a slot: a plain one is its name, and a
+/// declared one is its declaration's place in the `DeclTable`. The rest take none:
+/// a declaration, which a class's objects start below, and the types an object's
+/// type parameters were bound to at allocation. A bound type is one edge: its
+/// atoms, or its class and whether it also takes nil. Only a class with other atoms,
+/// like `Foo | Integer`, is two: a `bound_class_part` edge, then its atoms.
+pub const Edge = bitpack struct(u32) {
+    payload: u29,
+    kind: Kind,
 
-    const typearg_bit: u32 = 1 << 31;
-    const class_bit: u32 = 1 << 30;
-    pub const max_type_id: u32 = class_bit - 1;
+    pub const Kind = enum(u3) { ivar, typed_ivar, decl, bound_atoms, bound_class, bound_class_part };
+
+    pub const BoundClass = bitpack struct(u29) { type_id: u28, nilable: bool };
+
+    pub const max_type_id = std.math.maxInt(u28);
+    pub const max_decl = std.math.maxInt(u29);
 
     pub fn ivar(n: SymbolId) Edge {
-        std.debug.assert(@backingInt(n) & typearg_bit == 0);
-        return @fromBackingInt(@backingInt(n));
+        return .{ .kind = .ivar, .payload = @intCast(@backingInt(n)) };
     }
 
-    pub fn typeArgClass(type_id: u32) Edge {
-        std.debug.assert(type_id <= max_type_id);
-        return @fromBackingInt(typearg_bit | class_bit | type_id);
+    pub fn typedIvar(index: u32) Edge {
+        return .{ .kind = .typed_ivar, .payload = @intCast(index) };
     }
 
-    pub fn typeArgAtoms(atoms: TypeSet.Bits) Edge {
-        return @fromBackingInt(typearg_bit | @as(u32, atoms));
+    pub fn decl(index: u32) Edge {
+        return .{ .kind = .decl, .payload = @intCast(index) };
     }
 
-    pub fn name(self: Edge) ?SymbolId {
-        if (@backingInt(self) & typearg_bit != 0) return null;
-        return @fromBackingInt(@backingInt(self));
+    pub fn boundClass(type_id: u32, nilable: bool) Edge {
+        return .{ .kind = .bound_class, .payload = @bitCast(BoundClass{ .type_id = @intCast(type_id), .nilable = nilable }) };
     }
 
-    pub fn isTypeArg(self: Edge) bool {
-        return @backingInt(self) & typearg_bit != 0;
+    pub fn boundClassPart(type_id: u32) Edge {
+        return .{ .kind = .bound_class_part, .payload = @bitCast(BoundClass{ .type_id = @intCast(type_id), .nilable = false }) };
     }
 
-    /// The class's `type_id`, on a class edge.
-    pub fn typeArgClassId(self: Edge) ?u32 {
-        if (@backingInt(self) & (typearg_bit | class_bit) != typearg_bit | class_bit) return null;
-        return @backingInt(self) & max_type_id;
+    pub fn boundAtoms(atoms: TypeSet.Bits) Edge {
+        return .{ .kind = .bound_atoms, .payload = atoms };
     }
 
-    pub fn typeArgAtomsOf(self: Edge) ?TypeSet.Bits {
-        if (@backingInt(self) & (typearg_bit | class_bit) != typearg_bit) return null;
-        return @intCast(@backingInt(self) & max_type_id);
+    fn of(self: Edge, kind: Kind) ?u32 {
+        return if (self.kind == kind) self.payload else null;
+    }
+
+    /// A plain ivar's name.
+    pub fn plainName(self: Edge) ?SymbolId {
+        return @fromBackingInt(self.of(.ivar) orelse return null);
+    }
+
+    pub fn typedIvarIndex(self: Edge) ?u32 {
+        return self.of(.typed_ivar);
+    }
+
+    pub fn declIndex(self: Edge) ?u32 {
+        return self.of(.decl);
+    }
+
+    pub fn boundClassOf(self: Edge) ?BoundClass {
+        return if (self.kind == .bound_class) @bitCast(self.payload) else null;
+    }
+
+    /// The class's `type_id`, on either kind of class edge.
+    pub fn boundClassId(self: Edge) ?u32 {
+        return self.of(.bound_class_part) orelse (self.boundClassOf() orelse return null).type_id;
+    }
+
+    pub fn boundAtomsOf(self: Edge) ?TypeSet.Bits {
+        return @intCast(self.of(.bound_atoms) orelse return null);
+    }
+
+    pub fn takesSlot(self: Edge) bool {
+        return self.kind == .ivar or self.kind == .typed_ivar;
+    }
+
+    pub fn isBoundType(self: Edge) bool {
+        return self.kind == .bound_atoms or self.kind == .bound_class or self.kind == .bound_class_part;
     }
 };
 
-/// A type argument read back off the edges.
-pub const TypeArg = struct {
+const nil_atom: TypeSet.Bits = TypeSet.initOne(.nil).toBits();
+
+/// What a type parameter was bound to, read back off the edges.
+pub const BoundType = struct {
     atoms: TypeSet.Bits,
     type_id: ?u32 = null,
 };
@@ -128,21 +164,113 @@ pub const Shape = struct {
     edge: Edge,
     parent: ShapeId,
     child: std.atomic.Value(u32) = .init(@backingInt(ShapeId.none)),
-    field_count: u8,
-    /// The last type-argument node on the path, copied down so reading the
-    /// arguments starts there. Three bytes, in what would be padding.
-    typeargs_node: [3]u8 = std.mem.toBytes(@as(u24, @backingInt(ShapeId.none)))[0..3].*,
+    path: Path,
+
+    /// What a shape knows about the path from the root to it, each copied down
+    /// from its parent so nothing has to walk back up for it.
+    pub const Path = bitpack struct(u32) {
+        field_count: u8,
+        /// The nearest bound-type edge at or above this shape, where reading
+        /// the type arguments starts.
+        bound_types_node: ShapeId = .none,
+        has_decls: bool = false,
+        _pad: u4 = 0,
+    };
 
     pub fn firstChild(self: *const Shape) ShapeId {
         return @fromBackingInt(@intCast(self.child.load(.acquire)));
     }
 
-    pub fn typeArgsNode(self: *const Shape) ShapeId {
-        return @fromBackingInt(@intCast(std.mem.readInt(u24, &self.typeargs_node, .little)));
+    pub fn fieldCount(self: *const Shape) u8 {
+        return self.path.field_count;
     }
 
-    fn setTypeArgsNode(self: *Shape, id: ShapeId) void {
-        std.mem.writeInt(u24, &self.typeargs_node, @backingInt(id), .little);
+    pub fn boundTypesNode(self: *const Shape) ShapeId {
+        return self.path.bound_types_node;
+    }
+
+    pub fn hasDecls(self: *const Shape) bool {
+        return self.path.has_decls;
+    }
+};
+
+/// A declared ivar type, by value: nothing here is a heap reference. The class it
+/// names is found on the first write and kept as that class's `type_id`.
+pub const Decl = struct {
+    key: Key,
+    class: std.atomic.Value(u32) = .init(0),
+
+    pub const no_param: u8 = 0xff;
+
+    pub const Key = struct {
+        name: SymbolId,
+        atoms: TypeSet.Bits,
+        /// A type parameter the declaration also takes.
+        param: u8 = no_param,
+        /// The class as written, and the `type_id` of the class it was written in.
+        path: ?SymbolId = null,
+        cref: u32 = 0,
+    };
+
+    pub fn classId(self: *const Decl) ?u32 {
+        const id = self.class.load(.acquire);
+        return if (id == 0) null else id;
+    }
+
+    /// Returns the id every caller agrees on: the first one stored.
+    pub fn resolve(self: *Decl, type_id: u32) u32 {
+        std.debug.assert(type_id != 0);
+        return self.class.cmpxchgStrong(0, type_id, .acq_rel, .acquire) orelse type_id;
+    }
+};
+
+/// Every declaration made, each once. Entries never move, so reading one never
+/// locks; `intern` does.
+pub const DeclTable = struct {
+    entries: []Decl,
+    next: std.atomic.Value(u32) = .init(0),
+    ids: std.AutoHashMapUnmanaged(Decl.Key, u32) = .empty,
+    lock: std.atomic.Mutex = .unlocked,
+
+    const limit = 1 << 20;
+
+    fn init() !DeclTable {
+        const bytes = try std.posix.mmap(
+            null,
+            limit * @sizeOf(Decl),
+            .{ .READ = true, .WRITE = true },
+            .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+            -1,
+            0,
+        );
+        return .{ .entries = std.mem.bytesAsSlice(Decl, bytes) };
+    }
+
+    fn deinit(self: *DeclTable, mem: Allocator) void {
+        self.ids.deinit(mem);
+        std.posix.munmap(@alignCast(std.mem.sliceAsBytes(self.entries)));
+    }
+
+    pub fn at(self: *const DeclTable, index: u32) *Decl {
+        std.debug.assert(index < self.next.load(.acquire));
+        return &self.entries[index];
+    }
+
+    /// Null when the table is full.
+    pub fn intern(self: *DeclTable, mem: Allocator, key: Decl.Key) !?u32 {
+        while (!self.lock.tryLock()) std.Thread.yield() catch {};
+        defer self.lock.unlock();
+        const n = self.next.raw;
+        const slot = try self.ids.getOrPut(mem, key);
+        if (slot.found_existing) return slot.value_ptr.*;
+        if (n >= limit) {
+            self.ids.removeByPtr(slot.key_ptr);
+            return null;
+        }
+        slot.value_ptr.* = n;
+        self.entries[n] = .{ .key = key };
+        self.next.store(n + 1, .release);
+        return n;
     }
 };
 
@@ -150,6 +278,7 @@ pub const Shape = struct {
 /// Adding a shape takes `lock`.
 pub const ShapeTree = struct {
     arena: []Shape,
+    decls: DeclTable,
     next: std.atomic.Value(u32) = .init(0),
     /// `(parent, edge)` -> child, for every child but a parent's first.
     index: std.atomic.Value(?*Index) = .init(null),
@@ -194,8 +323,10 @@ pub const ShapeTree = struct {
             0,
         );
 
+        errdefer std.posix.munmap(bytes);
         var self: Self = .{
             .arena = std.mem.bytesAsSlice(Shape, bytes),
+            .decls = try DeclTable.init(),
             .limit = limit,
         };
 
@@ -204,7 +335,7 @@ pub const ShapeTree = struct {
         self.arena[0] = .{
             .edge = @fromBackingInt(0),
             .parent = .none,
-            .field_count = 0,
+            .path = .{ .field_count = 0 },
         };
         self.next.raw = 1;
 
@@ -215,6 +346,7 @@ pub const ShapeTree = struct {
         if (self.index.raw) |x| x.destroy(mem);
         for (self.retired.items) |x| x.destroy(mem);
         self.retired.deinit(mem);
+        self.decls.deinit(mem);
         std.posix.munmap(@alignCast(std.mem.sliceAsBytes(self.arena)));
         self.* = undefined;
     }
@@ -243,20 +375,47 @@ pub const ShapeTree = struct {
         }
     }
 
+    /// A declared ivar's edge carries its declaration, so a later write finds the
+    /// type where it finds the slot.
     pub fn transition(self: *Self, mem: Allocator, parent: ShapeId, name: SymbolId) !?ShapeId {
-        const t = try self.add(mem, parent, .ivar(name)) orelse return null;
+        const edge: Edge = if (self.declIndexOf(parent, name)) |i| .typedIvar(i) else .ivar(name);
+        const t = try self.add(mem, parent, edge) orelse return null;
         return t.id;
+    }
+
+    fn declIndexOf(self: *const Self, id: ShapeId, name: SymbolId) ?u32 {
+        var cur = id;
+        while (self.at(cur).hasDecls()) : (cur = self.at(cur).parent) {
+            const i = self.at(cur).edge.declIndex() orelse continue;
+            if (self.decls.at(i).key.name == name) return i;
+        }
+        return null;
+    }
+
+    /// The ivar an edge adds, if it adds one.
+    pub fn nameOf(self: *const Self, edge: Edge) ?SymbolId {
+        if (edge.typedIvarIndex()) |i| return self.decls.at(i).key.name;
+        return edge.plainName();
     }
 
     pub const Added = struct { id: ShapeId, created: bool };
 
-    /// One type-argument edge below `parent`, which is `root` or the edge before
-    /// it: an object is bound before it has any ivars. `created` says the edge is
-    /// new, which a class edge's caller needs to know.
-    pub fn transitionTypeArg(self: *Self, mem: Allocator, parent: ShapeId, edge: Edge) !?Added {
-        std.debug.assert(edge.isTypeArg());
-        std.debug.assert(parent == .root or self.at(parent).edge.isTypeArg());
+    /// One bound-type edge below `parent`, which has no ivars yet: an object is
+    /// bound before it has any. `created` says the edge is new, which a class
+    /// edge's caller needs to know.
+    pub fn transitionBoundType(self: *Self, mem: Allocator, parent: ShapeId, edge: Edge) !?Added {
+        std.debug.assert(edge.isBoundType());
+        std.debug.assert(self.at(parent).fieldCount() == 0);
         return self.add(mem, parent, edge);
+    }
+
+    /// One declaration edge below `parent`, which is `root` or another declaration:
+    /// they come before everything else on a path.
+    pub fn transitionDecl(self: *Self, mem: Allocator, parent: ShapeId, key: Decl.Key) !?ShapeId {
+        std.debug.assert(parent == .root or self.at(parent).edge.declIndex() != null);
+        const index = try self.decls.intern(mem, key) orelse return null;
+        const t = try self.add(mem, parent, .decl(index)) orelse return null;
+        return t.id;
     }
 
     fn add(self: *Self, mem: Allocator, parent: ShapeId, edge: Edge) !?Added {
@@ -269,8 +428,9 @@ pub const ShapeTree = struct {
         // `field_count` is a u8, so a shape 255 ivars deep stops here and the
         // caller goes complex
         const p = self.at(parent);
-        const typearg = edge.isTypeArg();
-        if (!typearg and p.field_count == std.math.maxInt(u8)) return null;
+        const slotless = !edge.takesSlot();
+        const bound_type = edge.isBoundType();
+        if (!slotless and p.fieldCount() == std.math.maxInt(u8)) return null;
         const n = self.next.raw;
         if (n >= self.limit) return null;
 
@@ -283,9 +443,12 @@ pub const ShapeTree = struct {
         self.arena[n] = .{
             .edge = edge,
             .parent = parent,
-            .field_count = if (typearg) p.field_count else p.field_count + 1,
+            .path = .{
+                .field_count = if (slotless) p.fieldCount() else p.fieldCount() + 1,
+                .bound_types_node = if (bound_type) id else p.boundTypesNode(),
+                .has_decls = p.hasDecls() or edge.kind == .decl,
+            },
         };
-        self.arena[n].setTypeArgsNode(if (typearg) id else p.typeArgsNode());
         self.next.store(n + 1, .release);
         if (index) |x| {
             self.put(x, id);
@@ -296,22 +459,31 @@ pub const ShapeTree = struct {
         return .{ .id = id, .created = true };
     }
 
-    /// The type arguments objects of shape `id` were bound with, in order, or an
-    /// empty slice when they weren't. Null when `out` is too short.
-    pub fn typeArgs(self: *const Self, id: ShapeId, out: []TypeArg) ?[]TypeArg {
-        var cur = self.at(id).typeArgsNode();
+    /// The types objects of shape `id` were bound with, in order, or an empty slice
+    /// when they weren't. Null when `out` is too short.
+    pub fn boundTypes(self: *const Self, id: ShapeId, out: []BoundType) ?[]BoundType {
+        var cur = self.at(id).boundTypesNode();
         var n: usize = 0;
-        // Upward, each argument is its atoms edge, then its class edge if any.
-        while (cur != .none and cur != .root) {
-            const s = self.at(cur);
-            if (s.edge.typeArgAtomsOf()) |atoms| {
-                if (n == out.len) return null;
-                out[n] = .{ .atoms = atoms };
-                n += 1;
-            } else out[n - 1].type_id = s.edge.typeArgClassId().?;
-            cur = s.parent;
+        while (cur != .none and cur != .root) : (cur = self.at(cur).parent) {
+            const edge = self.at(cur).edge;
+            const bound: BoundType = switch (edge.kind) {
+                .bound_atoms => .{ .atoms = edge.boundAtomsOf().? },
+                .bound_class => .{
+                    .atoms = if (edge.boundClassOf().?.nilable) nil_atom else 0,
+                    .type_id = edge.boundClassOf().?.type_id,
+                },
+                // The class of the atoms edge just below it.
+                .bound_class_part => {
+                    out[n - 1].type_id = edge.payload;
+                    continue;
+                },
+                .decl, .ivar, .typed_ivar => break,
+            };
+            if (n == out.len) return null;
+            out[n] = bound;
+            n += 1;
         }
-        std.mem.reverse(TypeArg, out[0..n]);
+        std.mem.reverse(BoundType, out[0..n]);
         return out[0..n];
     }
 
@@ -319,6 +491,27 @@ pub const ShapeTree = struct {
         var it = self.fields(id);
         while (it.next()) |f| if (f.name == name) return f.slot;
         return null;
+    }
+
+    pub const Found = struct { slot: ?u8 = null, decl: ?*Decl = null };
+
+    /// `name`'s slot and its declared type, in one walk up from `id`. The walk ends
+    /// at the ivar's own edge once it has been written.
+    pub fn lookup(self: *const Self, id: ShapeId, name: SymbolId) Found {
+        var cur = id;
+        while (true) {
+            const s = self.at(cur);
+            if (s.parent == .none) return .{};
+            switch (s.edge.kind) {
+                .ivar => if (s.edge.plainName().? == name) return .{ .slot = s.fieldCount() - 1 },
+                .typed_ivar, .decl => {
+                    const d = self.decls.at(s.edge.payload);
+                    if (d.key.name == name) return .{ .slot = if (s.edge.kind == .typed_ivar) s.fieldCount() - 1 else null, .decl = d };
+                },
+                .bound_atoms, .bound_class, .bound_class_part => {},
+            }
+            cur = s.parent;
+        }
     }
 
     pub const Field = struct { name: SymbolId, slot: u8 };
@@ -337,7 +530,7 @@ pub const ShapeTree = struct {
                 const s = self.tree.at(self.cur);
                 if (s.parent == .none) return null;
                 self.cur = s.parent;
-                if (s.edge.name()) |n| return .{ .name = n, .slot = s.field_count - 1 };
+                if (self.tree.nameOf(s.edge)) |n| return .{ .name = n, .slot = s.fieldCount() - 1 };
             }
         }
     };
@@ -397,7 +590,7 @@ test "the root is offset 0, parentless, and has no fields" {
     const r = tree.at(.root);
     try testing.expectEqual(ShapeId.none, r.parent); // the only parentless shape
     try testing.expectEqual(ShapeId.none, r.firstChild());
-    try testing.expectEqual(0, r.field_count);
+    try testing.expectEqual(0, r.fieldCount());
 }
 
 test "the same (parent, name) always transitions to the same shape" {
@@ -415,7 +608,7 @@ test "the same (parent, name) always transitions to the same shape" {
     try testing.expectEqual(2, tree.count());
     try testing.expectEqual(Edge.ivar(x), tree.at(a).edge);
     try testing.expectEqual(ShapeId.root, tree.at(a).parent);
-    try testing.expectEqual(1, tree.at(a).field_count);
+    try testing.expectEqual(1, tree.at(a).fieldCount());
 }
 
 test "a second child spills to the edge map and both stay findable" {
@@ -439,8 +632,8 @@ test "a second child spills to the edge map and both stay findable" {
     try testing.expectEqual(null, tree.find(.root, .ivar(@fromBackingInt(@intCast(3)))));
 
     // Both are one field deep: they are siblings, not a chain.
-    try testing.expectEqual(1, tree.at(sx).field_count);
-    try testing.expectEqual(1, tree.at(sy).field_count);
+    try testing.expectEqual(1, tree.at(sx).fieldCount());
+    try testing.expectEqual(1, tree.at(sy).fieldCount());
 }
 
 const Transitioner = struct {
@@ -512,8 +705,8 @@ test "order of definition produces distinct shapes and distinct indices" {
     const yx = (try tree.transition(mem, (try tree.transition(mem, .root, y)).?, x)).?;
     try testing.expect(xy != yx);
 
-    try testing.expectEqual(2, tree.at(xy).field_count);
-    try testing.expectEqual(2, tree.at(yx).field_count);
+    try testing.expectEqual(2, tree.at(xy).fieldCount());
+    try testing.expectEqual(2, tree.at(yx).fieldCount());
 
     // ...and the indices are swapped between them, which is why an inline cache
     // has to key on the shape and not just the name.
@@ -526,23 +719,23 @@ test "order of definition produces distinct shapes and distinct indices" {
     try testing.expectEqual(null, tree.indexOf(xy, @fromBackingInt(@intCast(3))));
 }
 
-test "a type-argument edge takes no slot, so the ivars below it keep theirs" {
+test "a bound-type edge takes no slot, so the ivars below it keep theirs" {
     var tree = try ShapeTree.init();
     defer tree.deinit(testing.allocator);
     const mem = testing.allocator;
 
     const x: SymbolId = @fromBackingInt(@intCast(1));
     const ints = TypeSet.initMany(&.{ .fixnum, .bignum }).toBits();
-    const bound = (try tree.transitionTypeArg(mem, .root, .typeArgAtoms(ints))).?;
+    const bound = (try tree.transitionBoundType(mem, .root, .boundAtoms(ints))).?;
     try testing.expect(bound.created);
-    try testing.expectEqual(0, tree.at(bound.id).field_count);
-    try testing.expectEqual(null, tree.at(bound.id).edge.name());
+    try testing.expectEqual(0, tree.at(bound.id).fieldCount());
+    try testing.expectEqual(null, tree.nameOf(tree.at(bound.id).edge));
 
     const bound_x = (try tree.transition(mem, bound.id, x)).?;
     const plain_x = (try tree.transition(mem, .root, x)).?;
     try testing.expect(bound_x != plain_x);
     try testing.expectEqual(tree.indexOf(plain_x, x).?, tree.indexOf(bound_x, x).?);
-    try testing.expectEqual(1, tree.at(bound_x).field_count);
+    try testing.expectEqual(1, tree.at(bound_x).fieldCount());
 }
 
 test "type arguments read back in order from any shape below them" {
@@ -555,37 +748,46 @@ test "type arguments read back in order from any shape below them" {
     const nil = TypeSet.initOne(.nil).toBits();
 
     // `[Integer, Foo?]`, with `Foo` the class whose id is 812.
-    const first = (try tree.transitionTypeArg(mem, .root, .typeArgAtoms(ints))).?;
-    const class = (try tree.transitionTypeArg(mem, first.id, .typeArgClass(812))).?;
-    const last = (try tree.transitionTypeArg(mem, class.id, .typeArgAtoms(nil))).?;
-    try testing.expect(class.created);
+    const first = (try tree.transitionBoundType(mem, .root, .boundAtoms(ints))).?;
+    const last = (try tree.transitionBoundType(mem, first.id, .boundClass(812, true))).?;
+    try testing.expect(last.created);
     const with_x = (try tree.transition(mem, last.id, x)).?;
 
-    var buf: [4]TypeArg = undefined;
-    const args = tree.typeArgs(with_x, &buf).?;
+    var buf: [4]BoundType = undefined;
+    const args = tree.boundTypes(with_x, &buf).?;
     try testing.expectEqual(2, args.len);
-    try testing.expectEqual(TypeArg{ .atoms = ints }, args[0]);
-    try testing.expectEqual(TypeArg{ .atoms = nil, .type_id = 812 }, args[1]);
-    try testing.expectEqual(null, tree.typeArgs(with_x, buf[0..1]));
-    try testing.expectEqual(0, tree.typeArgs((try tree.transition(mem, .root, x)).?, &buf).?.len);
+    try testing.expectEqual(BoundType{ .atoms = ints }, args[0]);
+    try testing.expectEqual(BoundType{ .atoms = nil, .type_id = 812 }, args[1]);
+    try testing.expectEqual(null, tree.boundTypes(with_x, buf[0..1]));
+    try testing.expectEqual(0, tree.boundTypes((try tree.transition(mem, .root, x)).?, &buf).?.len);
 
     // The same arguments find the same shapes, which is all the interning there is.
-    const again = (try tree.transitionTypeArg(mem, first.id, .typeArgClass(812))).?;
-    try testing.expectEqual(class.id, again.id);
+    const again = (try tree.transitionBoundType(mem, first.id, .boundClass(812, true))).?;
+    try testing.expectEqual(last.id, again.id);
     try testing.expect(!again.created);
-    const other = (try tree.transitionTypeArg(mem, first.id, .typeArgClass(813))).?;
-    try testing.expect(other.id != class.id);
+    const other = (try tree.transitionBoundType(mem, first.id, .boundClass(813, true))).?;
+    try testing.expect(other.id != last.id);
+    const required = (try tree.transitionBoundType(mem, first.id, .boundClass(812, false))).?;
+    try testing.expect(required.id != last.id);
+
+    // `[Foo | Integer, Foo]`: only a class with other atoms takes two edges.
+    const part = (try tree.transitionBoundType(mem, .root, .boundClassPart(812))).?;
+    const mixed = (try tree.transitionBoundType(mem, part.id, .boundAtoms(ints))).?;
+    const plain = (try tree.transitionBoundType(mem, mixed.id, .boundClass(812, false))).?;
+    const two = tree.boundTypes(plain.id, &buf).?;
+    try testing.expectEqual(2, two.len);
+    try testing.expectEqual(BoundType{ .atoms = ints, .type_id = 812 }, two[0]);
+    try testing.expectEqual(BoundType{ .atoms = 0, .type_id = 812 }, two[1]);
 }
 
-test "fields skips type-argument edges" {
+test "fields skips bound-type edges" {
     var tree = try ShapeTree.init();
     defer tree.deinit(testing.allocator);
     const mem = testing.allocator;
 
     const x: SymbolId = @fromBackingInt(@intCast(1));
     const y: SymbolId = @fromBackingInt(@intCast(2));
-    const class = (try tree.transitionTypeArg(mem, .root, .typeArgClass(7))).?;
-    const bound = (try tree.transitionTypeArg(mem, class.id, .typeArgAtoms(0))).?;
+    const bound = (try tree.transitionBoundType(mem, .root, .boundClass(7, false))).?;
     const xy = (try tree.transition(mem, (try tree.transition(mem, bound.id, x)).?, y)).?;
 
     var it = tree.fields(xy);
@@ -595,6 +797,100 @@ test "fields skips type-argument edges" {
 
     var none = tree.fields(bound.id);
     try testing.expectEqual(null, none.next());
+}
+
+test "a declaration edge takes no slot and is found with the ivar's slot" {
+    var tree = try ShapeTree.init();
+    defer tree.deinit(testing.allocator);
+    const mem = testing.allocator;
+
+    const x: SymbolId = @fromBackingInt(@intCast(1));
+    const y: SymbolId = @fromBackingInt(@intCast(2));
+    const ints = TypeSet.initMany(&.{ .fixnum, .bignum }).toBits();
+    const dx = (try tree.transitionDecl(mem, .root, .{ .name = x, .atoms = ints })).?;
+    const dxy = (try tree.transitionDecl(mem, dx, .{ .name = y, .atoms = 0, .path = @fromBackingInt(@intCast(9)), .cref = 4 })).?;
+    try testing.expectEqual(0, tree.at(dxy).fieldCount());
+
+    const declared = tree.lookup(dxy, x);
+    try testing.expectEqual(null, declared.slot);
+    try testing.expectEqual(ints, declared.decl.?.key.atoms);
+
+    const with_y = (try tree.transition(mem, dxy, y)).?;
+    const both = (try tree.transition(mem, with_y, x)).?;
+    try testing.expectEqual(1, tree.lookup(both, x).slot.?);
+    try testing.expectEqual(ints, tree.lookup(both, x).decl.?.key.atoms);
+    try testing.expectEqual(0, tree.lookup(both, y).slot.?);
+    try testing.expectEqual(4, tree.lookup(both, y).decl.?.key.cref);
+    try testing.expectEqual(ShapeTree.Found{}, tree.lookup(both, @fromBackingInt(@intCast(3))));
+
+    // The ivar's own edge carries the declaration, so finding the slot finds it.
+    try testing.expectEqual(tree.decls.at(tree.at(both).edge.typedIvarIndex().?), tree.lookup(both, x).decl.?);
+    try testing.expect(tree.at(with_y).edge.typedIvarIndex() != null);
+    const z: SymbolId = @fromBackingInt(@intCast(3));
+    const with_z = (try tree.transition(mem, both, z)).?;
+    try testing.expectEqual(z, tree.at(with_z).edge.plainName().?);
+    try testing.expectEqual(2, tree.indexOf(with_z, z).?);
+    try testing.expectEqual(1, tree.indexOf(with_z, x).?);
+
+    // Undeclared, the same ivars keep the same slots.
+    const plain = (try tree.transition(mem, (try tree.transition(mem, .root, y)).?, x)).?;
+    try testing.expectEqual(1, tree.lookup(plain, x).slot.?);
+    try testing.expectEqual(null, tree.lookup(plain, x).decl);
+
+    var it = tree.fields(both);
+    try testing.expectEqual(ShapeTree.Field{ .name = x, .slot = 1 }, it.next().?);
+    try testing.expectEqual(ShapeTree.Field{ .name = y, .slot = 0 }, it.next().?);
+    try testing.expectEqual(null, it.next());
+}
+
+test "the same declarations in the same order share a shape" {
+    var tree = try ShapeTree.init();
+    defer tree.deinit(testing.allocator);
+    const mem = testing.allocator;
+
+    const x: SymbolId = @fromBackingInt(@intCast(1));
+    const ints = TypeSet.initMany(&.{ .fixnum, .bignum }).toBits();
+    const nil = TypeSet.initOne(.nil).toBits();
+    const a = (try tree.transitionDecl(mem, .root, .{ .name = x, .atoms = ints })).?;
+    const b = (try tree.transitionDecl(mem, .root, .{ .name = x, .atoms = ints })).?;
+    try testing.expectEqual(a, b);
+    try testing.expectEqual(1, tree.decls.next.load(.acquire));
+
+    const other = (try tree.transitionDecl(mem, .root, .{ .name = x, .atoms = nil })).?;
+    try testing.expect(other != a);
+    const scoped = (try tree.transitionDecl(mem, .root, .{ .name = x, .atoms = ints, .cref = 7 })).?;
+    try testing.expect(scoped != a);
+}
+
+test "type arguments below declarations read back without them" {
+    var tree = try ShapeTree.init();
+    defer tree.deinit(testing.allocator);
+    const mem = testing.allocator;
+
+    const x: SymbolId = @fromBackingInt(@intCast(1));
+    const ints = TypeSet.initMany(&.{ .fixnum, .bignum }).toBits();
+    const declared = (try tree.transitionDecl(mem, .root, .{ .name = x, .atoms = ints, .param = 0 })).?;
+    const bound = (try tree.transitionBoundType(mem, declared, .boundClass(812, false))).?;
+    const with_x = (try tree.transition(mem, bound.id, x)).?;
+
+    var buf: [4]BoundType = undefined;
+    const args = tree.boundTypes(with_x, &buf).?;
+    try testing.expectEqual(1, args.len);
+    try testing.expectEqual(BoundType{ .atoms = 0, .type_id = 812 }, args[0]);
+    try testing.expectEqual(0, tree.boundTypes(declared, &buf).?.len);
+    try testing.expectEqual(0, tree.lookup(with_x, x).decl.?.key.param);
+}
+
+test "a declaration's class is the first one resolved" {
+    var tree = try ShapeTree.init();
+    defer tree.deinit(testing.allocator);
+
+    const i = (try tree.decls.intern(testing.allocator, .{ .name = @fromBackingInt(@intCast(1)), .atoms = 0 })).?;
+    const d = tree.decls.at(i);
+    try testing.expectEqual(null, d.classId());
+    try testing.expectEqual(5, d.resolve(5));
+    try testing.expectEqual(5, d.resolve(6));
+    try testing.expectEqual(5, d.classId().?);
 }
 
 test "a shape stays 16 bytes" {
@@ -789,11 +1085,12 @@ pub fn primShapeWordOf(rt: *Runtime, obj: Value) RtError!Value {
     });
 }
 
-/// `Primitive.rb_shape_node(id)` -> `[edge_name, parent_id, field_count, typeargs,
-/// typearg]`, the tree node `id` names. The root has no edge and no parent, so both
-/// read as nil there, and a type-argument edge has no name. `typeargs` is the last
-/// type-argument node, nil on unbound shapes. `typearg` is what a type-argument edge
-/// adds: its class (or the class's id once it's collected), or its atoms.
+/// `Primitive.rb_shape_node(id)` -> `[edge_name, parent_id, field_count, bound_types,
+/// bound_type]`, the tree node `id` names. The root has no edge and no parent, so both
+/// read as nil there, and a bound-type edge has no name. `bound_types` is the last
+/// bound-type node, nil on unbound shapes. `bound_type` is what a bound-type edge
+/// adds: its atoms, or its class (the class's id once it's collected), in an Array
+/// with `:nil` when it takes nil too.
 pub fn primShapeNode(rt: *Runtime, id: Value) RtError!Value {
     const raw = id.toInt();
     if (raw < 0 or raw >= rt.shared.shapes.count()) {
@@ -803,21 +1100,29 @@ pub fn primShapeNode(rt: *Runtime, id: Value) RtError!Value {
     defer scope.release();
     const node = rt.shared.shapes.at(@fromBackingInt(@intCast(raw)));
     const is_root = node.parent == .none;
-    const name = if (is_root) null else node.edge.name();
-    const typearg = scope.holdRef(if (node.edge.typeArgClassId()) |type_id|
-        typeArgClass(rt, type_id) orelse Value.fromInt(type_id)
-    else if (node.edge.typeArgAtomsOf()) |atoms|
+    const name = if (is_root) null else rt.shared.shapes.nameOf(node.edge);
+    const nilable = if (node.edge.boundClassOf()) |c| c.nilable else false;
+    var bound_type = scope.holdRef(if (node.edge.boundClassId()) |type_id|
+        boundTypeClass(rt, type_id) orelse Value.fromInt(type_id)
+    else if (node.edge.boundAtomsOf()) |atoms|
         try atomNames(rt, atoms)
     else
         Value.qnil);
+    if (nilable) {
+        const nil_sym = try rt.intern("nil");
+        const pair = try RArray.init(rt, 2, rt.cArray);
+        pair.cast(RArray).pushPresized(rt.heap, bound_type.get());
+        pair.cast(RArray).pushPresized(rt.heap, Value.fromSymbolId(nil_sym));
+        bound_type = scope.holdRef(pair);
+    }
     const out = try RArray.init(rt, 5, rt.cArray);
-    // Read after the allocation, which can move the held `typearg`.
+    // Read after the allocation, which can move the held `bound_type`.
     const items = [_]Value{
         if (name) |n| Value.fromSymbolId(n) else Value.qnil,
         if (is_root) Value.qnil else Value.fromInt(@backingInt(node.parent)),
-        Value.fromInt(node.field_count),
-        if (node.typeArgsNode() == .none) Value.qnil else Value.fromInt(@backingInt(node.typeArgsNode())),
-        typearg.get(),
+        Value.fromInt(node.fieldCount()),
+        if (node.boundTypesNode() == .none) Value.qnil else Value.fromInt(@backingInt(node.boundTypesNode())),
+        bound_type.get(),
     };
     for (items) |v| out.cast(RArray).pushPresized(rt.heap, v);
     return out;
@@ -826,15 +1131,15 @@ pub fn primShapeNode(rt: *Runtime, id: Value) RtError!Value {
 const atom_bits = @bitSizeOf(TypeSet.Bits);
 const class_flag: i64 = 1 << (atom_bits + 30);
 
-/// A type argument as a Fixnum, what `gettypearg` gives a check: nothing to
+/// A type argument as a Fixnum, what `getboundtype` gives a check: nothing to
 /// allocate, nothing to root.
-pub fn typeArgValue(arg: TypeArg) Value {
+pub fn boundTypeValue(arg: BoundType) Value {
     var bits: i64 = arg.atoms;
     if (arg.type_id) |id| bits |= class_flag | (@as(i64, id) << atom_bits);
     return Value.fromInt(bits);
 }
 
-pub fn typeArgFromValue(v: Value) TypeArg {
+pub fn boundTypeFromValue(v: Value) BoundType {
     const bits = v.toInt();
     return .{
         .atoms = @intCast(bits & ((1 << atom_bits) - 1)),
@@ -843,37 +1148,37 @@ pub fn typeArgFromValue(v: Value) TypeArg {
 }
 
 /// The most type parameters a class can declare, so the most an object is bound with.
-pub const max_type_args = 16;
+pub const max_bound_types = 16;
 
 /// The type argument `recv` was bound with at `index`, or its class's fixed type
 /// there; nil when it has neither.
-pub fn typeArgOf(rt: *Runtime, recv: Value, index: u8) Value {
+pub fn boundTypeOf(rt: *Runtime, recv: Value, index: u8) Value {
     const RClass = @import("class.zig").RClass;
     if (!recv.isHeapObject()) return Value.qnil;
-    var buf: [max_type_args]TypeArg = undefined;
-    if (rt.shared.shapes.typeArgs(recv.header().shape().id, &buf)) |args| {
-        if (index < args.len) return typeArgValue(args[index]);
+    var buf: [max_bound_types]BoundType = undefined;
+    if (rt.shared.shapes.boundTypes(recv.header().shape().id, &buf)) |args| {
+        if (index < args.len) return boundTypeValue(args[index]);
     }
     const owner = RClass.typeParamsOwner(rt.classOf(recv)) orelse return Value.qnil;
     const fixed = owner.typeConstraint(index, .fixed) orelse return Value.qnil;
     const type_id = if (fixed.class) |k| k.cast(RClass).type_id else null;
     if (type_id != null and type_id.? > Edge.max_type_id) return Value.qnil;
-    return typeArgValue(.{ .atoms = fixed.atoms, .type_id = type_id });
+    return boundTypeValue(.{ .atoms = fixed.atoms, .type_id = type_id });
 }
 
-pub fn fitsTypeArg(rt: *const Runtime, val: Value, arg: TypeArg) bool {
+pub fn fitsBoundType(rt: *const Runtime, val: Value, arg: BoundType) bool {
     return TypeSet.atomIn(val, arg.atoms) or (arg.type_id != null and rt.isKindOfTypeId(val, arg.type_id.?));
 }
 
 /// The `TypeError` for a value that fits neither its declared type nor `arg`.
 /// Callers make it fatal.
-pub fn raiseTypeArgMismatch(rt: *Runtime, val: Value, atoms: TypeSet.Bits, class: ?Value, arg: TypeArg) RtError {
+pub fn raiseBoundTypeMismatch(rt: *Runtime, val: Value, atoms: TypeSet.Bits, class: ?Value, arg: BoundType) RtError {
     const scope = rt.newScope();
     defer scope.release();
     // Finding the class takes a lock that can wait out a collection.
     const v = scope.holdRef(val);
     const k = scope.holdRef(class orelse Value.qnil);
-    const named = if (class == null) (if (arg.type_id) |id| typeArgClass(rt, id) else null) else null;
+    const named = if (class == null) (if (arg.type_id) |id| boundTypeClass(rt, id) else null) else null;
     return rt.raiseDeclaredMismatch(v.get(), atoms | arg.atoms, if (class != null) k.get() else named);
 }
 
@@ -884,24 +1189,24 @@ pub const BindArg = struct {
 };
 
 /// The shape an object bound with `args` starts from, before it has any ivars.
-pub fn typeArgShape(rt: *Runtime, args: []const BindArg) RtError!ShapeId {
+pub fn boundTypeShape(rt: *Runtime, args: []const BindArg) RtError!ShapeId {
     const scope = rt.newScope();
     defer scope.release();
     // A step can allocate, so every class is held before the first one runs.
-    var held: [max_type_args]@TypeOf(scope.holdRef(Value.qnil)) = undefined;
+    var held: [max_bound_types]@TypeOf(scope.holdRef(Value.qnil)) = undefined;
     if (args.len > held.len) return rt.raisef(rt.eTypeError, "more than {d} type arguments", .{held.len});
     for (args, 0..) |a, i| held[i] = scope.holdRef(a.class orelse Value.qnil);
 
     var cur: ShapeId = .root;
     for (args, 0..) |a, i| {
-        cur = try typeArgStep(rt, cur, if (a.class != null) held[i].get() else null, a.atoms);
+        cur = try boundTypeStep(rt, cur, if (a.class != null) held[i].get() else null, a.atoms);
     }
     return cur;
 }
 
-/// Type argument `index` of `count` for a fresh `obj`, from `bindtypearg`. The first
+/// Type argument `index` of `count` for a fresh `obj`, from `bindtype`. The first
 /// checks the count against what `obj`'s class declares.
-pub fn bindTypeArg(rt: *Runtime, obj_in: Value, class: ?Value, atoms: TypeSet.Bits, index: u8, count: u8) RtError!void {
+pub fn bindType(rt: *Runtime, obj_in: Value, class: ?Value, atoms: TypeSet.Bits, index: u8, count: u8) RtError!void {
     const RClass = @import("class.zig").RClass;
     const scope = rt.newScope();
     defer scope.release();
@@ -926,10 +1231,10 @@ pub fn bindTypeArg(rt: *Runtime, obj_in: Value, class: ?Value, atoms: TypeSet.Bi
     try checkConstraints(rt, cls, owner, index, class, atoms);
 
     const cur = obj.get().header().shape().id;
-    if (cur != .root and !rt.shared.shapes.at(cur).edge.isTypeArg()) {
+    if (cur != .root and !rt.shared.shapes.at(cur).edge.isBoundType()) {
         return rt.raisef(rt.eTypeError, "can't bind type arguments to an object that has instance variables", .{});
     }
-    const next = try typeArgStep(rt, cur, class, atoms);
+    const next = try boundTypeStep(rt, cur, class, atoms);
     // Read after the step, which can allocate.
     const h = obj.get().header();
     h.setShape(h.shape().withId(next));
@@ -987,41 +1292,46 @@ fn raiseConstraint(rt: *Runtime, cls: *@import("class.zig").RClass, owner: *@imp
     });
 }
 
-/// One argument's edges below `parent`: its class's, if it names one, then its atoms'.
-fn typeArgStep(rt: *Runtime, parent: ShapeId, class_in: ?Value, atoms: TypeSet.Bits) RtError!ShapeId {
-    var cur = parent;
-    if (class_in) |class| {
-        if (!class.isClass() and !class.isModule()) return rt.raisef(rt.eTypeError, "a type argument names a {s}, not a class or module", .{rt.nameOfClassOf(class)});
-        const type_id = class.cast(@import("class.zig").RClass).type_id;
-        if (type_id > Edge.max_type_id) return rt.raisef(rt.eTypeError, "too many classes for a type argument", .{});
-        const t = try rt.shared.shapes.transitionTypeArg(rt.mem, cur, .typeArgClass(type_id)) orelse return error.NotImplemented;
-        cur = t.id;
-        if (t.created) try rememberTypeArgClass(rt, class);
-    }
-    const t = try rt.shared.shapes.transitionTypeArg(rt.mem, cur, .typeArgAtoms(atoms)) orelse return error.NotImplemented;
-    return t.id;
+/// One bound type's edge below `parent`, or its two when it's a class with atoms
+/// other than nil.
+fn boundTypeStep(rt: *Runtime, parent: ShapeId, class_in: ?Value, atoms: TypeSet.Bits) RtError!ShapeId {
+    const shapes = &rt.shared.shapes;
+    const class = class_in orelse {
+        const t = try shapes.transitionBoundType(rt.mem, parent, .boundAtoms(atoms)) orelse return error.NotImplemented;
+        return t.id;
+    };
+    if (!class.isClass() and !class.isModule()) return rt.raisef(rt.eTypeError, "a type argument names a {s}, not a class or module", .{rt.nameOfClassOf(class)});
+    const type_id = class.cast(@import("class.zig").RClass).type_id;
+    if (type_id > Edge.max_type_id) return rt.raisef(rt.eTypeError, "too many classes for a type argument", .{});
+    const whole = atoms & ~nil_atom == 0;
+    const edge: Edge = if (whole) .boundClass(type_id, atoms != 0) else .boundClassPart(type_id);
+    const t = try shapes.transitionBoundType(rt.mem, parent, edge) orelse return error.NotImplemented;
+    if (t.created) try rememberBoundTypeClass(rt, class);
+    if (whole) return t.id;
+    const rest = try shapes.transitionBoundType(rt.mem, t.id, .boundAtoms(atoms)) orelse return error.NotImplemented;
+    return rest.id;
 }
 
-pub fn rememberTypeArgClass(rt: *Runtime, class: Value) RtError!void {
+pub fn rememberBoundTypeClass(rt: *Runtime, class: Value) RtError!void {
     const scope = rt.newScope();
     defer scope.release();
     // Held first: taking the lock can wait out a collection.
     const c = scope.holdRef(class);
     rt.lockHierarchy();
     defer rt.unlockHierarchy();
-    if (!rt.shared.typearg_classes.isHeapObject()) {
-        rt.shared.typearg_classes = try WeakList.initDefault(rt);
+    if (!rt.shared.bound_type_classes.isHeapObject()) {
+        rt.shared.bound_type_classes = try WeakList.initDefault(rt);
     }
-    rt.shared.typearg_classes = try WeakList.append(rt, rt.shared.typearg_classes, c.get());
+    rt.shared.bound_type_classes = try WeakList.append(rt, rt.shared.bound_type_classes, c.get());
 }
 
-/// The class a type-argument edge names, for an error. A linear search: it only
+/// The class a bound-type edge names, for an error. A linear search: it only
 /// runs when a check has already failed.
-pub fn typeArgClass(rt: *Runtime, type_id: u32) ?Value {
+pub fn boundTypeClass(rt: *Runtime, type_id: u32) ?Value {
     rt.lockHierarchy();
     defer rt.unlockHierarchy();
-    if (!rt.shared.typearg_classes.isHeapObject()) return null;
-    for (rt.shared.typearg_classes.cast(WeakList).slots()) |c| {
+    if (!rt.shared.bound_type_classes.isHeapObject()) return null;
+    for (rt.shared.bound_type_classes.cast(WeakList).slots()) |c| {
         if (c.isHeapObject() and c.cast(@import("class.zig").RClass).type_id == type_id) return c;
     }
     return null;

@@ -98,8 +98,8 @@ pub const InstructionName = enum {
     getclassiv,
     getivtype,
     getselfivtype,
-    gettypearg,
-    getselftypearg,
+    getboundtype,
+    getselfboundtype,
     setclassiv,
     cond,
     jump,
@@ -138,7 +138,7 @@ pub const InstructionName = enum {
     tst,
     istype,
     isbuiltin,
-    bindtypearg,
+    bindtype,
     guardtype,
     demote,
     checktype,
@@ -470,13 +470,13 @@ pub const Instruction = union(InstructionName) {
 
     /// The type argument `recv` was bound with at position `index`, nil when it
     /// wasn't bound. Only `checkdecl` and `checkivar` read it.
-    gettypearg: struct {
+    getboundtype: struct {
         recv: *Insn,
         index: u8,
     },
 
-    /// `gettypearg` on the frame's `self`.
-    getselftypearg: struct {
+    /// `getboundtype` on the frame's `self`.
+    getselfboundtype: struct {
         index: u8,
     },
 
@@ -666,8 +666,8 @@ pub const Instruction = union(InstructionName) {
     },
 
     /// Type argument `index` of `count` for a fresh `obj`, `Box.new #: Box[...]`:
-    /// moves its shape one argument down the type-argument edges.
-    bindtypearg: struct {
+    /// moves its shape one argument down the bound-type edges.
+    bindtype: struct {
         obj: *Insn,
         class: ?*Insn = null,
         atoms: TypeSet,
@@ -708,8 +708,8 @@ pub const Instruction = union(InstructionName) {
         in: *Insn,
         types: TypeSet,
         class: ?*Insn = null,
-        /// A `gettypearg`, which also passes, or passes anything when nil.
-        typearg: ?*Insn = null,
+        /// A `getboundtype`, which also passes, or passes anything when nil.
+        bound_type: ?*Insn = null,
     },
 
     /// `checkdecl` against a `getivtype`, which passes anything when nil. `recv`
@@ -938,7 +938,7 @@ pub const Instruction = union(InstructionName) {
             .getiv, .getselfiv => Effect.readOnly(.Heap),
             .getclassiv => Effect.readOnly(.Heap),
             .getivtype => Effect.readOnly(.Heap),
-            .gettypearg, .getselftypearg, .getselfivtype => Effect.readOnly(.Heap),
+            .getboundtype, .getselfboundtype, .getselfivtype => Effect.readOnly(.Heap),
             .aget => Effect.readOnly(.Heap),
             .alen => Effect.readOnly(.Heap),
 
@@ -965,7 +965,7 @@ pub const Instruction = union(InstructionName) {
             .istype => |x| if (x.class == null) .Empty else Effect.readOnly(.Heap),
             .isbuiltin => Effect.readOnly(.Heap),
             // Changes the object's shape, and raises on a count the class doesn't declare.
-            .bindtypearg => .{ .read = .{ .b = effect.bits.Heap }, .write = .{ .b = effect.bits.Heap | effect.bits.Raise | effect.bits.Allocator } },
+            .bindtype => .{ .read = .{ .b = effect.bits.Heap }, .write = .{ .b = effect.bits.Heap | effect.bits.Raise | effect.bits.Allocator } },
 
             // Defining a method allocates the entry and can `Raise` — FrozenError
             // on a frozen class, and the `method_added` hook is arbitrary Ruby, so

@@ -26,7 +26,7 @@ pub const Shared = struct {
     symbols: symbol.SymbolTable = .{ .preset = &symbol.builtin_preset },
     shapes: ShapeTree,
     // A `WeakList` of the classes used in the shape tree.
-    typearg_classes: Value = Value.absent,
+    bound_type_classes: Value = Value.absent,
 
     profiler: ?*Profiler = null,
 

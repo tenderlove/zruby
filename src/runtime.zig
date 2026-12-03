@@ -2465,9 +2465,7 @@ pub const Runtime = struct {
             return rt.newString(mt_val.cast(RMethodType).format(rt, &buf));
         }
 
-        if (!target.isClass() and !target.isModule()) {
-            return rt.raisef(rt.eTypeError, "expected Class, Module, Method, or UnboundMethod, got {s}", .{rt.nameOfClassOf(target)});
-        }
+        if (!target.isClass() and !target.isModule()) return rt.boundTypesOf(target);
 
         const scope = rt.newScope();
         defer scope.release();
@@ -2512,6 +2510,38 @@ pub const Runtime = struct {
         const k_methods = Value.fromSymbolId(try rt.intern("methods"));
         _ = try RHash.hashAset(rt, out.get(), k_ivars, ivars.get());
         _ = try RHash.hashAset(rt, out.get(), k_methods, methods.get());
+        return out.get();
+    }
+
+    /// `{bound_types: {K: "Symbol", V: nil}}`: what each type parameter of
+    /// `target`'s class is bound to on it, nil for one that takes anything.
+    fn boundTypesOf(rt: *Runtime, target: Value) Error!Value {
+        const shape = @import("shape.zig");
+        const scope = rt.newScope();
+        defer scope.release();
+        const tgt = scope.holdRef(target);
+        const out = scope.holdRef(try RHash.init(rt, 1, rt.cHash));
+        const bound = scope.holdRef(try RHash.init(rt, 0, rt.cHash));
+
+        var i: u8 = 0;
+        // The class is read again every time round: making a String allocates.
+        while (RClass.typeParamsOwner(rt.classOf(tgt.get()))) |owner| : (i += 1) {
+            if (i >= owner.typeParamNames().len) break;
+            const param = owner.typeParamNames()[i];
+            const encoded = shape.boundTypeOf(rt, tgt.get(), i);
+            var name = Value.qnil;
+            if (!encoded.isNil()) {
+                const bt = shape.boundTypeFromValue(encoded);
+                const class = if (bt.type_id) |id| shape.boundTypeClass(rt, id) else null;
+                var buf: [512]u8 = undefined;
+                const any = bt.type_id == null and bt.atoms == object.TypeSet.top.toBits();
+                name = try rt.newString(if (any) "untyped" else object.TypeSet.declaredName(&buf, bt.atoms, class));
+            }
+            _ = try RHash.hashAset(rt, bound.get(), param, name);
+        }
+
+        const key = Value.fromSymbolId(try rt.intern("bound_types"));
+        _ = try RHash.hashAset(rt, out.get(), key, bound.get());
         return out.get();
     }
 
@@ -3687,7 +3717,7 @@ test "the first ivar is embedded, and rebinding it does not advance the shape" {
         \\ o.instance_variable_set(:@a, 2)
         \\ again = RubyVM::Shape.of(o)
         \\ [first.storage, first.field_count, first.edge_name,
-        \\  first.id == again.id, o.instance_variable_get(:@a), first.typeargs]
+        \\  first.id == again.id, o.instance_variable_get(:@a), first.bound_types]
     )).cast(RArray);
 
     try testing.expectEqual(Value.fromSymbolId(try vm.intern("embedded")), try out.get(0));
@@ -3698,7 +3728,7 @@ test "the first ivar is embedded, and rebinding it does not advance the shape" {
     try testing.expectEqual(Value.qnil, try out.get(5));
 }
 
-test "a type-argument shape names its class by id, and the id finds the class again" {
+test "a bound-type shape names its class by id, and the id finds the class again" {
     const shape = @import("shape.zig");
     const mem = testing.allocator;
     const vm = try Process.init(mem);
@@ -3708,26 +3738,26 @@ test "a type-argument shape names its class by id, and the id finds the class ag
     const ints = object.TypeSet.initMany(&.{ .fixnum, .bignum }).toBits();
     const nil = object.TypeSet.initOne(.nil).toBits();
     // `[Integer, TFoo?]`
-    const bound = try shape.typeArgShape(rt, &.{
+    const bound = try shape.boundTypeShape(rt, &.{
         .{ .atoms = ints },
         .{ .atoms = nil, .class = try vm.evalString(mem, "class TFoo; end; TFoo") },
     });
-    try testing.expectEqual(bound, try shape.typeArgShape(rt, &.{
+    try testing.expectEqual(bound, try shape.boundTypeShape(rt, &.{
         .{ .atoms = ints },
         .{ .atoms = nil, .class = try vm.evalString(mem, "TFoo") },
     }));
 
     _ = try vm.evalString(mem, "GC.start");
     const foo = try vm.evalString(mem, "TFoo");
-    try testing.expectEqual(foo, shape.typeArgClass(rt, foo.cast(RClass).type_id).?);
-    try testing.expectEqual(null, shape.typeArgClass(rt, foo.cast(RClass).type_id + 1_000_000));
+    try testing.expectEqual(foo, shape.boundTypeClass(rt, foo.cast(RClass).type_id).?);
+    try testing.expectEqual(null, shape.boundTypeClass(rt, foo.cast(RClass).type_id + 1_000_000));
 
     var src: [256]u8 = undefined;
     const out = try vm.evalString(mem, try std.fmt.bufPrint(&src,
         \\ s = RubyVM::Shape.find_by_id({d})
-        \\ [s.typeargs == s.id, s.edge_name, s.field_count, s.typearg, s.parent.typearg, s.parent.parent.typearg].inspect
+        \\ [s.bound_types == s.id, s.edge_name, s.field_count, s.bound_type, s.parent.bound_type, s.parent.parent.bound_type].inspect
     , .{@backingInt(bound)}));
-    try testing.expectEqualStrings("[true, nil, 0, [:nil], TFoo, [:fixnum, :bignum]]", out.cast(RString).slice());
+    try testing.expectEqualStrings("[true, nil, 0, [TFoo, :nil], [:fixnum, :bignum], nil]", out.cast(RString).slice());
 }
 
 test "the second ivar spills, and takes the first with it" {

@@ -63,7 +63,7 @@ fn collectShapeIvars(rt: *Runtime, v: Value, out: *std.ArrayList(IvarEntry)) !vo
     if (!v.isHeapObject()) return;
     const sw = v.header().shape();
     if (sw.id == .root or sw.layout == .none) return;
-    const count = rt.shared.shapes.at(sw.id).field_count;
+    const count = rt.shared.shapes.at(sw.id).fieldCount();
     if (count == 0) return;
     const id_E = try rt.intern("E");
     const id_encoding = try rt.intern("encoding");

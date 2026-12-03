@@ -1683,8 +1683,8 @@ pub const Compiler = struct {
     }
 
     /// The arguments, block and dispatch of a call whose receiver is already compiled.
-    /// `typeargs` are what a `new` binds, from `typedNew`.
-    fn compileCallWithReceiver(cc: *Compiler, scope: *Scope, node: *const c.pm_call_node_t, recv_op: Scope.Receiver, is_self_call: bool, typeargs: ?rbs.TypeApplication) !*Insn {
+    /// `bound_types` are what a `new` binds, from `typedNew`.
+    fn compileCallWithReceiver(cc: *Compiler, scope: *Scope, node: *const c.pm_call_node_t, recv_op: Scope.Receiver, is_self_call: bool, bound_types: ?rbs.TypeApplication) !*Insn {
         var flags: ir.CallFlags = .{ .self_call = is_self_call };
 
         // `x.y = v` / `a[i] = v` returns `v` regardless of writer returns.
@@ -1744,7 +1744,7 @@ pub const Compiler = struct {
         }
 
         if (block_op == null) {
-            if (try cc.optNew(scope, recv_op, name, params.items, flags, typeargs)) |obj| return assigned orelse obj;
+            if (try cc.optNew(scope, recv_op, name, params.items, flags, bound_types)) |obj| return assigned orelse obj;
         }
 
         if (is_self_call and block_op == null and !flags.super and !flags.has_splat and
@@ -1825,7 +1825,7 @@ pub const Compiler = struct {
     /// `recv.new(args)` as `allocate` and a call to `initialize` when `new` is the
     /// builtin `Class#new`, which leaves its frame out. Any other `new` is called.
     /// Never with a block: a `break` in it is the value of the whole `new`.
-    fn optNew(cc: *Compiler, scope: *Scope, recv_op: Scope.Receiver, name: []const u8, params: []const *Insn, flags: ir.CallFlags, typeargs: ?rbs.TypeApplication) !?*Insn {
+    fn optNew(cc: *Compiler, scope: *Scope, recv_op: Scope.Receiver, name: []const u8, params: []const *Insn, flags: ir.CallFlags, bound_types: ?rbs.TypeApplication) !?*Insn {
         if (!std.mem.eql(u8, name, "new") or flags.super) return null;
         const recv = switch (recv_op) {
             .self => try scope.readSelf(),
@@ -1841,10 +1841,10 @@ pub const Compiler = struct {
         scope.setCurrentBlock(fast);
         const obj = try scope.pushAllocate(recv);
         // Bound before `initialize`, so its writes are checked against them.
-        if (typeargs) |app| for (app.args, 0..) |arg, i| {
+        if (bound_types) |app| for (app.args, 0..) |arg, i| {
             const check = arg orelse rbs.Check{ .atoms = .top };
             const class = if (check.class) |path| try cc.annotationConstant(scope, path) else null;
-            _ = try scope.pushBindTypeArg(obj, class, check.atoms, @intCast(i), @intCast(app.args.len));
+            _ = try scope.pushBindType(obj, class, check.atoms, @intCast(i), @intCast(app.args.len));
         };
         // What `Primitive.send` makes: `initialize` is private, and whatever the
         // object's class defines.
@@ -1858,9 +1858,9 @@ pub const Compiler = struct {
         try scope.pushJump(done);
 
         scope.setCurrentBlock(slow);
-        const own_new = comptime primitive.indexOf(&primitive.table, "rb_typeargs_own_new").?;
-        const called = if (typeargs != null)
-            try scope.pushInvokeBuiltin(own_new, "rb_typeargs_own_new", &.{recv})
+        const own_new = comptime primitive.indexOf(&primitive.table, "rb_bound_types_own_new").?;
+        const called = if (bound_types != null)
+            try scope.pushInvokeBuiltin(own_new, "rb_bound_types_own_new", &.{recv})
         else
             try scope.pushSend(recv_op, name, params, null, flags);
         try scope.pushJump(done);
@@ -3630,8 +3630,8 @@ pub const Compiler = struct {
 
     fn checkDeclared(cc: *Compiler, scope: *Scope, val: *Insn, check: rbs.Check) !*Insn {
         const class = if (check.class) |path| try cc.annotationConstant(scope, path) else null;
-        const typearg = if (check.param) |i| try scope.pushGetSelfTypeArg(i) else null;
-        return scope.pushCheckDecl(val, check.atoms, class, typearg);
+        const bound_type = if (check.param) |i| try scope.pushGetSelfBoundType(i) else null;
+        return scope.pushCheckDecl(val, check.atoms, class, bound_type);
     }
 
     /// A class path from an annotation, looked up when the check runs, the way the
@@ -6621,8 +6621,8 @@ test "a #: after new binds one type argument at a time before initialize" {
     );
     defer cfg.deinit();
     // `y`'s binds nothing and `z`'s isn't a `new`.
-    try testing.expectEqual(2, countInsn(cfg, .bindtypearg));
-    try testing.expect(findInsn(cfg, .bindtypearg).?.data.bindtypearg.class == null);
+    try testing.expectEqual(2, countInsn(cfg, .bindtype));
+    try testing.expect(findInsn(cfg, .bindtype).?.data.bindtype.class == null);
 }
 
 test "a call to new tests for the builtin Class#new and inlines it" {

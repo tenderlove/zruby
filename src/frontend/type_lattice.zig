@@ -353,7 +353,7 @@ fn transfer(insn: *Insn, types: []const TypeSet, returns: ReturnTable, bind: Bin
         // A kind of a class can have any layout, so only a check without one narrows.
         .checkdecl => |x| {
             const in = types[x.in.resolve().id];
-            return if (x.class == null and x.typearg == null) in.intersect(x.types) else in;
+            return if (x.class == null and x.bound_type == null) in.intersect(x.types) else in;
         },
         .checkivar => |x| return types[x.in.resolve().id],
         .checkselfivar => |x| return types[x.in.resolve().id],
@@ -378,7 +378,7 @@ fn transfer(insn: *Insn, types: []const TypeSet, returns: ReturnTable, bind: Bin
         .define_class,
         .define_sclass,
         .checkblock,
-        .bindtypearg,
+        .bindtype,
         .blockself,
         .invokeblock,
         .getparam,
@@ -396,8 +396,8 @@ fn transfer(insn: *Insn, types: []const TypeSet, returns: ReturnTable, bind: Bin
         .setclassiv,
         .getivtype,
         .getselfivtype,
-        .gettypearg,
-        .getselftypearg,
+        .getboundtype,
+        .getselfboundtype,
         .cond,
         .jump,
         .leave,
@@ -428,7 +428,7 @@ pub fn checkTypes(mem: std.mem.Allocator, rpo: []const *BasicBlock, types: []con
         var it = bb.instructionIter(.{});
         while (it.next()) |insn| {
             switch (insn.data) {
-                .checkdecl => |x| if (x.class == null and x.typearg == null) {
+                .checkdecl => |x| if (x.class == null and x.bound_type == null) {
                     const in = types[x.in.resolve().id];
                     if (!in.isBottom() and in.intersect(x.types).isBottom()) {
                         var exp_buf: [256]u8 = undefined;

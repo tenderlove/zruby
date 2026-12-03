@@ -1290,7 +1290,7 @@ pub const RString = extern struct {
     fn strDup(rt: *Runtime, recv: Value) Error!Value {
         const shape = recv.header().shape();
         const bare = rt.realClassOf(recv) == rt.cString and
-            (shape.layout == .none or rt.shared.shapes.at(shape.id).field_count == 0);
+            (shape.layout == .none or rt.shared.shapes.at(shape.id).fieldCount() == 0);
         if (bare) return strCopy(rt, recv);
         const id = try rt.intern("initialize_dup");
         const scope = rt.newScope();

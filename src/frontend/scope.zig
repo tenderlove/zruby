@@ -913,8 +913,8 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .guardtype = .{ .in = in, .types = types } });
     }
 
-    pub fn pushBindTypeArg(self: *Scope, obj: *Insn, class: ?*Insn, atoms: TypeSet, index: u8, count: u8) !*Insn {
-        return try self.pushInsn(.{ .bindtypearg = .{ .obj = obj, .class = class, .atoms = atoms, .index = index, .count = count } });
+    pub fn pushBindType(self: *Scope, obj: *Insn, class: ?*Insn, atoms: TypeSet, index: u8, count: u8) !*Insn {
+        return try self.pushInsn(.{ .bindtype = .{ .obj = obj, .class = class, .atoms = atoms, .index = index, .count = count } });
     }
 
     pub fn pushIsBuiltin(self: *Scope, recv: *Insn, name: []const u8, owner: ir.BuiltinOwner) !*Insn {
@@ -933,20 +933,20 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .demote = .{ .in = in } });
     }
 
-    pub fn pushCheckDecl(self: *Scope, in: *Insn, types: TypeSet, class: ?*Insn, typearg: ?*Insn) !*Insn {
-        return try self.pushInsn(.{ .checkdecl = .{ .in = in, .types = types, .class = class, .typearg = typearg } });
+    pub fn pushCheckDecl(self: *Scope, in: *Insn, types: TypeSet, class: ?*Insn, bound_type: ?*Insn) !*Insn {
+        return try self.pushInsn(.{ .checkdecl = .{ .in = in, .types = types, .class = class, .bound_type = bound_type } });
     }
 
     pub fn pushCheckIvar(self: *Scope, in: *Insn, ivtype: *Insn, recv: *Insn) !*Insn {
         return try self.pushInsn(.{ .checkivar = .{ .in = in, .ivtype = ivtype, .recv = recv } });
     }
 
-    pub fn pushGetTypeArg(self: *Scope, recv: *Insn, index: u8) !*Insn {
-        return try self.pushInsn(.{ .gettypearg = .{ .recv = recv, .index = index } });
+    pub fn pushGetBoundType(self: *Scope, recv: *Insn, index: u8) !*Insn {
+        return try self.pushInsn(.{ .getboundtype = .{ .recv = recv, .index = index } });
     }
 
-    pub fn pushGetSelfTypeArg(self: *Scope, index: u8) !*Insn {
-        return try self.pushInsn(.{ .getselftypearg = .{ .index = index } });
+    pub fn pushGetSelfBoundType(self: *Scope, index: u8) !*Insn {
+        return try self.pushInsn(.{ .getselfboundtype = .{ .index = index } });
     }
 
     pub fn pushGetSelfIvarType(self: *Scope, name: []const u8) !*Insn {

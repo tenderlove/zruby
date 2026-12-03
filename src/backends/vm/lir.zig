@@ -136,10 +136,10 @@ pub const LirInsn = union(enum) {
     eql: struct { dst: Reg, lhs: Reg, rhs: Reg },
     istype: struct { dst: Reg, src: Reg, class: ?Reg = null, types: object.TypeSet },
     isbuiltin: struct { dst: Reg, recv: Reg, name: []const u8, owner: ir.BuiltinOwner },
-    bindtypearg: struct { obj: Reg, class: ?Reg = null, atoms: object.TypeSet, index: u8, count: u8 },
+    bindtype: struct { obj: Reg, class: ?Reg = null, atoms: object.TypeSet, index: u8, count: u8 },
     checktype: struct { dst: Reg, src: Reg, types: object.TypeSet },
     checkcmp: struct { dst: Reg, src: Reg, lhs: Reg, rhs: Reg },
-    checkdecl: struct { dst: Reg, src: Reg, class: ?Reg, typearg: ?Reg = null, types: object.TypeSet },
+    checkdecl: struct { dst: Reg, src: Reg, class: ?Reg, bound_type: ?Reg = null, types: object.TypeSet },
     checkivar: struct { dst: Reg, src: Reg, ivtype: Reg, recv: Reg },
     checkselfivar: struct { dst: Reg, src: Reg, ivtype: Reg },
     add: struct { dst: Reg, lhs: Reg, rhs: Reg },
@@ -199,8 +199,8 @@ pub const LirInsn = union(enum) {
     ldrivar: struct { dst: Reg, recv: Reg, name: []const u8 },
     ldrivtype: struct { dst: Reg, recv: Reg, name: []const u8 },
     ldrselfivtype: struct { dst: Reg, name: []const u8 },
-    ldrtypearg: struct { dst: Reg, recv: Reg, index: u8 },
-    ldrselftypearg: struct { dst: Reg, index: u8 },
+    ldrboundtype: struct { dst: Reg, recv: Reg, index: u8 },
+    ldrselfboundtype: struct { dst: Reg, index: u8 },
     /// `strivar` and `ldrivar` on the frame's `self`.
     strselfivar: struct { name: []const u8, src: Reg },
     ldrselfivar: struct { dst: Reg, name: []const u8 },
@@ -292,7 +292,7 @@ pub const LirInsn = union(enum) {
                 op.read(x.recv);
                 op.writes(x.dst);
             },
-            .bindtypearg => |x| {
+            .bindtype => |x| {
                 op.read(x.obj);
                 if (x.class) |k| op.read(k);
             },
@@ -368,7 +368,7 @@ pub const LirInsn = union(enum) {
             .checkdecl => |x| {
                 op.read(x.src);
                 if (x.class) |k| op.read(k);
-                if (x.typearg) |t| op.read(t);
+                if (x.bound_type) |t| op.read(t);
                 op.writes(x.dst);
             },
             .checkivar => |x| {
@@ -377,7 +377,7 @@ pub const LirInsn = union(enum) {
                 op.read(x.recv);
                 op.writes(x.dst);
             },
-            .ldrtypearg => |x| {
+            .ldrboundtype => |x| {
                 op.read(x.recv);
                 op.writes(x.dst);
             },
@@ -386,7 +386,7 @@ pub const LirInsn = union(enum) {
                 op.read(x.ivtype);
                 op.writes(x.dst);
             },
-            .ldrselftypearg => |x| op.writes(x.dst),
+            .ldrselfboundtype => |x| op.writes(x.dst),
             .ldrselfivtype => |x| op.writes(x.dst),
             .fixsign => |x| {
                 op.read(x.src);
@@ -1135,7 +1135,7 @@ const LirAssembler = struct {
                 .recv = try site.read(x.recv),
                 .name = x.name,
             } }),
-            .bindtypearg => |x| try self.append(mem, insn, .{ .bindtypearg = .{
+            .bindtype => |x| try self.append(mem, insn, .{ .bindtype = .{
                 .obj = try site.read(x.obj),
                 .class = if (x.class) |k| try site.read(k) else null,
                 .atoms = x.atoms,
@@ -1192,7 +1192,7 @@ const LirAssembler = struct {
                     .dst = dst,
                     .src = src,
                     .class = if (x.class) |k| try site.read(k) else null,
-                    .typearg = if (x.typearg) |t| try site.read(t) else null,
+                    .bound_type = if (x.bound_type) |t| try site.read(t) else null,
                     .types = x.types,
                 } });
             },
@@ -1206,12 +1206,12 @@ const LirAssembler = struct {
                     .recv = try site.read(x.recv),
                 } });
             },
-            .gettypearg => |x| try self.append(mem, insn, .{ .ldrtypearg = .{
+            .getboundtype => |x| try self.append(mem, insn, .{ .ldrboundtype = .{
                 .dst = site.write(insn),
                 .recv = try site.read(x.recv),
                 .index = x.index,
             } }),
-            .getselftypearg => |x| try self.append(mem, insn, .{ .ldrselftypearg = .{
+            .getselfboundtype => |x| try self.append(mem, insn, .{ .ldrselfboundtype = .{
                 .dst = site.write(insn),
                 .index = x.index,
             } }),
@@ -2871,7 +2871,7 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
                 try w.print(" or kind of ", .{});
                 try writeReg(k, w);
             }
-            if (x.typearg) |t| {
+            if (x.bound_type) |t| {
                 try w.print(" or type argument ", .{});
                 try writeReg(t, w);
             }
@@ -2885,13 +2885,13 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try w.print(", ", .{});
             try writeReg(x.recv, w);
         },
-        .ldrtypearg => |x| {
+        .ldrboundtype => |x| {
             try writeReg(x.dst, w);
             try w.print(", ", .{});
             try writeReg(x.recv, w);
             try w.print(", {d}", .{x.index});
         },
-        .ldrselftypearg => |x| {
+        .ldrselfboundtype => |x| {
             try writeReg(x.dst, w);
             try w.print(", {d}", .{x.index});
         },
@@ -3117,7 +3117,7 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try writeReg(x.recv, w);
             try w.print(" (\"{s}\")", .{x.name});
         },
-        .bindtypearg => |x| {
+        .bindtype => |x| {
             try writeReg(x.obj, w);
             if (x.class) |k| {
                 try w.print(", ", .{});
@@ -3551,7 +3551,7 @@ test "declared-type checks on self read it from the frame" {
     defer compiled.deinit(allocator);
     const insns = compiled.insns;
 
-    _ = try indexOf(insns, .ldrselftypearg);
+    _ = try indexOf(insns, .ldrselfboundtype);
     _ = try indexOf(insns, .ldrselfivtype);
     _ = try indexOf(insns, .checkselfivar);
     try std.testing.expectError(error.TagNotFound, indexOf(insns, .ldrself));

@@ -575,7 +575,7 @@ pub const Value = enum(u64) {
             const next = try rt.shared.shapes.transition(rt.mem, obj.ptr().shape().id, name) orelse
                 return error.NotImplemented; // the shape budget is spent: go complex (§6)
             advance_to = next;
-            break :blk rt.shared.shapes.at(next).field_count - 1;
+            break :blk rt.shared.shapes.at(next).fieldCount() - 1;
         };
 
         try object.ensureFields(rt, obj, index);

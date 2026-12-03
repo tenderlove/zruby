@@ -502,8 +502,8 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
             try w.print("setselfiv {s}, ", .{i.name});
             try printOpnd(i.value, w);
         },
-        .bindtypearg => |i| {
-            try w.print("bindtypearg ", .{});
+        .bindtype => |i| {
+            try w.print("bindtype ", .{});
             try printOpnd(i.obj, w);
             if (i.class) |k| {
                 try w.print(", ", .{});
@@ -532,15 +532,15 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
             try w.print(", ", .{});
             try printOpnd(i.recv, w);
         },
-        .gettypearg => |i| {
+        .getboundtype => |i| {
             try printOpnd(insn, w);
-            try w.print(" = gettypearg ", .{});
+            try w.print(" = getboundtype ", .{});
             try printOpnd(i.recv, w);
             try w.print(", {d}", .{i.index});
         },
-        .getselftypearg => |i| {
+        .getselfboundtype => |i| {
             try printOpnd(insn, w);
-            try w.print(" = getselftypearg {d}", .{i.index});
+            try w.print(" = getselfboundtype {d}", .{i.index});
         },
         .getselfivtype => |i| {
             try printOpnd(insn, w);
@@ -575,7 +575,7 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
                 try w.print(", ", .{});
                 try printOpnd(k, w);
             }
-            if (comptime tag == .checkdecl) if (i.typearg) |t| {
+            if (comptime tag == .checkdecl) if (i.bound_type) |t| {
                 try w.print(", ", .{});
                 try printOpnd(t, w);
             };

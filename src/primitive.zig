@@ -327,7 +327,7 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_rescue_class", rescueClass, .initMany(&.{ .class, .module })),
     Builtin.of("rb_define_ivar_type", defineIvarType, .initOne(.nil)),
     Builtin.of("rb_define_type_params", defineTypeParams, .initOne(.nil)),
-    Builtin.of("rb_typeargs_own_new", typeArgsOwnNew, .top),
+    Builtin.of("rb_bound_types_own_new", boundTypesOwnNew, .top),
     Builtin.of("rb_define_method_type", defineMethodType, .initOne(.nil)),
     Builtin.of("rb_thread_spawn", @import("thread.zig").RThread.spawnPrimitive, .top),
     Builtin.of("rb_thread_join", @import("thread.zig").RThread.joinPrimitive, .top),
@@ -859,7 +859,7 @@ fn defineIvarType(rt: *Runtime, cls: Value, name: Value, atoms: Value, class_pat
 
 /// `Box.new #: Box[...]` on a class whose `new` is its own, which may not even
 /// allocate, so there is nothing to bind.
-fn typeArgsOwnNew(rt: *Runtime, cls: Value) Error!Value {
+fn boundTypesOwnNew(rt: *Runtime, cls: Value) Error!Value {
     var buf: [128]u8 = undefined;
     const name = if (cls.isClass()) cls.cast(@import("class.zig").RClass).class2name(&buf) else rt.nameOfClassOf(cls);
     return rt.raisef(rt.eTypeError, "can't bind type arguments: {s} defines its own `new`", .{name});
