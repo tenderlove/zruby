@@ -204,10 +204,7 @@ pub const RFiber = struct {
         const f: *Self = @ptrCast(words.ptr);
         f.* = .{
             .header = .{
-                .bits = .{
-                    .layout = .fiber,
-                    .shape = .{ .id = .root, .layout = .embedded, .capacity = 1 },
-                },
+                .bits = .embedded(.fiber, cls.get()),
                 .class = cls.get(),
             },
             .fields = Value.qundef,

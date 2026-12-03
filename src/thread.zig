@@ -47,10 +47,7 @@ pub const RThread = struct {
             const thread: *Self = @ptrCast(words.ptr);
             thread.* = .{
                 .header = .{
-                    .bits = .{
-                        .layout = .thread,
-                        .shape = .{ .id = .root, .layout = .embedded, .capacity = 1 },
-                    },
+                    .bits = .embedded(.thread, class),
                     .class = class,
                 },
                 .fields = Value.qundef,
@@ -65,10 +62,7 @@ pub const RThread = struct {
             const thread: *Self = @ptrCast(words.ptr);
             thread.* = .{
                 .header = .{
-                    .bits = .{
-                        .layout = .thread,
-                        .shape = .{ .id = .root, .layout = .embedded, .capacity = 1 },
-                    },
+                    .bits = .embedded(.thread, cls.get()),
                     .class = cls.get(),
                 },
                 .fields = Value.qundef,

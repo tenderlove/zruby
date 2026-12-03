@@ -1235,8 +1235,9 @@ pub fn bindType(rt: *Runtime, obj_in: Value, class: ?Value, atoms: TypeSet.Bits,
     }
     try checkConstraints(rt, cls, owner, index, class, atoms);
 
-    const cur = obj.get().header().shape().id;
-    if (cur != .root and !rt.shared.shapes.at(cur).edge.isBoundType()) {
+    var cur = obj.get().header().shape().id;
+    if (cur == .root) cur = rt.realClassOf(obj.get()).cast(RClass).startShape();
+    if (rt.shared.shapes.at(cur).fieldCount() != 0) {
         return rt.raisef(rt.eTypeError, "can't bind type arguments to an object that has instance variables", .{});
     }
     const next = try boundTypeStep(rt, cur, class, atoms);

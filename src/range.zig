@@ -27,10 +27,7 @@ pub const RRange = struct {
         const words = try rt.heap.allocCell(@sizeOf(RRange));
         const r: *RRange = @ptrCast(words.ptr);
         r.header = .{
-            .bits = .{
-                .layout = .range,
-                .shape = .{ .id = .root, .layout = .embedded, .capacity = 1 },
-            },
+            .bits = .embedded(.range, cls.get()),
             .class = cls.get(),
         };
         r.fields = Value.qundef;
@@ -90,10 +87,7 @@ pub const RRange = struct {
         const r: *RRange = @ptrCast(words.ptr);
         r.* = .{
             .header = .{
-                .bits = .{
-                    .layout = .range,
-                    .shape = .{ .id = .root, .layout = .embedded, .capacity = 1 },
-                },
+                .bits = .embedded(.range, cls.get()),
                 .class = cls.get(),
             },
             .fields = Value.qundef,

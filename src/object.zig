@@ -425,6 +425,12 @@ pub const ObjectHeader = extern struct {
         flags: u8 = 0,
         payload: Payload = .{ .raw = 0 },
         shape: ShapeWord = .{ .id = .root, .layout = .none },
+
+        /// For an object born with its one embedded field.
+        pub fn embedded(layout: Layout, klass: Value) Bits {
+            const start: ShapeId = if (klass.isHeapObject()) klass.cast(RClass).startShape() else .root;
+            return .{ .layout = layout, .shape = .{ .id = start, .layout = .embedded, .capacity = 1 } };
+        }
     };
 
     pub const Payload = bitpack union {
@@ -496,6 +502,10 @@ pub const ObjectHeader = extern struct {
     pub fn prepareFields(self: *ObjectHeader, rt: *Runtime) Error!void {
         if (self.shape().layout != .none) return;
 
+        if (self.shape().id == .root) {
+            const cls = rt.realClassOf(Value.fromHeapPtr(self));
+            if (cls.isHeapObject()) self.setShape(self.shape().withId(cls.cast(RClass).startShape()));
+        }
         switch (self.bits.layout) {
             .block => try @as(*RBlock, @ptrCast(self)).prepareFields(rt),
             .method => try @as(*RMethod, @ptrCast(self)).prepareFields(rt),
@@ -706,7 +716,7 @@ pub const RObject = struct {
         const obj: *RObject = @ptrCast(words.ptr);
         obj.* = .{ .header = .{ .bits = .{
             .layout = .object,
-            .shape = .{ .id = .root, .layout = .embedded, .capacity = room },
+            .shape = .{ .id = klass.cast(RClass).startShape(), .layout = .embedded, .capacity = room },
         }, .class = klass } };
         const fields = obj.slots();
         if (room == 1) {
@@ -1130,9 +1140,13 @@ pub fn objInitCopy(rt: *Runtime, dest_val: Value, orig_val: Value) Error!Value {
         rt.heap.writeRef(dest_val, &dest_val.cast(RException).backtrace, o.backtrace);
     }
     const orig_shape = orig_val.header().shape();
-    if (orig_shape.layout == .none) return dest_val;
     const count = rt.shared.shapes.at(orig_shape.id).fieldCount();
-    if (count == 0) return dest_val;
+    if (count == 0) {
+        // Bound types and declarations are on the shape too.
+        const h = dest_val.header();
+        h.setShape(h.shape().withId(orig_shape.id));
+        return dest_val;
+    }
 
     const scope = rt.newScope();
     defer scope.release();
@@ -2114,3 +2128,75 @@ test "instance_variable_defined? checks if an instance variable is defined on th
     try testing.expectEqualStrings("[true, true, true, false, true, false, false, false, false, false, 5, true]", v.cast(RString).slice());
 }
 
+test "an object starts at its class's start shape, whatever its layout" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    _ = try vm.evalString(mem,
+        \\class StartObj
+        \\  #: Integer
+        \\  attr_accessor :n
+        \\end
+        \\class StartErr < StandardError
+        \\  #: Integer
+        \\  attr_accessor :code
+        \\end
+        \\class StartStr < String
+        \\  #: Integer
+        \\  attr_accessor :n
+        \\end
+        \\class StartPoint < Struct.new(:x)
+        \\  #: Integer
+        \\  attr_accessor :n
+        \\end
+    );
+    const cases = [_][2][]const u8{
+        .{ "StartObj", "StartObj.new" },
+        .{ "StartObj", "StartObj.allocate" },
+        .{ "StartObj", "Marshal.load(Marshal.dump(StartObj.new))" },
+        .{ "StartErr", "StartErr.new('x')" },
+        .{ "StartPoint", "StartPoint.new(1)" },
+    };
+    for (cases) |c| {
+        const start = (try vm.evalString(mem, c[0])).cast(RClass).startShape();
+        try testing.expect(start != .root);
+        try testing.expectEqual(start, (try vm.evalString(mem, c[1])).header().shape().id);
+    }
+
+    // A String has no ivar storage until its first ivar.
+    const str_start = (try vm.evalString(mem, "StartStr")).cast(RClass).startShape();
+    const written = try vm.evalString(mem, "s = StartStr.new('x'); s.n = 1; s");
+    try testing.expectEqual(str_start, vm.runtime().shared.shapes.at(written.header().shape().id).parent);
+
+    const result = try vm.evalString(mem,
+        \\o = StartObj.new
+        \\o.n = 1
+        \\e = StartErr.new('x')
+        \\e.code = 5
+        \\[o.n, o.instance_variables, StartObj.new.instance_variables, Marshal.load(Marshal.dump(e)).code].inspect
+    );
+    try testing.expectEqualStrings("[1, [:@n], [], 5]", result.cast(RString).slice());
+}
+
+test "a copy of a bound object with no ivars keeps what it is bound to" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    _ = try vm.evalString(mem,
+        \\#: [E]
+        \\class CopyBag
+        \\  #: Integer
+        \\  attr_accessor :n
+        \\  #: (E) -> void
+        \\  def add(v) = @v = v
+        \\end
+        \\bag = CopyBag.new #: CopyBag[Integer]
+        \\$bag = bag
+    );
+    const orig = (try vm.evalString(mem, "$bag")).header().shape().id;
+    try testing.expect(orig != (try vm.evalString(mem, "CopyBag")).cast(RClass).startShape());
+    try testing.expectEqual(orig, (try vm.evalString(mem, "$bag.dup")).header().shape().id);
+    try testing.expectEqual(orig, (try vm.evalString(mem, "$bag.clone")).header().shape().id);
+}

@@ -15,11 +15,6 @@ pub const RStruct = struct {
     fields: Value = .qundef,
     len: usize,
 
-    const bits: ObjectHeader.Bits = .{
-        .layout = .struct_,
-        .shape = .{ .id = .root, .layout = .embedded, .capacity = 1 },
-    };
-
     pub fn cellSize(len: usize) usize {
         return @sizeOf(RStruct) + len * @sizeOf(Value);
     }
@@ -40,7 +35,7 @@ pub const RStruct = struct {
 
         const words = try rt.heap.allocCell(cellSize(len));
         const s: *RStruct = @ptrCast(words.ptr);
-        s.* = .{ .header = .{ .bits = bits, .class = cls.get() }, .len = len };
+        s.* = .{ .header = .{ .bits = .embedded(.struct_, cls.get()), .class = cls.get() }, .len = len };
         @memset(s.values(), Value.qnil);
         return Value.fromHeapPtr(s);
     }

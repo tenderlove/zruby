@@ -24,11 +24,6 @@ pub const RException = struct {
     /// caches here in their place.
     backtrace: Value = Value.qnil,
 
-    const ivar_bits: ObjectHeader.Bits = .{
-        .layout = .exception,
-        .shape = .{ .id = .root, .layout = .embedded, .capacity = 1 },
-    };
-
     pub fn init(rt: *Runtime, class: Value, message: Value) !Value {
         const scope = rt.newScope();
         defer scope.release();
@@ -39,7 +34,7 @@ pub const RException = struct {
         const words = try rt.heap.allocCell(@sizeOf(RException));
         const exc: *RException = @ptrCast(words.ptr);
         exc.* = .{
-            .header = .{ .bits = ivar_bits, .class = cls.get() },
+            .header = .{ .bits = .embedded(.exception, cls.get()), .class = cls.get() },
             .message = msg.get(),
         };
         return Value.fromHeapPtr(exc);
@@ -56,7 +51,7 @@ pub const RException = struct {
         const words = try rt.heap.allocCell(@sizeOf(RException));
         const exc: *RException = @ptrCast(words.ptr);
         exc.* = .{
-            .header = .{ .bits = ivar_bits, .class = cls.get() },
+            .header = .{ .bits = .embedded(.exception, cls.get()), .class = cls.get() },
             .message = msg.get(),
             .path = pth.get(),
         };
