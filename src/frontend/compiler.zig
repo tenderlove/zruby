@@ -1788,6 +1788,12 @@ pub const Compiler = struct {
         return try cc.compileNode(scope, value);
     }
 
+    fn isNewCall(cc: *Compiler, node: *const c.pm_node_t) bool {
+        if (c.PM_NODE_TYPE(node) != c.PM_CALL_NODE) return false;
+        const call: *const c.pm_call_node_t = @ptrCast(@alignCast(node));
+        return call.*.receiver != null and std.mem.eql(u8, cc.stringFromId(call.*.name), "new");
+    }
+
     const TypedNew = struct { call: *const c.pm_call_node_t, app: rbs.TypeApplication };
 
     /// Anything else under a `#: Box[...]` is an assertion, which isn't checked yet.
@@ -3570,6 +3576,8 @@ pub const Compiler = struct {
             const write: *const c.pm_instance_variable_write_node_t = @ptrCast(@alignCast(stmt));
             const ivar = cc.stringFromId(write.*.name);
             if (!in_initialize) {
+                // `@box = Box.new #: Box[Integer]` binds type arguments; it declares nothing.
+                if (isNewCall(cc, write.*.value) and (try rbs.readTypeApplication(arena, cm.text, cc.enclosing_type_params)).app != null) continue;
                 try cc.addWarning(line, try std.fmt.allocPrint(arena, "the type of `{s}` is declared only in `initialize` or on an attr_*", .{ivar}));
                 continue;
             }

@@ -842,12 +842,15 @@ pub fn typeArgFromValue(v: Value) TypeArg {
     };
 }
 
+/// The most type parameters a class can declare, so the most an object is bound with.
+pub const max_type_args = 16;
+
 /// The type argument `recv` was bound with at `index`, or its class's fixed type
 /// there; nil when it has neither.
 pub fn typeArgOf(rt: *Runtime, recv: Value, index: u8) Value {
     const RClass = @import("class.zig").RClass;
     if (!recv.isHeapObject()) return Value.qnil;
-    var buf: [16]TypeArg = undefined;
+    var buf: [max_type_args]TypeArg = undefined;
     if (rt.shared.shapes.typeArgs(recv.header().shape().id, &buf)) |args| {
         if (index < args.len) return typeArgValue(args[index]);
     }
@@ -885,7 +888,7 @@ pub fn typeArgShape(rt: *Runtime, args: []const BindArg) RtError!ShapeId {
     const scope = rt.newScope();
     defer scope.release();
     // A step can allocate, so every class is held before the first one runs.
-    var held: [16]@TypeOf(scope.holdRef(Value.qnil)) = undefined;
+    var held: [max_type_args]@TypeOf(scope.holdRef(Value.qnil)) = undefined;
     if (args.len > held.len) return rt.raisef(rt.eTypeError, "more than {d} type arguments", .{held.len});
     for (args, 0..) |a, i| held[i] = scope.holdRef(a.class orelse Value.qnil);
 
@@ -1000,11 +1003,12 @@ fn typeArgStep(rt: *Runtime, parent: ShapeId, class_in: ?Value, atoms: TypeSet.B
 }
 
 pub fn rememberTypeArgClass(rt: *Runtime, class: Value) RtError!void {
-    rt.lockHierarchy();
-    defer rt.unlockHierarchy();
     const scope = rt.newScope();
     defer scope.release();
+    // Held first: taking the lock can wait out a collection.
     const c = scope.holdRef(class);
+    rt.lockHierarchy();
+    defer rt.unlockHierarchy();
     if (!rt.shared.typearg_classes.isHeapObject()) {
         rt.shared.typearg_classes = try WeakList.initDefault(rt);
     }

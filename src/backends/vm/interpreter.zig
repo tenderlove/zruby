@@ -8929,6 +8929,8 @@ test "new binds the type arguments a #: names before initialize runs" {
     try testing.expectEqualStrings("wrong number of type arguments for Pair (given 1, expected 2)", count.getMessage().?.slice());
     const plain = try vm.expectRaises(mem, vm.eTypeError(), "class Plain; end; x = Plain.new #: Plain[Integer]");
     try testing.expectEqualStrings("Plain takes no type arguments", plain.getMessage().?.slice());
+    const many = try vm.expectRaises(mem, vm.eTypeError(), "#: [A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q]\nclass Many; end");
+    try testing.expectEqualStrings("Many has 17 type parameters, and the most a class can have is 16", many.getMessage().?.slice());
     const own = try vm.expectRaises(mem, vm.eTypeError(), "class Own; def self.new(*) = :own; end; x = Own.new #: Own[Integer]");
     try testing.expectEqualStrings("can't bind type arguments: Own defines its own `new`", own.getMessage().?.slice());
     const other = try vm.expectRaises(mem, vm.eTypeError(), "x = Pair.new(1, 2) #: Account[Integer, String]");

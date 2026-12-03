@@ -314,6 +314,10 @@ pub const RClass = extern struct {
         const names = params.cast(RArray).slice()[0];
         const constraints = params.cast(RArray).slice()[1];
         const new = names.cast(RArray).slice();
+        const most = @import("shape.zig").max_type_args;
+        if (new.len > most) {
+            return rt.raisef(rt.eTypeError, "{s} has {d} type parameters, and the most a class can have is {d}", .{ cls.class2name(&name_buf), new.len, most });
+        }
         if (cls.type_params.isHeapObject()) {
             const old = cls.typeParamNames();
             if (std.mem.eql(Value, old, new)) return;
