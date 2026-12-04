@@ -9285,6 +9285,128 @@ test "ZRuby::Types.of an instance returns what its type parameters are bound to"
     , out.cast(RString).slice());
 }
 
+test "an ivar assigned from a typed parameter in initialize takes the parameter's type" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const e = try vm.expectRaises(mem, vm.eTypeError(),
+        \\ class FromParam
+        \\   #: (String) -> void
+        \\   def initialize a
+        \\     @a = a
+        \\     @a = 123
+        \\   end
+        \\ end
+    );
+    try testing.expect(std.mem.indexOf(u8, e.getMessage().?.slice(), "expected String, got Integer") != null);
+
+    _ = try vm.evalString(mem,
+        \\ #: [A]
+        \\ class Held
+        \\   #: (A) -> void
+        \\   def initialize a
+        \\     @a = a
+        \\     @a = 123
+        \\   end
+        \\ end
+        \\ class Kw
+        \\   #: (?Integer, name: String, ?age: Integer?) -> void
+        \\   def initialize n = 1, name:, age: nil
+        \\     @n = n
+        \\     @name = name
+        \\     @age = age
+        \\   end
+        \\   def n= v
+        \\     @n = v
+        \\   end
+        \\   def name= v
+        \\     @name = v
+        \\   end
+        \\   def age= v
+        \\     @age = v
+        \\   end
+        \\ end
+        \\ class KwChild < Kw
+        \\   def rename v
+        \\     @name = v
+        \\   end
+        \\ end
+        \\ $kw = KwChild.new name: "a"
+    );
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "Held.new(1) #: Held[Integer]\ntrue"));
+    try testing.expectEqualStrings("expected String, got Integer", try declFailure(vm, mem, "Held.new('x') #: Held[String]"));
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "$kw.n = 2; $kw.name = 'b'; $kw.age = 3; $kw.age = nil; true"));
+    try testing.expectEqualStrings("expected Integer, got String", try declFailure(vm, mem, "$kw.n = 'x'"));
+    try testing.expectEqualStrings("expected String, got Symbol", try declFailure(vm, mem, "$kw.name = :x"));
+    try testing.expectEqualStrings("expected Integer | nil, got String", try declFailure(vm, mem, "$kw.age = 'x'"));
+    try testing.expectEqualStrings("expected String, got Integer", try declFailure(vm, mem, "$kw.rename 1"));
+}
+
+test "an ivar takes no type from a parameter unless the write is plain, first and undeclared" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\ class Declared
+        \\   #: String | Integer
+        \\   attr_accessor :a
+        \\   #: (String) -> void
+        \\   def initialize a
+        \\     @a = a
+        \\   end
+        \\ end
+        \\ class Reassigned
+        \\   attr_writer :a
+        \\   #: (String) -> void
+        \\   def initialize a
+        \\     a = a.to_sym
+        \\     @a = a
+        \\   end
+        \\ end
+        \\ class Nested
+        \\   attr_writer :a
+        \\   #: (String) -> void
+        \\   def initialize a
+        \\     @a = a if a
+        \\   end
+        \\ end
+        \\ class Later
+        \\   attr_writer :a
+        \\   #: (String) -> void
+        \\   def initialize a
+        \\     @a = nil
+        \\     @a = a
+        \\   end
+        \\ end
+        \\ class Overloaded
+        \\   attr_writer :a
+        \\   #: (String) -> void
+        \\   #: (Integer) -> void
+        \\   def initialize a
+        \\     @a = a
+        \\   end
+        \\ end
+        \\ class Unsigned
+        \\   attr_writer :a
+        \\   def initialize a
+        \\     @a = a
+        \\   end
+        \\ end
+        \\ class Elsewhere
+        \\   attr_writer :a
+        \\   #: (String) -> void
+        \\   def setup a
+        \\     @a = a
+        \\   end
+        \\ end
+        \\ [Declared, Reassigned, Nested, Later, Overloaded, Unsigned].each { |c| c.new("x").a = 1 }
+        \\ e = Elsewhere.new; e.setup "x"; e.a = 1
+        \\ true
+    ));
+}
+
 test "compile-time type checking rejects static type errors before running" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);

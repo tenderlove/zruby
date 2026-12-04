@@ -3508,9 +3508,10 @@ pub const Compiler = struct {
     /// of `initialize`.
     fn collectIvarDecls(cc: *Compiler, arena: std.mem.Allocator, body: ?*const c.pm_node_t) ![]const rbs.IvarDecl {
         var comments: std.ArrayList(rbs.IvarComment) = .empty;
+        var inferred: std.ArrayList(rbs.IvarDecl) = .empty;
         for (statementsOf(body)) |stmt| switch (c.PM_NODE_TYPE(stmt)) {
             c.PM_CALL_NODE => try cc.attrTypeComments(arena, @ptrCast(@alignCast(stmt)), &comments),
-            c.PM_DEF_NODE => try cc.initializeTypeComments(arena, @ptrCast(@alignCast(stmt)), &comments),
+            c.PM_DEF_NODE => try cc.initializeTypeComments(arena, @ptrCast(@alignCast(stmt)), &comments, &inferred),
             else => {},
         };
         const parsed = try rbs.readIvars(arena, comments.items, cc.enclosing_type_params);
@@ -3519,7 +3520,17 @@ pub const Compiler = struct {
             cc.type_error = try std.fmt.allocPrint(cc.allocator, "{s}:{d}: {s}", .{ cc.origins.sources.file(cc.file).path, w.line, w.message });
             return error.TypeError;
         }
-        return parsed.decls;
+        if (inferred.items.len == 0) return parsed.decls;
+
+        // A written declaration wins over one read off a parameter.
+        var decls: std.ArrayList(rbs.IvarDecl) = .empty;
+        try decls.appendSlice(arena, parsed.decls);
+        for (inferred.items) |inf| {
+            for (decls.items) |d| {
+                if (std.mem.eql(u8, d.name, inf.name)) break;
+            } else try decls.append(arena, inf);
+        }
+        return decls.items;
     }
 
     fn statementsOf(node: ?*const c.pm_node_t) []const *c.pm_node_t {
@@ -3551,25 +3562,130 @@ pub const Compiler = struct {
     }
 
     /// A `#:` after an ivar write anywhere but `initialize` would be a second place
-    /// to declare the type, so it only warns.
-    fn initializeTypeComments(cc: *Compiler, arena: std.mem.Allocator, def: *const c.pm_def_node_t, out: *std.ArrayList(rbs.IvarComment)) !void {
+    /// to declare the type, so it only warns. In `initialize`, an ivar whose first
+    /// write is a bare `@x = param` takes the parameter's declared type.
+    fn initializeTypeComments(
+        cc: *Compiler,
+        arena: std.mem.Allocator,
+        def: *const c.pm_def_node_t,
+        out: *std.ArrayList(rbs.IvarComment),
+        inferred: *std.ArrayList(rbs.IvarDecl),
+    ) !void {
         if (def.*.receiver != null) return;
         const in_initialize = std.mem.eql(u8, cc.stringFromId(def.*.name), "initialize");
+        const params: []const rbs.Param = if (in_initialize) try cc.signatureParams(arena, def) else &.{};
+        var written: std.ArrayList([]const u8) = .empty;
         for (statementsOf(def.*.body)) |stmt| {
             if (c.PM_NODE_TYPE(stmt) != c.PM_INSTANCE_VARIABLE_WRITE_NODE) continue;
-            const cm = prism.trailingComment(cc.parser, stmt) orelse continue;
-            if (!std.mem.startsWith(u8, cm.text, "#:")) continue;
-            const line = prism.lineAt(cc.parser, cm.start);
             const write: *const c.pm_instance_variable_write_node_t = @ptrCast(@alignCast(stmt));
             const ivar = cc.stringFromId(write.*.name);
+            const first = for (written.items) |w| {
+                if (std.mem.eql(u8, w, ivar)) break false;
+            } else true;
+            if (first) try written.append(arena, ivar);
+
+            const cm = prism.trailingComment(cc.parser, stmt);
+            if (cm == null or !std.mem.startsWith(u8, cm.?.text, "#:")) {
+                if (!first) continue;
+                const check = cc.assignedParamCheck(params, def, write.*.value) orelse continue;
+                try inferred.append(arena, .{ .name = ivar, .check = check, .line = prism.lineAt(cc.parser, stmt.*.location.start) });
+                continue;
+            }
+            const line = prism.lineAt(cc.parser, cm.?.start);
             if (!in_initialize) {
                 // `@box = Box.new #: Box[Integer]` binds type arguments; it declares nothing.
-                if (isNewCall(cc, write.*.value) and (try rbs.readTypeApplication(arena, cm.text, cc.enclosing_type_params)).app != null) continue;
+                if (isNewCall(cc, write.*.value) and (try rbs.readTypeApplication(arena, cm.?.text, cc.enclosing_type_params)).app != null) continue;
                 try cc.addWarning(line, try std.fmt.allocPrint(arena, "the type of `{s}` is declared only in `initialize` or on an attr_*", .{ivar}));
                 continue;
             }
-            try out.append(arena, .{ .name = ivar, .text = cm.text, .line = line });
+            try out.append(arena, .{ .name = ivar, .text = cm.?.text, .line = line });
         }
+    }
+
+    /// The parameter types a method's one signature gives, read before the method
+    /// has a scope. Overloads give a parameter no single type, so they give none.
+    fn signatureParams(cc: *Compiler, arena: std.mem.Allocator, def: *const c.pm_def_node_t) ![]const rbs.Param {
+        const params = def.*.parameters orelse return &.{};
+        var comments: std.ArrayList([]const u8) = .empty;
+        var it = prism.leadingComments(cc.parser, @ptrCast(def));
+        while (it.next()) |cm| try comments.append(arena, cm.text);
+        if (comments.items.len == 0) return &.{};
+        std.mem.reverse([]const u8, comments.items);
+
+        var optional_keywords: std.ArrayList([]const u8) = .empty;
+        const keywords = try arena.alloc([]const u8, params.*.keywords.size);
+        for (keywords, 0..) |*name, i| {
+            const node = params.*.keywords.nodes[i];
+            // `name` sits at the same offset in both keyword node types.
+            const kp: *const c.pm_required_keyword_parameter_node_t = @ptrCast(@alignCast(node));
+            name.* = cc.stringFromId(kp.*.name);
+            if (c.PM_NODE_TYPE(node) == c.PM_OPTIONAL_KEYWORD_PARAMETER_NODE) try optional_keywords.append(arena, name.*);
+        }
+        const optionals = try arena.alloc([]const u8, params.*.optionals.size);
+        for (optionals, 0..) |*name, i| {
+            const op: *const c.pm_optional_parameter_node_t = @ptrCast(@alignCast(params.*.optionals.nodes[i]));
+            name.* = cc.stringFromId(op.*.name);
+        }
+        const declared = try rbs.read(arena, comments.items, .{
+            .requireds = try cc.requiredNames(arena, params.*.requireds),
+            .optionals = optionals,
+            .posts = try cc.requiredNames(arena, params.*.posts),
+            .keywords = keywords,
+            .optional_keywords = optional_keywords.items,
+            .variadic = params.*.rest != null or params.*.keyword_rest != null,
+            .type_params = cc.enclosing_type_params,
+        });
+        if (declared.shapes.len > 0) return &.{};
+        return declared.params;
+    }
+
+    fn requiredNames(cc: *Compiler, arena: std.mem.Allocator, list: c.pm_node_list_t) ![]const []const u8 {
+        const names = try arena.alloc([]const u8, list.size);
+        for (names, 0..) |*name, i| {
+            const node = list.nodes[i];
+            // A destructured `(a, b)` has no name a signature could give a type.
+            name.* = if (c.PM_NODE_TYPE(node) == c.PM_REQUIRED_PARAMETER_NODE) blk: {
+                const rp: *const c.pm_required_parameter_node_t = @ptrCast(@alignCast(node));
+                break :blk cc.stringFromId(rp.*.name);
+            } else "";
+        }
+        return names;
+    }
+
+    /// The declared type of the parameter `value` reads, when `value` is nothing but
+    /// that read and the method never assigns the parameter.
+    fn assignedParamCheck(cc: *Compiler, params: []const rbs.Param, def: *const c.pm_def_node_t, value: *const c.pm_node_t) ?rbs.Check {
+        if (params.len == 0 or c.PM_NODE_TYPE(value) != c.PM_LOCAL_VARIABLE_READ_NODE) return null;
+        const read: *const c.pm_local_variable_read_node_t = @ptrCast(@alignCast(value));
+        if (read.*.depth != 0) return null;
+        const name = cc.stringFromId(read.*.name);
+        const check = for (params) |p| {
+            if (std.mem.eql(u8, p.name, name)) break p.check;
+        } else return null;
+
+        const Scan = struct {
+            name: c.pm_constant_id_t,
+            found: bool = false,
+
+            fn visit(n: ?*const c.pm_node_t, data: ?*anyopaque) callconv(.c) c.pm_visit_result_t {
+                const s: *@This() = @ptrCast(@alignCast(data));
+                const written = switch (c.PM_NODE_TYPE(n.?)) {
+                    c.PM_DEF_NODE, c.PM_CLASS_NODE, c.PM_MODULE_NODE, c.PM_SINGLETON_CLASS_NODE => return c.PM_VISIT_SKIP,
+                    c.PM_LOCAL_VARIABLE_WRITE_NODE => @as(*const c.pm_local_variable_write_node_t, @ptrCast(@alignCast(n.?))).*.name,
+                    c.PM_LOCAL_VARIABLE_AND_WRITE_NODE => @as(*const c.pm_local_variable_and_write_node_t, @ptrCast(@alignCast(n.?))).*.name,
+                    c.PM_LOCAL_VARIABLE_OR_WRITE_NODE => @as(*const c.pm_local_variable_or_write_node_t, @ptrCast(@alignCast(n.?))).*.name,
+                    c.PM_LOCAL_VARIABLE_OPERATOR_WRITE_NODE => @as(*const c.pm_local_variable_operator_write_node_t, @ptrCast(@alignCast(n.?))).*.name,
+                    c.PM_LOCAL_VARIABLE_TARGET_NODE => @as(*const c.pm_local_variable_target_node_t, @ptrCast(@alignCast(n.?))).*.name,
+                    else => return c.PM_VISIT_DESCEND,
+                };
+                if (written != s.name) return c.PM_VISIT_DESCEND;
+                s.found = true;
+                return c.PM_VISIT_STOP;
+            }
+        };
+        var scan: Scan = .{ .name = read.*.name };
+        _ = c.pm_visit_node(def.*.body, Scan.visit, &scan);
+        return if (scan.found) null else check;
     }
 
     /// The warning outlives the compile, and the source table holding the path does not.

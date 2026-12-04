@@ -271,6 +271,23 @@ class Person
 end
 ```
 
+An instance variable assigned straight from a typed parameter in `initialize` takes that parameter's type:
+
+```ruby
+class Person
+  #: (String) -> void
+  def initialize(name)
+    @name = name
+  end
+
+  def rename
+    @name = 123 # boom
+  end
+end
+```
+
+This only applies when the assignment is the first write to the instance variable, at the top level of `initialize`, and nothing else declares its type.
+
 Each instance variable gets one type, and declaring it twice with different types is an error:
 
 ```ruby
