@@ -2,7 +2,7 @@ class Regexp
   # @frozen
   #: (Regexp | String, ?untyped, ?untyped, ?timeout: Numeric?) -> Regexp
   def self.new pattern, options = nil, kcode = nil, timeout: nil
-    re = Primitive.rb_reg_new(pattern, options, kcode)
+    re = Primitive.rb_reg_new(pattern, options, kcode, self)
     Primitive.rb_reg_set_timeout(re, __timeout(timeout)) unless timeout.nil?
     re
   end

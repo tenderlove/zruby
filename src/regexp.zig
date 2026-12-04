@@ -102,6 +102,15 @@ pub const RRegexp = struct {
     /// Compile `src` and wrap it. Raises `RegexpError` if Onigmo rejects the
     /// pattern.
     pub fn init(rt: *Runtime, src: Value, opts: Options) Error!Value {
+        return initIn(rt, src, opts, rt.cRegexp);
+    }
+
+    /// Frozen, unless `cls` is a subclass of Regexp.
+    pub fn initIn(rt: *Runtime, src_in: Value, opts: Options, cls: Value) Error!Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const held_cls = scope.holdRef(cls);
+        const src = if (src_in.isFrozen()) src_in else try rt.dupFrozenString(src_in);
         const idx = src.encodingIndex();
         const enc = encodingFor(idx);
         var effective_opts = opts;
@@ -116,8 +125,6 @@ pub const RRegexp = struct {
         const msg = compile(src.cast(RString).slice(), enc, effective_opts, &reg, &buf) catch |err| return err;
         if (msg.len != 0) return raiseBadPattern(rt, msg, src, effective_opts);
 
-        const scope = rt.newScope();
-        defer scope.release();
         const held = scope.holdRef(src);
 
         const words = rt.heap.allocCell(@sizeOf(RRegexp)) catch |err| {
@@ -131,14 +138,25 @@ pub const RRegexp = struct {
                     .layout = .regexp,
                     .payload = .{ .regexp = .{ .options = @bitCast(effective_opts), .enc = idx } },
                 },
-                .class = rt.cRegexp,
+                .class = held_cls.get(),
             },
             .src = held.get(),
             .ptr = reg,
         };
-        const v = Value.fromHeapPtr(obj);
-        rt.heap.registerFinalizer(v);
-        return v;
+        const re = scope.holdRef(Value.fromHeapPtr(obj));
+        rt.heap.registerFinalizer(re.get());
+        if (held_cls.get() == rt.cRegexp) try object.freeze(rt, re.get());
+        return re.get();
+    }
+
+    /// A separately compiled Regexp with `orig`'s pattern, options and timeout.
+    pub fn initFrom(rt: *Runtime, orig: Value, cls: Value) Error!Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const held = scope.holdRef(orig);
+        const copy = try initIn(rt, orig.cast(RRegexp).src, orig.cast(RRegexp).options(), cls);
+        copy.cast(RRegexp).timeout_ns = held.get().cast(RRegexp).timeout_ns;
+        return copy;
     }
 
     pub fn options(self: *const RRegexp) Options {
@@ -434,6 +452,27 @@ pub const RMatchData = struct {
         const v = Value.fromHeapPtr(obj);
         rt.heap.writeRef(v, &obj.str, held_str.get());
         rt.heap.writeRef(v, &obj.regexp, held_re.get());
+        return v;
+    }
+
+    /// A MatchData with `orig`'s subject, regexp and offsets.
+    pub fn initFrom(rt: *Runtime, orig: Value) Error!Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const held = scope.holdRef(orig);
+        const n = orig.cast(RMatchData).num_regs;
+
+        const cell = try rt.heap.allocCell(cellSize(n));
+        const obj: *RMatchData = @ptrCast(cell.ptr);
+        obj.* = .{
+            .header = .{ .bits = .{ .layout = .match_data }, .class = rt.cMatchData },
+            .num_regs = n,
+        };
+        const from = held.get().cast(RMatchData);
+        @memcpy(obj.offsets()[0 .. 2 * n], from.offsets()[0 .. 2 * n]);
+        const v = Value.fromHeapPtr(obj);
+        rt.heap.writeRef(v, &obj.str, from.str);
+        rt.heap.writeRef(v, &obj.regexp, from.regexp);
         return v;
     }
 
@@ -1230,11 +1269,12 @@ fn reQuote(rt: *Runtime, _: Value, str: Value) Error!Value {
     return builtinRegQuote(rt, str);
 }
 
-pub fn builtinRegNew(rt: *Runtime, pattern: Value, options: Value, kcode: Value) Error!Value {
+pub fn builtinRegNew(rt: *Runtime, pattern: Value, options: Value, kcode: Value, cls_in: Value) Error!Value {
     _ = kcode;
     const scope = rt.newScope();
     defer scope.release();
     const pat = scope.holdRef(pattern);
+    const cls = scope.holdRef(cls_in);
 
     var opts: Options = .{};
     if (options.isFixnum()) {
@@ -1251,14 +1291,14 @@ pub fn builtinRegNew(rt: *Runtime, pattern: Value, options: Value, kcode: Value)
     if (isRegexp(pat.get())) {
         const re = pat.get().cast(RRegexp);
         const o = if (options.isNil()) re.options() else opts;
-        return try RRegexp.init(rt, re.src, o);
+        return try RRegexp.initIn(rt, re.src, o, cls.get());
     }
 
     if (!pat.get().isString()) {
         return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(pat.get())});
     }
 
-    return try RRegexp.init(rt, pat.get(), opts);
+    return try RRegexp.initIn(rt, pat.get(), opts, cls.get());
 }
 
 pub fn builtinRegQuote(rt: *Runtime, str: Value) Error!Value {

@@ -11,6 +11,7 @@ const RStruct = @import("struct.zig").RStruct;
 const RRange = @import("range.zig").RRange;
 const RException = @import("exception.zig").RException;
 const RMatchData = @import("regexp.zig").RMatchData;
+const RRegexp = @import("regexp.zig").RRegexp;
 const RMethod = @import("method.zig").RMethod;
 const RBlock = @import("method.zig").RBlock;
 const RISeq = @import("iseq.zig").RISeq;
@@ -1007,7 +1008,7 @@ fn needsCopy(rt: *Runtime, v: Value) bool {
 
 fn copyable(v: Value) bool {
     return switch (v.header().bits.layout) {
-        .string, .array, .set, .object, .struct_, .range, .exception => true,
+        .string, .array, .set, .object, .struct_, .range, .exception, .regexp, .match_data => true,
         .hash => !v.cast(hash.RHash).has_default_proc,
         else => false,
     };
@@ -1061,6 +1062,8 @@ fn shallowCopy(rt: *Runtime, src_in: Value, copies: handle.Local(ArrayBuffer), s
             break :blk try RRange.init(rt, cls.get(), r.begin, r.end, r.exclude_end);
         },
         .object, .exception => try RClass.classAllocate(rt, cls.get()),
+        .regexp => try RRegexp.initFrom(rt, src.get(), cls.get()),
+        .match_data => try RMatchData.initFrom(rt, src.get()),
         .hash => blk: {
             const size = src.get().cast(hash.RHash).size();
             stage.set(try ArrayBuffer.init(rt, size * 2 + 1));
@@ -1136,6 +1139,10 @@ fn relink(rt: *Runtime, sources: []const Value, copies: []const Value, staged: [
                 if (e.backtrace.isArray()) r.slot(c, &e.backtrace);
             },
             .hash => r.slot(c, &c.cast(hash.RHash).ifnone),
+            .match_data => {
+                r.slot(c, &c.cast(RMatchData).str);
+                r.slot(c, &c.cast(RMatchData).regexp);
+            },
             else => {},
         }
         if (!st.isNil()) r.slots(st, st.cast(ArrayBuffer).slice());
@@ -1458,6 +1465,41 @@ test "Ractor.new copies unshareable arguments, keeping shared and cyclic referen
         "[[\"hi\", false], [true, true, \"hi\"], [\"hi\", 5], [true, 1], [Foo, [\"x\", [1]]], [\"a\", [2]], MyA, " ++
             "[true, false], [\"boom\", true], true, false, \"can not copy Proc object.\", " ++
             "\"can not copy Array object.\", \"can not copy Hash object.\"]",
+        out.cast(RString).slice(),
+    );
+}
+
+test "a Regexp is frozen and shareable; a subclass instance and MatchData are copied" {
+    const mem = testing.allocator;
+    const proc = try @import("process.zig").Process.init(mem);
+    defer proc.deinit(mem);
+    const out = try proc.evalString(mem,
+        \\lit = /a(b)/
+        \\x = 1
+        \\interp = /a#{x}/
+        \\made = Regexp.new("a(?<n>b)", Regexp::IGNORECASE, timeout: 2)
+        \\md = "xAby".match(made)
+        \\class MyRe < Regexp; end
+        \\sub = MyRe.new("c", Regexp::EXTENDED, timeout: 3)
+        \\sub.instance_variable_set(:@a, [1])
+        \\submd = "abc".match(sub)
+        \\[
+        \\  [lit, interp, made].map { |r| [r.frozen?, Ractor.shareable?(r)] },
+        \\  Ractor.new(lit) { |o| o }.value.equal?(lit),
+        \\  Ractor.new(made) { |o| [o.source, o.options, o.timeout, o.frozen?, o.match?("AB")] }.value,
+        \\  Ractor.new(made) { |o| o }.value.equal?(made),
+        \\  Ractor.new(md) { |o| [o.pre_match, o[0], o[:n], o.post_match, o.regexp.source, o.begin(1)] }.value,
+        \\  Ractor.new([made, md]) { |o| o[1].regexp.equal?(o[0]) }.value,
+        \\  [sub.frozen?, Ractor.shareable?(sub)],
+        \\  Ractor.new(sub) { |o| [o.class, o.source, o.options, o.timeout, o.frozen?, o.instance_variable_get(:@a)] }.value,
+        \\  Ractor.new(sub) { |o| o }.value.equal?(sub),
+        \\  Ractor.new([sub, submd]) { |o| [o[1].regexp.equal?(o[0]), o[1][0]] }.value,
+        \\].inspect
+    );
+    try testing.expectEqualStrings(
+        "[[[true, true], [true, true], [true, true]], true, [\"a(?<n>b)\", 1, 2.0, true, true], true, " ++
+            "[\"x\", \"Ab\", \"b\", \"y\", \"a(?<n>b)\", 2], true, " ++
+            "[false, false], [MyRe, \"c\", 2, 3.0, false, [1]], false, [true, \"c\"]]",
         out.cast(RString).slice(),
     );
 }
