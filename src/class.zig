@@ -9,6 +9,7 @@ const Heap = @import("heap.zig").Heap;
 
 const RString = @import("string.zig").RString;
 const RHash = @import("hash.zig").RHash;
+const RException = @import("exception.zig").RException;
 const RFields = object.RFields;
 const RArray = @import("array.zig").RArray;
 const RMethod = @import("method.zig").RMethod;
@@ -370,12 +371,13 @@ pub const RClass = extern struct {
         var above_buf: [256]u8 = undefined;
         var own_buf: [256]u8 = undefined;
         const symbols = &rt.shared.symbols;
-        return rt.raisef(rt.eTypeError, "{s} declares `{s}` as {s}, and an ancestor declares it as {s}", .{
+        const err = rt.raisef(rt.eTypeError, "{s} declares `{s}` as {s}, and an ancestor declares it as {s}", .{
             cls.cast(RClass).class2name(&cls_buf),
             symbols.nameOf(own.name),
             object.TypeSet.declaredNameWithPath(&own_buf, own.atoms, if (own.path) |p| symbols.nameOf(p) else null),
             object.TypeSet.declaredNameWithPath(&above_buf, above.atoms, if (above.path) |p| symbols.nameOf(p) else null),
         });
+        return if (err == error.RubyException) rt.raiseFatal() else err;
     }
 
     /// A class reopened with other names is an error: a check reads a parameter by
@@ -3063,7 +3065,7 @@ test "declaring an ancestor's ivar as another type raises at the declaration" {
         \\  attr_reader :n
         \\end
     ));
-    const raised = vm.vm.ec.errinfo.cast(@import("exception.zig").RException);
+    const raised = vm.runtime().unwrapFatal(vm.vm.ec.errinfo).cast(RException);
     try testing.expectEqualStrings("ClashChild declares `@n` as String, and an ancestor declares it as Integer", raised.getMessage().?.slice());
 }
 
@@ -3083,7 +3085,7 @@ test "an ancestor declaring a descendant's ivar as another type raises at the de
         \\  attr_reader :n
         \\end
     ));
-    const raised = vm.vm.ec.errinfo.cast(@import("exception.zig").RException);
+    const raised = vm.runtime().unwrapFatal(vm.vm.ec.errinfo).cast(RException);
     try testing.expectEqualStrings("LateClashChild declares `@n` as String, and an ancestor declares it as Integer", raised.getMessage().?.slice());
 }
 

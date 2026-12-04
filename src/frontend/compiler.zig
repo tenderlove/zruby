@@ -1641,7 +1641,7 @@ pub const Compiler = struct {
 
         // A call on `self` names no receiver: it reads the frame's.
         const recv_op: Scope.Receiver = if (is_self_call) .self else .{ .value = try cc.compileNode(scope, node.*.receiver.?) };
-        return try cc.compileCallWithReceiver(scope, node, recv_op, is_self_call, null);
+        return try cc.compileCallWithReceiver(scope, node, recv_op, is_self_call, try cc.typedNew(scope, node));
     }
 
     fn compileSafeNavCall(cc: *Compiler, scope: *Scope, node: *const c.pm_call_node_t, recv_op: *Insn, is_self_call: bool) !*Insn {
@@ -1778,38 +1778,25 @@ pub const Compiler = struct {
         return assigned orelse call;
     }
 
-    /// The value of an assignment, which `#: Box[...]` after a `Box.new` binds type
-    /// arguments for.
-    fn compileAssigned(cc: *Compiler, scope: *Scope, write: *const c.pm_node_t, value: *const c.pm_node_t) !*Insn {
-        if (try cc.typedNew(scope, write, value)) |call| {
-            const recv = try cc.compileNode(scope, call.call.*.receiver.?);
-            return try cc.compileCallWithReceiver(scope, call.call, .{ .value = recv }, false, call.app);
-        }
-        return try cc.compileNode(scope, value);
-    }
-
     fn isNewCall(cc: *Compiler, node: *const c.pm_node_t) bool {
         if (c.PM_NODE_TYPE(node) != c.PM_CALL_NODE) return false;
         const call: *const c.pm_call_node_t = @ptrCast(@alignCast(node));
         return call.*.receiver != null and std.mem.eql(u8, cc.stringFromId(call.*.name), "new");
     }
 
-    const TypedNew = struct { call: *const c.pm_call_node_t, app: rbs.TypeApplication };
-
-    /// Anything else under a `#: Box[...]` is an assertion, which isn't checked yet.
-    fn typedNew(cc: *Compiler, scope: *Scope, write: *const c.pm_node_t, value: *const c.pm_node_t) !?TypedNew {
-        const cm = prism.trailingComment(cc.parser, write) orelse return null;
+    /// The type arguments a `#: Box[...]` right after a `Box.new` binds, wherever
+    /// the call is written. Under anything else the comment is an assertion, which
+    /// isn't checked yet.
+    fn typedNew(cc: *Compiler, scope: *Scope, call: *const c.pm_call_node_t) !?rbs.TypeApplication {
+        const recv = call.*.receiver orelse return null;
+        if (!std.mem.eql(u8, cc.stringFromId(call.*.name), "new")) return null;
+        const cm = prism.trailingComment(cc.parser, @ptrCast(call)) orelse return null;
         const line = prism.lineAt(cc.parser, cm.start);
         // The instruction arena: the class paths outlive the compile.
         const read = try rbs.readTypeApplication(scope.arena.allocator(), cm.text, cc.method_type_params);
         if (read.warning) |w| try cc.addWarning(line, w);
         const app = read.app orelse return null;
 
-        if (c.PM_NODE_TYPE(value) != c.PM_CALL_NODE) return null;
-        const call: *const c.pm_call_node_t = @ptrCast(@alignCast(value));
-        if (!std.mem.eql(u8, cc.stringFromId(call.*.name), "new")) return null;
-        const recv = call.*.receiver orelse return null;
-        if ((call.*.base.flags & c.PM_CALL_NODE_FLAGS_SAFE_NAVIGATION) != 0) return null;
         if (call.*.block != null) {
             try cc.addWarning(line, "type arguments aren't bound by a `new` with a block");
             return null;
@@ -1819,7 +1806,7 @@ pub const Compiler = struct {
             cc.type_error = try std.fmt.allocPrint(cc.allocator, "{s}:{d}: `#: {s}[...]` names a class other than `{s}`", .{ cc.origins.sources.file(cc.file).path, line, app.class, written });
             return error.TypeError;
         }
-        return .{ .call = call, .app = app };
+        return app;
     }
 
     /// `recv.new(args)` as `allocate` and a call to `initialize` when `new` is the
@@ -4280,7 +4267,7 @@ pub const Compiler = struct {
     }
 
     fn compileInstanceVariableWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_instance_variable_write_node_t) !*Insn {
-        const value = try cc.compileAssigned(scope, @ptrCast(node), @ptrCast(node.*.value));
+        const value = try cc.compileNode(scope, @ptrCast(node.*.value));
         return try cc.writeSelfIvar(scope, cc.stringFromId(node.*.name), value);
     }
 
@@ -5275,7 +5262,7 @@ pub const Compiler = struct {
     }
 
     fn compileLocalVariableWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_local_variable_write_node_t) !*Insn {
-        const out = try cc.compileAssigned(scope, @ptrCast(node), node.*.value);
+        const out = try cc.compileNode(scope, node.*.value);
         try cc.writeLocalAt(scope, node.*.name, @intCast(node.*.depth), out);
         return out;
     }
@@ -5631,7 +5618,7 @@ pub const Compiler = struct {
     fn compileConstantWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_constant_write_node_t) !*Insn {
         const cref = try scope.readVariable(.cref, scope.currentBlock());
         const constant_name = cc.stringFromId(node.*.name);
-        const value = try cc.compileAssigned(scope, @ptrCast(node), @ptrCast(node.*.value));
+        const value = try cc.compileNode(scope, @ptrCast(node.*.value));
         _ = try scope.pushSetConstant(cref, constant_name, value);
         return value;
     }
@@ -5722,7 +5709,7 @@ pub const Compiler = struct {
             try cc.compileNode(scope, parent)
         else
             try scope.pushLoadRootCbase();
-        const value = try cc.compileAssigned(scope, @ptrCast(node), @ptrCast(node.*.value));
+        const value = try cc.compileNode(scope, @ptrCast(node.*.value));
         _ = try scope.pushSetConstant(owner, cc.stringFromId(target.*.name), value);
         return value;
     }

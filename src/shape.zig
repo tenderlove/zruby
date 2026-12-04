@@ -8,6 +8,7 @@ const RArray = @import("array.zig").RArray;
 const TypeSet = @import("object.zig").TypeSet;
 const WeakList = @import("weak_list.zig").WeakList;
 const IdTable = @import("id_table.zig").IdTable;
+const RClass = @import("class.zig").RClass;
 const RIvarType = @import("class.zig").RIvarType;
 
 pub const id_bits = 19;
@@ -1160,7 +1161,6 @@ pub const max_bound_types = 16;
 /// The type argument `recv` was bound with at `index`, or its class's fixed type
 /// there; nil when it has neither.
 pub fn boundTypeOf(rt: *Runtime, recv: Value, index: u8) Value {
-    const RClass = @import("class.zig").RClass;
     if (!recv.isHeapObject()) return Value.qnil;
     var buf: [max_bound_types]BoundType = undefined;
     if (rt.shared.shapes.boundTypes(recv.header().shape().id, &buf)) |args| {
@@ -1225,7 +1225,6 @@ pub fn checkDeclaredWrite(rt: *Runtime, obj: Value, val: Value, decl: *Decl) RtE
 /// The class `decl`'s path names, looked up from where the declaration was
 /// written and then kept: every later write reads it from `decl`.
 fn resolveDeclClass(rt: *Runtime, obj: Value, decl: *Decl) RtError!?u32 {
-    const RClass = @import("class.zig").RClass;
     var c = rt.classOf(obj);
     const declared = while (c.isHeapObject()) : (c = c.cast(RClass).getSuper()) {
         const owner = c.resolveIClass().cast(RClass);
@@ -1266,7 +1265,6 @@ pub fn boundTypeShape(rt: *Runtime, args: []const BindArg) RtError!ShapeId {
 /// Type argument `index` of `count` for a fresh `obj`, from `bindtype`. The first
 /// checks the count against what `obj`'s class declares.
 pub fn bindType(rt: *Runtime, obj_in: Value, class: ?Value, atoms: TypeSet.Bits, index: u8, count: u8) RtError!void {
-    const RClass = @import("class.zig").RClass;
     const scope = rt.newScope();
     defer scope.release();
     const obj = scope.holdRef(obj_in);
@@ -1301,10 +1299,10 @@ pub fn bindType(rt: *Runtime, obj_in: Value, class: ?Value, atoms: TypeSet.Bits,
 }
 
 /// `untyped` meets any constraint, as it does any check.
-fn checkConstraints(rt: *Runtime, cls: *@import("class.zig").RClass, owner: *@import("class.zig").RClass, index: u8, class: ?Value, atoms: TypeSet.Bits) RtError!void {
+fn checkConstraints(rt: *Runtime, cls: *RClass, owner: *RClass, index: u8, class: ?Value, atoms: TypeSet.Bits) RtError!void {
     if (class == null and atoms == TypeSet.top.toBits()) return;
     if (class) |k| if (!k.isClass() and !k.isModule()) return;
-    const arg: @import("class.zig").RClass.TypeConstraint = .{ .atoms = atoms, .class = class };
+    const arg: RClass.TypeConstraint = .{ .atoms = atoms, .class = class };
     if (owner.typeConstraint(index, .fixed)) |f| {
         const same = f.atoms == atoms and (if (f.class) |fk| class != null and fk == class.? else class == null);
         if (!same) return raiseConstraint(rt, cls, owner, index, "is fixed to", f, arg);
@@ -1319,7 +1317,7 @@ fn checkConstraints(rt: *Runtime, cls: *@import("class.zig").RClass, owner: *@im
 }
 
 /// Whether every value of type `sub` is of type `sup`.
-fn within(rt: *Runtime, sub: @import("class.zig").RClass.TypeConstraint, sup: @import("class.zig").RClass.TypeConstraint) bool {
+fn within(rt: *Runtime, sub: RClass.TypeConstraint, sup: RClass.TypeConstraint) bool {
     const Atom = @import("object.zig").Atom;
     const sub_set = TypeSet.fromBits(sub.atoms);
     const sup_set = TypeSet.fromBits(sup.atoms);
@@ -1338,7 +1336,7 @@ fn within(rt: *Runtime, sub: @import("class.zig").RClass.TypeConstraint, sup: @i
     return true;
 }
 
-fn raiseConstraint(rt: *Runtime, cls: *@import("class.zig").RClass, owner: *@import("class.zig").RClass, index: u8, what: []const u8, bound: @import("class.zig").RClass.TypeConstraint, arg: @import("class.zig").RClass.TypeConstraint) RtError {
+fn raiseConstraint(rt: *Runtime, cls: *RClass, owner: *RClass, index: u8, what: []const u8, bound: RClass.TypeConstraint, arg: RClass.TypeConstraint) RtError {
     var cls_buf: [128]u8 = undefined;
     var bound_buf: [256]u8 = undefined;
     var arg_buf: [256]u8 = undefined;
@@ -1361,7 +1359,7 @@ fn boundTypeStep(rt: *Runtime, parent: ShapeId, class_in: ?Value, atoms: TypeSet
         return t.id;
     };
     if (!class.isClass() and !class.isModule()) return rt.raisef(rt.eTypeError, "a type argument names a {s}, not a class or module", .{rt.nameOfClassOf(class)});
-    const type_id = class.cast(@import("class.zig").RClass).type_id;
+    const type_id = class.cast(RClass).type_id;
     if (type_id > Edge.max_type_id) return rt.raisef(rt.eTypeError, "too many classes for a type argument", .{});
     const whole = atoms & ~nil_atom == 0;
     const edge: Edge = if (whole) .boundClass(type_id, atoms != 0) else .boundClassPart(type_id);
@@ -1392,7 +1390,7 @@ pub fn boundTypeClass(rt: *Runtime, type_id: u32) ?Value {
     defer rt.unlockHierarchy();
     if (!rt.shared.bound_type_classes.isHeapObject()) return null;
     for (rt.shared.bound_type_classes.cast(WeakList).slots()) |c| {
-        if (c.isHeapObject() and c.cast(@import("class.zig").RClass).type_id == type_id) return c;
+        if (c.isHeapObject() and c.cast(RClass).type_id == type_id) return c;
     }
     return null;
 }

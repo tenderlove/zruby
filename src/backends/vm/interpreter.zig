@@ -8916,6 +8916,49 @@ test "new binds the type arguments a #: names before initialize runs" {
     try testing.expect(std.mem.endsWith(u8, other.getMessage().?.slice(), "`#: Account[...]` names a class other than `Pair`"));
 }
 
+test "a `#:` after a `new` binds type arguments wherever the call is written" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    _ = try vm.evalString(mem,
+        \\#: [E]
+        \\class Bin
+        \\  attr_accessor :other
+        \\  #: (E) -> void
+        \\  def put(v) = @v = v
+        \\
+        \\  @@shared = Bin.new #: Bin[Integer]
+        \\  def self.shared = @@shared
+        \\  def self.made
+        \\    return Bin.new #: Bin[Integer]
+        \\  end
+        \\  def self.last = Bin.new #: Bin[Integer]
+        \\end
+        \\def pass(v) = v
+        \\$global = Bin.new #: Bin[Integer]
+        \\$memo = nil
+        \\$memo ||= Bin.new #: Bin[Integer]
+        \\local = nil
+        \\local ||= Bin.new #: Bin[Integer]
+        \\$local = local
+        \\$holder = Bin.new
+        \\$holder.other = Bin.new #: Bin[Integer]
+        \\$hash = {}
+        \\$hash[:k] = Bin.new #: Bin[Integer]
+        \\$arg = pass Bin.new #: Bin[Integer]
+        \\$unbound = pass(Bin.new) #: Bin[Integer]
+    );
+    const bound = [_][]const u8{ "$global", "$memo", "$local", "Bin.shared", "Bin.made", "Bin.last", "$holder.other", "$hash[:k]", "$arg" };
+    for (bound) |recv| {
+        const src = try std.fmt.allocPrint(mem, "{s}.put 1; {s}.put 'x'", .{ recv, recv });
+        defer mem.free(src);
+        try testing.expectEqualStrings("expected Integer, got String", try declFailure(vm, mem, src));
+    }
+    // The comment follows `pass(...)`, not the `new`.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "$unbound.put 'x'; true"));
+}
+
 test "a bound object's type arguments check its parameters, returns and ivars" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
