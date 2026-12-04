@@ -255,8 +255,14 @@ const Builtin = struct {
         for (run) |l| if (std.mem.startsWith(u8, strip(self.comment.get(l).?), ":")) try types.append(self.gpa, l);
         if (types.items.len == 0) return null;
 
-        const target = self.defs.get(run[run.len - 1] + 1) orelse
+        const target = self.defs.get(run[run.len - 1] + 1) orelse {
+            // `#: [Elem]` above a `class` declares its type parameters.
+            for (types.items) |l| {
+                const ty = strip(strip(self.comment.get(l).?)[1..]);
+                if (!std.mem.startsWith(u8, ty, "[") or !std.mem.endsWith(u8, ty, "]")) break;
+            } else return null;
             fail("{s}: `#:` does not sit directly above a `def`", .{try self.origin(types.items[0])});
+        };
         if (target.untyped) return null;
 
         var m: Members = .{ .scope = target.scope };

@@ -3571,7 +3571,7 @@ pub const Runtime = struct {
     }
 
     pub fn dupArray(self: *Runtime, src: Value) !Value {
-        return RArray.dup(self, src);
+        return RArray.toPlain(self, src);
     }
 
     pub fn dupFrozenString(self: *Runtime, src: Value) !Value {

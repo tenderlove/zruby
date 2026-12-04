@@ -498,6 +498,11 @@ pub const ObjectHeader = extern struct {
         return @atomicLoad(Value, &self.fieldSlots()[0], .acquire);
     }
 
+    /// Whether this object was bound with type arguments.
+    pub fn hasBoundType(self: *const ObjectHeader, rt: *const Runtime) bool {
+        return rt.shared.shapes.at(self.shape().id).boundTypesNode() != .none;
+    }
+
     /// Give this object, which may have no ivars yet, somewhere to put them.
     pub fn prepareFields(self: *ObjectHeader, rt: *Runtime) Error!void {
         if (self.shape().layout != .none) return;

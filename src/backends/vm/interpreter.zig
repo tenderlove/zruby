@@ -8916,6 +8916,72 @@ test "new binds the type arguments a #: names before initialize runs" {
     try testing.expect(std.mem.endsWith(u8, other.getMessage().?.slice(), "`#: Account[...]` names a class other than `Pair`"));
 }
 
+test "an Array bound with a type argument checks what is stored in it" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqualStrings("[[5, 4, 6], [\"a\"], [nil, 1, nil], [1, \"s\"], [1, \"s\", :t]]", (try vm.evalString(mem,
+        \\$ints = [] #: Array[Integer]
+        \\$ints << 123
+        \\$ints.push 4, 6
+        \\$ints[0] = 5
+        \\$strs = Array.new #: Array[String]
+        \\$strs << "a"
+        \\$nilable = [nil, 1] #: Array[Integer?]
+        \\$nilable << nil
+        \\$any = [] #: Array[untyped]
+        \\$any << 1 << "s"
+        \\$plain = [1, "s"]
+        \\$plain << :t
+        \\class Stack < Array; end
+        \\$stack = Stack.new #: Stack[Integer]
+        \\[$ints, $strs, $nilable, $any, $plain].inspect
+    )).cast(RString).slice());
+
+    const bad = [_][]const u8{
+        "$ints << 'x'",
+        "$ints.push 1, 'x'",
+        "$ints[1] = 'x'",
+        "$ints.dup << 'x'",
+        "$ints.clone << 'x'",
+        "$stack << 'x'",
+        "[1, 'x'] #: Array[Integer]",
+        "[*$plain] #: Array[Integer]",
+        "[0, *$plain] #: Array[Integer]",
+    };
+    for (bad) |src| try testing.expectEqualStrings("expected Integer, got String", try declFailure(vm, mem, src));
+    try testing.expectEqualStrings("expected String, got Integer", try declFailure(vm, mem, "$strs << 1"));
+    try testing.expectEqualStrings("expected Integer | nil, got String", try declFailure(vm, mem, "$nilable << 'x'"));
+
+    // A splat makes a new Array, whatever it was given.
+    try testing.expectEqualStrings("[Array, Array, Stack]", (try vm.evalString(mem, "[[*$stack].class, [*$ints].class, $stack.dup.class].inspect")).cast(RString).slice());
+    try testing.expectEqualStrings("[\"a\", 1]", (try vm.evalString(mem, "[*$strs, 1].inspect")).cast(RString).slice());
+}
+
+test "an Array bound with a type argument takes no instance variables" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    _ = try vm.evalString(mem,
+        \\class Noted < Array
+        \\  def note = @note = 1
+        \\end
+    );
+    const e1 = try vm.expectRaises(mem, vm.eTypeError(),
+        \\a = [] #: Array[Integer]
+        \\a.instance_variable_set :@x, 1
+    );
+    try testing.expectEqualStrings("can't set instance variables on Array bound with type arguments", e1.getMessage().?.slice());
+    const e2 = try vm.expectRaises(mem, vm.eTypeError(),
+        \\n = Noted.new #: Noted[Integer]
+        \\n.note
+    );
+    try testing.expectEqualStrings("can't set instance variables on Noted bound with type arguments", e2.getMessage().?.slice());
+    try testing.expectEqual(Value.fromInt(1), try vm.evalString(mem, "Noted.new.note"));
+}
+
 test "a `#:` after a `new` binds type arguments wherever the call is written" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);

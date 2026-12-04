@@ -1809,6 +1809,25 @@ pub const Compiler = struct {
         return app;
     }
 
+    fn bindTypes(cc: *Compiler, scope: *Scope, obj: *Insn, app: rbs.TypeApplication) !void {
+        for (app.args, 0..) |arg, i| {
+            const check = arg orelse rbs.Check{ .atoms = .top };
+            const class = if (check.class) |path| try cc.annotationConstant(scope, path) else null;
+            _ = try scope.pushBindType(obj, class, check.atoms, @intCast(i), @intCast(app.args.len));
+        }
+    }
+
+    /// The type arguments a `#: Array[...]` right after a literal of `class` binds.
+    /// A comment naming anything else is an assertion.
+    fn typedLiteral(cc: *Compiler, scope: *Scope, node: *const c.pm_node_t, class: []const u8) !?rbs.TypeApplication {
+        const cm = prism.trailingComment(cc.parser, node) orelse return null;
+        const read = try rbs.readTypeApplication(scope.arena.allocator(), cm.text, cc.method_type_params);
+        if (read.warning) |w| try cc.addWarning(prism.lineAt(cc.parser, cm.start), w);
+        const app = read.app orelse return null;
+        const named = if (std.mem.startsWith(u8, app.class, "::")) app.class[2..] else app.class;
+        return if (std.mem.eql(u8, named, class)) app else null;
+    }
+
     /// `recv.new(args)` as `allocate` and a call to `initialize` when `new` is the
     /// builtin `Class#new`, which leaves its frame out. Any other `new` is called.
     /// Never with a block: a `break` in it is the value of the whole `new`.
@@ -1828,11 +1847,7 @@ pub const Compiler = struct {
         scope.setCurrentBlock(fast);
         const obj = try scope.pushAllocate(recv);
         // Bound before `initialize`, so its writes are checked against them.
-        if (bound_types) |app| for (app.args, 0..) |arg, i| {
-            const check = arg orelse rbs.Check{ .atoms = .top };
-            const class = if (check.class) |path| try cc.annotationConstant(scope, path) else null;
-            _ = try scope.pushBindType(obj, class, check.atoms, @intCast(i), @intCast(app.args.len));
-        };
+        if (bound_types) |app| try cc.bindTypes(scope, obj, app);
         // What `Primitive.send` makes: `initialize` is private, and whatever the
         // object's class defines.
         var init_flags = flags;
@@ -3593,8 +3608,10 @@ pub const Compiler = struct {
             }
             const line = prism.lineAt(cc.parser, cm.?.start);
             if (!in_initialize) {
-                // `@box = Box.new #: Box[Integer]` binds type arguments; it declares nothing.
-                if (isNewCall(cc, write.*.value) and (try rbs.readTypeApplication(arena, cm.?.text, cc.enclosing_type_params)).app != null) continue;
+                // `@box = Box.new #: Box[Integer]` and `@list = [] #: Array[Integer]`
+                // bind type arguments; they declare nothing.
+                const binds = isNewCall(cc, write.*.value) or c.PM_NODE_TYPE(write.*.value) == c.PM_ARRAY_NODE;
+                if (binds and (try rbs.readTypeApplication(arena, cm.?.text, cc.enclosing_type_params)).app != null) continue;
                 try cc.addWarning(line, try std.fmt.allocPrint(arena, "the type of `{s}` is declared only in `initialize` or on an attr_*", .{ivar}));
                 continue;
             }
@@ -4641,13 +4658,20 @@ pub const Compiler = struct {
     fn compileArrayNode(self: *Compiler, scope: *Scope, node: *const c.pm_array_node_t) !*Insn {
         const n = node.*.elements.size;
         // `[]` leaves `nodes` null, which is not a slice-able pointer.
-        if (n == 0) return try scope.pushNewArray(try scope.pushLoadi(0));
-        return self.compileArrayElements(scope, node.*.elements.nodes[0..n]);
+        const bound = try self.typedLiteral(scope, @ptrCast(node), "Array");
+        if (n == 0) {
+            const array = try scope.pushNewArray(try scope.pushLoadi(0));
+            if (bound) |app| try self.bindTypes(scope, array, app);
+            return array;
+        }
+        return self.compileArrayElements(scope, node.*.elements.nodes[0..n], bound);
     }
 
-    fn compileArrayElements(self: *Compiler, scope: *Scope, elements: []const [*c]c.pm_node_t) !*Insn {
+    /// With `bound`, the array is bound before it is filled, so every element is
+    /// checked as it is stored.
+    fn compileArrayElements(self: *Compiler, scope: *Scope, elements: []const [*c]c.pm_node_t, bound: ?rbs.TypeApplication) !*Insn {
         const n = elements.len;
-        if (n == 1 and c.PM_NODE_TYPE(elements[0]) == c.PM_SPLAT_NODE) {
+        if (bound == null and n == 1 and c.PM_NODE_TYPE(elements[0]) == c.PM_SPLAT_NODE) {
             const splat: *const c.pm_splat_node_t = @ptrCast(@alignCast(elements[0]));
             const expr = splat.*.expression orelse return self.notImplemented(elements[0], "bare `*` in an array literal");
             return try self.splatToNewArray(scope, try self.compileNode(scope, expr));
@@ -4661,6 +4685,7 @@ pub const Compiler = struct {
         // Capacity, not length: room for the elements we can count here. Each splat
         // grows the array past this, which is `ary_concat`'s problem.
         const array = try scope.pushNewArray(try scope.pushLoadi(n - splats));
+        if (bound) |app| try self.bindTypes(scope, array, app);
         // Hoisted, so a literal with several splats loads the receiver once. This
         // block dominates every block the elements below go on to create.
         const fcore = if (splats > 0) try scope.pushLoadFrozenCore() else null;
@@ -5418,7 +5443,7 @@ pub const Compiler = struct {
         const val = try cc.checkReturn(scope, target, if (node.*.arguments) |arg| val_blk: {
             const args = arg.*.arguments.nodes[0..arg.*.arguments.size];
             if (args.len > 1 or c.PM_NODE_TYPE(args[0]) == c.PM_SPLAT_NODE)
-                break :val_blk try cc.compileArrayElements(scope, args);
+                break :val_blk try cc.compileArrayElements(scope, args, null);
             break :val_blk try cc.compileNode(scope, args[0]);
         } else try scope.pushLoadNil());
 
@@ -5577,7 +5602,7 @@ pub const Compiler = struct {
         const val = if (node.*.arguments) |arg| val_blk: {
             const args = arg.*.arguments.nodes[0..arg.*.arguments.size];
             if (args.len > 1 or c.PM_NODE_TYPE(args[0]) == c.PM_SPLAT_NODE)
-                break :val_blk try cc.compileArrayElements(scope, args);
+                break :val_blk try cc.compileArrayElements(scope, args, null);
             break :val_blk try cc.compileNode(scope, args[0]);
         } else try scope.pushLoadNil();
 
@@ -6388,7 +6413,7 @@ pub const Compiler = struct {
                         const arg_size = args_ptr.*.arguments.size;
                         const args = args_ptr.*.arguments.nodes[0..arg_size];
                         if (arg_size > 1 or c.PM_NODE_TYPE(args[0]) == c.PM_SPLAT_NODE)
-                            break :val_blk try cc.compileArrayElements(scope, args);
+                            break :val_blk try cc.compileArrayElements(scope, args, null);
                         break :val_blk try cc.compileNode(scope, args[0]);
                     } else try scope.pushLoadNil();
 
@@ -6408,7 +6433,7 @@ pub const Compiler = struct {
                         const arg_size = args_ptr.*.arguments.size;
                         const args = args_ptr.*.arguments.nodes[0..arg_size];
                         if (arg_size > 1 or c.PM_NODE_TYPE(args[0]) == c.PM_SPLAT_NODE)
-                            break :val_blk try cc.compileArrayElements(scope, args);
+                            break :val_blk try cc.compileArrayElements(scope, args, null);
                         break :val_blk try cc.compileNode(scope, args[0]);
                     } else try scope.pushLoadNil();
 

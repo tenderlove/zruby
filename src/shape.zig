@@ -225,6 +225,39 @@ pub const Decl = struct {
         std.debug.assert(type_id != 0);
         return self.class.cmpxchgStrong(0, type_id, .acq_rel, .acquire) orelse type_id;
     }
+
+    /// A fatal `TypeError` when `val`, written to the ivar of `obj` this
+    /// declares, doesn't fit. It can allocate, so the caller holds both.
+    pub fn checkWrite(decl: *Decl, rt: *Runtime, obj: Value, val: Value) RtError!void {
+        const key = decl.key;
+        if (TypeSet.atomIn(val, key.atoms)) return;
+
+        const scope = rt.newScope();
+        defer scope.release();
+        const o = scope.holdRef(obj);
+        const v = scope.holdRef(val);
+
+        var type_id: ?u32 = null;
+        if (key.path != null) {
+            type_id = decl.classId() orelse try resolveDeclClass(rt, o.get(), decl);
+            if (type_id) |id| if (rt.isKindOfTypeId(v.get(), id)) return;
+        }
+        var arg: ?BoundType = null;
+        if (key.param != no_param) {
+            const bound = boundTypeOf(rt, o.get(), key.param);
+            // An unbound object's parameter takes anything.
+            if (bound.isNil()) return;
+            arg = boundTypeFromValue(bound);
+            if (fitsBoundType(rt, v.get(), arg.?)) return;
+        }
+
+        const class = if (type_id) |id| boundTypeClass(rt, id) else null;
+        const err = if (arg) |a|
+            raiseBoundTypeMismatch(rt, v.get(), key.atoms, class, a)
+        else
+            rt.raiseDeclaredMismatch(v.get(), key.atoms, class);
+        return if (err == error.RubyException) rt.raiseFatal() else err;
+    }
 };
 
 /// Every declaration made, each once. Entries never move, so reading one never
@@ -1187,39 +1220,6 @@ pub fn raiseBoundTypeMismatch(rt: *Runtime, val: Value, atoms: TypeSet.Bits, cla
     const k = scope.holdRef(class orelse Value.qnil);
     const named = if (class == null) (if (arg.type_id) |id| boundTypeClass(rt, id) else null) else null;
     return rt.raiseDeclaredMismatch(v.get(), atoms | arg.atoms, if (class != null) k.get() else named);
-}
-
-/// A fatal `TypeError` when `val`, written to the ivar of `obj` that `decl`
-/// declares, doesn't fit. It can allocate, so the caller holds both.
-pub fn checkDeclaredWrite(rt: *Runtime, obj: Value, val: Value, decl: *Decl) RtError!void {
-    const key = decl.key;
-    if (TypeSet.atomIn(val, key.atoms)) return;
-
-    const scope = rt.newScope();
-    defer scope.release();
-    const o = scope.holdRef(obj);
-    const v = scope.holdRef(val);
-
-    var type_id: ?u32 = null;
-    if (key.path != null) {
-        type_id = decl.classId() orelse try resolveDeclClass(rt, o.get(), decl);
-        if (type_id) |id| if (rt.isKindOfTypeId(v.get(), id)) return;
-    }
-    var arg: ?BoundType = null;
-    if (key.param != Decl.no_param) {
-        const bound = boundTypeOf(rt, o.get(), key.param);
-        // An unbound object's parameter takes anything.
-        if (bound.isNil()) return;
-        arg = boundTypeFromValue(bound);
-        if (fitsBoundType(rt, v.get(), arg.?)) return;
-    }
-
-    const class = if (type_id) |id| boundTypeClass(rt, id) else null;
-    const err = if (arg) |a|
-        raiseBoundTypeMismatch(rt, v.get(), key.atoms, class, a)
-    else
-        rt.raiseDeclaredMismatch(v.get(), key.atoms, class);
-    return if (err == error.RubyException) rt.raiseFatal() else err;
 }
 
 /// The class `decl`'s path names, looked up from where the declaration was

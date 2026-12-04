@@ -9,6 +9,7 @@ const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const Error = runtime.Error;
 const RRange = @import("range.zig").RRange;
+const shape = @import("shape.zig");
 
 pub const RArray = struct {
     header: ObjectHeader,
@@ -247,7 +248,8 @@ pub const RArray = struct {
     /// Lives on `RubyVM::FrozenCore` rather than as `Array#concat` so what an array
     /// literal means cannot change under a program that redefines a method.
     pub fn fcoreAryConcat(rt: *Runtime, _: Value, dst: Value, src: Value) Error!Value {
-        if (!dst.isLayout(.array) or !src.isLayout(.array)) return error.NotImplemented;
+        // Only the compiler emits this, with an array it built and a coerced splat.
+        std.debug.assert(dst.isLayout(.array) and src.isLayout(.array));
         if (dst.isFrozen()) return rt.raiseFrozen(dst);
 
         const scope = rt.newScope();
@@ -261,7 +263,9 @@ pub const RArray = struct {
         try d.ptr().ensureCapacity(rt, d.ptr().len() + extra);
         var i: usize = 0;
         while (i < extra) : (i += 1) {
-            d.ptr().pushPresized(rt.heap, s.ptr().buffer().get(i));
+            const v = s.ptr().buffer().get(i);
+            try d.ptr().checkElement(rt, v);
+            d.ptr().pushPresized(rt.heap, v);
         }
         return d.get();
     }
@@ -348,7 +352,22 @@ pub const RArray = struct {
         return Value.fromHeapPtr(arr);
     }
 
+    /// A copy of `src`'s class, bound with the type arguments `src` is.
     pub fn dup(rt: *Runtime, src: Value) !Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const from = scope.holdRef(src);
+        const out = try copyAs(rt, src, src.cast(Self).header.class);
+        out.cast(Self).inheritBoundType(rt, from.get().cast(Self));
+        return out;
+    }
+
+    /// `src`'s elements in a new Array, which is what a splat makes of one.
+    pub fn toPlain(rt: *Runtime, src: Value) !Value {
+        return copyAs(rt, src, rt.cArray);
+    }
+
+    fn copyAs(rt: *Runtime, src: Value, class: Value) !Value {
         const scope = rt.newScope();
         defer scope.release();
         const from = scope.hold(Self, src);
@@ -356,7 +375,7 @@ pub const RArray = struct {
 
         // Presize to exactly `n` so copying the elements never reallocates the
         // destination buffer — the run of `pushPresized`s stays allocation-free.
-        const out = scope.hold(Self, try RArray.init(rt, n, from.ptr().header.class));
+        const out = scope.hold(Self, try RArray.init(rt, n, class));
         var i: usize = 0;
         while (i < n) : (i += 1) {
             out.ptr().pushPresized(rt.heap, from.ptr().buffer().get(i));
@@ -372,7 +391,31 @@ pub const RArray = struct {
         return self.buffer().slice();
     }
 
+    /// A fatal `TypeError` when `v` isn't of the type this Array is bound with.
+    /// Allocates only to raise.
+    inline fn checkElement(self: *const RArray, rt: *Runtime, v: Value) Error!void {
+        if (self.header.shape().id == .root) return;
+        return self.checkElementTyped(rt, v);
+    }
+
+    /// Off the root shape: bound, or unbound with ivars or declarations of its own.
+    fn checkElementTyped(self: *const RArray, rt: *Runtime, v: Value) Error!void {
+        var buf: [shape.max_bound_types]shape.BoundType = undefined;
+        const args = rt.shared.shapes.boundTypes(self.header.shape().id, &buf) orelse return;
+        if (args.len == 0 or rt.allow_redef or shape.fitsBoundType(rt, v, args[0])) return;
+        const err = shape.raiseBoundTypeMismatch(rt, v, 0, null, args[0]);
+        return if (err == error.RubyException) rt.raiseFatal() else err;
+    }
+
+    /// Binds this Array, fresh and of `src`'s class, with what `src` is bound with.
+    fn inheritBoundType(self: *RArray, rt: *const Runtime, src: *const RArray) void {
+        const node = rt.shared.shapes.at(src.header.shape().id).boundTypesNode();
+        if (node == .none) return;
+        self.header.setShape(self.header.shape().withId(node));
+    }
+
     pub fn push(self: *const RArray, rt: *Runtime, v: Value) !void {
+        try self.checkElement(rt, v);
         const scope = rt.newScope();
         defer scope.release();
         const arr = scope.hold(RArray, Value.fromHeapPtr(@constCast(self)));
@@ -418,6 +461,7 @@ pub const RArray = struct {
         if (signed < 0) return error.NotImplemented; // past the front -> IndexError, later
 
         const i: usize = @intCast(signed);
+        try self.checkElement(rt, v);
 
         const scope = rt.newScope();
         defer scope.release();

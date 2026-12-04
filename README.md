@@ -301,6 +301,17 @@ class Person
 end
 ```
 
+Arrays take a type argument, which is checked on every store.
+A failed check is a fatal error, like the others:
+
+```ruby
+x = [] #: Array[Integer]
+x << 123
+x << "string" # boom
+```
+
+An Array bound with a type argument can't have instance variables.
+
 ### Frozen and Final methods
 
 You can specify that certain methods can't be monkeypatched by using `@frozen`.

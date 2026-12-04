@@ -537,6 +537,8 @@ pub const Value = enum(u64) {
                 try rt.checkIvarOwner(self, name);
             } else if (object.isMarkedShareable(self)) {
                 return rt.raisef(rt.eRactorIsolationError, "can't modify instance variables of a shareable {s}", .{rt.nameOfClassOf(self)});
+            } else if ((self.isArray() or self.isHash()) and self.header().hasBoundType(rt)) {
+                return rt.raisef(rt.eTypeError, "can't set instance variables on {s} bound with type arguments", .{rt.nameOfClassOf(self)});
             }
         }
         return self.writeIvarInternal(rt, name, val);
@@ -557,7 +559,7 @@ pub const Value = enum(u64) {
         // name cannot move `obj` — only `ensureFields` below can.
         // The shape says where the ivar goes and what type it was declared with.
         const found = rt.shared.shapes.lookup(obj.ptr().shape().id, name);
-        if (found.decl) |decl| try shape.checkDeclaredWrite(rt, obj.get(), held.get(), decl);
+        if (found.decl) |decl| try decl.checkWrite(rt, obj.get(), held.get());
 
         var advance_to: ?ShapeId = null;
         const index = found.slot orelse blk: {
