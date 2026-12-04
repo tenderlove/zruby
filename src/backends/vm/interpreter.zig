@@ -9021,6 +9021,56 @@ test "an Array bound with a type argument checks what is stored in it" {
     try testing.expectEqualStrings("[\"a\", 1]", (try vm.evalString(mem, "[*$strs, 1].inspect")).cast(RString).slice());
 }
 
+test "a Hash bound with type arguments checks the keys and values stored in it" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqualStrings("[{a: 2, b: 3, c: 4}, {\"x\" => 1}, 0, {a: 2, b: 3, c: 4}, {1 => \"x\", nil => 2.0}]", (try vm.evalString(mem,
+        \\$h = {} #: Hash[Symbol, Integer]
+        \\$h[:a] = 1
+        \\$h.store :b, 2
+        \\$h.merge!(c: 3)
+        \\$h.transform_values! { |v| v + 1 }
+        \\$counts = Hash.new(0) #: Hash[String, Integer]
+        \\$counts["x"] += 1
+        \\$plain = { 1 => "x" }
+        \\$plain[nil] = 2.0
+        \\$lit = { a: 1, **$h } #: Hash[Symbol, Integer]
+        \\[$h, $counts, $counts["nope"], $lit, $plain].inspect
+    )).cast(RString).slice());
+
+    const bad_key = [_][]const u8{
+        "$h['s'] = 1",
+        "$h.update('s' => 1)",
+        "$h.dup.replace('s' => 1)",
+        "{ 's' => 1 } #: Hash[Symbol, Integer]",
+    };
+    for (bad_key) |src| try testing.expectEqualStrings("expected Symbol, got String", try declFailure(vm, mem, src));
+    try testing.expectEqualStrings("expected Symbol, got Integer", try declFailure(vm, mem, "{ **$plain } #: Hash[Symbol, Integer]"));
+    try testing.expectEqualStrings("expected String, got Symbol", try declFailure(vm, mem, "$counts[:s] += 1"));
+
+    const bad_value = [_][]const u8{
+        "$h[:s] = 'v'",
+        "$h.store :s, 'v'",
+        "$h.merge!(s: 'v')",
+        "$h.transform_values!(&:to_s)",
+        "$h.dup[:s] = 'v'",
+        "$h.clone[:s] = 'v'",
+        "$h.merge(s: 'v')",
+        "$h.dup.replace(s: 'v')",
+        "{ s: 'v' } #: Hash[Symbol, Integer]",
+        "d = Hash.new #: Hash[Symbol, Integer]\nd.default_proc = proc { |hash, k| hash[k] = 'v' }\nd[:q]",
+    };
+    for (bad_value) |src| try testing.expectEqualStrings("expected Integer, got String", try declFailure(vm, mem, src));
+
+    const e = try vm.expectRaises(mem, vm.eTypeError(), "$h.instance_variable_set :@x, 1");
+    try testing.expectEqualStrings("can't set instance variables on Hash bound with type arguments", e.getMessage().?.slice());
+
+    // Keyword arguments gather into a new Hash, which nothing binds.
+    try testing.expectEqualStrings("{a: \"x\", 1 => 2}", (try vm.evalString(mem, "def kw(**o) = o\no = kw(a: 'x'); o[1] = 2; o.inspect")).cast(RString).slice());
+}
+
 test "an Array bound with a type argument takes no instance variables" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);

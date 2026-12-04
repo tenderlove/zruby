@@ -165,6 +165,14 @@ const nil_atom: TypeSet.Bits = TypeSet.initOne(.nil).toBits();
 pub const BoundType = struct {
     atoms: TypeSet.Bits,
     type_id: ?u32 = null,
+
+    /// A fatal `TypeError` when `val`, stored in a collection bound with this
+    /// type, isn't of it. Allocates only to raise.
+    pub fn check(self: BoundType, rt: *Runtime, val: Value) RtError!void {
+        if (fitsBoundType(rt, val, self)) return;
+        const err = raiseBoundTypeMismatch(rt, val, 0, null, self);
+        return if (err == error.RubyException) rt.raiseFatal() else err;
+    }
 };
 
 pub const Shape = struct {

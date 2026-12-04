@@ -402,9 +402,8 @@ pub const RArray = struct {
     fn checkElementTyped(self: *const RArray, rt: *Runtime, v: Value) Error!void {
         var buf: [shape.max_bound_types]shape.BoundType = undefined;
         const args = rt.shared.shapes.boundTypes(self.header.shape().id, &buf) orelse return;
-        if (args.len == 0 or rt.allow_redef or shape.fitsBoundType(rt, v, args[0])) return;
-        const err = shape.raiseBoundTypeMismatch(rt, v, 0, null, args[0]);
-        return if (err == error.RubyException) rt.raiseFatal() else err;
+        if (args.len == 0 or rt.allow_redef) return;
+        return args[0].check(rt, v);
     }
 
     /// Binds this Array, fresh and of `src`'s class, with what `src` is bound with.

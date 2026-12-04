@@ -329,7 +329,15 @@ x << 123
 x << "string" # boom
 ```
 
-An Array bound with a type argument can't have instance variables.
+A Hash takes two, for its keys and its values:
+
+```ruby
+counts = Hash.new(0) #: Hash[String, Integer]
+counts["a"] += 1
+counts[:b] = 1 # boom
+```
+
+An Array or Hash bound with type arguments can't have instance variables.
 
 ### Frozen and Final methods
 

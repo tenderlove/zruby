@@ -13,6 +13,7 @@ const RArray = @import("array.zig").RArray;
 const RBlock = @import("method.zig").RBlock;
 const CallInfo = @import("iseq.zig").CallInfo;
 const runtime = @import("runtime.zig");
+const shape = @import("shape.zig");
 const Runtime = runtime.Runtime;
 const Error = runtime.Error;
 
@@ -368,6 +369,46 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             return .{ .key = e.key, .value = e.record };
         }
 
+        /// A fatal `TypeError` when `key` or `value` isn't of the type this Hash
+        /// is bound with for it. Allocates only to raise.
+        inline fn checkEntry(self: *const Self, rt: *Runtime, key: K, value: V) Error!void {
+            if (comptime !dispatches or is_set) return;
+            if (self.header.shape().id == .root) return;
+            return self.checkEntryTyped(rt, key, value);
+        }
+
+        /// `checkEntry` for a store that leaves the key as it is.
+        pub fn checkValue(self: *const Self, rt: *Runtime, value: V) Error!void {
+            if (comptime !dispatches or is_set) return;
+            if (self.header.shape().id == .root) return;
+            return self.checkEntryTyped(rt, null, value);
+        }
+
+        /// Off the root shape: bound, or unbound with ivars or declarations of its own.
+        fn checkEntryTyped(self: *const Self, rt: *Runtime, key: ?Value, value: Value) Error!void {
+            var buf: [shape.max_bound_types]shape.BoundType = undefined;
+            const args = rt.shared.shapes.boundTypes(self.header.shape().id, &buf) orelse return;
+            if (args.len != 2 or rt.allow_redef) return;
+            if (key) |k| try args[0].check(rt, k);
+            return args[1].check(rt, value);
+        }
+
+        /// Every entry of `src` against what this Hash is bound with.
+        fn checkEntriesOf(self: *const Self, rt: *Runtime, src: *Self) Error!void {
+            if (comptime !dispatches or is_set) return;
+            const id = self.header.shape().id;
+            if (id == .root or id == src.header.shape().id) return;
+            var it = src.iterator();
+            while (it.next() catch unreachable) |pair| try self.checkEntryTyped(rt, pair.key, pair.value);
+        }
+
+        /// Binds this Hash, fresh and of `src`'s class, with what `src` is bound with.
+        pub fn inheritBoundType(self: *Self, rt: *const Runtime, src: *const Self) void {
+            const node = rt.shared.shapes.at(src.header.shape().id).boundTypesNode();
+            if (node == .none) return;
+            self.header.setShape(self.header.shape().withId(node));
+        }
+
         pub fn setEntryValueAt(self: *Self, rt: *Runtime, index: usize, val: V) bool {
             const t = self.table.cast(StHash);
             if (index >= t.entries_bound) return false;
@@ -524,6 +565,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         }
 
         fn putRt(self: *Self, rt: *Runtime, key: K, value: V) Error!void {
+            try self.checkEntry(rt, key, value);
             const scope = rt.newScope();
             defer scope.release();
             const hself = scope.hold(Self, Value.fromHeapPtr(self));
@@ -636,6 +678,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             defer scope.release();
             const dest = scope.hold(Self, dest_arg);
             const orig = scope.hold(Self, orig_arg);
+            try dest.ptr().checkEntriesOf(rt, orig.ptr());
             const fresh = scope.holdRef(try StHash.init(rt, getPower2(orig.ptr().size()), meta));
             const old = orig.ptr().table.cast(StHash);
             const new = fresh.get().cast(StHash);
@@ -1380,6 +1423,7 @@ pub fn primHashDup(rt: *Runtime, h: Value) Error!Value {
     defer scope.release();
     const src = scope.holdRef(h);
     const out = scope.holdRef(try RHash.copy(rt, src.get(), src.get().realClassOf()));
+    out.get().cast(RHash).inheritBoundType(rt, src.get().cast(RHash));
     out.get().cast(RHash).has_default_proc = src.get().cast(RHash).has_default_proc;
     rt.heap.writeRef(out.get(), &out.get().cast(RHash).ifnone, src.get().cast(RHash).ifnone);
     return out.get();
@@ -1522,6 +1566,7 @@ pub fn primHashEntrySetValue(rt: *Runtime, hash_arg: Value, index: Value, val: V
     const h = try expectHash(rt, hash_arg);
     if (h.isFrozen()) return rt.raiseFrozen(h);
     const i = try walkState(rt, index);
+    try h.cast(RHash).checkValue(rt, val);
     if (!h.cast(RHash).setEntryValueAt(rt, i, val)) {
         return rt.raisef(rt.eRuntimeError, "hash entry {d} is not live", .{i});
     }

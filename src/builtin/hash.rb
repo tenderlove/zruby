@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+#: [K, V]
 class Hash
   # @rbs!
   #   def size: () -> fix

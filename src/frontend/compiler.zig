@@ -3710,7 +3710,7 @@ pub const Compiler = struct {
             if (!in_initialize) {
                 // `@box = Box.new #: Box[Integer]` and `@list = [] #: Array[Integer]`
                 // bind type arguments; they declare nothing.
-                const binds = isNewCall(cc, write.*.value) or c.PM_NODE_TYPE(write.*.value) == c.PM_ARRAY_NODE;
+                const binds = isNewCall(cc, write.*.value) or c.PM_NODE_TYPE(write.*.value) == c.PM_ARRAY_NODE or c.PM_NODE_TYPE(write.*.value) == c.PM_HASH_NODE;
                 if (binds and (try rbs.readTypeApplication(arena, cm.?.text, cc.enclosing_type_params)).app != null) continue;
                 try cc.addWarning(line, try std.fmt.allocPrint(arena, "the type of `{s}` is declared only in `initialize` or on an attr_*", .{ivar}));
                 continue;
@@ -4008,16 +4008,19 @@ pub const Compiler = struct {
     }
 
     fn compileHashNode(cc: *Compiler, scope: *Scope, node: *const c.pm_hash_node_t) !*Insn {
-        return try cc.compileHashElements(scope, &node.elements);
+        return try cc.compileHashElements(scope, &node.elements, try cc.typedLiteral(scope, @ptrCast(node), "Hash"));
     }
 
     fn compileKeywordHashNode(cc: *Compiler, scope: *Scope, node: *const c.pm_keyword_hash_node_t) !*Insn {
-        return try cc.compileHashElements(scope, &node.elements);
+        return try cc.compileHashElements(scope, &node.elements, null);
     }
 
-    fn compileHashElements(cc: *Compiler, scope: *Scope, elements: *const c.pm_node_list_t) !*Insn {
+    /// With `bound`, the hash is bound before it is filled, so every entry is
+    /// checked as it is stored.
+    fn compileHashElements(cc: *Compiler, scope: *Scope, elements: *const c.pm_node_list_t, bound: ?rbs.TypeApplication) !*Insn {
         const size = try scope.pushLoadi(elements.*.size);
         const hash = try scope.pushNewHash(size);
+        if (bound) |app| try cc.bindTypes(scope, hash, app);
         var fcore: ?*Insn = null;
         if (elements.*.size > 0) {
             const nodes = elements.*.nodes[0..elements.*.size];
