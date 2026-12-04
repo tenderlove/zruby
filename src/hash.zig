@@ -1429,6 +1429,8 @@ pub fn primHashSetDefault(rt: *Runtime, recv: Value, val: Value, is_proc: Value)
     const h_val = try expectHash(rt, recv);
     if (h_val.isFrozen()) return rt.raiseFrozen(h_val);
     const h = h_val.cast(RHash);
+    // nil is "no default", whatever the values are bound with.
+    if (!is_proc.isTruthy() and !val.isNil()) try h.checkValue(rt, val);
     h.has_default_proc = is_proc.isTruthy();
     rt.heap.writeRef(h_val, &h.ifnone, val);
     return val;

@@ -9059,6 +9059,8 @@ test "a Hash bound with type arguments checks the keys and values stored in it" 
         "$h.clone[:s] = 'v'",
         "$h.dup.replace(s: 'v')",
         "{ s: 'v' } #: Hash[Symbol, Integer]",
+        "Hash.new('v') #: Hash[Symbol, Integer]",
+        "$h.dup.default = 'v'",
         "d = Hash.new #: Hash[Symbol, Integer]\nd.default_proc = proc { |hash, k| hash[k] = 'v' }\nd[:q]",
     };
     for (bad_value) |src| try testing.expectEqualStrings("expected Integer, got String", try declFailure(vm, mem, src));
