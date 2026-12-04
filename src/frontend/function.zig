@@ -1129,9 +1129,7 @@ pub const Function = struct {
                         .@"break" => unreachable, // `canInline` refused it
                     },
                     .getselfiv => |x| if (callee_self) |s| .{ .getiv = .{ .recv = s, .name = x.name } } else insn.data,
-                    .getselfivtype => |x| if (callee_self) |s| .{ .getivtype = .{ .recv = s, .name = x.name } } else insn.data,
                     .getselfboundtype => |x| if (callee_self) |s| .{ .getboundtype = .{ .recv = s, .index = x.index } } else insn.data,
-                    .checkselfivar => |x| if (callee_self) |s| .{ .checkivar = .{ .in = x.in, .ivtype = x.ivtype, .recv = s } } else insn.data,
                     .setselfiv => |x| if (callee_self) |s| .{ .setiv = .{ .recv = s, .name = x.name, .value = x.value } } else insn.data,
                     .callself => |x| if (call_self) |s| .{ .call = .{
                         .recv = s,
@@ -1579,7 +1577,7 @@ pub const Function = struct {
                     },
                     inline .call, .callself => |c| if (c.flags.super or c.flags.has_forward) return false,
                     // Frame reads the splice replaces, and ordinary instructions.
-                    .alen, .aset, .aget, .hset, .hget, .cset, .cget, .eql, .checkblock, .blockself, .invokeblock, .invokebuiltin, .allocate, .add, .sub, .mul, .div, .saturating_add, .fixsign, .getparam, .get_ep, .getlocal, .setlocal, .get_global, .set_global, .getiv, .setiv, .getselfiv, .setselfiv, .setclassiv, .get_constant, .set_constant, .loadi, .loadfloat, .loadstr, .loadbig, .loadencoding, .loadregexp, .toregexp, .dup, .anytostring, .concatstring, .loadsym, .loadnil, .loadtrue, .loadfalse, .loadfrozencore, .loadrootcbase, .loadcref, .loadself, .loadblock, .block_given, .new_hash, .new_array, .newrange, .phi, .tst, .istype, .isbuiltin, .bindtype, .guardtype, .demote, .checktype, .checkcmp, .checkdecl, .getivtype, .getselfivtype, .getboundtype, .getselfboundtype, .checkivar, .checkselfivar, .gte, .gt, .lte, .lt, .not, .intern, .jump, .cond, .getclassiv => {},
+                    .alen, .aset, .aget, .hset, .hget, .cset, .cget, .eql, .checkblock, .blockself, .invokeblock, .invokebuiltin, .allocate, .add, .sub, .mul, .div, .saturating_add, .fixsign, .getparam, .get_ep, .getlocal, .setlocal, .get_global, .set_global, .getiv, .setiv, .getselfiv, .setselfiv, .setclassiv, .get_constant, .set_constant, .loadi, .loadfloat, .loadstr, .loadbig, .loadencoding, .loadregexp, .toregexp, .dup, .anytostring, .concatstring, .loadsym, .loadnil, .loadtrue, .loadfalse, .loadfrozencore, .loadrootcbase, .loadcref, .loadself, .loadblock, .block_given, .new_hash, .new_array, .newrange, .phi, .tst, .istype, .isbuiltin, .bindtype, .guardtype, .demote, .checktype, .checkcmp, .checkdecl, .getboundtype, .getselfboundtype, .gte, .gt, .lte, .lt, .not, .intern, .jump, .cond, .getclassiv => {},
                 }
             }
         }

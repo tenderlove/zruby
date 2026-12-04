@@ -925,10 +925,6 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .allocate = .{ .class = class } });
     }
 
-    pub fn pushGetIvarType(self: *Scope, recv: *Insn, name: []const u8) !*Insn {
-        return try self.pushInsn(.{ .getivtype = .{ .recv = recv, .name = name } });
-    }
-
     pub fn pushDemote(self: *Scope, in: *Insn) !*Insn {
         return try self.pushInsn(.{ .demote = .{ .in = in } });
     }
@@ -937,24 +933,12 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .checkdecl = .{ .in = in, .types = types, .class = class, .bound_type = bound_type } });
     }
 
-    pub fn pushCheckIvar(self: *Scope, in: *Insn, ivtype: *Insn, recv: *Insn) !*Insn {
-        return try self.pushInsn(.{ .checkivar = .{ .in = in, .ivtype = ivtype, .recv = recv } });
-    }
-
     pub fn pushGetBoundType(self: *Scope, recv: *Insn, index: u8) !*Insn {
         return try self.pushInsn(.{ .getboundtype = .{ .recv = recv, .index = index } });
     }
 
     pub fn pushGetSelfBoundType(self: *Scope, index: u8) !*Insn {
         return try self.pushInsn(.{ .getselfboundtype = .{ .index = index } });
-    }
-
-    pub fn pushGetSelfIvarType(self: *Scope, name: []const u8) !*Insn {
-        return try self.pushInsn(.{ .getselfivtype = .{ .name = name } });
-    }
-
-    pub fn pushCheckSelfIvar(self: *Scope, in: *Insn, ivtype: *Insn) !*Insn {
-        return try self.pushInsn(.{ .checkselfivar = .{ .in = in, .ivtype = ivtype } });
     }
 
     pub fn pushCheckType(self: *Scope, in: *Insn, types: TypeSet) !*Insn {

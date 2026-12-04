@@ -7,6 +7,8 @@ const Value = @import("value.zig").Value;
 const RArray = @import("array.zig").RArray;
 const TypeSet = @import("object.zig").TypeSet;
 const WeakList = @import("weak_list.zig").WeakList;
+const IdTable = @import("id_table.zig").IdTable;
+const RIvarType = @import("class.zig").RIvarType;
 
 pub const id_bits = 19;
 
@@ -256,6 +258,10 @@ pub const DeclTable = struct {
         return &self.entries[index];
     }
 
+    pub fn indexOf(self: *const DeclTable, decl: *const Decl) u32 {
+        return @intCast((@intFromPtr(decl) - @intFromPtr(self.entries.ptr)) / @sizeOf(Decl));
+    }
+
     /// Null when the table is full.
     pub fn intern(self: *DeclTable, mem: Allocator, key: Decl.Key) !?u32 {
         while (!self.lock.tryLock()) std.Thread.yield() catch {};
@@ -378,18 +384,14 @@ pub const ShapeTree = struct {
     /// A declared ivar's edge carries its declaration, so a later write finds the
     /// type where it finds the slot.
     pub fn transition(self: *Self, mem: Allocator, parent: ShapeId, name: SymbolId) !?ShapeId {
-        const edge: Edge = if (self.declIndexOf(parent, name)) |i| .typedIvar(i) else .ivar(name);
-        const t = try self.add(mem, parent, edge) orelse return null;
-        return t.id;
+        return self.transitionDeclared(mem, parent, name, self.lookup(parent, name).decl);
     }
 
-    fn declIndexOf(self: *const Self, id: ShapeId, name: SymbolId) ?u32 {
-        var cur = id;
-        while (self.at(cur).hasDecls()) : (cur = self.at(cur).parent) {
-            const i = self.at(cur).edge.declIndex() orelse continue;
-            if (self.decls.at(i).key.name == name) return i;
-        }
-        return null;
+    /// `transition` for a caller whose `lookup` already found `name`'s declaration.
+    pub fn transitionDeclared(self: *Self, mem: Allocator, parent: ShapeId, name: SymbolId, decl: ?*const Decl) !?ShapeId {
+        const edge: Edge = if (decl) |d| .typedIvar(self.decls.indexOf(d)) else .ivar(name);
+        const t = try self.add(mem, parent, edge) orelse return null;
+        return t.id;
     }
 
     /// The ivar an edge adds, if it adds one.
@@ -1185,6 +1187,58 @@ pub fn raiseBoundTypeMismatch(rt: *Runtime, val: Value, atoms: TypeSet.Bits, cla
     const k = scope.holdRef(class orelse Value.qnil);
     const named = if (class == null) (if (arg.type_id) |id| boundTypeClass(rt, id) else null) else null;
     return rt.raiseDeclaredMismatch(v.get(), atoms | arg.atoms, if (class != null) k.get() else named);
+}
+
+/// A fatal `TypeError` when `val`, written to the ivar of `obj` that `decl`
+/// declares, doesn't fit. It can allocate, so the caller holds both.
+pub fn checkDeclaredWrite(rt: *Runtime, obj: Value, val: Value, decl: *Decl) RtError!void {
+    const key = decl.key;
+    if (TypeSet.atomIn(val, key.atoms)) return;
+
+    const scope = rt.newScope();
+    defer scope.release();
+    const o = scope.holdRef(obj);
+    const v = scope.holdRef(val);
+
+    var type_id: ?u32 = null;
+    if (key.path != null) {
+        type_id = decl.classId() orelse try resolveDeclClass(rt, o.get(), decl);
+        if (type_id) |id| if (rt.isKindOfTypeId(v.get(), id)) return;
+    }
+    var arg: ?BoundType = null;
+    if (key.param != Decl.no_param) {
+        const bound = boundTypeOf(rt, o.get(), key.param);
+        // An unbound object's parameter takes anything.
+        if (bound.isNil()) return;
+        arg = boundTypeFromValue(bound);
+        if (fitsBoundType(rt, v.get(), arg.?)) return;
+    }
+
+    const class = if (type_id) |id| boundTypeClass(rt, id) else null;
+    const err = if (arg) |a|
+        raiseBoundTypeMismatch(rt, v.get(), key.atoms, class, a)
+    else
+        rt.raiseDeclaredMismatch(v.get(), key.atoms, class);
+    return if (err == error.RubyException) rt.raiseFatal() else err;
+}
+
+/// The class `decl`'s path names, looked up from where the declaration was
+/// written and then kept: every later write reads it from `decl`.
+fn resolveDeclClass(rt: *Runtime, obj: Value, decl: *Decl) RtError!?u32 {
+    const RClass = @import("class.zig").RClass;
+    var c = rt.classOf(obj);
+    const declared = while (c.isHeapObject()) : (c = c.cast(RClass).getSuper()) {
+        const owner = c.resolveIClass().cast(RClass);
+        if (owner.type_id != decl.key.cref or !owner.ivar_types.isHeapObject()) continue;
+        if (owner.ivar_types.cast(IdTable).get(decl.key.name)) |it| break it;
+    } else return null;
+
+    const scope = rt.newScope();
+    defer scope.release();
+    const class = scope.holdRef(try declared.cast(RIvarType).resolveClass(rt) orelse return null);
+    if (!class.get().isClass() and !class.get().isModule()) return null;
+    try rememberBoundTypeClass(rt, class.get());
+    return decl.resolve(class.get().cast(RClass).type_id);
 }
 
 /// One type argument as written at a binding: its atoms, and the class it names.

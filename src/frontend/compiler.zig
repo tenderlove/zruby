@@ -3614,18 +3614,9 @@ pub const Compiler = struct {
     }
 
     fn writeSelfIvar(cc: *Compiler, scope: *Scope, name: []const u8, value: *Insn) !*Insn {
-        const declared = if (cc.declaredIvarCheck(name)) |ck| try cc.checkDeclared(scope, value, ck) else value;
-        const checked = try cc.checkIvarType(scope, name, declared);
+        const checked = if (cc.declaredIvarCheck(name)) |ck| try cc.checkDeclared(scope, value, ck) else value;
         _ = try scope.pushSelfInstanceVariableWrite(name, checked);
         return checked;
-    }
-
-    /// The type declared for the ivar on `self`'s class, which can be one no
-    /// enclosing class body shows.
-    fn checkIvarType(cc: *Compiler, scope: *Scope, name: []const u8, value: *Insn) !*Insn {
-        if (!cc.checksTypes()) return value;
-        const ivtype = try scope.pushGetSelfIvarType(name);
-        return scope.pushCheckSelfIvar(value, ivtype);
     }
 
     fn checkDeclared(cc: *Compiler, scope: *Scope, val: *Insn, check: rbs.Check) !*Insn {

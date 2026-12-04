@@ -62,27 +62,6 @@ pub const RIvarType = struct {
         return try rt.constLookupPath(self.cref, path);
     }
 
-    /// A fatal `TypeError` when `val`, written to `recv`, doesn't fit.
-    pub fn check(self: *RIvarType, rt: *Runtime, recv: Value, val: Value) Error!void {
-        const scope = rt.newScope();
-        defer scope.release();
-        const it = scope.hold(RIvarType, Value.fromHeapPtr(self));
-        const obj = scope.holdRef(recv);
-        const held = scope.holdRef(val);
-        const class = try self.resolveClass(rt);
-        const bound_type = if (it.ptr().param == no_param) null else shape.boundTypeOf(rt, obj.get(), it.ptr().param);
-        // An unbound object's parameter takes anything.
-        if (bound_type) |t| if (t.isNil()) return;
-        const arg = if (bound_type) |t| shape.boundTypeFromValue(t) else null;
-        if (rt.fitsDeclared(held.get(), it.ptr().atoms, class)) return;
-        if (arg != null and shape.fitsBoundType(rt, held.get(), arg.?)) return;
-        const err = if (arg) |a|
-            shape.raiseBoundTypeMismatch(rt, held.get(), it.ptr().atoms, class, a)
-        else
-            rt.raiseDeclaredMismatch(held.get(), it.ptr().atoms, class);
-        return if (err == error.RubyException) rt.raiseFatal() else err;
-    }
-
     pub fn format(self: *const RIvarType, buf: []u8) []const u8 {
         const path = if (self.class_path.isHeapObject()) self.class_path.cast(RString).slice() else null;
         return object.TypeSet.declaredNameWithPath(buf, self.atoms, path);
@@ -509,21 +488,6 @@ pub const RClass = extern struct {
         }
         w.writeByte(']') catch {};
         return w.buffered();
-    }
-
-    pub fn getIvarType(self_val: Value, name: SymbolId) ?*RIvarType {
-        var cur = self_val;
-        while (cur.isHeapObject()) {
-            const actual = cur.resolveIClass();
-            if (actual.isHeapObject()) {
-                const cls = actual.cast(RClass);
-                if (cls.ivar_types.isHeapObject()) {
-                    if (cls.ivar_types.cast(IdTable).get(name)) |v| return v.cast(RIvarType);
-                }
-            }
-            cur = cur.cast(RClass).super;
-        }
-        return null;
     }
 
     pub fn chainMethodTable(node: Value) Value {

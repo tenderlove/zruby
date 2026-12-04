@@ -517,21 +517,6 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
             try printOpnd(i.recv, w);
             try w.print(", {s}, {t}", .{ i.name, i.owner });
         },
-        .getivtype => |i| {
-            try printOpnd(insn, w);
-            try w.print(" = getivtype ", .{});
-            try printOpnd(i.recv, w);
-            try w.print(", {s}", .{i.name});
-        },
-        .checkivar => |i| {
-            try printOpnd(insn, w);
-            try w.print(" = checkivar ", .{});
-            try printOpnd(i.in, w);
-            try w.print(", ", .{});
-            try printOpnd(i.ivtype, w);
-            try w.print(", ", .{});
-            try printOpnd(i.recv, w);
-        },
         .getboundtype => |i| {
             try printOpnd(insn, w);
             try w.print(" = getboundtype ", .{});
@@ -541,17 +526,6 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
         .getselfboundtype => |i| {
             try printOpnd(insn, w);
             try w.print(" = getselfboundtype {d}", .{i.index});
-        },
-        .getselfivtype => |i| {
-            try printOpnd(insn, w);
-            try w.print(" = getselfivtype {s}", .{i.name});
-        },
-        .checkselfivar => |i| {
-            try printOpnd(insn, w);
-            try w.print(" = checkselfivar ", .{});
-            try printOpnd(i.in, w);
-            try w.print(", ", .{});
-            try printOpnd(i.ivtype, w);
         },
         .setiv => |i| {
             try w.print("setiv ", .{});

@@ -4,7 +4,8 @@ const object = @import("object.zig");
 const ObjectHeader = object.ObjectHeader;
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
-const ShapeId = @import("shape.zig").ShapeId;
+const shape = @import("shape.zig");
+const ShapeId = shape.ShapeId;
 const Layout = @import("object.zig").Layout;
 const Atom = @import("object.zig").Atom;
 const encoding = @import("encoding.zig");
@@ -529,24 +530,8 @@ pub const Value = enum(u64) {
         return cur.resolveIClass();
     }
 
-    /// The ivar write Ruby code sees, with the declared-type check.
+    /// The ivar write Ruby code sees. `writeIvarInternal` skips the Ractor check.
     pub fn writeIvar(self: Value, rt: *Runtime, name: SymbolId, val: Value) runtime.Error!void {
-        // Declared types are recorded either way, and enforced only in sealed code.
-        const declared = if (rt.allow_redef) null else RClass.getIvarType(rt.classOf(self), name);
-        if (declared) |it| {
-            const scope = rt.newScope();
-            defer scope.release();
-            const obj = scope.holdRef(self);
-            const held = scope.holdRef(val);
-            try it.check(rt, obj.get(), held.get());
-            return obj.get().writeIvarUnchecked(rt, name, held.get());
-        }
-        return self.writeIvarUnchecked(rt, name, val);
-    }
-
-    /// `writeIvar` for compiled code, which ran `checkivar` first.
-    /// `writeIvarInternal` also skips the Ractor check.
-    pub fn writeIvarUnchecked(self: Value, rt: *Runtime, name: SymbolId, val: Value) runtime.Error!void {
         if (!self.isFrozen() and isInstanceVarName(rt, name)) {
             if (self.isClass() or self.isModule()) {
                 try rt.checkIvarOwner(self, name);
@@ -570,9 +555,13 @@ pub const Value = enum(u64) {
 
         // The tree allocates from `rt.mem`, not the object heap, so resolving the
         // name cannot move `obj` — only `ensureFields` below can.
+        // The shape says where the ivar goes and what type it was declared with.
+        const found = rt.shared.shapes.lookup(obj.ptr().shape().id, name);
+        if (found.decl) |decl| try shape.checkDeclaredWrite(rt, obj.get(), held.get(), decl);
+
         var advance_to: ?ShapeId = null;
-        const index = rt.shared.shapes.indexOf(obj.ptr().shape().id, name) orelse blk: {
-            const next = try rt.shared.shapes.transition(rt.mem, obj.ptr().shape().id, name) orelse
+        const index = found.slot orelse blk: {
+            const next = try rt.shared.shapes.transitionDeclared(rt.mem, obj.ptr().shape().id, name, found.decl) orelse
                 return error.NotImplemented; // the shape budget is spent: go complex (§6)
             advance_to = next;
             break :blk rt.shared.shapes.at(next).fieldCount() - 1;
