@@ -9057,18 +9057,68 @@ test "a Hash bound with type arguments checks the keys and values stored in it" 
         "$h.transform_values!(&:to_s)",
         "$h.dup[:s] = 'v'",
         "$h.clone[:s] = 'v'",
-        "$h.merge(s: 'v')",
         "$h.dup.replace(s: 'v')",
         "{ s: 'v' } #: Hash[Symbol, Integer]",
         "d = Hash.new #: Hash[Symbol, Integer]\nd.default_proc = proc { |hash, k| hash[k] = 'v' }\nd[:q]",
     };
     for (bad_value) |src| try testing.expectEqualStrings("expected Integer, got String", try declFailure(vm, mem, src));
 
+    // A merge that doesn't fit returns an unbound Hash; one that fits stays bound.
+    try testing.expectEqualStrings("{a: 2, b: 3, c: 4, s: \"v\", 1 => 2}", (try vm.evalString(mem, "m = $h.merge(s: 'v'); m[1] = 2; m.inspect")).cast(RString).slice());
+    try testing.expectEqualStrings("expected Integer, got String", try declFailure(vm, mem, "$h.merge(s: 1)[:t] = 'v'"));
+
     const e = try vm.expectRaises(mem, vm.eTypeError(), "$h.instance_variable_set :@x, 1");
     try testing.expectEqualStrings("can't set instance variables on Hash bound with type arguments", e.getMessage().?.slice());
 
     // Keyword arguments gather into a new Hash, which nothing binds.
     try testing.expectEqualStrings("{a: \"x\", 1 => 2}", (try vm.evalString(mem, "def kw(**o) = o\no = kw(a: 'x'); o[1] = 2; o.inspect")).cast(RString).slice());
+}
+
+test "an Array bound with a type argument checks every way of storing into it" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqualStrings("[[4, 5], [1, nil, nil, 2], [\"s\", 2.0, 1, nil, :a]]", (try vm.evalString(mem,
+        \\def ints
+        \\  x = [1, 2, 3] #: Array[Integer]
+        \\  x
+        \\end
+        \\x = ints
+        \\x.unshift 0
+        \\x.insert 2, 9
+        \\x.concat [7]
+        \\x.fill 5, 0, 1
+        \\x[1, 2] = [8, 8, 8]
+        \\x.map! { |v| v + 1 }
+        \\x.replace [5, 4]
+        \\x.sort!
+        \\n = [1] #: Array[Integer?]
+        \\n[3] = 2
+        \\plain = [1]
+        \\plain.unshift "s"
+        \\plain[3, 0] = [:a]
+        \\plain.insert 1, 2.0
+        \\[x, n, plain].inspect
+    )).cast(RString).slice());
+
+    const bad = [_][]const u8{
+        "ints.unshift 's'",
+        "ints.prepend 0, 's'",
+        "ints.insert 1, 's'",
+        "ints.concat ['s']",
+        "ints.replace ['s']",
+        "ints.fill 's'",
+        "ints.fill { 's' }",
+        "ints[0, 1] = ['s']",
+        "ints[0, 1] = 's'",
+        "ints.map!(&:to_s)",
+    };
+    for (bad) |src| try testing.expectEqualStrings("expected Integer, got String", try declFailure(vm, mem, src));
+
+    // Storing past the end pads with nil, which has to fit too.
+    try testing.expectEqualStrings("expected Integer, got nil", try declFailure(vm, mem, "ints[9] = 1"));
+    try testing.expectEqualStrings("expected Integer, got nil", try declFailure(vm, mem, "ints[9, 0] = [1]"));
 }
 
 test "an Array bound with a type argument takes no instance variables" {

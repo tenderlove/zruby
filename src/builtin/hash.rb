@@ -766,7 +766,10 @@ class Hash
   # @frozen
   #: (*untyped) ?{ (untyped, untyped, untyped) -> untyped } -> Hash
   def merge *others, &block
-    dup.merge!(*others, &block)
+    others = others.map { |other| coerce_to_hash(other) }
+    out = dup
+    others.each { |other| Primitive.rb_hash_drop_type_unless_fits(out, other) }
+    out.merge!(*others, &block)
   end
 
   # @frozen

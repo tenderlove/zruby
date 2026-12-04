@@ -235,6 +235,7 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_builtin_kwsplat_merge", hash.primKwsplatMerge, .top),
     Builtin.of("rb_forward_split_kw", hash.primForwardSplitKw, .top),
     Builtin.of("rb_hash_dup", hash.primHashDup, .initOne(.hash)),
+    Builtin.of("rb_hash_drop_type_unless_fits", hash.primHashDropTypeUnlessFits, .initOne(.hash)),
     Builtin.of("rb_hash_initialize_copy", hash.primHashInitializeCopy, .initOne(.hash)),
     Builtin.of("rb_hash_entry_bound", hash.primHashEntryBound, .initOne(.fixnum)),
     Builtin.of("rb_hash_rebuilds", hash.primHashRebuilds, .initOne(.fixnum)),

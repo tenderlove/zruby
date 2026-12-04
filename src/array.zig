@@ -170,6 +170,7 @@ pub const RArray = struct {
         defer scope.release();
         const arr = scope.hold(Self, recv);
 
+        for (args) |v| try arr.ptr().checkElement(rt, v);
         try arr.ptr().ensureFrontRoom(rt, args.len);
         // `args` names GC-scanned slots, so making room may have moved what it points
         // to but not lost it. Re-derive the buffer and read the args now.
@@ -461,6 +462,7 @@ pub const RArray = struct {
 
         const i: usize = @intCast(signed);
         try self.checkElement(rt, v);
+        if (i > self.len()) try self.checkElement(rt, Value.qnil);
 
         const scope = rt.newScope();
         defer scope.release();
@@ -523,6 +525,14 @@ pub const RArray = struct {
 
         const repl_len: usize = if (repl_arr.get().isLayout(.array)) repl_arr.get().cast(RArray).len() else 1;
         const old_len = arr.ptr().len();
+
+        if (repl_arr.get().isLayout(.array)) {
+            const repl = repl_arr.get().cast(RArray);
+            for (0..repl_len) |i| try arr.ptr().checkElement(rt, repl.buffer().get(i));
+        } else {
+            try arr.ptr().checkElement(rt, hv.get());
+        }
+        if (start_u > old_len) try arr.ptr().checkElement(rt, Value.qnil);
 
         if (start_u > old_len) {
             const new_len = start_u + repl_len;

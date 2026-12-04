@@ -402,6 +402,22 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             while (it.next() catch unreachable) |pair| try self.checkEntryTyped(rt, pair.key, pair.value);
         }
 
+        /// Leaves this Hash unbound when an entry of `src` doesn't fit what it is bound with.
+        pub fn dropBoundTypeUnlessFits(self: *Self, rt: *const Runtime, src: *Self) void {
+            if (comptime !dispatches or is_set) return;
+            const id = self.header.shape().id;
+            if (id == .root or id == src.header.shape().id) return;
+            var buf: [shape.max_bound_types]shape.BoundType = undefined;
+            const args = rt.shared.shapes.boundTypes(id, &buf) orelse return;
+            if (args.len != 2) return;
+            var it = src.iterator();
+            while (it.next() catch unreachable) |pair| {
+                if (shape.fitsBoundType(rt, pair.key, args[0]) and shape.fitsBoundType(rt, pair.value, args[1])) continue;
+                self.header.setShape(self.header.shape().withId(.root));
+                return;
+            }
+        }
+
         /// Binds this Hash, fresh and of `src`'s class, with what `src` is bound with.
         pub fn inheritBoundType(self: *Self, rt: *const Runtime, src: *const Self) void {
             const node = rt.shared.shapes.at(src.header.shape().id).boundTypesNode();
@@ -1427,6 +1443,11 @@ pub fn primHashDup(rt: *Runtime, h: Value) Error!Value {
     out.get().cast(RHash).has_default_proc = src.get().cast(RHash).has_default_proc;
     rt.heap.writeRef(out.get(), &out.get().cast(RHash).ifnone, src.get().cast(RHash).ifnone);
     return out.get();
+}
+
+pub fn primHashDropTypeUnlessFits(rt: *Runtime, h: Value, other: Value) Error!Value {
+    (try expectHash(rt, h)).cast(RHash).dropBoundTypeUnlessFits(rt, (try expectHash(rt, other)).cast(RHash));
+    return h;
 }
 
 pub fn primHashRehash(rt: *Runtime, recv: Value) Error!Value {
