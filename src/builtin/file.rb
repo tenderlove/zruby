@@ -192,6 +192,30 @@ class File < IO
   end
 
   # @frozen
+  #: (String | IO) -> Time
+  def self.atime file
+    Stat.new(file.is_a?(IO) ? file : path_of(file)).atime
+  end
+
+  # @frozen
+  #: (String | IO) -> Time
+  def self.mtime file
+    Stat.new(file.is_a?(IO) ? file : path_of(file)).mtime
+  end
+
+  # @frozen
+  #: (String | IO) -> Time
+  def self.ctime file
+    Stat.new(file.is_a?(IO) ? file : path_of(file)).ctime
+  end
+
+  # @frozen
+  #: (String | IO) -> Time
+  def self.birthtime file
+    Stat.new(file.is_a?(IO) ? file : path_of(file)).birthtime
+  end
+
+  # @frozen
   #: (String | IO, String | IO) -> bool
   def self.identical? file1, file2
     return false unless exist?(file1) && exist?(file2)
@@ -311,6 +335,22 @@ class File < IO
     return false if mode.nil?
     (mode & Stat::S_IFMT) == Stat::S_IFLNK
   end
+
+  # @frozen
+  #: () -> Time
+  def atime; stat.atime; end
+
+  # @frozen
+  #: () -> Time
+  def mtime; stat.mtime; end
+
+  # @frozen
+  #: () -> Time
+  def ctime; stat.ctime; end
+
+  # @frozen
+  #: () -> Time
+  def birthtime; stat.birthtime; end
 
   class Stat
     include Comparable

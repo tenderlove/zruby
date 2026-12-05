@@ -3612,6 +3612,31 @@ test "File.lstat, File.link, File.utime and File::Stat times see the file system
     try expectInts(&.{ 1, 0, 2, 1000, 2000, 1, 1, 1, 1 }, try vm.evalString(mem, src));
 }
 
+test "File.mtime and File#mtime return the times File::Stat reads" {
+    const mem = testing.allocator;
+    var scratch = try Scratch.init(mem);
+    defer scratch.deinit();
+    try scratch.write("a", "");
+
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const a = try scratch.lit("a");
+    defer mem.free(a);
+    const src = try std.fmt.allocPrint(mem,
+        \\a = {s}
+        \\File.utime(1000, 2000, a)
+        \\f = File.open(a)
+        \\r = [File.atime(a).to_i, File.mtime(a).to_i, File.mtime(f).to_i, f.atime.to_i, f.mtime.to_i,
+        \\     File.ctime(a) == f.ctime ? 1 : 0]
+        \\f.close
+        \\r
+    , .{a});
+    defer mem.free(src);
+
+    try expectInts(&.{ 1000, 2000, 2000, 1000, 2000, 1 }, try vm.evalString(mem, src));
+}
+
 test "File.stat reads a directory as one, and an empty file as zero-sized" {
     const mem = testing.allocator;
     var scratch = try Scratch.init(mem);
