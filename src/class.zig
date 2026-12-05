@@ -1507,7 +1507,7 @@ pub const RClass = extern struct {
             if (body.kind == .zsuper) {
                 try rt.defineEntry(sclass.get(), id, .zsuper, .public);
             } else {
-                try rt.defineEntry(sclass.get(), id, .{ .existing = found_entry.cast(RMethod).def }, .public);
+                try rt.defineEntry(sclass.get(), id, .{ .existing = .{ .def = found_entry.cast(RMethod).def } }, .public);
             }
         }
 
@@ -2914,7 +2914,7 @@ test "Object#extend calls extend_object and extended in reverse argument order" 
         \\  define_singleton_method(:extended) { |o| log << [:ex2, o] }
         \\  def tag = :m2
         \\end
-        \\obj = "x"
+        \\obj = +"x"
         \\ret = obj.extend(m1, m2)
         \\empty_err = begin; obj.extend; rescue ArgumentError => e; e.message; end
         \\type_err = begin; obj.extend(String); rescue TypeError => e; e.message; end

@@ -1,1 +1,0 @@
-fails:Kernel#kind_of? is an alias of Kernel#is_a?

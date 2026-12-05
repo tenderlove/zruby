@@ -566,13 +566,19 @@ pub const VM = struct {
         return false;
     }
 
-    /// The frame whose `$~` code running at `fp` sees: its own, or for a block the
-    /// method it is in. A block whose method has returned, or that runs on another
-    /// thread, keeps its own.
+    /// The frame whose `$~` code running at `fp` sees: its outermost still-live
+    /// lexically enclosing frame (normally its method, or an escaped outer block
+    /// that is still running on this stack).
     fn svarFrame(self: *VM, fp: usize) usize {
-        const running = self.ec.stack[fp + frame_method];
-        if (!running.isLayout(.block)) return fp;
-        return self.homeFrame(running, fp) orelse fp;
+        var cur_fp = fp;
+        var code = self.ec.stack[fp + frame_method];
+        while (code.isLayout(.block)) {
+            const ep = code.cast(RBlock).ep;
+            const base = if (ep.isFixnum()) @as(usize, @intCast(ep.toInt())) else self.liveEnvBase(ep, cur_fp) orelse break;
+            cur_fp = base - frame_header_len;
+            code = self.ec.stack[cur_fp + frame_method];
+        }
+        return cur_fp;
     }
 
     fn svarEntry(self: *VM, home: usize) ?*ExecutionContext.Svar {

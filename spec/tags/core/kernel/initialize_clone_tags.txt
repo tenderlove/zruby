@@ -1,1 +1,0 @@
-fails:Kernel#initialize_clone is a private instance method

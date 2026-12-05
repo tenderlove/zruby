@@ -1320,11 +1320,15 @@ pub const RString = extern struct {
     /// `String#-@`: a frozen version, the string itself when it already is one. CRuby
     /// also deduplicates it through the fstring table, which ZRuby doesn't have.
     fn strUminus(rt: *Runtime, recv: Value) Error!Value {
-        if (recv.isFrozen()) return recv;
+        if (recv.isFrozen() and recv.classOf() == rt.cString) {
+            object.markFstring(recv);
+            return recv;
+        }
         const scope = rt.newScope();
         defer scope.release();
         const copy = scope.holdRef(try strCopy(rt, recv));
         try object.freeze(rt, copy.get());
+        object.markFstring(copy.get());
         return copy.get();
     }
 

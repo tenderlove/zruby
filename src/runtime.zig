@@ -921,6 +921,9 @@ pub const Runtime = struct {
                 else => self.raiseWith(self.eTypeError, "can't define singleton"),
             };
         }
+        if (obj_in.isString() and object.isFstring(obj_in)) {
+            return self.raiseWith(self.eTypeError, "can't define singleton");
+        }
 
         const scope = self.newScope();
         defer scope.release();
@@ -1061,6 +1064,7 @@ pub const Runtime = struct {
             );
         }
 
+        if (klass.isFrozen()) return self.raiseFrozen(klass);
         try self.checkClassOwner(klass);
         const below = klass.cast(RClass).getOrigin();
         try self.checkIncludable(klass, mod, (if (below.isHeapObject()) below else klass).cast(RClass).getSuper());
@@ -1156,6 +1160,7 @@ pub const Runtime = struct {
         while (m.isHeapObject()) : (m = m.cast(RClass).getSuper()) {
             if (m.resolveIClass() == klass) return self.raiseWith(self.eArgumentError, "cyclic prepend detected");
         }
+        if (klass.isFrozen()) return self.raiseFrozen(klass);
         try self.checkClassOwner(klass);
         try self.checkIncludable(klass, mod, klass);
 
@@ -1765,7 +1770,7 @@ pub const Runtime = struct {
         ivar_access: struct { kind: RMethodDef.Kind, ivar: SymbolId },
         struct_access: struct { kind: RMethodDef.Kind, index: u32 },
         zsuper,
-        existing: Value,
+        existing: struct { def: Value, lock: Lock = .none },
     };
 
     /// Build a body and the entry that names it, and install the entry on `class`.
@@ -1792,7 +1797,7 @@ pub const Runtime = struct {
             .ivar_access => |a| try RMethodDef.initIvarAccess(self, a.kind, a.ivar, id),
             .struct_access => |a| try RMethodDef.initStructAccess(self, a.kind, a.index, id),
             .zsuper => try RMethodDef.initZSuper(self, id),
-            .existing => |d| d,
+            .existing => |e| e.def,
         });
         if (spec != .existing) {
             self.heap.writeRef(def.get(), &def.get().cast(RMethodDef).original_owner, cls.get());
@@ -1802,6 +1807,7 @@ pub const Runtime = struct {
             .iseq => def.get().cast(RMethodDef).iseq().cast(RISeq).lock,
             .native => |n| n.lock,
             .frame_special => |f| f.lock,
+            .existing => |e| e.lock,
             else => .none,
         };
         // However it is made, a method of a final class is final. A visibility
@@ -2041,7 +2047,7 @@ pub const Runtime = struct {
         return self.defineEntry(
             class,
             alias_id,
-            .{ .existing = orig.cast(RMethod).def },
+            .{ .existing = .{ .def = orig.cast(RMethod).def, .lock = if (self.booting) orig.cast(RMethod).lock else .none } },
             visi orelse orig.cast(RMethod).visibility,
         );
     }

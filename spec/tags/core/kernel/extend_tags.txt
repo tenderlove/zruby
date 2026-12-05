@@ -1,2 +1,0 @@
-fails:Kernel#extend updated class methods of a module when it extends self and includes another module
-fails:Kernel#extend on frozen instance raises a FrozenError

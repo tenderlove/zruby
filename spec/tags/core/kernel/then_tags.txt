@@ -1,1 +1,0 @@
-fails:Kernel#then is an alias of Kernel#yield_self

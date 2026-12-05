@@ -198,8 +198,23 @@ module Kernel
   end
 
   # @frozen
+  #: () -> self
+  def itself
+    self
+  end
+
+  # @frozen
+  #: () { (self) -> untyped } -> untyped
+  def yield_self
+    return to_enum(:yield_self) { 1 } unless block_given?
+    yield self
+  end
+  alias then yield_self
+
+  # @frozen
   #: () { () -> untyped } -> untyped
   def loop
+    return to_enum(:loop) { Float::INFINITY } unless block_given?
     while true
       yield
     end
@@ -302,8 +317,8 @@ module Kernel
     false
   end
 
-  module_function :catch, :throw, :caller_locations, :caller
-  private :at_exit, :lambda, :proc, :initialize_dup, :initialize_copy, :respond_to_missing?
+  module_function :catch, :throw, :caller_locations, :caller, :loop, :proc, :lambda
+  private :at_exit, :initialize_clone, :initialize_dup, :initialize_copy, :respond_to_missing?
 
   # @frozen
   #: (untyped, ?Integer, ?exception: bool) -> Integer?

@@ -1150,11 +1150,11 @@ pub fn primitiveDefineMethod(rt: *Runtime, targetv: Value, name: Value, bodyv: V
             );
         }
 
-        try rt.defineEntry(target.get(), id, .{ .existing = mobj.cast(RMethodObj).entry.cast(RMethod).def }, visibility);
+        try rt.defineEntry(target.get(), id, .{ .existing = .{ .def = mobj.cast(RMethodObj).entry.cast(RMethod).def } }, visibility);
         if (is_module_func) {
             const sclass = scope.holdRef(try rt.singletonClassOf(target.get()));
             const m = body.get();
-            try rt.defineEntry(sclass.get(), id, .{ .existing = m.cast(RMethodObj).entry.cast(RMethod).def }, .public);
+            try rt.defineEntry(sclass.get(), id, .{ .existing = .{ .def = m.cast(RMethodObj).entry.cast(RMethod).def } }, .public);
         }
         return id.toValue();
     }

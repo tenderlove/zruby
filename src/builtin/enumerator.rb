@@ -65,7 +65,7 @@ class Enumerator
   end
 
   # @frozen
-  #: () -> Integer?
+  #: () -> (Integer | Float)?
   def size
     s = @size
     s.respond_to?(:call) ? s.call(*@args) : s
@@ -176,7 +176,7 @@ class Enumerator
   private
 
   # @frozen
-  #: (untyped, Symbol, Array[untyped]?, Hash[Symbol, untyped]?, (Proc | Integer)?) -> self
+  #: (untyped, Symbol, Array[untyped]?, Hash[Symbol, untyped]?, (Proc | Integer | Float)?) -> self
   def setup receiver, meth, args, kwargs, size
     @receiver = receiver
     @meth = meth
@@ -199,16 +199,10 @@ end
 
 module Kernel
   # @frozen
-  #: (?Symbol, *untyped, **untyped) ?{ (*untyped) -> Integer? } -> Enumerator
+  #: (?Symbol, *untyped, **untyped) ?{ (*untyped) -> (Integer | Float)? } -> Enumerator
   def to_enum meth = :each, *args, **kwargs, &size
     e = Primitive.rb_class_alloc(Enumerator)
     Primitive.send(e, :setup, self, meth, args, kwargs, size)
   end
-
-  # @frozen
-  #: (?Symbol, *untyped, **untyped) ?{ (*untyped) -> Integer? } -> Enumerator
-  def enum_for meth = :each, *args, **kwargs, &size
-    e = Primitive.rb_class_alloc(Enumerator)
-    Primitive.send(e, :setup, self, meth, args, kwargs, size)
-  end
+  alias enum_for to_enum
 end

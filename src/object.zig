@@ -421,7 +421,7 @@ pub const ObjectHeader = extern struct {
     pub const Bits = bitpack struct(u64) {
         layout: Layout,
         /// Bit 0 `hash_from_address`, bit 1 `has_hash_field` (see `identityHash`), bit 2
-        /// `shareable_flag`.
+        /// `shareable_flag`, bit 3 `fstring_flag`.
         flags: u8 = 0,
         payload: Payload = .{ .raw = 0 },
         shape: ShapeWord = .{ .id = .root, .layout = .none },
@@ -1105,7 +1105,7 @@ pub const RObject = struct {
             if (rt.resolveZSuperVisi(rt.classOf(obj.get()), found, &zsuper_visi)) |resolved| {
                 if (include_all) return true;
                 const visi = zsuper_visi orelse resolved.cast(RMethod).visibility;
-                return visi == .public;
+                if (visi == .public) return true;
             }
         }
         const id_rtm = try rt.intern("respond_to_missing?");
@@ -1279,7 +1279,7 @@ pub const RObject = struct {
         try rt.defineFrozenMethod(rt.mKernel, "object_id", objObjectId);
         try rt.defineFrozenMethod(rt.mKernel, "eql?", objEqual);
         try rt.defineFinalMethod(rt.mKernel, "is_a?", objIsA);
-        try rt.defineFinalMethod(rt.mKernel, "kind_of?", objIsA);
+        try rt.aliasMethod(rt.mKernel, try rt.intern("kind_of?"), try rt.intern("is_a?"));
         try rt.defineFrozenMethod(rt.mKernel, "frozen?", objFrozenP);
         try rt.defineFrozenMethod(rt.mKernel, "freeze", objFreeze);
         try rt.defineFrozenMethod(rt.mKernel, "respond_to?", objRespondToRuby);
@@ -1425,6 +1425,8 @@ const hash_from_address: u8 = 1 << 0;
 const has_hash_field: u8 = 1 << 1;
 /// Set once a Ractor finds the object deep-frozen, and never cleared.
 const shareable_flag: u8 = 1 << 2;
+/// Set on strings returned by `String#-@` / `String#dedup`; cannot have a singleton class.
+const fstring_flag: u8 = 1 << 3;
 
 /// Its own byte, so setting a flag can't clobber a shape another Ractor is storing.
 fn flagsByte(v: Value) *u8 {
@@ -1437,6 +1439,14 @@ pub fn isMarkedShareable(v: Value) bool {
 
 pub fn markShareable(v: Value) void {
     _ = @atomicRmw(u8, flagsByte(v), .Or, shareable_flag, .release);
+}
+
+pub fn isFstring(v: Value) bool {
+    return @atomicLoad(u8, flagsByte(v), .acquire) & fstring_flag != 0;
+}
+
+pub fn markFstring(v: Value) void {
+    _ = @atomicRmw(u8, flagsByte(v), .Or, fstring_flag, .release);
 }
 
 pub fn mix64(word: u64) u64 {
