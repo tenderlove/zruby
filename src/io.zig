@@ -1459,21 +1459,23 @@ pub fn builtinIoClose(rt: *Runtime, recv: Value) Error!Value {
     const pid = io_h.ptr().pid;
     if (pid <= 0) return Value.qnil;
     io_h.ptr().pid = -1;
+    const status = try reapChild(rt, pid) orelse return Value.qnil;
+    return tuple(rt, &.{ Value.fromInt(pid), Value.fromInt(status) });
+}
+
+/// Parks until `pid` exits, then reaps it. Null when `waitpid` fails.
+fn reapChild(rt: *Runtime, pid: std.c.pid_t) Error!?c_int {
     rt.scheduler.parkOnExit(pid) catch {};
     var status: c_int = 0;
     while (true) {
         const reaped = std.c.waitpid(pid, &status, 0);
-        if (reaped >= 0) break;
+        if (reaped >= 0) return status;
         if (std.c.errno(reaped) == .INTR) {
             try rt.checkInterruptsBlocking();
             continue;
         }
-        return Value.qnil;
+        return null;
     }
-    const ary = try RArray.init(rt, 2, rt.cArray);
-    ary.cast(RArray).pushPresized(rt.heap, Value.fromInt(pid));
-    ary.cast(RArray).pushPresized(rt.heap, Value.fromInt(status));
-    return ary;
 }
 
 pub fn builtinIoCloseRead(rt: *Runtime, recv: Value) Error!Value {
@@ -2416,7 +2418,8 @@ pub fn builtinDirGetwd(rt: *Runtime) Error!Value {
     return rt.newString(dir);
 }
 
-/// `Primitive.rb_f_backquote(cmd)` -> everything `cmd` writes to its stdout.
+/// `Primitive.rb_f_backquote(cmd)` -> `[stdout, pid, status]`, with `status` nil if the
+/// reap failed.
 ///
 /// FIXME: Always through `/bin/sh -c`
 pub fn builtinBackquote(rt: *Runtime, cmd: Value) Error!Value {
@@ -2453,15 +2456,13 @@ pub fn builtinBackquote(rt: *Runtime, cmd: Value) Error!Value {
             };
         };
     };
-    defer {
-        // `wait` blocks in `waitpid`, so first park until the child has exited and the
-        // reap is instant. A park that fails just means blocking here instead.
-        rt.scheduler.parkOnExit(child.id.?) catch {};
-        _ = child.wait(rt.io) catch {};
-    }
+    // Reaped by hand rather than with `child.wait`, which hides the raw status `$?` needs.
+    const pid = child.id.?;
+    var reaped = false;
+    defer if (!reaped) {
+        _ = reapChild(rt, pid) catch {};
+    };
 
-    // The fd is ours from here: `wait` closes whatever `child.stdout` still holds, which
-    // would be the RIO's fd out from under it.
     const fd = child.stdout.?.handle;
     child.stdout = null;
     var wrapped = false;
@@ -2477,7 +2478,15 @@ pub fn builtinBackquote(rt: *Runtime, cmd: Value) Error!Value {
     wrapped = true;
     defer port.ptr().closeFd();
 
-    return builtinIoRead(rt, port.get(), Value.qnil, Value.qnil);
+    const out = scope.holdRef(try builtinIoRead(rt, port.get(), Value.qnil, Value.qnil));
+    port.ptr().closeFd();
+    reaped = true;
+    const status = try reapChild(rt, pid);
+    const arr = try RArray.init(rt, 3, rt.cArray);
+    arr.cast(RArray).pushPresized(rt.heap, out.get());
+    arr.cast(RArray).pushPresized(rt.heap, Value.fromInt(pid));
+    arr.cast(RArray).pushPresized(rt.heap, if (status) |st| Value.fromInt(st) else Value.qnil);
+    return arr;
 }
 
 fn tuple(rt: *Runtime, items: []const Value) Error!Value {
@@ -3876,6 +3885,19 @@ test "backticks answer the command's stdout" {
     try testing.expectEqualStrings("out\n", (try vm.evalString(mem, "`echo out; echo err >/dev/null; exit 3`")).cast(RString).slice());
     // Bigger than a pipe buffer, so the read has to park and come back.
     try expectInts(&.{200000}, try vm.evalString(mem, "[`yes | head -c 200000`.size]"));
+}
+
+test "backticks set $? to the command's exit status" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqualStrings("[\"out\\n\", 3, false, true]", (try vm.evalString(mem,
+        \\out = `echo out; exit 3`
+        \\st = $?
+        \\`true`
+        \\[out, st.exitstatus, st.success?, $?.success?].inspect
+    )).cast(RString).slice());
 }
 
 test "backticks hand the child what ENV holds" {

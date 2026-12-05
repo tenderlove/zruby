@@ -182,7 +182,7 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_dir_chdir", dir.builtinDirChdir, .initOne(.fixnum)),
     Builtin.of("rb_file_fnmatch", dir.builtinFileFnmatch, .initMany(&.{ .true_, .false_ })),
     Builtin.of("rb_dir_getwd", io.builtinDirGetwd, .initOne(.string)),
-    Builtin.of("rb_f_backquote", io.builtinBackquote, .initOne(.string)),
+    Builtin.of("rb_f_backquote", io.builtinBackquote, .initOne(.array)),
     Builtin.of("rb_cmpint", compar.builtinCmpint, .initOne(.fixnum)),
     Builtin.of("rb_process_ids", io.builtinProcessIds, .top),
     Builtin.of("rb_group_member", io.builtinGroupMember, .top),

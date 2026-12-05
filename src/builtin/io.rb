@@ -1292,8 +1292,10 @@ module Kernel
   module_function :printf
 
   #: (String) -> String
-  def `(cmd)
-    Primitive.rb_f_backquote(cmd)
+  def ` cmd
+    out, pid, status = Primitive.rb_f_backquote(cmd)
+    $? = Process::Status.new(pid, status) if status
+    out
   end
 
   private :`

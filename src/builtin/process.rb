@@ -53,6 +53,18 @@ module Process
     end
 
     # @frozen
+    #: () -> bool
+    def stopped?
+      (@status & 0xff) == 0x7f
+    end
+
+    # @frozen
+    #: () -> Integer?
+    def stopsig
+      stopped? ? ((@status >> 8) & 0xff) : nil
+    end
+
+    # @frozen
     #: () -> bool?
     def success?
       exited? ? exitstatus == 0 : nil
