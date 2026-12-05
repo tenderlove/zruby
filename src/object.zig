@@ -562,6 +562,61 @@ pub const ObjectHeader = extern struct {
         obj.ptr().setShape(word);
         rt.heap.writeRef(obj.get(), &obj.ptr().fieldSlots()[0], fields.get());
     }
+
+    /// A complex object's ivars by name, held where a spilled one holds its `RFields`.
+    pub fn complexTable(self: *ObjectHeader) *IdTable {
+        std.debug.assert(self.shape().complex);
+        return @atomicLoad(Value, &self.fieldSlots()[0], .acquire).cast(IdTable);
+    }
+
+    pub fn complexGet(self: *ObjectHeader, name: SymbolId) ?Value {
+        const v = self.complexTable().get(name) orelse return null;
+        return if (v == Value.qundef) null else v;
+    }
+
+    pub fn complexSet(self: *ObjectHeader, rt: *Runtime, name: SymbolId, val: Value) Error!void {
+        self.complexTable().put(rt.heap, name, val) catch |err| switch (err) {
+            error.FullTable => {
+                const scope = rt.newScope();
+                defer scope.release();
+                const obj = scope.hold(ObjectHeader, Value.fromHeapPtr(self));
+                const v = scope.holdRef(val);
+                const grown = try self.complexTable().grow(rt);
+                rt.heap.publishRef(obj.get(), &obj.ptr().fieldSlots()[0], grown);
+                grown.cast(IdTable).put(rt.heap, name, v.get()) catch unreachable;
+            },
+        };
+    }
+
+    /// Moves the ivars of an object that can't take another shape into a table by
+    /// name. Its shape keeps the declarations and bound types and loses the ivars, so
+    /// a slot lookup finds nothing.
+    pub fn goComplex(self: *ObjectHeader, rt: *Runtime) Error!void {
+        const scope = rt.newScope();
+        defer scope.release();
+        const obj = scope.hold(ObjectHeader, Value.fromHeapPtr(self));
+        const shapes = &rt.shared.shapes;
+        const count: u32 = shapes.at(obj.ptr().shape().id).fieldCount();
+        const table = scope.hold(IdTable, try IdTable.init(rt, std.math.ceilPowerOfTwoAssert(u32, @max(8, (count + 1) * 2))));
+
+        // Nothing allocates from here on.
+        const h = obj.ptr();
+        const word = h.shape();
+        const fields = h.fieldsBase();
+        const t = table.ptr();
+        var it = shapes.fields(word.id);
+        while (it.next()) |f| {
+            // Newest first: an older edge of the same name is stale.
+            if (fields[f.slot] != Value.qundef and t.get(f.name) == null) t.put(rt.heap, f.name, fields[f.slot]) catch unreachable;
+        }
+        @memset(h.fieldSlots(), Value.qundef);
+        rt.heap.writeRef(obj.get(), &h.fieldSlots()[0], table.get());
+        var next = word;
+        next.id = shapes.withoutFields(word.id);
+        next.complex = true;
+        next.layout = .side_table;
+        h.setShape(next);
+    }
 };
 
 pub const RFields = struct {
@@ -641,7 +696,12 @@ fn reserveObjectIdField(rt: *Runtime, obj: handle.Local(ObjectHeader)) Error!voi
     // Classes keep their id in `RClass.object_id`.
     if (obj.get().isClass() or obj.get().isModule() or obj.get().isIClass()) return;
     const word = obj.ptr().shape();
-    if (word.has_object_id or word.complex or word.layout == .side_table) return;
+    if (word.has_object_id) return;
+    // A table can't take the id later, when other Ractors may be reading it.
+    if (word.complex) {
+        _ = try RObject.objObjectId(rt, obj.get());
+        return;
+    }
     if (word.layout == .none) {
         if (!obj.ptr().canPrepareFields()) return;
         try obj.ptr().prepareFields(rt);
@@ -824,8 +884,8 @@ pub const RObject = struct {
             _ = @cmpxchgStrong(u32, ObjectHeader.shapeHalf(obj.ptr()), @bitCast(word), @bitCast(embedded), .acq_rel, .acquire);
             word = obj.ptr().shape();
         }
-        if (word.has_object_id) return obj.ptr().fieldsBase()[rt.shared.shapes.indexOf(word.id, rt.id_object_id).?];
         if (word.layout != .embedded and word.layout != .spilled) return null;
+        if (word.has_object_id) return obj.ptr().fieldsBase()[rt.shared.shapes.indexOf(word.id, rt.id_object_id).?];
         const next_shape = (try rt.shared.shapes.transition(rt.mem, word.id, rt.id_object_id)) orelse return null;
         const index = rt.shared.shapes.at(next_shape).fieldCount() - 1;
         const fields = obj.ptr().fieldsBase();
@@ -876,6 +936,7 @@ pub const RObject = struct {
         }
 
         if (recv.header().shape().has_object_id) {
+            if (recv.header().shape().complex) return recv.header().complexGet(rt.id_object_id).?;
             const shape_id = recv.header().shape().id;
             const idx = rt.shared.shapes.indexOf(shape_id, rt.id_object_id) orelse {
                 @panic("object has has_object_id flag but no id_object_id in shape tree");
@@ -893,9 +954,15 @@ pub const RObject = struct {
 
         const id_val = scope.holdRef(try nextObjectId(rt));
 
-        const cur_shape = obj.ptr().shape().id;
-        const next_shape = (try rt.shared.shapes.transition(rt.mem, cur_shape, rt.id_object_id)) orelse
-            return error.NotImplemented;
+        const cur = obj.ptr().shape();
+        const next_shape = (if (cur.complex) null else try rt.shared.shapes.transition(rt.mem, cur.id, rt.id_object_id)) orelse {
+            if (!cur.complex) try obj.ptr().goComplex(rt);
+            try obj.ptr().complexSet(rt, rt.id_object_id, id_val.get());
+            var word = obj.ptr().shape();
+            word.has_object_id = true;
+            obj.ptr().setShape(word);
+            return id_val.get();
+        };
         const index = rt.shared.shapes.at(next_shape).fieldCount() - 1;
 
         // `freeze` reserved this slot.
@@ -1058,6 +1125,16 @@ pub const RObject = struct {
         if (!obj.get().isHeapObject()) return out.get();
 
         const word = obj.get().header().shape();
+        if (word.complex) {
+            var names: std.ArrayList(SymbolId) = .empty;
+            defer names.deinit(rt.mem);
+            var entries = obj.get().header().complexTable().iterator();
+            while (entries.next()) |e| {
+                if (e.key != rt.id_object_id and e.value.* != Value.qundef) try names.append(rt.mem, e.key);
+            }
+            for (names.items) |n| try out.ptr().push(rt, Value.fromSymbolId(n));
+            return out.get();
+        }
         if (word.layout == .none or word.id == .root) return out.get();
 
         const count = rt.shared.shapes.at(word.id).fieldCount();
@@ -1145,6 +1222,26 @@ pub fn objInitCopy(rt: *Runtime, dest_val: Value, orig_val: Value) Error!Value {
         rt.heap.writeRef(dest_val, &dest_val.cast(RException).backtrace, o.backtrace);
     }
     const orig_shape = orig_val.header().shape();
+    if (orig_shape.complex) {
+        const scope = rt.newScope();
+        defer scope.release();
+        const dest = scope.hold(ObjectHeader, dest_val);
+        const orig = scope.hold(ObjectHeader, orig_val);
+
+        try dest.ptr().prepareFields(rt);
+        const table = try orig.ptr().complexTable().clone(rt);
+        _ = table.cast(IdTable).remove(rt.heap, rt.id_object_id);
+
+        const h = dest.ptr();
+        @memset(h.fieldSlots(), Value.qundef);
+        rt.heap.writeRef(dest.get(), &h.fieldSlots()[0], table);
+        var word = h.shape();
+        word.id = orig.ptr().shape().id;
+        word.complex = true;
+        word.layout = .side_table;
+        h.setShape(word);
+        return dest.get();
+    }
     const count = rt.shared.shapes.at(orig_shape.id).fieldCount();
     if (count == 0) {
         // Bound types and declarations are on the shape too.
@@ -2204,4 +2301,129 @@ test "a copy of a bound object with no ivars keeps what it is bound to" {
     try testing.expect(orig != (try vm.evalString(mem, "CopyBag")).cast(RClass).startShape());
     try testing.expectEqual(orig, (try vm.evalString(mem, "$bag.dup")).header().shape().id);
     try testing.expectEqual(orig, (try vm.evalString(mem, "$bag.clone")).header().shape().id);
+}
+
+test "a class past its shape variations puts new layouts in a table" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\class Varied
+        \\  attr_reader :z
+        \\  def initialize i
+        \\    instance_variable_set(:"@v#{i}", i)
+        \\    @z = i * 2
+        \\  end
+        \\end
+        \\before = RubyVM::Shape.shapes_available
+        \\objs = 40.times.map { |i| Varied.new(i) }
+        \\used = before - RubyVM::Shape.shapes_available
+        \\o = objs.last
+        \\s = RubyVM::Shape.of(o)
+        \\[RubyVM::Shape.of(objs.first).complex?, s.complex?, s.storage, used < 40,
+        \\ objs.sum(&:z), o.instance_variables.sort, o.instance_variable_get(:@v39),
+        \\ o.instance_variable_defined?(:@v39), o.instance_variable_defined?(:@v1),
+        \\ o.instance_variable_get(:@v1), o.instance_eval { [defined?(@z), defined?(@q)] }].inspect
+    );
+    try testing.expectEqualStrings(
+        "[false, true, :side_table, true, 1560, [:@v39, :@z], 39, true, false, nil, [\"instance-variable\", nil]]",
+        v.cast(RString).slice(),
+    );
+}
+
+test "an object takes more than 255 ivars" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\o = Object.new
+        \\a = [1, 2]
+        \\300.times do |i|
+        \\  o.instance_variable_set(:"@v#{i}", i)
+        \\  a.instance_variable_set(:"@v#{i}", i)
+        \\end
+        \\[o, a].map { |x|
+        \\  [x.instance_variables.size, 300.times.sum { |i| x.instance_variable_get(:"@v#{i}") }, RubyVM::Shape.of(x).complex?]
+        \\}.inspect + a.inspect
+    );
+    try testing.expectEqualStrings("[[300, 44850, true], [300, 44850, true]][1, 2]", v.cast(RString).slice());
+}
+
+test "a complex object copies, dumps, freezes and keeps its object_id" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\o = Object.new
+        \\300.times { |i| o.instance_variable_set(:"@v#{i}", i) }
+        \\id = o.object_id
+        \\d = o.dup
+        \\d.instance_variable_set(:@extra, 1)
+        \\m = Marshal.load(Marshal.dump(o))
+        \\c = Ractor.new(o) { |x| [x.instance_variables.size, x.instance_variable_get(:@v299)] }.value
+        \\late = Object.new
+        \\300.times { |i| late.instance_variable_set(:"@v#{i}", i) }
+        \\late.freeze
+        \\o.freeze
+        \\[o.object_id == id, d.object_id != id, d.instance_variables.size, o.instance_variables.size,
+        \\ RubyVM::Shape.of(d).complex?, m.instance_variables.size, m.instance_variable_get(:@v7), c,
+        \\ late.object_id == late.object_id, late.instance_variables.size,
+        \\ (o.instance_variable_set(:@q, 1) rescue $!.class), Ractor.make_shareable(o).instance_variable_get(:@v3)].inspect
+    );
+    try testing.expectEqualStrings(
+        "[true, true, 301, 300, true, 300, 7, [300, 299], true, 300, FrozenError, 3]",
+        v.cast(RString).slice(),
+    );
+}
+
+test "a complex object's declared ivar types are still checked" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\class TypedVaried
+        \\  #: Integer
+        \\  attr_accessor :n
+        \\  def initialize i
+        \\    instance_variable_set(:"@v#{i}", i)
+        \\    @n = i
+        \\  end
+        \\end
+        \\$typed = 20.times.map { |i| TypedVaried.new(i) }.last
+        \\[RubyVM::Shape.of($typed).complex?, $typed.n].inspect
+    );
+    try testing.expectEqualStrings("[true, 19]", v.cast(RString).slice());
+    try testing.expectError(error.RubyException, vm.evalString(mem, "$typed.n = 'str'"));
+}
+
+test "reaching the shape variation cap warns once under Warning[:performance]" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\$w = []
+        \\def Warning.warn msg, category: nil
+        \\  $w << msg
+        \\end
+        \\class Quiet
+        \\  def initialize i
+        \\    instance_variable_set(:"@v#{i}", i)
+        \\  end
+        \\end
+        \\class Loud < Quiet; end
+        \\20.times { |i| Quiet.new(i) }
+        \\quiet = $w.size
+        \\Warning[:performance] = true
+        \\20.times { |i| Loud.new(i + 100) }
+        \\[quiet, $w.size, $w[0].lines.first].inspect
+    );
+    try testing.expectEqualStrings(
+        "[0, 1, \"-e:7: warning: The class Loud reached 8 shape variations, instance variables accesses will be slower and memory usage increased.\\n\"]",
+        v.cast(RString).slice(),
+    );
 }

@@ -208,6 +208,27 @@ pub const IdTable = struct {
         return .{ .table = self };
     }
 
+    pub const Slot = struct { key: SymbolId, value: *Value };
+
+    pub const Iterator = struct {
+        table: *IdTable,
+        i: u32 = 0,
+
+        pub fn next(self: *Iterator) ?Slot {
+            while (self.i < self.table.capacity()) {
+                defer self.i += 1;
+                const key = self.table.keyAt(self.i);
+                if (key != empty_key and key != removed_key) return .{ .key = @fromBackingInt(key), .value = &self.table.values()[self.i] };
+            }
+            return null;
+        }
+    };
+
+    /// Nothing may allocate during the walk: a collection moves the table.
+    pub fn iterator(self: *IdTable) Iterator {
+        return .{ .table = self };
+    }
+
     pub fn forEachKey(self: *IdTable, ctx: anytype, comptime visit: fn (@TypeOf(ctx), SymbolId) void) void {
         for (0..self.capacity()) |i| {
             const key = self.keyAt(@intCast(i));

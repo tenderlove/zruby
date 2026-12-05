@@ -5,6 +5,7 @@ const build_options = @import("build_options");
 const Value = @import("value.zig").Value;
 const RString = @import("string.zig").RString;
 const RClass = @import("class.zig").RClass;
+const shape = @import("shape.zig");
 const RIvarType = @import("class.zig").RIvarType;
 const RArray = @import("array.zig").RArray;
 const ArrayBuffer = @import("array.zig").ArrayBuffer;
@@ -2519,7 +2520,6 @@ pub const Runtime = struct {
     /// `{bound_types: {K: "Symbol", V: nil}}`: what each type parameter of
     /// `target`'s class is bound to on it, nil for one that takes anything.
     fn boundTypesOf(rt: *Runtime, target: Value) Error!Value {
-        const shape = @import("shape.zig");
         const scope = rt.newScope();
         defer scope.release();
         const tgt = scope.holdRef(target);
@@ -3378,6 +3378,35 @@ pub const Runtime = struct {
         return self.raiseWith(class, msg);
     }
 
+    /// The `Warning[:performance]` warning for a class that reached `shape.max_variations`.
+    pub fn warnShapeVariations(self: *Runtime, class: Value) Error!void {
+        if (self.mWarning == Value.absent) return;
+        const scope = self.newScope();
+        defer scope.release();
+        const cls = scope.holdRef(class);
+        const category = Value.fromSymbolId(try self.intern("performance"));
+        if (!(try self.callRuby(self.mWarning, "[]", &.{category})).isTruthy()) return;
+
+        const infos = try interp.resolveStack(self.mem, self.ec());
+        defer self.mem.free(infos);
+        const at: ?interp.FrameInfo = for (infos) |info| {
+            const p = info.path orelse continue;
+            if (!std.mem.startsWith(u8, self.id2name(p), "<internal:")) break info;
+        } else null;
+
+        var buf: [128]u8 = undefined;
+        const message = try std.fmt.allocPrint(
+            self.mem,
+            "The class {s} reached {d} shape variations, instance variables accesses will be slower and memory usage increased.\n" ++
+                "It is recommended to define instance variables in a consistent order, for instance by eagerly defining them all in the #initialize method.",
+            .{ cls.get().cast(RClass).class2name(&buf), shape.max_variations },
+        );
+        defer self.mem.free(message);
+        const path = if (at) |a| self.id2name(a.path.?) else null;
+        const line: ?i32 = if (at) |a| if (a.line) |l| @intCast(l) else null else null;
+        try self.warn(path, line, message);
+    }
+
     pub fn warn(self: *Runtime, path: ?[]const u8, line: ?i32, message: []const u8) Error!void {
         const v_id = try self.intern("$VERBOSE");
         const verbose = self.globalGet(v_id);
@@ -3732,7 +3761,6 @@ test "the first ivar is embedded, and rebinding it does not advance the shape" {
 }
 
 test "a bound-type shape names its class by id, and the id finds the class again" {
-    const shape = @import("shape.zig");
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);

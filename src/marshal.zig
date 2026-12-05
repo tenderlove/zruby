@@ -62,12 +62,21 @@ const IvarEntry = struct {
 fn collectShapeIvars(rt: *Runtime, v: Value, out: *std.ArrayList(IvarEntry)) !void {
     if (!v.isHeapObject()) return;
     const sw = v.header().shape();
-    if (sw.id == .root or sw.layout == .none) return;
-    const count = rt.shared.shapes.at(sw.id).fieldCount();
-    if (count == 0) return;
     const id_E = try rt.intern("E");
     const id_encoding = try rt.intern("encoding");
     const id_K = try rt.intern("K");
+    if (sw.complex) {
+        var it = v.header().complexTable().iterator();
+        while (it.next()) |e| {
+            if (e.key == id_E or e.key == id_encoding or e.key == id_K) continue;
+            if (e.value.* == Value.qundef) continue;
+            try out.append(rt.mem, .{ .name = e.key, .val = e.value.* });
+        }
+        return;
+    }
+    if (sw.id == .root or sw.layout == .none) return;
+    const count = rt.shared.shapes.at(sw.id).fieldCount();
+    if (count == 0) return;
 
     var temp: [256]IvarEntry = undefined;
     const base = v.header().fieldsBase();
@@ -867,8 +876,10 @@ const Loader = struct {
         const id_at_hash = try self.rt.intern("@hash");
 
         while (len > 0) : (len -= 1) {
+            const each = self.rt.newScope();
+            defer each.release();
             const sym = try self.readSymbol();
-            const val = scope.holdRef(try self.readObject());
+            const val = each.holdRef(try self.readObject());
             if (sym == id_E or sym == id_encoding) {
                 if (has_encoding != null and has_encoding.?.*) {
                     return self.rt.raiseWith(self.rt.eArgumentError, "encoding specified twice");

@@ -3868,7 +3868,11 @@ pub const VM = struct {
             .strivar => {
                 const x: SetIvar = @bitCast(v.words[pc]);
                 self.ec.sp = sp;
-                regs[x.recv].writeIvar(self.rt, v.iseq.symbolIds()[x.sym], regs[x.src]) catch |err| {
+                // The write can warn, which reports this line.
+                if (!publish) self.ec.pc = pc;
+                const wrote = regs[x.recv].writeIvar(self.rt, v.iseq.symbolIds()[x.sym], regs[x.src]);
+                if (!publish) self.ec.pc = ExecutionContext.no_pc;
+                wrote catch |err| {
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.step(publish, pc);
                 };
@@ -3904,7 +3908,10 @@ pub const VM = struct {
             .strselfivar => {
                 const x: SetGlobal = @bitCast(v.words[pc]);
                 self.ec.sp = sp;
-                self.ec.stack[fp + frame_self].writeIvar(self.rt, v.iseq.symbolIds()[x.sym], regs[x.src]) catch |err| {
+                if (!publish) self.ec.pc = pc;
+                const wrote = self.ec.stack[fp + frame_self].writeIvar(self.rt, v.iseq.symbolIds()[x.sym], regs[x.src]);
+                if (!publish) self.ec.pc = ExecutionContext.no_pc;
+                wrote catch |err| {
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.step(publish, pc);
                 };
@@ -4444,7 +4451,7 @@ fn definedValue(rt: *Runtime, kind: ir.DefinedKind, on: Value, caller: Value, id
             rt.crefConstDefined(on, id)
         else
             (on.isClass() or on.isModule()) and rt.scopedConstDefined(on, id),
-        .ivar => on.isHeapObject() and rt.shared.shapes.indexOf(on.header().shape().id, id) != null,
+        .ivar => on.ivarDefined(rt, id),
         .gvar => blk: {
             try rt.checkGlobalAccess(id);
             break :blk rt.globalDefined(id);

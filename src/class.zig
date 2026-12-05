@@ -93,6 +93,8 @@ pub const RClass = extern struct {
     size_estimate: usize = 0,
     /// Made while the builtins load. See `Runtime.checkRedefinable`.
     builtin: bool = false,
+    /// Shapes its instances added as a second or later child. See `shape.max_variations`.
+    variation_count: u8 = 0,
     /// The Ractor that made it, and the only one that may change its method and
     /// constant tables. See `Runtime.checkClassOwner`.
     owner: u32 = 0,

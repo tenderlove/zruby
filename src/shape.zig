@@ -13,6 +13,10 @@ const RIvarType = @import("class.zig").RIvarType;
 
 pub const id_bits = 19;
 
+/// How many shapes one class may add as a second or later child. Past it, its
+/// objects go complex instead.
+pub const max_variations = 8;
+
 pub const ShapeId = enum(u19) {
     root = 0,
     none = std.math.maxInt(u19),
@@ -423,9 +427,23 @@ pub const ShapeTree = struct {
 
     /// `transition` for a caller whose `lookup` already found `name`'s declaration.
     pub fn transitionDeclared(self: *Self, mem: Allocator, parent: ShapeId, name: SymbolId, decl: ?*const Decl) !?ShapeId {
-        const edge: Edge = if (decl) |d| .typedIvar(self.decls.indexOf(d)) else .ivar(name);
-        const t = try self.add(mem, parent, edge) orelse return null;
+        const t = try self.transitionCapped(mem, parent, name, decl, true) orelse return null;
         return t.id;
+    }
+
+    /// `transitionDeclared` that also returns null, without `allow_variation`, when
+    /// the shape would be a new second or later child of `parent`.
+    pub fn transitionCapped(self: *Self, mem: Allocator, parent: ShapeId, name: SymbolId, decl: ?*const Decl, allow_variation: bool) !?Added {
+        const edge: Edge = if (decl) |d| .typedIvar(self.decls.indexOf(d)) else .ivar(name);
+        return self.add(mem, parent, edge, allow_variation);
+    }
+
+    /// The nearest shape at or above `id` with no ivars: its declarations and bound
+    /// types, which a complex object keeps.
+    pub fn withoutFields(self: *const Self, id: ShapeId) ShapeId {
+        var cur = id;
+        while (self.at(cur).fieldCount() != 0) cur = self.at(cur).parent;
+        return cur;
     }
 
     /// The ivar an edge adds, if it adds one.
@@ -434,7 +452,8 @@ pub const ShapeTree = struct {
         return edge.plainName();
     }
 
-    pub const Added = struct { id: ShapeId, created: bool };
+    /// `variation` says the shape is new and not its parent's first child.
+    pub const Added = struct { id: ShapeId, created: bool, variation: bool = false };
 
     /// One bound-type edge below `parent`, which has no ivars yet: an object is
     /// bound before it has any. `created` says the edge is new, which a class
@@ -442,7 +461,7 @@ pub const ShapeTree = struct {
     pub fn transitionBoundType(self: *Self, mem: Allocator, parent: ShapeId, edge: Edge) !?Added {
         std.debug.assert(edge.isBoundType());
         std.debug.assert(self.at(parent).fieldCount() == 0);
-        return self.add(mem, parent, edge);
+        return self.add(mem, parent, edge, true);
     }
 
     /// One declaration edge below `parent`, which is `root` or another declaration:
@@ -455,11 +474,11 @@ pub const ShapeTree = struct {
     /// A declaration edge for an entry already in `decls`.
     pub fn addDecl(self: *Self, mem: Allocator, parent: ShapeId, index: u32) !?ShapeId {
         std.debug.assert(parent == .root or self.at(parent).edge.declIndex() != null);
-        const t = try self.add(mem, parent, .decl(index)) orelse return null;
+        const t = try self.add(mem, parent, .decl(index), true) orelse return null;
         return t.id;
     }
 
-    fn add(self: *Self, mem: Allocator, parent: ShapeId, edge: Edge) !?Added {
+    fn add(self: *Self, mem: Allocator, parent: ShapeId, edge: Edge, allow_variation: bool) !?Added {
         if (self.find(parent, edge)) |existing| return .{ .id = existing, .created = false };
 
         while (!self.lock.tryLock()) std.Thread.yield() catch {};
@@ -478,6 +497,7 @@ pub const ShapeTree = struct {
         // Room is made before the shape exists: a failure here must not leave one
         // allocated that nothing can reach.
         const first = p.firstChild() == .none;
+        if (!first and !allow_variation) return null;
         const index = if (first) null else try self.reserveIndex(mem);
 
         const id: ShapeId = @fromBackingInt(@intCast(n));
@@ -497,7 +517,7 @@ pub const ShapeTree = struct {
         } else {
             p.child.store(@backingInt(id), .release);
         }
-        return .{ .id = id, .created = true };
+        return .{ .id = id, .created = true, .variation = !first };
     }
 
     /// The types objects of shape `id` were bound with, in order, or an empty slice

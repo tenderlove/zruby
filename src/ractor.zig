@@ -478,6 +478,14 @@ fn checkIsolated(rt: *Runtime, blk: Value) Error!void {
 fn hasInstanceVars(rt: *const Runtime, v: Value) bool {
     const h = v.header();
     if (h.shape().layout == .none) return false;
+    if (h.shape().complex) {
+        var entries = h.complexTable().iterator();
+        while (entries.next()) |e| {
+            const name = rt.shared.symbols.nameOf(e.key);
+            if (name.len > 1 and name[0] == '@' and name[1] != '@' and e.value.* != Value.qundef) return true;
+        }
+        return false;
+    }
     var it = rt.shared.shapes.fields(h.shape().id);
     while (it.next()) |f| {
         const name = rt.shared.symbols.nameOf(f.name);
@@ -898,7 +906,11 @@ fn hasPlainFreeze(rt: *Runtime, v: Value) bool {
 fn pushChildren(rt: *Runtime, v: Value, stack: *std.ArrayList(Value), comptime purpose: enum { share, copy }) !void {
     const h = v.header();
     switch (h.shape().layout) {
-        .none, .side_table => {},
+        .none => {},
+        .side_table => {
+            var it = h.complexTable().iterator();
+            while (it.next()) |e| try stack.append(rt.mem, e.value.*);
+        },
         .embedded, .spilled => {
             const n = rt.shared.shapes.at(h.shape().id).fieldCount();
             try stack.appendSlice(rt.mem, h.fieldsBase()[0..n]);
@@ -1122,7 +1134,11 @@ fn relink(rt: *Runtime, sources: []const Value, copies: []const Value, staged: [
     for (copies, staged) |c, st| {
         const h = c.header();
         switch (h.shape().layout) {
-            .none, .side_table => {},
+            .none => {},
+            .side_table => {
+                var it = h.complexTable().iterator();
+                while (it.next()) |e| r.slot(h.fieldSlots()[0], e.value);
+            },
             .embedded, .spilled => r.slots(h.fieldsOwner(), h.fieldsBase()[0..rt.shared.shapes.at(h.shape().id).fieldCount()]),
         }
         switch (h.bits.layout) {

@@ -367,14 +367,18 @@ pub const Value = enum(u64) {
     pub fn readIvarInternal(self: Value, rt: *const Runtime, name: SymbolId) Value {
         if (!self.isHeapObject()) return Value.qnil;
         const h = self.header();
-        const index = rt.shared.shapes.indexOf(h.shape().id, name) orelse return Value.qnil;
+        const word = h.shape();
+        const index = rt.shared.shapes.indexOf(word.id, name) orelse
+            return if (word.complex) h.complexGet(name) orelse Value.qnil else Value.qnil;
         return @atomicLoad(Value, &h.fieldsBase()[index], .monotonic);
     }
 
     pub fn ivarDefined(self: Value, rt: *const Runtime, name: SymbolId) bool {
         if (!self.isHeapObject()) return false;
         const h = self.header();
-        return rt.shared.shapes.indexOf(h.shape().id, name) != null;
+        const word = h.shape();
+        if (word.complex) return h.complexGet(name) != null;
+        return rt.shared.shapes.indexOf(word.id, name) != null;
     }
 
     pub fn cvarGet(self: Value, rt: *Runtime, name: SymbolId) runtime.Error!Value {
@@ -561,12 +565,26 @@ pub const Value = enum(u64) {
         const found = rt.shared.shapes.lookup(obj.ptr().shape().id, name);
         if (found.decl) |decl| try decl.checkWrite(rt, obj.get(), held.get());
 
+        if (obj.ptr().shape().complex) return obj.ptr().complexSet(rt, name, held.get());
+
         var advance_to: ?ShapeId = null;
+        var reached_cap = false;
         const index = found.slot orelse blk: {
-            const next = try rt.shared.shapes.transitionDeclared(rt.mem, obj.ptr().shape().id, name, found.decl) orelse
-                return error.NotImplemented; // the shape budget is spent: go complex (§6)
-            advance_to = next;
-            break :blk rt.shared.shapes.at(next).fieldCount() - 1;
+            // A class's own ivars and cvars are read by slot, so it never goes complex.
+            const is_class = self.isClass() or self.isModule() or self.isIClass();
+            const cls = rt.realClassOf(obj.get());
+            const count = if (!is_class and cls.isHeapObject()) &cls.cast(RClass).variation_count else null;
+            const allow = if (count) |c| @atomicLoad(u8, c, .monotonic) < shape.max_variations else true;
+            const next = try rt.shared.shapes.transitionCapped(rt.mem, obj.ptr().shape().id, name, found.decl, allow) orelse {
+                if (is_class) return error.NotImplemented;
+                try obj.ptr().goComplex(rt);
+                return obj.ptr().complexSet(rt, name, held.get());
+            };
+            if (next.variation) if (count) |c| {
+                reached_cap = @atomicRmw(u8, c, .Add, 1, .monotonic) + 1 == shape.max_variations;
+            };
+            advance_to = next.id;
+            break :blk rt.shared.shapes.at(next.id).fieldCount() - 1;
         };
 
         try object.ensureFields(rt, obj, index);
@@ -580,6 +598,7 @@ pub const Value = enum(u64) {
             word.id = id;
             obj.ptr().setShape(word);
         }
+        if (reached_cap) try rt.warnShapeVariations(rt.realClassOf(obj.get()));
     }
 
     /// `@x`, not a cvar (stored as an ivar named `@@x`) or a hidden field.
