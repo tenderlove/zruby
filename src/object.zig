@@ -1081,6 +1081,43 @@ pub const RObject = struct {
         const scope = rt.newScope();
         defer scope.release();
         const obj = scope.holdRef(recv);
+        const id = try ivarNameArg(rt, name, false) orelse return Value.qfalse;
+        return Value.fromBool(obj.get().ivarDefined(rt, id));
+    }
+
+    /// `remove_instance_variable(name)`, and `Primitive.rb_remove_ivar(obj, name)`.
+    /// The object goes complex rather than leaving its shape, so no shape ever loses
+    /// an ivar. Declared ivar types promise the ivar stays, so removing one is fatal.
+    pub fn objRemoveInstanceVariable(rt: *Runtime, recv: Value, name: Value) Error!Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const obj = scope.holdRef(recv);
+        const id = (try ivarNameArg(rt, name, true)).?;
+
+        if (obj.get().isHeapObject() and rt.shared.shapes.at(obj.get().header().shape().id).hasDecls()) {
+            const err = rt.raisef(rt.eTypeError, "can't remove {s} from an instance of {s}, which declares instance variable types", .{ rt.shared.symbols.nameOf(id), rt.nameOfClassOf(obj.get()) });
+            return if (err == error.RubyException) rt.raiseFatal() else err;
+        }
+        if (obj.get().isFrozen()) return rt.raiseFrozen(obj.get());
+        if (!obj.get().ivarDefined(rt, id)) {
+            return rt.raisef(rt.eNameError, "instance variable {s} not defined", .{rt.shared.symbols.nameOf(id)});
+        }
+        // A class's own ivars are read by slot, so it can't go complex.
+        if (obj.get().isClass() or obj.get().isModule()) {
+            return rt.raisef(rt.eNotImplementedError, "remove_instance_variable on a class or module is not supported yet", .{});
+        }
+
+        const val = scope.holdRef(obj.get().readIvarInternal(rt, id));
+        if (!obj.get().header().shape().complex) try obj.get().header().goComplex(rt);
+        _ = obj.get().header().complexTable().remove(rt.heap, id);
+        return val.get();
+    }
+
+    /// An ivar name: a Symbol, or a String (or something with `to_str`) spelled `@x`.
+    /// Null when `intern` is off and nothing has interned the name yet.
+    fn ivarNameArg(rt: *Runtime, name: Value, comptime intern: bool) Error!?SymbolId {
+        const scope = rt.newScope();
+        defer scope.release();
         var str_val = scope.holdRef(name);
 
         if (!str_val.get().isSymbol() and !str_val.get().isString()) {
@@ -1109,12 +1146,8 @@ pub const RObject = struct {
             return rt.raisef(rt.eNameError, "'{s}' is not allowed as an instance variable name", .{slice});
         }
 
-        if (str_val.get().isSymbol()) {
-            return Value.fromBool(obj.get().ivarDefined(rt, str_val.get().toSymbolId()));
-        }
-
-        const id = rt.shared.symbols.lookup(slice) orelse return Value.qfalse;
-        return Value.fromBool(obj.get().ivarDefined(rt, id));
+        if (str_val.get().isSymbol()) return str_val.get().toSymbolId();
+        return if (intern) try rt.intern(slice) else rt.shared.symbols.lookup(slice);
     }
 
     pub fn objInstanceVariables(rt: *Runtime, recv: Value) Error!Value {
@@ -2399,6 +2432,96 @@ test "a complex object's declared ivar types are still checked" {
     );
     try testing.expectEqualStrings("[true, 19]", v.cast(RString).slice());
     try testing.expectError(error.RubyException, vm.evalString(mem, "$typed.n = 'str'"));
+}
+
+test "remove_instance_variable returns the value and makes the object complex" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\class Pair
+        \\  def initialize; @a = 1; @b = 2; end
+        \\  def a = @a
+        \\  def b = @b
+        \\end
+        \\pr = Pair.new
+        \\pr.a
+        \\id = pr.object_id
+        \\removed = pr.remove_instance_variable(:@a)
+        \\after = [pr.a, pr.b, pr.instance_variable_defined?(:@a), pr.instance_variables, RubyVM::Shape.of(pr).complex?]
+        \\pr.instance_variable_set("@a", 3)
+        \\again = [pr.remove_instance_variable("@a"), pr.instance_variables, pr.object_id == id]
+        \\copies = [pr.dup.instance_variables, Marshal.load(Marshal.dump(pr)).instance_variables]
+        \\s = +"str"
+        \\s.instance_variable_set(:@x, 1)
+        \\[removed, after, again, copies, s.remove_instance_variable(:@x), s.instance_variables, Pair.new.a].inspect
+    );
+    try testing.expectEqualStrings(
+        "[1, [nil, 2, false, [:@b], true], [3, [:@b], true], [[:@b], [:@b]], 1, [], 1]",
+        v.cast(RString).slice(),
+    );
+}
+
+test "remove_instance_variable raises for a missing, misnamed or frozen ivar" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\o = Object.new
+        \\o.instance_variable_set(:@a, 1)
+        \\errs = [:@zz, :zz, 1].map do |n|
+        \\  o.remove_instance_variable(n)
+        \\rescue => e
+        \\  [e.class, e.message]
+        \\end
+        \\o.freeze
+        \\frozen = [o, 1].map do |r|
+        \\  r.remove_instance_variable(:@a)
+        \\rescue => e
+        \\  e.class
+        \\end
+        \\[errs, frozen].inspect
+    );
+    try testing.expectEqualStrings(
+        "[[[NameError, \"instance variable @zz not defined\"], [NameError, \"'zz' is not allowed as an instance variable name\"], [TypeError, \"Integer is not a symbol nor a string\"]], [FrozenError, FrozenError]]",
+        v.cast(RString).slice(),
+    );
+}
+
+test "remove_instance_variable on an object with declared ivar types is fatal" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    _ = try vm.evalString(mem,
+        \\class Declared
+        \\  #: Integer
+        \\  attr_reader :n
+        \\  def initialize; @n = 1; @free = 2; end
+        \\end
+        \\class FromParam
+        \\  #: (String) -> void
+        \\  def initialize name; @name = name; @free = 2; end
+        \\end
+    );
+    for ([_][]const u8{ "Declared.new", "FromParam.new('x')" }) |make| {
+        var buf: [256]u8 = undefined;
+        const src = try std.fmt.bufPrint(&buf,
+            \\$state = []
+            \\begin
+            \\  {s}.remove_instance_variable(:@free)
+            \\rescue Exception
+            \\  $state << :rescued
+            \\ensure
+            \\  $state << :ensured
+            \\end
+        , .{make});
+        try testing.expectError(error.RubyException, vm.evalString(mem, src));
+        const v = try vm.evalString(mem, "$state.inspect");
+        try testing.expectEqualStrings("[:ensured]", v.cast(RString).slice());
+    }
 }
 
 test "reaching the shape variation cap warns once under Warning[:performance]" {

@@ -236,6 +236,12 @@ module Kernel
   end
 
   # @frozen
+  #: (Symbol | String) -> untyped
+  def remove_instance_variable name
+    Primitive.rb_remove_ivar self, name
+  end
+
+  # @frozen
   #: (Symbol | String, ?Method | UnboundMethod | Proc) ?{ (*untyped) -> untyped } -> Symbol
   def define_singleton_method name, method = nil, &blk
     body = method
