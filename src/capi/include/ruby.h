@@ -4,15 +4,22 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <inttypes.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <stdarg.h>
 #include <limits.h>
 #include <errno.h>
 #include <ctype.h>
+#include <assert.h>
+#include <math.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/types.h>
+#include <sys/stat.h>
+#include <sys/time.h>
 #include "ruby/config.h"
 #include "ruby/version.h"
 
