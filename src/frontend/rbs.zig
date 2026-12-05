@@ -550,6 +550,12 @@ fn newParser(src: [:0]const u8, type_params: []const []const u8) ?*c.rbs_parser_
     return parser;
 }
 
+/// The tag a whole comment is, if it is one.
+pub fn tagOf(comment: []const u8) ?Lock {
+    if (comment.len == 0 or comment[0] != '#') return null;
+    return tagLock(std.mem.trimStart(u8, comment[1..], " \t"));
+}
+
 /// `# @final` or `# @frozen`, a line of its own beside the method type, as Sorbet
 /// writes its method modifiers.
 fn tagLock(line: []const u8) ?Lock {

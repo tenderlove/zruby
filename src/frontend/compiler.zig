@@ -88,6 +88,8 @@ pub const Compiler = struct {
     /// `self` is an instance of: `lexical_path` in a class body, null in a module, a
     /// singleton class, or a block.
     enclosing_self_class: ?[]const u8 = null,
+    /// Whether the innermost class body is one tagged `# @final`.
+    enclosing_final: bool = false,
     enclosing_ivar_decls: []const rbs.IvarDecl = &.{},
     method_ivar_decls: []const rbs.IvarDecl = &.{},
     /// From `#: [E]` above the class: names annotations here read as types.
@@ -2372,6 +2374,10 @@ pub const Compiler = struct {
         defer cc.enclosing_self_class = saved_self_class;
         cc.lexical_path = try cc.nestedPath(path);
         cc.enclosing_self_class = cc.lexical_path;
+        const final = cc.taggedFinal(@ptrCast(node));
+        const saved_final = cc.enclosing_final;
+        defer cc.enclosing_final = saved_final;
+        cc.enclosing_final = final;
 
         const saved_self_type = cc.enclosing_self_type;
         defer cc.enclosing_self_type = saved_self_type;
@@ -2395,6 +2401,8 @@ pub const Compiler = struct {
 
         const scope_node = try prism.pmNewScopeNode(@ptrCast(node));
         const class_scope = try cc.compileScopeNode(scope, &scope_node);
+        // How the body tells the runtime its class is final.
+        if (final) class_scope.lock = .final;
         const body_cfg = try class_scope.cfg(cc.allocator);
 
         const def_insn = try scope.pushDefineClass(cbase, class_name, cref, superclass, body_cfg);
@@ -3255,6 +3263,7 @@ pub const Compiler = struct {
             const opt_kw_names = try scope.arena.allocator().alloc([]const u8, opt_kws.len);
             for (opt_kws, opt_kw_names) |ok, *name| name.* = cc.stringFromId(ok.node.*.name);
             const declared = try cc.declaredTypes(scope, @ptrCast(@alignCast(ast_node)), opt_kw_names);
+            if (cc.enclosing_final and scope.self_class != null) scope.lock = .final;
             // Before the body, whose own calls on `self` are what most often reach it.
             if (scope.lock == .final) if (scope.self_class) |class| {
                 const key = try std.fmt.allocPrint(cc.allocator, "{s}#{s}", .{ class, scope_name });
@@ -3337,6 +3346,14 @@ pub const Compiler = struct {
         if (!scope.currentBlock().isTerminated()) _ = try scope.pushLeave(try cc.checkReturn(scope, scope, last_op));
 
         return scope;
+    }
+
+    fn taggedFinal(cc: *const Compiler, node: *const c.pm_node_t) bool {
+        var it = prism.leadingComments(cc.parser, node);
+        while (it.next()) |cm| {
+            if (rbs.tagOf(cm.text) == .final) return true;
+        }
+        return false;
     }
 
     /// The rbs-inline annotations on a method. A user method's are checks: each

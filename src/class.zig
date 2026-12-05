@@ -93,6 +93,8 @@ pub const RClass = extern struct {
     size_estimate: usize = 0,
     /// Made while the builtins load. See `Runtime.checkRedefinable`.
     builtin: bool = false,
+    /// Tagged `# @final`: nothing may inherit from it.
+    final: bool = false,
     /// Shapes its instances added as a second or later child. See `shape.max_variations`.
     variation_count: u8 = 0,
     /// The Ractor that made it, and the only one that may change its method and
@@ -668,12 +670,44 @@ pub const RClass = extern struct {
         }
     }
 
+    pub fn checkInheritable(self: *RClass, rt: *Runtime) Error!void {
+        if (!self.final or rt.allow_redef) return;
+        var buf: [128]u8 = undefined;
+        return rt.raisef(rt.eRuntimeError, "{s} was declared as final and cannot be inherited", .{self.class2name(&buf)});
+    }
+
+    /// Marks this class as one nothing may inherit from.
+    pub fn declareFinal(self: *RClass, rt: *Runtime) Error!void {
+        if (self.final or rt.allow_redef) return;
+        const subs = self.weakList("subclasses");
+        if (subs.isHeapObject()) for (subs.cast(WeakList).slots()) |sub| {
+            if (!sub.isHeapObject() or sub.cast(RClass).attached != Value.absent) continue;
+            var buf: [128]u8 = undefined;
+            var sub_buf: [128]u8 = undefined;
+            return rt.raisef(rt.eRuntimeError, "{s} was declared as final but {s} inherits from it", .{ self.class2name(&buf), sub.cast(RClass).class2name(&sub_buf) });
+        };
+        self.final = true;
+        // What it had before it was tagged.
+        const mt = self.methodTable();
+        if (!mt.isHeapObject()) return;
+        const Lock = struct {
+            fn visit(_: *@This(), slot: *Value) void {
+                if (!slot.isHeapObject()) return;
+                const entry = slot.cast(RMethod);
+                if (entry.body().kind != .zsuper) entry.lock = .final;
+            }
+        };
+        var lock: Lock = .{};
+        mt.cast(IdTable).forEachRef(&lock, Lock.visit);
+    }
+
     /// `Primitive.rb_class_new(klass, super)`: an anonymous subclass of `super`, with
     /// its metaclass made up front as every class's is.
     pub fn primitiveClassNew(rt: *Runtime, super: Value) Error!Value {
         if (!super.isClass()) return rt.raisef(rt.eTypeError, "superclass must be an instance of Class (given an instance of {s})", .{rt.nameOfClassOf(super)});
         if (super.cast(RClass).attached != Value.absent) return rt.raiseWith(rt.eTypeError, "can't make subclass of singleton class");
         if (super == rt.cClass) return rt.raiseWith(rt.eTypeError, "can't make subclass of Class");
+        try super.cast(RClass).checkInheritable(rt);
         const scope = rt.newScope();
         defer scope.release();
         const cls = scope.holdRef(try rt.classBoot(Value.qnil, super));

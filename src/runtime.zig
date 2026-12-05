@@ -1804,8 +1804,18 @@ pub const Runtime = struct {
             .frame_special => |f| f.lock,
             else => .none,
         };
+        // However it is made, a method of a final class is final. A visibility
+        // change's entry only points at the method above.
+        if (cls.get().cast(RClass).final and spec != .zsuper and !self.allow_redef) entry.get().cast(RMethod).lock = .final;
 
         try self.methodTableSet(cls.get(), id, entry.get());
+
+        // A final method can't land above something that already overrides it.
+        const made = entry.get().cast(RMethod);
+        if (made.lock != .final or self.booting or self.allow_redef) return;
+        const definer = self.definerBelow(cls.get().cast(RClass).getSuper(), cls.get(), entry.get()) orelse return;
+        made.lock = .none;
+        return self.raiseRedefinitionError(.{ .kind = .final, .class = definer, .method = entry.get() });
     }
 
     const RedefinitionError = struct {
@@ -2188,6 +2198,7 @@ pub const Runtime = struct {
             }
             break :reopen scope.holdRef(existing);
         } else create: {
+            if (sup.get() != Value.qnil) try sup.get().cast(RClass).checkInheritable(self);
             const classpath = try self.classPathUnder(base.get(), self.shared.symbols.nameOf(id));
             const created = scope.holdRef(try self.classBoot(
                 classpath,
@@ -2199,6 +2210,7 @@ pub const Runtime = struct {
         };
 
         try self.ensureMetaclass(cls.get());
+        if (seq.get().cast(RISeq).lock == .final) try cls.get().cast(RClass).declareFinal(self);
 
         const cref = scope.holdRef(try RCRef.init(self, cls.get(), outer.get(), .public));
         return try self.newFrameEntry(seq.get(), cref.get());

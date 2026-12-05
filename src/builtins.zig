@@ -395,6 +395,82 @@ test "including a module's final method checks what already defines it below" {
     );
 }
 
+test "a final method can't be defined above something that overrides it" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const got = try vm.evalString(mem,
+        \\class AboveP; end
+        \\class AboveR < AboveP
+        \\  def n = 2
+        \\end
+        \\err = begin
+        \\  class AboveP
+        \\    # @final
+        \\    def n = 1
+        \\  end
+        \\rescue RuntimeError => e
+        \\  e.message
+        \\end
+        \\class AboveP
+        \\  # @final
+        \\  def m = 1
+        \\end
+        \\[err, AboveR.new.n, AboveP.new.m].inspect
+    );
+    try testing.expectEqualStrings("[\"can't override final method AboveP#n in AboveR\", 2, 1]", got.cast(RString).slice());
+}
+
+test "a class tagged @final can't be inherited from, and its methods are final" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const got = try vm.evalString(mem,
+        \\def try_it
+        \\  yield
+        \\rescue RuntimeError => e
+        \\  e.message.sub(/ in #<.*/, "")
+        \\end
+        \\class Sealed
+        \\  def before = 0
+        \\end
+        \\# @final
+        \\class Sealed
+        \\  def n = 1
+        \\  # @frozen
+        \\  def cold = 1
+        \\  attr_reader :read
+        \\  define_method(:made) { 1 }
+        \\  alias_method :other, :n
+        \\end
+        \\class Sealed
+        \\  def later = 2
+        \\end
+        \\Sealed.class_eval { def evaled = 3 }
+        \\class Parent; end
+        \\class Child < Parent; end
+        \\[
+        \\  try_it { class Sub < Sealed; end },
+        \\  try_it { Class.new(Sealed) },
+        \\  try_it { class Sealed; def n = 3; end },
+        \\  try_it { o = Sealed.new; def o.n = 3 },
+        \\  try_it { o = Sealed.new; def o.later = 4 },
+        \\  try_it {
+        \\    # @final
+        \\    class Parent; end
+        \\  },
+        \\  Sealed.new.n,
+        \\  %i[before cold read made other evaled].map { |n| try_it { o = Sealed.new; o.define_singleton_method(n) { 9 }; :open } }.all? { |m| m.to_s.start_with?("can't override final method Sealed#") },
+        \\].inspect
+    );
+    try testing.expectEqualStrings("[\"Sealed was declared as final and cannot be inherited\", " ++
+        "\"Sealed was declared as final and cannot be inherited\", \"can't redefine final method Sealed#n\", " ++
+        "\"can't override final method Sealed#n\", \"can't override final method Sealed#later\", " ++
+        "\"Parent was declared as final but Child inherits from it\", 1, true]", got.cast(RString).slice());
+}
+
 test "singleton classes and already-included modules are checked for final methods" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
