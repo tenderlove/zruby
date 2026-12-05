@@ -19,10 +19,12 @@ pub const RException = struct {
     /// A `String`, or `nil` when raised without one.
     message: Value,
     path: Value = Value.qnil,
-    /// `nil` until raised; then an `ArrayBuffer` of interleaved `[iseq, pc, node_id]`
-    /// triples, which `Exception#backtrace` turns into an Array of Strings and
+    /// `nil` until raised; then an `ArrayBuffer` of interleaved `[iseq, pc, node_id, owner]`
+    /// 4-tuples, which `Exception#backtrace` turns into an Array of Strings and
     /// caches here in their place.
     backtrace: Value = Value.qnil,
+
+    pub const frame_stride: usize = 4;
 
     pub fn init(rt: *Runtime, class: Value, message: Value) !Value {
         const scope = rt.newScope();
@@ -118,7 +120,7 @@ pub const RException = struct {
         const scope = rt.newScope();
         defer scope.release();
         const exc = scope.holdRef(recv);
-        const count = bt.cast(ArrayBuffer).slice().len / 3;
+        const count = bt.cast(ArrayBuffer).slice().len / frame_stride;
         const out = scope.hold(RArray, try RArray.init(rt, count, rt.cArray));
 
         var line: std.Io.Writer.Allocating = .init(rt.mem);
@@ -127,7 +129,8 @@ pub const RException = struct {
             // Re-read each pass: the String below can move the frames.
             const frames = exc.get().cast(RException).backtrace.cast(ArrayBuffer).slice();
             line.clearRetainingCapacity();
-            writeFrame(&line.writer, &rt.shared.symbols, frames[i * 3], frames[i * 3 + 1]) catch return error.OutOfMemory;
+            const base = i * frame_stride;
+            writeFrame(&line.writer, &rt.shared.symbols, frames[base], frames[base + 1], frames[base + 3]) catch return error.OutOfMemory;
             const str = try rt.newString(line.written());
             out.ptr().pushPresized(rt.heap, str);
         }
@@ -162,14 +165,39 @@ pub const RException = struct {
     }
 
     /// One frame as CRuby prints it: `path:line:in 'name'`.
-    pub fn writeFrame(w: *std.Io.Writer, syms: *const SymbolTable, iseq_v: Value, pc_v: Value) std.Io.Writer.Error!void {
-        const iseq = iseq_v.cast(RISeq);
-        const mname = syms.nameOf(iseq.name);
-        if (iseq.positionAt(@intCast(pc_v.toInt()))) |pos| {
-            try w.print("{s}:{d}:in '{s}'", .{ syms.nameOf(pos.path), pos.line, mname });
+    pub fn writeQualifiedName(w: *std.Io.Writer, name: []const u8, owner_v: Value) std.Io.Writer.Error!void {
+        if (RClass.backtraceQualifier(owner_v)) |q| {
+            try w.print("{s}{c}{s}", .{ q.name, q.sep, name });
         } else {
-            try w.print("?:in '{s}'", .{mname});
+            try w.writeAll(name);
         }
+    }
+
+    pub fn iseqBaseLabel(syms: *const SymbolTable, iseq: *const RISeq) []const u8 {
+        const raw = syms.nameOf(iseq.name);
+        if (iseq.block_level == 0) return raw;
+        if (std.mem.indexOf(u8, raw, " in ")) |sep| return raw[sep + 4 ..];
+        return raw;
+    }
+
+    pub fn writeIseqLabel(w: *std.Io.Writer, syms: *const SymbolTable, iseq: *const RISeq, owner_v: Value) std.Io.Writer.Error!void {
+        const raw = syms.nameOf(iseq.name);
+        if (!iseq.qualify_owner) return w.writeAll(raw);
+        if (iseq.block_level == 0) return writeQualifiedName(w, raw, owner_v);
+        const sep = std.mem.indexOf(u8, raw, " in ") orelse return w.writeAll(raw);
+        try w.writeAll(raw[0 .. sep + 4]);
+        try writeQualifiedName(w, raw[sep + 4 ..], owner_v);
+    }
+
+    pub fn writeFrame(w: *std.Io.Writer, syms: *const SymbolTable, iseq_v: Value, pc_v: Value, owner_v: Value) std.Io.Writer.Error!void {
+        const iseq = iseq_v.cast(RISeq);
+        if (iseq.positionAt(@intCast(pc_v.toInt()))) |pos| {
+            try w.print("{s}:{d}:in '", .{ syms.nameOf(pos.path), pos.line });
+        } else {
+            try w.writeAll("?:in '");
+        }
+        try writeIseqLabel(w, syms, iseq, owner_v);
+        try w.writeByte('\'');
     }
 
     /// `Exception#message`.
@@ -643,7 +671,7 @@ test "Exception#backtrace is nil until raised, then one String per frame, built 
         \\bt = e.backtrace
         \\GC.start
         \\[fresh, bt.size, bt.all? { |l| l.is_a?(String) }, e.backtrace.equal?(bt),
-        \\ bt[0].end_with?(":1:in 'inner'"), bt[1].end_with?(":2:in 'outer'")].inspect
+        \\ bt[0].end_with?(":1:in 'Object#inner'"), bt[1].end_with?(":2:in 'Object#outer'")].inspect
     );
     try testing.expectEqualStrings("[nil, 3, true, true, true, true]", v.cast(RString).slice());
 }
@@ -681,5 +709,69 @@ test "Exception#exception returns itself or a copy with a new message, which Thr
     );
     try testing.expectEqualStrings(
         \\["x", true, "b", RuntimeError, false, true, "raised", true, true, ["m", ["bt:1"]], "exception class/object expected"]
+    , out.cast(RString).slice());
+}
+
+test "backtrace and caller_locations qualify method and block labels with their owner" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalStringWithPath(mem, "labels.rb",
+        \\def grab
+        \\  e = begin; raise "x"; rescue => ex; ex; end
+        \\  GC.start
+        \\  [
+        \\    e.backtrace.first(3).map { |s| s.sub(/\A.*:in '/, "").chomp("'") },
+        \\    caller_locations(0, 3).map { |l| [l.label, l.base_label] },
+        \\  ]
+        \\end
+        \\module M
+        \\  def mod_m = grab
+        \\  def self.mod_s = grab
+        \\  module_function
+        \\  def mf = grab
+        \\end
+        \\class K
+        \\  include M
+        \\  def inst = grab
+        \\  def blk = [1].each { return grab }
+        \\  def self.go = grab
+        \\  def self.go_blk = [1].each { return grab }
+        \\  define_method(:dyn) { grab }
+        \\  alias aliased inst
+        \\end
+        \\class Sub < K
+        \\  alias sub_alias inst
+        \\end
+        \\class A
+        \\  def make_dyn = B.define_method(:dyn) { grab }
+        \\end
+        \\class B; end
+        \\obj = K.new
+        \\def obj.sing = grab
+        \\anon = Class.new { def foo = grab; def self.bar = grab }
+        \\A.new.make_dyn
+        \\[
+        \\  K.new.inst[0][1],
+        \\  K.new.blk[0][1],
+        \\  K.go[0][1],
+        \\  K.go_blk[0][1],
+        \\  K.new.dyn[0][1],
+        \\  Sub.new.sub_alias[0][1],
+        \\  B.new.dyn[0][1],
+        \\  K.new.mod_m[0][1],
+        \\  M.mod_s[0][1],
+        \\  M.mf[0][1],
+        \\  K.new.send(:mf)[0][1],
+        \\  obj.sing[0][1],
+        \\  anon.new.foo[0][1],
+        \\  anon.bar[0][1],
+        \\  K.go[1][1],
+        \\  K.go_blk[1][1],
+        \\].inspect
+    );
+    try testing.expectEqualStrings(
+        \\["K#inst", "block in K#blk", "K.go", "block in K.go_blk", "block in <class:K>", "K#inst", "block in B#make_dyn", "M#mod_m", "M.mod_s", "M.mf", "M#mf", "sing", "foo", "bar", ["K.go", "go"], ["block in K.go_blk", "go_blk"]]
     , out.cast(RString).slice());
 }

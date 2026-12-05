@@ -1674,6 +1674,7 @@ pub fn forEachReference(
         .method_def => {
             const d = v.cast(RMethodDef);
             if (d.method_type.isHeapObject()) visit(ctx, &d.method_type);
+            if (d.original_owner.isHeapObject()) visit(ctx, &d.original_owner);
             switch (d.kind) {
                 .iseq => {
                     if (d.code.iseq.isHeapObject()) visit(ctx, &d.code.iseq);

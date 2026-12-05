@@ -272,6 +272,8 @@ pub const Function = struct {
     locals_in_env: bool = false,
     locals_escape: bool = false,
     is_method: bool = false,
+    qualify_owner: bool = false,
+    block_level: u8 = 0,
     /// See `Scope.outer_vars`.
     outer_vars: []const []const u8 = &.{},
     /// See `Scope.outer_writes`.

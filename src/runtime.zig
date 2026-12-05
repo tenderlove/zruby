@@ -1794,6 +1794,9 @@ pub const Runtime = struct {
             .zsuper => try RMethodDef.initZSuper(self, id),
             .existing => |d| d,
         });
+        if (spec != .existing) {
+            self.heap.writeRef(def.get(), &def.get().cast(RMethodDef).original_owner, cls.get());
+        }
         const entry = scope.holdRef(try RMethod.init(self, def.get(), cls.get(), id, visibility, self.booting));
         entry.get().cast(RMethod).lock = switch (spec) {
             .iseq => def.get().cast(RMethodDef).iseq().cast(RISeq).lock,

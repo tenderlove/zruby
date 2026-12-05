@@ -151,6 +151,8 @@ pub const RMethodDef = struct {
     ep: Value,
     block: Value,
     method_type: Value = Value.absent,
+    /// Where the body was originally defined, so aliases keep its owner in backtraces.
+    original_owner: Value = Value.qnil,
     /// Cached return value for `.constant` leaf methods; traced when a heap object.
     leaf_val: Value = Value.absent,
     _arity: i32,
@@ -377,6 +379,18 @@ pub const RMethod = struct {
 
     pub fn body(self: *const RMethod) *RMethodDef {
         return self.def.cast(RMethodDef);
+    }
+
+    /// The class or module that qualifies this method in a backtrace: the body's
+    /// original owner, except for `module_function` copies on the module's singleton
+    /// class, which keep the singleton class so they read `M.foo`.
+    pub fn backtraceOwner(self: *const RMethod) Value {
+        const defined_in = self.body().original_owner;
+        if (!defined_in.isHeapObject()) return self.owner;
+        if (defined_in != self.owner and self.owner.isClass()) {
+            if (self.owner.cast(RClass).attached == defined_in) return self.owner;
+        }
+        return defined_in;
     }
 
     pub fn initialize(rt: *Runtime) !void {
@@ -1174,6 +1188,15 @@ pub fn codeCref(v: Value) Value {
         .block => v.cast(RBlock).cref,
         else => unreachable,
     };
+}
+
+pub fn codeBacktraceOwner(v: Value) Value {
+    if (v.isLayout(.method)) return v.cast(RMethod).backtraceOwner();
+    if (v.isLayout(.block)) {
+        const home = v.cast(RBlock).home;
+        if (home.isLayout(.method)) return home.cast(RMethod).backtraceOwner();
+    }
+    return Value.qnil;
 }
 
 const testing = std.testing;

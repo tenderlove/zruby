@@ -800,8 +800,8 @@ fn showUncaught(w: *std.Io.Writer, exc: Value, syms: *SymbolTable, path: []const
 
     if (lines.len >= 1) {
         try w.print("{s}: ", .{lines[0].cast(RString).slice()});
-    } else if (frames.len >= 3) {
-        try RException.writeFrame(w, syms, frames[0], frames[1]);
+    } else if (frames.len >= RException.frame_stride) {
+        try RException.writeFrame(w, syms, frames[0], frames[1], frames[3]);
         try w.print(": ", .{});
     } else if (!(msg.isHeapObject() and locatedIn(msg.cast(RString).slice(), path))) {
         try w.print("{s}: ", .{path});
@@ -822,11 +822,11 @@ fn showUncaught(w: *std.Io.Writer, exc: Value, syms: *SymbolTable, path: []const
     if (lines.len > 1) for (lines[1..]) |l| {
         try w.print("\tfrom {s}\n", .{l.cast(RString).slice()});
     };
-    // Frames are (iseq, pc, node_id) triples.
-    var i: usize = 3;
-    while (i + 2 < frames.len) : (i += 3) {
+    // Frames are (iseq, pc, node_id, owner) 4-tuples.
+    var i: usize = RException.frame_stride;
+    while (i + RException.frame_stride <= frames.len) : (i += RException.frame_stride) {
         try w.print("\tfrom ", .{});
-        try RException.writeFrame(w, syms, frames[i], frames[i + 1]);
+        try RException.writeFrame(w, syms, frames[i], frames[i + 1], frames[i + 3]);
         try w.print("\n", .{});
     }
 }

@@ -236,6 +236,37 @@ pub const RClass = extern struct {
         return Value.fromHeapPtr(cls);
     }
 
+    pub const OwnerQual = struct {
+        name: []const u8,
+        sep: u8,
+    };
+
+    /// Permanent owner prefix for backtrace labels: `K#` for a named class/module,
+    /// `K.` for a named class/module's singleton class, null for anonymous classes
+    /// and instance singleton classes.
+    pub fn backtraceQualifier(owner_val: Value) ?OwnerQual {
+        if (!owner_val.isHeapObject()) return null;
+        const resolved = owner_val.resolveIClass();
+        if (!resolved.isClass() and !resolved.isModule()) return null;
+        const cls = resolved.cast(RClass);
+        if (cls.attached != Value.absent) {
+            if (!cls.attached.isClass() and !cls.attached.isModule()) return null;
+            const att = cls.attached.cast(RClass);
+            if (att.attached != Value.absent) return null;
+            const n = permanentName(att) orelse return null;
+            return .{ .name = n, .sep = '.' };
+        }
+        const n = permanentName(cls) orelse return null;
+        return .{ .name = n, .sep = '#' };
+    }
+
+    fn permanentName(cls: *const RClass) ?[]const u8 {
+        if (!cls.classpath.isString()) return null;
+        const s = cls.classpath.cast(RString).slice();
+        if (s.len == 0 or std.mem.startsWith(u8, s, "#<")) return null;
+        return s;
+    }
+
     pub fn ownerName(self: *RClass, buf: []u8) []const u8 {
         if (self.attached != Value.absent) return attachedName(self.attached, buf);
         return self.class2name(buf);

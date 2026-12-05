@@ -268,8 +268,10 @@ pub const RThread = struct {
 
     /// The frames running on `ec`, innermost first, as `path:line:in 'name'` Strings.
     pub fn backtraceOf(rt: *Runtime, ec: *ExecutionContext) Error!Value {
-        const infos = try interp.resolveStack(rt.mem, ec);
-        defer rt.mem.free(infos);
+        var arena = std.heap.ArenaAllocator.init(rt.mem);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        const infos = try interp.resolveBacktrace(alloc, ec, &rt.shared.symbols);
 
         const scope = rt.newScope();
         defer scope.release();
@@ -279,12 +281,11 @@ pub const RThread = struct {
             var at = info;
             var j = i;
             while (at.path == null and j + 1 < infos.len) : (j += 1) at = infos[j + 1];
-            const line = try std.fmt.allocPrint(rt.mem, "{s}:{d}:in '{s}'", .{
+            const line = try std.fmt.allocPrint(alloc, "{s}:{d}:in '{s}'", .{
                 if (at.path) |p| rt.id2name(p) else "?",
                 at.line orelse 0,
-                rt.id2name(info.name),
+                info.label,
             });
-            defer rt.mem.free(line);
             const str = try rt.newString(line);
             ary.ptr().pushPresized(rt.heap, str);
         }
@@ -292,14 +293,15 @@ pub const RThread = struct {
     }
 
     pub fn callerLocationsPrimitive(rt: *Runtime, skip: Value) Error!Value {
-        const infos = try interp.resolveStack(rt.mem, rt.scheduler.current.ec());
-        defer rt.mem.free(infos);
+        var arena = std.heap.ArenaAllocator.init(rt.mem);
+        defer arena.deinit();
+        const infos = try interp.resolveBacktrace(arena.allocator(), rt.scheduler.current.ec(), &rt.shared.symbols);
         const first: usize = @intCast(skip.toInt());
         if (first > infos.len) return Value.qnil;
 
         const scope = rt.newScope();
         defer scope.release();
-        const ary = scope.hold(RArray, try RArray.init(rt, 3 * (infos.len - first), rt.cArray));
+        const ary = scope.hold(RArray, try RArray.init(rt, 4 * (infos.len - first), rt.cArray));
         for (infos[first..], first..) |info, i| {
             var at = info;
             var j = i;
@@ -310,13 +312,15 @@ pub const RThread = struct {
             const path = try rt.newString(if (at.path) |p| rt.id2name(p) else "?");
             ary.ptr().pushPresized(rt.heap, path);
             ary.ptr().pushPresized(rt.heap, Value.fromInt(at.line orelse 0));
-            const label = try rt.newString(rt.id2name(info.name));
+            const label = try rt.newString(info.label);
             ary.ptr().pushPresized(rt.heap, label);
+            const base_label = try rt.newString(info.base_label);
+            ary.ptr().pushPresized(rt.heap, base_label);
         }
         return ary.get();
     }
 
-    fn isUserFrame(rt: *Runtime, info: interp.FrameInfo) bool {
+    fn isUserFrame(rt: *Runtime, info: interp.BacktraceFrame) bool {
         const path = info.path orelse return false;
         return !std.mem.startsWith(u8, rt.id2name(path), "<internal:");
     }
@@ -1344,12 +1348,12 @@ test "Thread#backtrace of the current thread walks through blocks and natives" {
         \\a.first
     );
     try expectBacktrace(&.{
-        "<internal:thread>:in 'backtrace'",
-        "bt.rb:5:in 'c'",
-        "bt.rb:3:in 'block in b'",
-        "<internal:array>:in 'map'",
-        "bt.rb:3:in 'b'",
-        "bt.rb:1:in 'a'",
+        "<internal:thread>:in 'Thread#backtrace'",
+        "bt.rb:5:in 'Object#c'",
+        "bt.rb:3:in 'block in Object#b'",
+        "<internal:array>:in 'Array#map'",
+        "bt.rb:3:in 'Object#b'",
+        "bt.rb:1:in 'Object#a'",
         "bt.rb:6:in '<main>'",
     }, bt);
 }
@@ -1372,10 +1376,10 @@ test "Thread#backtrace of a parked thread ends where it parked; nil once finishe
     );
     const pair = bt.cast(RArray).slice();
     try expectBacktrace(&.{
-        "<internal:io>:in 'read'",
-        "bt.rb:1:in 'deep'",
-        "bt.rb:1:in 'deep'",
-        "bt.rb:1:in 'deep'",
+        "<internal:io>:in 'IO#read'",
+        "bt.rb:1:in 'Object#deep'",
+        "bt.rb:1:in 'Object#deep'",
+        "bt.rb:1:in 'Object#deep'",
         "bt.rb:3:in 'block in <main>'",
     }, pair[0]);
     try testing.expectEqual(Value.qnil, pair[1]);
@@ -1396,7 +1400,7 @@ test "caller_locations reports labels, base labels and lines, with internal fram
         \\[foo.first(5), have_header, caller(0), caller_locations(0, 1).first.to_s, caller_locations(5)].inspect
     );
     try testing.expectEqualStrings(
-        \\[[[1, "show", "show"], [3, "block (2 levels) in foo", "foo"], [3, "map", "map"], [3, "block in foo", "foo"], [3, "each", "each"]], "have_header", ["cl.rb:7:in '<main>'"], "cl.rb:7:in '<main>'", nil]
+        \\[[[1, "Object#show", "show"], [3, "block (2 levels) in Object#foo", "foo"], [3, "Array#map", "map"], [3, "block in Object#foo", "foo"], [3, "Array#each", "each"]], "have_header", ["cl.rb:7:in '<main>'"], "cl.rb:7:in '<main>'", nil]
     , result.cast(RString).slice());
 }
 

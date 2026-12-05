@@ -96,6 +96,9 @@ fn scopeChain(rt: *Runtime, alloc: std.mem.Allocator, code_in: Value) Error!std.
             .kind = if (is_block)
                 (if (c.cast(RBlock).isLambda()) .lambda else .block)
             else if (iseq.is_method) .method else .other,
+            .name = try alloc.dupe(u8, rt.id2name(iseq.name)),
+            .qualify_owner = iseq.qualify_owner,
+            .block_level = iseq.block_level,
         });
         at = if (is_block) (if (rt.vm.outerLevel(c)) |l| l.code else null) else null;
     }
@@ -196,7 +199,15 @@ fn evalBlock(rt: *Runtime, self_v: Value, src: Value, binding: Value, file: Valu
         else => return rt.raisef(rt.eScriptError, "cannot compile eval ({t})", .{err}),
     });
 
-    return RBlock.init(rt, rt.cProc, iseq.get(), cref.get(), recv.get(), blk.get(), env.get());
+    const b = scope.holdRef(try RBlock.init(rt, rt.cProc, iseq.get(), cref.get(), recv.get(), blk.get(), env.get()));
+    const home = if (outer_code.get().isLayout(.method))
+        outer_code.get()
+    else if (outer_code.get().isLayout(.block))
+        outer_code.get().cast(RBlock).home
+    else
+        Value.qnil;
+    if (!home.isNil()) rt.heap.writeRef(b.get(), &b.get().cast(RBlock).home, home);
+    return b.get();
 }
 
 /// Where `name` lives in what `binding` sees: an env and the slot in it.

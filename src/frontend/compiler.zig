@@ -50,6 +50,7 @@ pub const Compiler = struct {
     frozen_string_literal: ?bool = null,
     record_passes: bool = false,
     eval_binding: bool = false,
+    top_label: []const u8 = "<main>",
 
     origins: *source.OriginTable,
 
@@ -111,13 +112,21 @@ pub const Compiler = struct {
     }
 
     pub fn compileStringNamed(allocator: std.mem.Allocator, rt: *Runtime, code: []const u8, path: []const u8) !Value {
+        return compileStringWithLabel(allocator, rt, code, path, "<main>");
+    }
+
+    pub fn compileStringWithLabel(allocator: std.mem.Allocator, rt: *Runtime, code: []const u8, path: []const u8, top_label: []const u8) !Value {
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         const alloc = arena.allocator();
 
         var message: ?[]const u8 = null;
         var warnings: std.ArrayList(Warning) = .empty;
-        const encoded = compileISeqReportingInternal(alloc, code, path, .{ .sealed = !rt.allow_redef, .frozen_string_literal = rt.frozen_string_literal }, &message, &warnings) catch |err| switch (err) {
+        const encoded = compileISeqReportingInternal(alloc, code, path, .{
+            .sealed = !rt.allow_redef,
+            .frozen_string_literal = rt.frozen_string_literal,
+            .top_label = top_label,
+        }, &message, &warnings) catch |err| switch (err) {
             error.SyntaxError => return rt.raiseWith(rt.eSyntaxError, message.?),
             error.TypeError => return rt.raiseWith(rt.eTypeError, message.?),
             else => |e| return e,
@@ -154,6 +163,7 @@ pub const Compiler = struct {
         frozen_string_literal: ?bool = null,
         /// Keep each function's graph after every pass, for `--cfg iongraph`.
         record_passes: bool = false,
+        top_label: []const u8 = "<main>",
     };
 
     pub fn compileCFG(alloc: std.mem.Allocator, code: []const u8, path: []const u8, opts: Options) !*Function {
@@ -201,6 +211,7 @@ pub const Compiler = struct {
         cc.sealed = opts.sealed;
         cc.frozen_string_literal = opts.frozen_string_literal;
         cc.record_passes = opts.record_passes;
+        cc.top_label = opts.top_label;
 
         const res = cc.compile(&scope_node, null) catch |err| {
             if (err == error.SyntaxError) message.* = cc.syntax_error;
@@ -218,6 +229,9 @@ pub const Compiler = struct {
     pub const EvalScope = struct {
         locals: []const []const u8,
         kind: enum { method, block, lambda, other },
+        name: []const u8 = "eval-outer",
+        qualify_owner: bool = false,
+        block_level: u8 = 0,
     };
 
     /// A run-time `eval` string, compiled as a block nested in `outer` (outermost
@@ -262,10 +276,12 @@ pub const Compiler = struct {
         for (outer) |sc| {
             const locals = try alloc.alloc(Local, sc.locals.len);
             for (sc.locals, locals) |name, *l| l.* = .{ .name = name };
-            const s = try Scope.init(alloc, 0, "eval-outer", parent, locals);
+            const s = try Scope.init(alloc, 0, sc.name, parent, locals);
             s.is_method = sc.kind == .method;
             s.is_block = sc.kind == .block or sc.kind == .lambda;
             s.is_lambda = sc.kind == .lambda;
+            s.qualify_owner = sc.qualify_owner;
+            s.block_level = sc.block_level;
             parent = s;
         }
 
@@ -2206,13 +2222,32 @@ pub const Compiler = struct {
         }
     }
 
+    const BlockLabel = struct {
+        name: []const u8,
+        qualify_owner: bool,
+        block_level: u8,
+    };
+
     /// `block in foo`, or `block (2 levels) in foo` for a block nested in another.
-    fn blockLabel(mem: std.mem.Allocator, parent: ?*Scope) ![]const u8 {
+    fn blockLabelInfo(mem: std.mem.Allocator, parent: ?*Scope) !BlockLabel {
         var levels: usize = 1;
-        var home = parent orelse return "block";
+        var home = parent orelse return .{ .name = "block", .qualify_owner = false, .block_level = 1 };
         while (home.is_block and !home.is_eval) : (levels += 1) home = home.parent orelse break;
-        if (levels == 1) return std.fmt.allocPrint(mem, "block in {s}", .{home.name});
-        return std.fmt.allocPrint(mem, "block ({d} levels) in {s}", .{ levels, home.name });
+        levels += home.block_level;
+        const base = if (home.block_level > 0)
+            if (std.mem.indexOf(u8, home.name, " in ")) |sep| home.name[sep + 4 ..] else home.name
+        else
+            home.name;
+        const level_u8: u8 = @intCast(@min(levels, std.math.maxInt(u8)));
+        const name = if (levels == 1)
+            try std.fmt.allocPrint(mem, "block in {s}", .{base})
+        else
+            try std.fmt.allocPrint(mem, "block ({d} levels) in {s}", .{ levels, base });
+        return .{
+            .name = name,
+            .qualify_owner = home.is_method or home.qualify_owner,
+            .block_level = level_u8,
+        };
     }
 
     fn escapesEnvironment(name: []const u8) bool {
@@ -2655,9 +2690,22 @@ pub const Compiler = struct {
 
         var label_arena: std.heap.ArenaAllocator = .init(cc.allocator);
         defer label_arena.deinit();
+        var qualify_owner = false;
+        var block_level: u8 = 0;
         const scope_name: []const u8 = switch (c.PM_NODE_TYPE(ast_node)) {
-            c.PM_PROGRAM_NODE => if (eval_body) "eval" else "<main>",
+            c.PM_PROGRAM_NODE => blk: {
+                if (eval_body) {
+                    if (parent) |p| if (!std.mem.eql(u8, p.name, "eval-outer")) {
+                        qualify_owner = p.is_method or p.qualify_owner;
+                        block_level = p.block_level;
+                        break :blk p.name;
+                    };
+                    break :blk "eval";
+                }
+                break :blk cc.top_label;
+            },
             c.PM_DEF_NODE => blk: {
+                qualify_owner = true;
                 const cast: *const c.pm_def_node_t = @ptrCast(@alignCast(ast_node));
                 break :blk cc.stringFromId(cast.*.name);
             },
@@ -2669,7 +2717,12 @@ pub const Compiler = struct {
                 const cast: *const c.pm_module_node_t = @ptrCast(@alignCast(ast_node));
                 break :blk try std.fmt.allocPrint(label_arena.allocator(), "<module:{s}>", .{cc.stringFromId(cast.*.name)});
             },
-            c.PM_BLOCK_NODE, c.PM_FOR_NODE, c.PM_POST_EXECUTION_NODE, c.PM_LAMBDA_NODE => try blockLabel(label_arena.allocator(), parent),
+            c.PM_BLOCK_NODE, c.PM_FOR_NODE, c.PM_POST_EXECUTION_NODE, c.PM_LAMBDA_NODE => blk: {
+                const info = try blockLabelInfo(label_arena.allocator(), parent);
+                qualify_owner = info.qualify_owner;
+                block_level = info.block_level;
+                break :blk info.name;
+            },
             c.PM_SINGLETON_CLASS_NODE => "singleton class",
             else => return cc.notImplemented(ast_node, "a scope of this kind"),
         };
@@ -2771,6 +2824,8 @@ pub const Compiler = struct {
         scope.is_post_execution = c.PM_NODE_TYPE(ast_node) == c.PM_POST_EXECUTION_NODE;
         scope.is_block = c.PM_NODE_TYPE(ast_node) == c.PM_BLOCK_NODE or scope.is_lambda or eval_body or scope.is_for or scope.is_post_execution;
         scope.is_method = c.PM_NODE_TYPE(ast_node) == c.PM_DEF_NODE;
+        scope.qualify_owner = qualify_owner;
+        scope.block_level = block_level;
         scope.is_eval = eval_body;
         scope.arity.lambda = scope.is_lambda;
         scope.trusted = cc.builtin_table != null;

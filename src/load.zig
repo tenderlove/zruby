@@ -35,7 +35,7 @@ pub fn builtinLoadFile(rt: *Runtime, path_arg: Value) Error!Value {
     const scope = rt.newScope();
     defer scope.release();
     // Held across `newFrameEntry`, which allocates.
-    const iseq = scope.holdRef(Compiler.compileStringNamed(rt.mem, rt, src, path) catch |err| switch (err) {
+    const iseq = scope.holdRef(Compiler.compileStringWithLabel(rt.mem, rt, src, path, "<top (required)>") catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.RubyException => return error.RubyException,
         else => return rt.raisef(rt.eScriptError, "cannot compile {s} ({t})", .{ path, err }),
@@ -1029,4 +1029,31 @@ test "Process.require and Process.requireRescue load features or capture excepti
 
     const exc = try vm.requireRescue("non_existent_file_abc", Rescue.capture, Value.qnil);
     try testing.expect(exc.isHeapObject());
+}
+
+test "required and loaded files label their top level as <top (required)>" {
+    const mem = testing.allocator;
+
+    var fx = try Fixture.init(mem);
+    defer fx.deinit(mem);
+    try fx.write("req_bt.rb",
+        \\$req_exc = begin; raise "boom"; rescue => e; e.backtrace.first; end
+        \\$req_loc = caller_locations(0, 2).map { |l| [l.label, l.base_label] }
+        \\[1].each { $req_blk = caller_locations(0, 1).first.label }
+    );
+
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+    try vm.pushIncludePath(fx.dir);
+
+    const out = try vm.evalString(mem,
+        \\require "req_bt"
+        \\r1 = [$req_exc.end_with?(":in '<top (required)>'"), $req_loc, $req_blk]
+        \\load $LOADED_FEATURES.last
+        \\r2 = [$req_exc.end_with?(":in '<top (required)>'"), $req_loc, $req_blk]
+        \\[r1, r2].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[[true, [["<top (required)>", "<top (required)>"], ["Kernel#require", "require"]], "block in <top (required)>"], [true, [["<top (required)>", "<top (required)>"], ["Kernel#load", "load"]], "block in <top (required)>"]]
+    , out.cast(RString).slice());
 }

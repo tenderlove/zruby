@@ -338,6 +338,54 @@ pub fn resolveStack(mem: std.mem.Allocator, ec: *const ExecutionContext) ![]Fram
     }
 }
 
+pub const BacktraceFrame = struct {
+    path: ?SymbolId,
+    line: ?u32,
+    label: []const u8,
+    base_label: []const u8,
+};
+
+/// Resolve `ec`'s stack frames into heap-free strings in `alloc` (an arena) so the
+/// caller can allocate Ruby objects afterwards while walking the frames.
+pub fn resolveBacktrace(alloc: std.mem.Allocator, ec: *const ExecutionContext, syms: *const @import("../../symbol.zig").SymbolTable) error{OutOfMemory}![]BacktraceFrame {
+    var cap: usize = 64;
+    while (true) : (cap *= 2) {
+        const frames = try alloc.alloc(StackFrame, cap);
+        const rec = ec.recordStack(frames);
+        if (rec.status == .truncated) continue;
+        const out = try alloc.alloc(BacktraceFrame, rec.len);
+        var label_buf: std.Io.Writer.Allocating = .init(alloc);
+        for (frames[0..rec.len], out) |f, *dst| {
+            label_buf.clearRetainingCapacity();
+            if (frameKind(f.code) == .native) {
+                const m = f.code.cast(RMethod);
+                const def = m.body();
+                const base_id = if (def.original_id != RMethod.no_name) def.original_id else m.name;
+                const base = syms.nameOf(base_id);
+                RException.writeQualifiedName(&label_buf.writer, base, m.backtraceOwner()) catch return error.OutOfMemory;
+                dst.* = .{
+                    .path = null,
+                    .line = null,
+                    .label = try alloc.dupe(u8, label_buf.written()),
+                    .base_label = try alloc.dupe(u8, base),
+                };
+            } else {
+                const iseq = method_mod.codeIseq(f.code).cast(RISeq);
+                const pos = if (f.pc) |pc| iseq.positionAt(pc) else null;
+                const owner = method_mod.codeBacktraceOwner(f.code);
+                RException.writeIseqLabel(&label_buf.writer, syms, iseq, owner) catch return error.OutOfMemory;
+                dst.* = .{
+                    .path = iseq.origin_path,
+                    .line = if (pos) |p| p.line else null,
+                    .label = try alloc.dupe(u8, label_buf.written()),
+                    .base_label = try alloc.dupe(u8, RException.iseqBaseLabel(syms, iseq)),
+                };
+            }
+        }
+        return out;
+    }
+}
+
 /// What runs in a frame whose `frame_method` slot holds `code`; null for anything a
 /// frame cannot hold.
 pub fn frameKind(code: Value) ?FrameKind {
@@ -802,9 +850,9 @@ pub const VM = struct {
             f = @intCast(prev.toInt());
         }
 
-        // We're recording iseq + pc + node id, so 3x frame count.
-        const buf = try ArrayBuffer.init(self.rt, 3 * count);
-        buf.cast(ArrayBuffer).len = 3 * count;
+        // We're recording iseq + pc + node id + owner, so frame_stride * count.
+        const buf = try ArrayBuffer.init(self.rt, RException.frame_stride * count);
+        buf.cast(ArrayBuffer).len = RException.frame_stride * count;
         const slots = buf.cast(ArrayBuffer).slice();
 
         // Then fill in the backtrace
@@ -812,7 +860,9 @@ pub const VM = struct {
         f = fp0;
         var pc = pc0;
         while (true) {
-            const iseq = method_mod.codeIseq(self.ec.stack[f + frame_method]);
+            const code = self.ec.stack[f + frame_method];
+            const iseq = method_mod.codeIseq(code);
+            const owner = method_mod.codeBacktraceOwner(code);
             const node_id: u32 = if (iseq.isHeapObject())
                 iseq.cast(RISeq).nodeAt(pc) orelse 0
             else
@@ -820,7 +870,8 @@ pub const VM = struct {
             self.rt.heap.writeRef(buf, &slots[i], iseq);
             self.rt.heap.writeRef(buf, &slots[i + 1], Value.fromInt(@intCast(pc)));
             self.rt.heap.writeRef(buf, &slots[i + 2], Value.fromInt(@intCast(node_id)));
-            i += 3;
+            self.rt.heap.writeRef(buf, &slots[i + 3], owner);
+            i += RException.frame_stride;
             const prev = self.ec.stack[f + frame_prev_fp];
             if (!prev.isFixnum()) break;
             const ret: usize = self.frameCall(f).pc;
@@ -5662,6 +5713,8 @@ pub fn compileISeq(alloc: std.mem.Allocator, func: *Function, regs: usize) !Enco
             .self_types = func.self_types,
             .locals_escape = func.locals_escape,
             .is_method = func.is_method,
+            .qualify_owner = func.qualify_owner,
+            .block_level = func.block_level,
             .leaf = leaf.leaf,
             .leaf_val = leaf.val,
         },
@@ -5857,6 +5910,8 @@ fn loadISeqOnce(mem: std.mem.Allocator, rt: *Runtime, encoded: EncodedISeq) !Val
             .locals_in_env = encoded.locals_in_env,
             .locals_escape = encoded.meta.locals_escape,
             .is_method = encoded.meta.is_method,
+            .qualify_owner = encoded.meta.qualify_owner,
+            .block_level = encoded.meta.block_level,
             .leaf = encoded.meta.leaf,
             .leaf_val = encoded.meta.leaf_val,
         },
@@ -9204,7 +9259,7 @@ test "a declared type failing in an attr_writer points at the caller" {
     const frames = rt.unwrapFatal(rt.ec().errinfo).cast(RException).backtrace.cast(ArrayBuffer).slice();
     var buf: [256]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    try RException.writeFrame(&w, &rt.shared.symbols, frames[0], frames[1]);
+    try RException.writeFrame(&w, &rt.shared.symbols, frames[0], frames[1], frames[3]);
     try testing.expect(std.mem.endsWith(u8, w.buffered(), ":6:in '<main>'"));
 }
 
@@ -10164,14 +10219,14 @@ test "a captured backtrace records a resolvable node id per frame" {
     try testing.expect(bt.isHeapObject());
     const slots = bt.cast(ArrayBuffer).slice();
 
-    // (iseq, pc, node_id) triples, innermost first, one per Ruby frame.
-    try testing.expectEqual(0, slots.len % 3);
-    try testing.expect(slots.len >= 3 * 3);
+    // (iseq, pc, node_id, owner) 4-tuples, innermost first, one per Ruby frame.
+    try testing.expectEqual(0, slots.len % RException.frame_stride);
+    try testing.expect(slots.len >= RException.frame_stride * 3);
 
     // The snapshot's node id must be exactly what the iseq resolves for that pc now:
     // it is derived from iseq+pc, not independent state that could drift.
     var i: usize = 0;
-    while (i < slots.len) : (i += 3) {
+    while (i < slots.len) : (i += RException.frame_stride) {
         const iseq = slots[i].cast(RISeq);
         const pc: usize = @intCast(slots[i + 1].toInt());
         const node_id: u32 = @intCast(slots[i + 2].toInt());

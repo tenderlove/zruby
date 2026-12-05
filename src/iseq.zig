@@ -140,6 +140,10 @@ pub const Meta = struct {
     locals_escape: bool = false,
     /// A `def` body, where an eval'd `yield` or `super` is valid.
     is_method: bool = false,
+    /// True when the label should be qualified with the method owner (`K#foo`, `K.go`, `block in K#foo`).
+    qualify_owner: bool = false,
+    /// 0 for non-blocks; 1+ for nested block depth in backtrace labels.
+    block_level: u8 = 0,
     leaf: Leaf = .{},
     leaf_val: Value = Value.absent,
     trusted: bool = false,
@@ -179,6 +183,8 @@ pub const RISeq = extern struct {
     locals_in_env: bool,
     locals_escape: bool,
     is_method: bool,
+    qualify_owner: bool,
+    block_level: u8,
     trusted: bool,
     sealed: bool,
     lock: Lock,
@@ -241,6 +247,8 @@ pub const RISeq = extern struct {
             .locals_in_env = meta.locals_in_env,
             .locals_escape = meta.locals_escape,
             .is_method = meta.is_method,
+            .qualify_owner = meta.qualify_owner,
+            .block_level = meta.block_level,
             .leaf = meta.leaf,
             .leaf_val = meta.leaf_val,
             .trusted = meta.trusted,

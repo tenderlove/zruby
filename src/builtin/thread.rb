@@ -373,11 +373,12 @@ class Thread
   class Backtrace
     class Location
       # @frozen
-      #: (String, Integer, String) -> void
-      def initialize path, lineno, label
+      #: (String, Integer, String, String) -> void
+      def initialize path, lineno, label, base_label
         @path = path
         @lineno = lineno
         @label = label
+        @base_label = base_label
       end
 
       # @frozen
@@ -407,7 +408,7 @@ class Thread
       # @frozen
       #: () -> String
       def base_label
-        @label.sub(/\Ablock (?:\(\d+ levels\) )?in /, "")
+        @base_label
       end
 
       # @frozen
@@ -446,7 +447,7 @@ class Thread
 
         flat = Primitive.rb_caller_locations(start + 2)
         return nil if flat.nil?
-        count = flat.size / 3
+        count = flat.size / 4
         unless last.nil?
           last += start + count if last < 0
           length = last - start
@@ -458,7 +459,7 @@ class Thread
         out = []
         i = 0
         until i >= count
-          out << Location.new(flat[i * 3], flat[i * 3 + 1], flat[i * 3 + 2])
+          out << Location.new(flat[i * 4], flat[i * 4 + 1], flat[i * 4 + 2], flat[i * 4 + 3])
           i += 1
         end
         out
