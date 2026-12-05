@@ -54,12 +54,8 @@ const TYPE_LINK: u8 = '@';
 const FIXNUM_MARSHAL_MAX: i64 = (1 << 30) - 1;
 const FIXNUM_MARSHAL_MIN: i64 = -(1 << 30);
 
-const IvarEntry = struct {
-    name: SymbolId,
-    val: Value,
-};
-
-fn collectShapeIvars(rt: *Runtime, v: Value, out: *std.ArrayList(IvarEntry)) !void {
+// Names only: a value held here would go stale while the dump allocates.
+fn collectShapeIvars(rt: *Runtime, v: Value, out: *std.ArrayList(SymbolId)) !void {
     if (!v.isHeapObject()) return;
     const sw = v.header().shape();
     const id_E = try rt.intern("E");
@@ -70,7 +66,7 @@ fn collectShapeIvars(rt: *Runtime, v: Value, out: *std.ArrayList(IvarEntry)) !vo
         while (it.next()) |e| {
             if (e.key == id_E or e.key == id_encoding or e.key == id_K) continue;
             if (e.value.* == Value.qundef) continue;
-            try out.append(rt.mem, .{ .name = e.key, .val = e.value.* });
+            try out.append(rt.mem, e.key);
         }
         return;
     }
@@ -78,19 +74,19 @@ fn collectShapeIvars(rt: *Runtime, v: Value, out: *std.ArrayList(IvarEntry)) !vo
     const count = rt.shared.shapes.at(sw.id).fieldCount();
     if (count == 0) return;
 
-    var temp: [256]IvarEntry = undefined;
+    var temp: [256]SymbolId = undefined;
     const base = v.header().fieldsBase();
     var it = rt.shared.shapes.fields(sw.id);
-    while (it.next()) |f| temp[f.slot] = .{ .name = f.name, .val = base[f.slot] };
-    for (temp[0..count]) |entry| {
-        if (entry.name == id_E or entry.name == id_encoding or entry.name == id_K) continue;
-        if (entry.val == Value.qundef) continue;
-        try out.append(rt.mem, entry);
+    while (it.next()) |f| temp[f.slot] = f.name;
+    for (temp[0..count], base[0..count]) |name, val| {
+        if (name == id_E or name == id_encoding or name == id_K) continue;
+        if (val == Value.qundef) continue;
+        try out.append(rt.mem, name);
     }
 }
 
 fn shapeIvarCount(rt: *Runtime, v: Value) !usize {
-    var list: std.ArrayList(IvarEntry) = .empty;
+    var list: std.ArrayList(SymbolId) = .empty;
     defer list.deinit(rt.mem);
     try collectShapeIvars(rt, v, &list);
     return list.items.len;
@@ -280,16 +276,20 @@ const Dumper = struct {
         }
     }
 
-    fn writeIvars(self: *Dumper, ivars: []const IvarEntry, enc_val: Value, limit: i64) Error!void {
+    fn writeIvarList(self: *Dumper, owner: handle.Ref, ivars: []const SymbolId, limit: i64) Error!void {
+        for (ivars) |name| {
+            try self.writeSymbol(name);
+            try self.writeObject(owner.get().readIvarInternal(self.rt, name), limit);
+        }
+    }
+
+    fn writeIvars(self: *Dumper, owner: handle.Ref, ivars: []const SymbolId, enc_val: Value, limit: i64) Error!void {
         const enc_count: usize = if (enc_val.isNil()) 0 else 1;
         const total = ivars.len + enc_count;
         if (total == 0) return;
         try self.writeLong(@intCast(total));
         try self.writeEncoding(enc_val, limit);
-        for (ivars) |entry| {
-            try self.writeSymbol(entry.name);
-            try self.writeObject(entry.val, limit);
-        }
+        try self.writeIvarList(owner, ivars, limit);
     }
 
     fn registerObj(self: *Dumper, v: Value) !void {
@@ -403,10 +403,10 @@ const Dumper = struct {
             if (!v.get().isString()) {
                 return self.rt.raiseWith(self.rt.eTypeError, "_dump() must return string");
             }
-            var ivars: std.ArrayList(IvarEntry) = .empty;
+            var ivars: std.ArrayList(SymbolId) = .empty;
             defer ivars.deinit(self.rt.mem);
             try collectShapeIvars(self.rt, obj.get(), &ivars);
-            var str_ivars: std.ArrayList(IvarEntry) = .empty;
+            var str_ivars: std.ArrayList(SymbolId) = .empty;
             defer str_ivars.deinit(self.rt.mem);
             if (ivars.items.len == 0) {
                 try collectShapeIvars(self.rt, v.get(), &str_ivars);
@@ -419,7 +419,7 @@ const Dumper = struct {
             try self.writeClass(TYPE_USERDEF, obj.get(), false);
             try self.writeBytes(v.get().cast(RString).slice());
             if (has_iv) {
-                try self.writeIvars(active_ivars, enc_val.get(), limit);
+                try self.writeIvars(if (ivars.items.len > 0) obj else v, active_ivars, enc_val.get(), limit);
             }
             try self.registerObj(obj.get());
             return;
@@ -427,7 +427,7 @@ const Dumper = struct {
 
         try self.registerObj(obj.get());
 
-        var ivars: std.ArrayList(IvarEntry) = .empty;
+        var ivars: std.ArrayList(SymbolId) = .empty;
         defer ivars.deinit(self.rt.mem);
         const is_plain_obj = obj.get().isLayout(.object) or obj.get().isLayout(.exception) or obj.get().isLayout(.range) or obj.get().isLayout(.set);
         if (!is_plain_obj and !obj.get().isClass() and !obj.get().isModule()) {
@@ -576,26 +576,20 @@ const Dumper = struct {
             try self.writeObject(msg.get(), limit);
             try self.writeSymbol(try self.rt.intern("bt"));
             try self.writeObject(bt.get(), limit);
-            for (ivars.items) |entry| {
-                try self.writeSymbol(entry.name);
-                try self.writeObject(entry.val, limit);
-            }
+            try self.writeIvarList(obj, ivars.items, limit);
             return;
         } else if (obj.get().isLayout(.object)) {
             try self.writeClass(TYPE_OBJECT, obj.get(), true);
             try collectShapeIvars(self.rt, obj.get(), &ivars);
             try self.writeLong(@intCast(ivars.items.len));
-            for (ivars.items) |entry| {
-                try self.writeSymbol(entry.name);
-                try self.writeObject(entry.val, limit);
-            }
+            try self.writeIvarList(obj, ivars.items, limit);
             return;
         } else {
             return self.rt.raisef(self.rt.eTypeError, "can't dump {s}", .{self.rt.nameOfClassOf(obj.get())});
         }
 
         if (has_iv) {
-            try self.writeIvars(ivars.items, enc_val.get(), limit);
+            try self.writeIvars(obj, ivars.items, enc_val.get(), limit);
         }
     }
 };
@@ -1500,5 +1494,22 @@ test "Marshal round-trips core types, links, and user hooks" {
     try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
         \\ frozen_arr = Marshal.load(Marshal.dump(["a", [1, 2]]), freeze: true)
         \\ frozen_arr.frozen? && frozen_arr[0].frozen? && frozen_arr[1].frozen?
+    ));
+}
+
+test "Marshal dumps an object whose ivars hold heap values" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\ o = Object.new
+        \\ 200.times { |i| o.instance_variable_set(:"@v#{i}", ["s#{i}", i.to_f]) }
+        \\ s = +"str"
+        \\ s.instance_variable_set(:@a, ["x", "y"])
+        \\ c = Marshal.load(Marshal.dump([o, s]))
+        \\ c[0].instance_variables.size == 200 &&
+        \\   c[0].instance_variable_get(:@v199) == ["s199", 199.0] &&
+        \\   c[1].instance_variable_get(:@a) == ["x", "y"]
     ));
 }
