@@ -1007,6 +1007,66 @@ pub const RObject = struct {
         return (try respondToChecked(rt, recv, name, true)).isTruthy();
     }
 
+    /// `Primitive.rb_check_funcall(obj, name, fallback)`: call a 0-arg conversion
+    /// method (including private ones) if `obj` responds to it, otherwise return
+    /// `fallback`.
+    pub fn builtinCheckFuncall(rt: *Runtime, recv: Value, name: Value, fallback: Value) Error!Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const obj = scope.holdRef(recv);
+        const nm = scope.holdRef(name);
+        const fb = scope.holdRef(fallback);
+
+        var respond_overridden = false;
+        const id_rt = try rt.intern("respond_to?");
+        if (rt.findMethod(obj.get(), id_rt)) |mv| {
+            const m = mv.cast(RMethod);
+            if (!(m.builtin and m.owner == rt.mKernel)) {
+                const ar = m.def.cast(RMethodDef).arity();
+                const two = ar.has_rest or ar.required + ar.optional + ar.post >= 2;
+                const res = if (two)
+                    try rt.dispatch(id_rt, obj.get(), &.{ nm.get(), Value.qtrue })
+                else
+                    try rt.dispatch(id_rt, obj.get(), &.{nm.get()});
+                if (!res.isTruthy()) return fb.get();
+                respond_overridden = true;
+            }
+        }
+
+        const id = try rt.nameArgToId(nm.get());
+        if (rt.findMethodWithCref(obj.get(), id, rt.currentCref())) |found| {
+            var zsuper_visi: ?RMethod.Visibility = null;
+            if (rt.resolveZSuperVisi(rt.classOf(obj.get()), found, &zsuper_visi)) |resolved| {
+                return rt.dispatchEntryWithBlock(resolved, id, obj.get(), &.{}, Value.qnil);
+            }
+        }
+
+        var rtm_overridden = false;
+        const id_rtm = try rt.intern("respond_to_missing?");
+        if (rt.findMethod(obj.get(), id_rtm)) |mv| {
+            const m = mv.cast(RMethod);
+            if (!(m.builtin and m.owner == rt.mKernel)) {
+                const res = try rt.dispatch(id_rtm, obj.get(), &.{ Value.fromSymbolId(id), Value.qtrue });
+                if (!res.isTruthy()) return fb.get();
+                rtm_overridden = true;
+            }
+        }
+
+        const mm = rt.findMethod(obj.get(), rt.id_method_missing) orelse return fb.get();
+        const m = mm.cast(RMethod);
+        if (m.builtin and m.owner == rt.cBasicObject) return fb.get();
+
+        const saved_err = scope.holdRef(rt.ec().errinfo);
+        const mm_held = scope.holdRef(mm);
+        return rt.dispatchEntryWithBlock(mm_held.get(), rt.id_method_missing, obj.get(), &.{Value.fromSymbolId(id)}, Value.qnil) catch |err| {
+            if (err == error.RubyException and !respond_overridden and !rtm_overridden and rt.isKindOf(rt.ec().errinfo, rt.eNoMethodError)) {
+                rt.ec().errinfo = saved_err.get();
+                return fb.get();
+            }
+            return err;
+        };
+    }
+
     fn respondToChecked(rt: *Runtime, recv: Value, name: Value, include_all: bool) Error!Value {
         const scope = rt.newScope();
         defer scope.release();

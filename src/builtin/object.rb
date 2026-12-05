@@ -306,76 +306,195 @@ module Kernel
   private :at_exit, :lambda, :proc, :initialize_dup, :initialize_copy, :respond_to_missing?
 
   # @frozen
-  #: (untyped, ?Integer) -> Integer
-  def Integer(arg, base = 0)
-    unless base.equal?(0) || Primitive.rb_builtin_is_string(arg)
-      raise ArgumentError, "base specified for non string value" unless Primitive.rb_respond_to(arg, :to_str)
-      arg = arg.to_str
+  #: (untyped, ?Integer, ?exception: bool) -> Integer?
+  def Integer arg, base = 0, exception: true
+    unless exception == true || exception == false
+      raise ArgumentError, "expected true or false as exception: #{exception.inspect}"
     end
-    return arg.to_i if arg.is_a?(Float)
+    sentinel = Object.new
+    unless base.equal?(0)
+      unless Primitive.rb_builtin_is_string(arg)
+        tmp = Primitive.rb_check_funcall(arg, :to_str, sentinel)
+        if !sentinel.equal?(tmp) && Primitive.rb_builtin_is_string(tmp)
+          arg = tmp
+        elsif !sentinel.equal?(tmp) && !tmp.nil?
+          return nil unless exception
+          desc = tmp == true || tmp == false ? tmp.inspect : tmp.class
+          raise TypeError, "can't convert #{arg.class} into String (#{arg.class}#to_str gives #{desc})"
+        else
+          return nil unless exception
+          raise ArgumentError, "base specified for non string value"
+        end
+      end
+    end
+    if arg.is_a?(Float)
+      return nil if !exception && !arg.finite?
+      return arg.to_i
+    end
     return arg if arg.is_a?(Integer)
-    raise TypeError, "can't convert nil into Integer" if arg.nil?
-
-    unless Primitive.rb_builtin_is_string(arg)
-      if Primitive.rb_respond_to(arg, :to_int)
-        n = arg.to_int
-        return n if n.is_a?(Integer)
+    if Primitive.rb_builtin_is_string(arg)
+      n = Primitive.rb_str_to_inum(arg, base, true)
+      if n.nil?
+        return nil unless exception
+        raise ArgumentError, "invalid value for Integer(): #{arg.inspect}"
       end
-      unless Primitive.rb_respond_to(arg, :to_str)
-        raise TypeError, "can't convert #{arg.class} into Integer" unless Primitive.rb_respond_to(arg, :to_i)
-        n = arg.to_i
-        return n if n.is_a?(Integer)
-        raise TypeError, "can't convert #{arg.class} into Integer (#{arg.class}#to_i gives #{n.class})"
-      end
-      arg = arg.to_str
+      return n
+    end
+    if arg.nil?
+      return nil unless exception
+      raise TypeError, "can't convert nil into Integer"
     end
 
-    n = Primitive.rb_str_to_inum(arg, base, true)
-    raise ArgumentError, "invalid value for Integer(): #{arg.inspect}" if n.nil?
-    n
+    n = begin
+      tmp = Primitive.rb_check_funcall(arg, :to_int, sentinel)
+      !sentinel.equal?(tmp) && tmp.is_a?(Integer) ? tmp : nil
+    rescue StandardError
+      nil
+    end
+    return n unless n.nil?
+
+    tmp = Primitive.rb_check_funcall(arg, :to_str, sentinel)
+    unless sentinel.equal?(tmp)
+      if Primitive.rb_builtin_is_string(tmp)
+        n = Primitive.rb_str_to_inum(tmp, base, true)
+        if n.nil?
+          return nil unless exception
+          raise ArgumentError, "invalid value for Integer(): #{tmp.inspect}"
+        end
+        return n
+      elsif !tmp.nil?
+        return nil unless exception
+        desc = tmp == true || tmp == false ? tmp.inspect : tmp.class
+        raise TypeError, "can't convert #{arg.class} into String (#{arg.class}#to_str gives #{desc})"
+      end
+    end
+
+    if exception
+      n = Primitive.rb_check_funcall(arg, :to_i, sentinel)
+      if sentinel.equal?(n)
+        desc = arg == true || arg == false ? arg.inspect : arg.class
+        raise TypeError, "can't convert #{desc} into Integer"
+      end
+      return n if n.is_a?(Integer)
+      desc = n.nil? || n == true || n == false ? n.inspect : n.class
+      raise TypeError, "can't convert #{arg.class} into Integer (#{arg.class}#to_i gives #{desc})"
+    else
+      begin
+        n = Primitive.rb_check_funcall(arg, :to_i, sentinel)
+        return n if !sentinel.equal?(n) && n.is_a?(Integer)
+      rescue StandardError
+      end
+      nil
+    end
   end
 
   # @frozen
-  #: (untyped) -> Float
-  def Float arg
+  #: (untyped, ?exception: bool) -> Float?
+  def Float arg, exception: true
+    unless exception == true || exception == false
+      raise ArgumentError, "expected true or false as exception: #{exception.inspect}"
+    end
     return arg if arg.is_a?(Float)
     return arg.to_f if arg.is_a?(Integer)
-    raise TypeError, "can't convert nil into Float" if arg.nil?
+    if arg.nil?
+      return nil unless exception
+      raise TypeError, "can't convert nil into Float"
+    end
 
     if Primitive.rb_builtin_is_string(arg)
       f = Primitive.rb_str_to_dbl(arg, true)
-      raise ArgumentError, "invalid value for Float(): #{arg.inspect}" if f.nil?
+      if f.nil?
+        return nil unless exception
+        raise ArgumentError, "invalid value for Float(): #{arg.inspect}"
+      end
       return f
     end
 
-    if Primitive.rb_respond_to(arg, :to_f)
-      f = arg.to_f
+    sentinel = Object.new
+    if exception
+      f = Primitive.rb_check_funcall(arg, :to_f, sentinel)
+      if sentinel.equal?(f)
+        desc = arg == true || arg == false ? arg.inspect : arg.class
+        raise TypeError, "can't convert #{desc} into Float"
+      end
       return f if f.is_a?(Float)
-      raise TypeError, "can't convert #{arg.class} into Float (#{arg.class}#to_f gives #{f.class})"
+      desc = f.nil? || f == true || f == false ? f.inspect : f.class
+      raise TypeError, "can't convert #{arg.class} into Float (#{arg.class}#to_f gives #{desc})"
+    else
+      begin
+        f = Primitive.rb_check_funcall(arg, :to_f, sentinel)
+        return f if !sentinel.equal?(f) && f.is_a?(Float)
+      rescue StandardError
+      end
+      nil
     end
-    raise TypeError, "can't convert #{arg.class} into Float"
   end
 
   # @frozen
   #: (untyped) -> Array
   def Array arg
     return arg if Primitive.rb_builtin_is_array(arg)
-    if Primitive.rb_respond_to(arg, :to_ary)
-      res = arg.to_ary
+    sentinel = Object.new
+    res = Primitive.rb_check_funcall(arg, :to_ary, sentinel)
+    unless sentinel.equal?(res)
       return res if Primitive.rb_builtin_is_array(res)
       unless res.nil?
-        raise TypeError, "can't convert #{arg.class} into Array (#{arg.class}#to_ary gives #{res.class})"
+        desc = res == true || res == false ? res.inspect : res.class
+        raise TypeError, "can't convert #{arg.class} into Array (#{arg.class}#to_ary gives #{desc})"
       end
     end
-    if Primitive.rb_respond_to(arg, :to_a)
-      res = arg.to_a
+    res = Primitive.rb_check_funcall(arg, :to_a, sentinel)
+    unless sentinel.equal?(res)
       return res if Primitive.rb_builtin_is_array(res)
       unless res.nil?
-        raise TypeError, "can't convert #{arg.class} into Array (#{arg.class}#to_a gives #{res.class})"
+        desc = res == true || res == false ? res.inspect : res.class
+        raise TypeError, "can't convert #{arg.class} into Array (#{arg.class}#to_a gives #{desc})"
       end
     end
     [arg]
   end
 
-  private :Integer, :Array
+  # @frozen
+  #: (untyped) -> Hash
+  def Hash arg
+    return {} if arg.nil?
+    return arg if arg.is_a?(Hash)
+    sentinel = Object.new
+    res = Primitive.rb_check_funcall(arg, :to_hash, sentinel)
+    unless sentinel.equal?(res)
+      return res if res.is_a?(Hash)
+      unless res.nil?
+        desc = res == true || res == false ? res.inspect : res.class
+        raise TypeError, "can't convert #{arg.class} into Hash (#{arg.class}#to_hash gives #{desc})"
+      end
+    end
+    return {} if Primitive.rb_builtin_is_array(arg) && arg.empty?
+    desc = arg == true || arg == false ? arg.inspect : arg.class
+    raise TypeError, "can't convert #{desc} into Hash"
+  end
+
+  # @frozen
+  #: (untyped) -> String
+  def String arg
+    return arg if Primitive.rb_builtin_is_string(arg)
+    sentinel = Object.new
+    res = Primitive.rb_check_funcall(arg, :to_str, sentinel)
+    unless sentinel.equal?(res)
+      return res if Primitive.rb_builtin_is_string(res)
+      unless res.nil?
+        desc = res == true || res == false ? res.inspect : res.class
+        raise TypeError, "can't convert #{arg.class} into String (#{arg.class}#to_str gives #{desc})"
+      end
+    end
+    res = Primitive.rb_check_funcall(arg, :to_s, sentinel)
+    unless sentinel.equal?(res)
+      return res if Primitive.rb_builtin_is_string(res)
+      desc = res.nil? || res == true || res == false ? res.inspect : res.class
+      raise TypeError, "can't convert #{arg.class} into String (#{arg.class}#to_s gives #{desc})"
+    end
+    desc = arg.nil? || arg == true || arg == false ? arg.inspect : arg.class
+    raise TypeError, "can't convert #{desc} into String"
+  end
+
+  module_function :Integer, :Float, :Array, :Hash, :String
 end

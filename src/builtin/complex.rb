@@ -16,15 +16,35 @@ class Complex
     end
 
     # @frozen
+    #: (Numeric, ?Numeric) -> Complex
+    def polar abs, arg = 0
+      raise TypeError, "not a real" unless real?(abs) && real?(arg)
+      if abs == 0 || arg == 0
+        return Primitive.rb_complex_raw(abs, 0.0)
+      end
+      if arg.is_a?(Float)
+        if arg == Math::PI
+          return Primitive.rb_complex_raw(-abs, 0.0)
+        elsif arg == Math::PI / 2.0
+          return Primitive.rb_complex_raw(0.0, abs)
+        elsif arg == Math::PI * 1.5
+          return Primitive.rb_complex_raw(0.0, -abs)
+        end
+      end
+      Primitive.rb_complex_raw(abs * Math.cos(arg), abs * Math.sin(arg))
+    end
+
+    # @frozen
     #: (?untyped) -> bool
     def real? x
-      x.is_a?(Numeric) && !x.is_a?(Complex)
+      x.is_a?(Numeric) && x.real?
     end
     private :real?
 
     # @frozen
     #: (String) -> Complex
     def parse str
+      raise ArgumentError, "string contains null byte" if str.include?("\0")
       v = scan str.sub(/\A\s*/, "")
       raise ArgumentError, "invalid value for convert(): #{str.inspect}" if v.nil? || !v[1].match?(/\A\s*\z/)
       v[0]
@@ -537,19 +557,79 @@ end
 
 module Kernel
   # @frozen
-  #: ((Numeric | String), ?(Numeric | String)?) -> Complex
-  def Complex real, imag = nil
-    real = Primitive.send(Complex, :parse, real) if real.is_a?(String)
-    imag = Primitive.send(Complex, :parse, imag) if imag.is_a?(String)
-    raise TypeError, "can't convert nil into Complex" if real.nil?
-    raise TypeError, "can't convert #{real.class} into Complex" unless real.is_a?(Numeric)
-    return (real.is_a?(Complex) ? real : Primitive.rb_complex_raw(real, 0)) if imag.nil?
-    raise TypeError, "can't convert #{imag.class} into Complex" unless imag.is_a?(Numeric)
-
-    if real.is_a?(Complex) || imag.is_a?(Complex)
-      real + imag * Complex::I
+  #: (untyped, ?untyped, ?exception: bool) -> untyped
+  def Complex real, imag = (imag_omitted = true; nil), exception: true
+    unless exception == true || exception == false
+      raise ArgumentError, "expected true or false as exception: #{exception.inspect}"
+    end
+    if real.nil? || (!imag_omitted && imag.nil?)
+      return nil unless exception
+      raise TypeError, "can't convert nil into Complex"
+    end
+    if Primitive.rb_builtin_is_string(real)
+      if exception
+        real = Primitive.send(Complex, :parse, real)
+      else
+        real = begin
+          Primitive.send(Complex, :parse, real)
+        rescue ArgumentError
+          return nil
+        end
+      end
+    end
+    if !imag_omitted && Primitive.rb_builtin_is_string(imag)
+      if exception
+        imag = Primitive.send(Complex, :parse, imag)
+      else
+        imag = begin
+          Primitive.send(Complex, :parse, imag)
+        rescue ArgumentError
+          return nil
+        end
+      end
+    end
+    if real.is_a?(Complex) && !real.imaginary.is_a?(Float) && real.imaginary == 0
+      real = real.real
+    end
+    if !imag_omitted && imag.is_a?(Complex) && !imag.imaginary.is_a?(Float) && imag.imaginary == 0
+      imag = imag.real
+    end
+    if real.is_a?(Complex) && (imag_omitted || (!imag.is_a?(Float) && imag == 0))
+      return real
+    end
+    if imag_omitted
+      return real if real.is_a?(Numeric) && !real.real?
+      unless real.is_a?(Numeric)
+        sentinel = Object.new
+        if exception
+          res = Primitive.rb_check_funcall(real, :to_c, sentinel)
+          if sentinel.equal?(res)
+            desc = real == true || real == false ? real.inspect : real.class
+            raise TypeError, "can't convert #{desc} into Complex"
+          end
+          return res if res.is_a?(Complex)
+          desc = res.nil? || res == true || res == false ? res.inspect : res.class
+          raise TypeError, "can't convert #{real.class} into Complex (#{real.class}#to_c gives #{desc})"
+        else
+          begin
+            res = Primitive.rb_check_funcall(real, :to_c, sentinel)
+            return res if !sentinel.equal?(res) && res.is_a?(Complex)
+          rescue StandardError
+          end
+          return nil
+        end
+      end
+      return Primitive.rb_complex_raw(real, 0)
     else
+      if real.is_a?(Numeric) && imag.is_a?(Numeric) && (!real.real? || !imag.real?)
+        return real + imag * Complex::I
+      end
+      if !exception && !imag.is_a?(Integer) && !imag.is_a?(Float) && !imag.is_a?(Rational)
+        return nil
+      end
+      raise TypeError, "not a real" unless real.is_a?(Numeric) && real.real? && imag.is_a?(Numeric) && imag.real?
       Primitive.rb_complex_raw(real, imag)
     end
   end
+  module_function :Complex
 end

@@ -748,6 +748,14 @@ pub const RNumeric = struct {
         return newPair(rt, rt.cComplex, "@real", real, "@imaginary", imag);
     }
 
+    pub fn builtinMathCos(rt: *Runtime, f: Value) Error!Value {
+        return newFloat(rt, @cos(realToF64(f)));
+    }
+
+    pub fn builtinMathSin(rt: *Runtime, f: Value) Error!Value {
+        return newFloat(rt, @sin(realToF64(f)));
+    }
+
     fn newPair(rt: *Runtime, class: Value, comptime a_name: []const u8, a: Value, comptime b_name: []const u8, b: Value) Error!Value {
         const scope = rt.newScope();
         defer scope.release();

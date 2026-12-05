@@ -593,16 +593,148 @@ end
 
 module Kernel
   # @frozen
-  #: (Numeric, ?Numeric?) -> Rational
-  def Rational x, y = nil
-    x = Primitive.send(Rational, :convert, x)
-    return x if y.nil? && x.is_a?(Rational)
-    return x.to_r if y.nil?
-    y = Primitive.send(Rational, :convert, y)
-    if x.is_a?(Integer) && y.is_a?(Integer)
-      Primitive.send(Rational, :reduce, x, y)
+  #: (untyped, ?untyped, ?exception: bool) -> Numeric?
+  def Rational x, y = (y_omitted = true; nil), exception: true
+    unless exception == true || exception == false
+      raise ArgumentError, "expected true or false as exception: #{exception.inspect}"
+    end
+    if x.nil? || (!y_omitted && y.nil?)
+      return nil unless exception
+      raise TypeError, "can't convert nil into Rational"
+    end
+
+    if x.is_a?(Complex) && !x.imaginary.is_a?(Float) && x.imaginary == 0
+      x = x.real
+    end
+    if !y_omitted && y.is_a?(Complex) && !y.imaginary.is_a?(Float) && y.imaginary == 0
+      y = y.real
+    end
+
+    sentinel = Object.new
+    if x.is_a?(Float)
+      x = x.to_r
+    elsif Primitive.rb_builtin_is_string(x)
+      if exception
+        x = Primitive.send(Rational, :parse, x)
+      else
+        x = begin
+          Primitive.send(Rational, :parse, x)
+        rescue ArgumentError, ZeroDivisionError
+          return nil
+        end
+      end
+    elsif !x.is_a?(Integer) && !x.is_a?(Rational) && !Primitive.rb_respond_to(x, :to_r)
+      tmp = begin
+        res = Primitive.rb_check_funcall(x, :to_int, sentinel)
+        !sentinel.equal?(res) && res.is_a?(Integer) ? res : nil
+      rescue StandardError
+        nil
+      end
+      x = tmp unless tmp.nil?
+    end
+
+    unless y_omitted
+      if y.is_a?(Float)
+        y = y.to_r
+      elsif Primitive.rb_builtin_is_string(y)
+        if exception
+          y = Primitive.send(Rational, :parse, y)
+        else
+          y = begin
+            Primitive.send(Rational, :parse, y)
+          rescue ArgumentError, ZeroDivisionError
+            return nil
+          end
+        end
+      elsif !y.is_a?(Integer) && !y.is_a?(Rational) && !Primitive.rb_respond_to(y, :to_r)
+        tmp = begin
+          res = Primitive.rb_check_funcall(y, :to_int, sentinel)
+          !sentinel.equal?(res) && res.is_a?(Integer) ? res : nil
+        rescue StandardError
+          nil
+        end
+        y = tmp unless tmp.nil?
+      end
+    end
+
+    if x.is_a?(Rational) && (y_omitted || (y.is_a?(Integer) && y == 1))
+      return x
+    end
+
+    if y_omitted
+      return Primitive.rb_rational_raw(x, 1) if x.is_a?(Integer)
+      if exception
+        r = Primitive.rb_check_funcall(x, :to_r, sentinel)
+        if sentinel.equal?(r)
+          desc = x == true || x == false ? x.inspect : x.class
+          raise TypeError, "can't convert #{desc} into Rational"
+        end
+        return r if r.is_a?(Rational)
+        desc = r.nil? || r == true || r == false ? r.inspect : r.class
+        raise TypeError, "can't convert #{x.class} into Rational (#{x.class}#to_r gives #{desc})"
+      else
+        begin
+          r = Primitive.rb_check_funcall(x, :to_r, sentinel)
+          return r if !sentinel.equal?(r) && r.is_a?(Rational)
+        rescue StandardError
+        end
+        return nil
+      end
     else
-      x.to_r / y
+      unless x.is_a?(Numeric)
+        if exception
+          r = Primitive.rb_check_funcall(x, :to_r, sentinel)
+          if sentinel.equal?(r)
+            desc = x == true || x == false ? x.inspect : x.class
+            raise TypeError, "can't convert #{desc} into Rational"
+          end
+          unless r.is_a?(Rational)
+            desc = r.nil? || r == true || r == false ? r.inspect : r.class
+            raise TypeError, "can't convert #{x.class} into Rational (#{x.class}#to_r gives #{desc})"
+          end
+          x = r
+        else
+          begin
+            r = Primitive.rb_check_funcall(x, :to_r, sentinel)
+            return nil if sentinel.equal?(r) || !r.is_a?(Rational)
+            x = r
+          rescue StandardError
+            return nil
+          end
+        end
+      end
+      unless y.is_a?(Numeric)
+        if exception
+          r = Primitive.rb_check_funcall(y, :to_r, sentinel)
+          if sentinel.equal?(r)
+            desc = y == true || y == false ? y.inspect : y.class
+            raise TypeError, "can't convert #{desc} into Rational"
+          end
+          unless r.is_a?(Rational)
+            desc = r.nil? || r == true || r == false ? r.inspect : r.class
+            raise TypeError, "can't convert #{y.class} into Rational (#{y.class}#to_r gives #{desc})"
+          end
+          y = r
+        else
+          begin
+            r = Primitive.rb_check_funcall(y, :to_r, sentinel)
+            return nil if sentinel.equal?(r) || !r.is_a?(Rational)
+            y = r
+          rescue StandardError
+            return nil
+          end
+        end
+      end
+      if x.is_a?(Integer) && y.is_a?(Integer)
+        return Primitive.send(Rational, :reduce, x, y)
+      end
+      begin
+        tmp = x.to_r
+        x = tmp if tmp.is_a?(Rational)
+      rescue StandardError
+      end
+      x / y
     end
   end
+  module_function :Rational
 end

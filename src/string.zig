@@ -443,13 +443,19 @@ pub const RString = extern struct {
         }
         const raw = std.mem.trim(u8, str.cast(RString).slice(), " \t\r\n\x0b\x0c");
         if (raw.len == 0) return Value.qnil;
+        const body_start: usize = if (raw[0] == '+' or raw[0] == '-') 1 else 0;
+        const is_hex = raw.len >= body_start + 2 and raw[body_start] == '0' and (raw[body_start + 1] == 'x' or raw[body_start + 1] == 'X');
+        var in_hex_mantissa = is_hex;
         var clean: std.ArrayList(u8) = .empty;
         defer clean.deinit(rt.mem);
         for (raw, 0..) |ch, i| {
+            if (is_hex and (ch == 'p' or ch == 'P')) in_hex_mantissa = false;
             if (ch == '_') {
-                if (i == 0 or i + 1 == raw.len or !std.ascii.isDigit(raw[i - 1]) or !std.ascii.isDigit(raw[i + 1])) {
-                    return Value.qnil;
-                }
+                const ok = if (in_hex_mantissa)
+                    i > body_start + 2 and i + 1 < raw.len and std.ascii.isHex(raw[i - 1]) and std.ascii.isHex(raw[i + 1])
+                else
+                    i > 0 and i + 1 < raw.len and std.ascii.isDigit(raw[i - 1]) and std.ascii.isDigit(raw[i + 1]);
+                if (!ok) return Value.qnil;
                 continue;
             }
             try clean.append(rt.mem, ch);
