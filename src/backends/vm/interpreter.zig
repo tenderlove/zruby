@@ -4581,8 +4581,8 @@ fn buildRegexp(rt: *Runtime, joined: Value, options: regexp.Options, enc: ?encod
         }
     } else if (opts.encoding_none) {
         if (is_seven_bit) {
-            if (src.encodingIndex() != .utf_8) {
-                src = try rt.newStringIn(src.cast(RString).slice(), .utf_8);
+            if (src.encodingIndex() != .ascii_8bit) {
+                src = try rt.newStringIn(src.cast(RString).slice(), .ascii_8bit);
             }
         } else if (src.encodingIndex() != .ascii_8bit) {
             return rt.raiseWith(rt.eRegexpError, "ASCII-8BIT regexp with non-ASCII pattern");

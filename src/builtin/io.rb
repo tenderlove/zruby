@@ -1154,13 +1154,22 @@ class IO
   end
 
   # @frozen
-  #: (String | Integer) -> (String | Integer)
+  #: (untyped) -> untyped
   def putc obj
     raise IOError, "closed stream" if closed?
     if Primitive.rb_builtin_is_string(obj)
       Primitive.send(self, :write, obj[0, 1])
     else
-      n = Primitive.coerce_to(obj, :long)
+      n = if obj.is_a?(Integer)
+        obj
+      elsif Primitive.rb_respond_to(obj, :to_int)
+        v = obj.to_int
+        raise TypeError, "can't convert #{obj.class} into Integer (#{obj.class}#to_int gives #{v.class})" unless v.is_a?(Integer)
+        v
+      else
+        desc = obj.nil? || obj == true || obj == false ? obj.inspect : obj.class
+        raise TypeError, "no implicit conversion of #{desc} into Integer"
+      end
       Primitive.send(self, :write, (n & 0xFF).chr)
     end
     obj
@@ -1188,7 +1197,46 @@ class IO
   end
 end
 
-class Object
+ARGF = Object.new
+
+class << ARGF
+  include Enumerable
+
+  # @frozen
+  #: () -> String
+  def to_s
+    "ARGF"
+  end
+
+  # @frozen
+  #: () -> String
+  def inspect
+    "ARGF"
+  end
+
+  # @frozen
+  #: (*untyped, **untyped) -> String?
+  def gets *args, **opts
+    line = opts.empty? ? $stdin.gets(*args) : $stdin.gets(*args, **opts)
+    $_ = line
+  end
+
+  # @frozen
+  #: (*untyped, **untyped) -> String
+  def readline *args, **opts
+    line = gets(*args, **opts)
+    raise EOFError, "end of file reached" if line.nil?
+    line
+  end
+
+  # @frozen
+  #: (*untyped, **untyped) -> Array[String]
+  def readlines *args, **opts
+    opts.empty? ? $stdin.readlines(*args) : $stdin.readlines(*args, **opts)
+  end
+end
+
+module Kernel
   # @frozen
   #: (*untyped) -> nil
   def puts(...)
@@ -1197,8 +1245,15 @@ class Object
 
   # @frozen
   #: (*untyped) -> nil
-  def print(...)
-    $stdout.print(...)
+  def print *args
+    args = [$_] if args.empty?
+    $stdout.print(*args)
+  end
+
+  # @frozen
+  #: (untyped) -> untyped
+  def putc obj
+    $stdout.putc(obj)
   end
 
   # @frozen
@@ -1216,6 +1271,40 @@ class Object
       args
     end
   end
+
+  #: (*untyped) -> untyped
+  def pp *objs
+    require "pp"
+    pp(*objs)
+  end
+
+  # @frozen
+  #: (*untyped, **untyped) -> String?
+  def gets *args, **opts
+    line = opts.empty? ? ARGF.gets(*args) : ARGF.gets(*args, **opts)
+    $_ = line
+  end
+
+  # @frozen
+  #: (*untyped, **untyped) -> String
+  def readline *args, **opts
+    line = opts.empty? ? ARGF.readline(*args) : ARGF.readline(*args, **opts)
+    $_ = line
+  end
+
+  # @frozen
+  #: (*untyped, **untyped) -> Array[String]
+  def readlines *args, **opts
+    opts.empty? ? ARGF.readlines(*args) : ARGF.readlines(*args, **opts)
+  end
+
+  # @frozen
+  #: (Array[IO]?, ?Array[IO]?, ?Array[IO]?, ?Numeric?) -> Array[Array[IO]]?
+  def select reads, writes = nil, excepts = nil, timeout = nil
+    IO.select(reads, writes, excepts, timeout)
+  end
+
+  module_function :puts, :print, :putc, :p, :pp, :gets, :readline, :readlines, :select
 end
 
 module Warning
@@ -1405,13 +1494,30 @@ module Kernel
   end
 
   # @frozen
-  #: (String, *untyped, **untyped) -> File
-  #: (String, *untyped, **untyped) { (File) -> untyped } -> untyped
+  #: (untyped, *untyped, **untyped) ?{ (untyped) -> untyped } -> untyped
   def open name, *rest, **opts, &block
-    File.open(name, *rest, **opts, &block)
+    if Primitive.rb_respond_to(name, :to_open)
+      io = opts.empty? ? name.to_open(*rest) : name.to_open(*rest, **opts)
+      return io unless block
+      begin
+        return yield(io)
+      ensure
+        io.close if Primitive.rb_respond_to(io, :close)
+      end
+    end
+    raise ArgumentError, "wrong number of arguments (given #{rest.size + 1}, expected 1..3)" if rest.size > 2
+    path = File.path(name)
+    mode = rest[0]
+    perm = rest[1].nil? ? 0o666 : rest[1]
+    if opts.empty?
+      File.open(path, mode, perm, &block)
+    else
+      File.open(path, mode, perm, **opts, &block)
+    end
   end
 
-  private :__run_command, :system, :exec, :open
+  module_function :open
+  private :__run_command, :system, :exec
 end
 
 STDERR.sync = true

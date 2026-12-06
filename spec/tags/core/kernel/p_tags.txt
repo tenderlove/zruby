@@ -1,3 +1,0 @@
-fails:Kernel#p is a private method
-fails:Kernel#p is not affected by setting $\, $/ or $,
-fails:Kernel.p is a public method
