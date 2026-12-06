@@ -1075,7 +1075,7 @@ pub const RClass = extern struct {
         protected,
     };
 
-    pub fn collectInstanceMethods(rt: *Runtime, recv: Value, args: []const Value, comptime filter: MethodFilter) Error!Value {
+    pub fn collectInstanceMethods(rt: *Runtime, recv: Value, args: []const Value, comptime filter: MethodFilter, comptime for_obj: bool) Error!Value {
         if (args.len > 1) return rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 0..1)", .{args.len});
         const inherit = args.len == 0 or args[0].isTruthy();
 
@@ -1114,6 +1114,24 @@ pub const RClass = extern struct {
         defer collect.seen.deinit(rt.mem);
         defer collect.names.deinit(rt.mem);
         var c = recv;
+        if (for_obj) {
+            while (c.isHeapObject() and (c.cast(RClass).attached != Value.absent or c.isLayout(.iclass))) : (c = c.cast(RClass).getSuper()) {
+                const mt = chainMethodTable(c);
+                if (mt.isHeapObject()) {
+                    collect.table = mt.cast(IdTable);
+                    mt.cast(IdTable).forEachKey(&collect, Collect.visit);
+                    if (collect.failed) return error.OutOfMemory;
+                }
+            }
+        }
+        var prepended = false;
+        if (!inherit and c.isHeapObject()) {
+            const origin = c.cast(RClass).getOrigin();
+            if (origin.isHeapObject()) {
+                c = origin;
+                prepended = true;
+            }
+        }
         while (c.isHeapObject()) : (c = c.cast(RClass).getSuper()) {
             const mt = if (inherit) chainMethodTable(c) else c.resolveIClass().cast(RClass).methodTable();
             if (mt.isHeapObject()) {
@@ -1121,6 +1139,7 @@ pub const RClass = extern struct {
                 mt.cast(IdTable).forEachKey(&collect, Collect.visit);
                 if (collect.failed) return error.OutOfMemory;
             }
+            if (c.isLayout(.iclass) and !prepended) continue;
             if (!inherit) break;
         }
 
@@ -1130,19 +1149,19 @@ pub const RClass = extern struct {
     }
 
     fn modInstanceMethods(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
-        return collectInstanceMethods(rt, recv, args, .instance);
+        return collectInstanceMethods(rt, recv, args, .instance, false);
     }
 
     fn modPrivateInstanceMethods(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
-        return collectInstanceMethods(rt, recv, args, .private);
+        return collectInstanceMethods(rt, recv, args, .private, false);
     }
 
     fn modPublicInstanceMethods(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
-        return collectInstanceMethods(rt, recv, args, .public);
+        return collectInstanceMethods(rt, recv, args, .public, false);
     }
 
     fn modProtectedInstanceMethods(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
-        return collectInstanceMethods(rt, recv, args, .protected);
+        return collectInstanceMethods(rt, recv, args, .protected, false);
     }
 
     fn checkMethodDefined(rt: *Runtime, recv: Value, args: []const Value, comptime filter: MethodFilter) Error!Value {

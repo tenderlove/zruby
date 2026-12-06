@@ -1,7 +1,1 @@
-fails:Kernel#method returns a method object if respond_to_missing?(method) is true
-fails:Kernel#method the returned method object if respond_to_missing?(method) calls #method_missing with a Symbol name
-fails:Kernel#method will see an alias of the original method as == when in a derived class
-fails:Kernel#method can be called even if we only respond_to_missing? method, true
-fails:Kernel#method can call a #method_missing accepting zero or one arguments
-fails:Kernel#method converts the given name to a String using #to_str calls #to_str to convert the given name to a String
 fails:Kernel#method converts the given name to a String using #to_str raises a NoMethodError if the given argument raises a NoMethodError during type coercion to a String

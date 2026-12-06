@@ -2816,9 +2816,9 @@ pub const VM = struct {
             .call, .callstatic, .callfinal => {
                 const x: Call = @bitCast(v.words[pc]);
                 const site_val = v.iseq.callInfoSlice()[x.ci];
-                const info = CallInfo.fromValue(site_val);
+                var info = CallInfo.fromValue(site_val);
                 // Unlinked slots still hold a Symbol while builtins load.
-                const frame_cref = method_mod.codeCref(self.ec.stack[fp + frame_method]);
+                var frame_cref = method_mod.codeCref(self.ec.stack[fp + frame_method]);
                 const has_refs = frame_cref.isCref() and frame_cref.cast(RCRef).has_refinements;
                 const static_target: ?Value = if (!has_refs and (x.op == .callstatic or x.op == .callfinal) and !v.iseq.constSlice()[x.k + 1].isSymbol()) v.iseq.constSlice()[x.k + 1] else null;
                 self.ec.sp = sp;
@@ -3034,6 +3034,17 @@ pub const VM = struct {
                         target = bound.entry;
                         regs[0] = bound.recv;
                         def = target.cast(RMethod).body();
+                        if (def.kind == .missing) {
+                            const missing_id = target.cast(RMethod).name;
+                            missing = missing_id;
+                            target = self.rt.findMethodMissing(regs[0]) orelse {
+                                self.ec.sp = cc.sp;
+                                const err = self.rt.raiseNoMethod(regs[0], missing_id);
+                                try self.intoHandler(err, cursor, entry_sp);
+                                continue :vm v.step(publish, pc);
+                            };
+                            def = target.cast(RMethod).body();
+                        }
                         continue;
                     }
                     const public_only = def.kind == .public_send;
@@ -3043,11 +3054,14 @@ pub const VM = struct {
                         try self.intoHandler(err, cursor, entry_sp);
                         continue :vm v.step(publish, pc);
                     }
+                    self.ec.sp = cc.sp;
                     const target_id = self.rt.nameArgToId(cc.get(0)) catch |err| {
-                        self.ec.sp = cc.sp;
                         try self.intoHandler(err, cursor, entry_sp);
                         continue :vm v.step(publish, pc);
                     };
+                    v.reload();
+                    info = CallInfo.fromValue(v.iseq.callInfoSlice()[x.ci]);
+                    frame_cref = method_mod.codeCref(self.ec.stack[fp + frame_method]);
                     cc.shiftForSend();
                     const entry = self.rt.findMethodWithCref(regs[0], target_id, frame_cref) orelse mm: {
                         missing = target_id;
@@ -3335,7 +3349,7 @@ pub const VM = struct {
                         continue :vm v.step(publish, pc);
                     },
                     .zsuper => unreachable,
-                    .send, .public_send, .method_call => unreachable,
+                    .send, .public_send, .method_call, .missing => unreachable,
                 }
             },
             .defmethod => {

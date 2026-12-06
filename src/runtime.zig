@@ -2478,7 +2478,18 @@ pub const Runtime = struct {
     pub fn nameArgToId(self: *Runtime, v: Value) !SymbolId {
         if (v.isSymbol()) return v.toSymbolId();
         if (v.isString()) return self.intern(v.cast(RString).slice());
-        return self.raisef(self.eTypeError, "{s} is not a symbol nor a string", .{self.nameOfClassOf(v)});
+        const scope = self.newScope();
+        defer scope.release();
+        const obj = scope.holdRef(v);
+        const id_to_str = try self.intern("to_str");
+        if (try object.RObject.checkRespondTo(self, obj.get(), Value.fromSymbolId(id_to_str))) {
+            const res = try self.dispatch(id_to_str, obj.get(), &.{});
+            if (res.isString()) return self.intern(res.cast(RString).slice());
+            const obj_cls = self.nameOfClassOf(obj.get());
+            const res_cls = self.nameOfClassOf(res);
+            return self.raisef(self.eTypeError, "can't convert {s} into String ({s}#to_str gives {s})", .{ obj_cls, obj_cls, res_cls });
+        }
+        return self.raisef(self.eTypeError, "{s} is not a symbol nor a string", .{self.nameOfClassOf(obj.get())});
     }
 
     fn typesOf(rt: *Runtime, _: Value, target: Value) Error!Value {
@@ -2735,6 +2746,18 @@ pub const Runtime = struct {
             .method_call => {
                 const m = recv.cast(@import("method.zig").RMethodObj);
                 return self.dispatchEntryWithBlock(m.entry, m.entry.cast(RMethod).name, m.recv, args, blk);
+            },
+            .missing => {
+                const scope = self.newScope();
+                defer scope.release();
+                const r = scope.holdRef(recv);
+                const b = scope.holdRef(blk);
+                const mm = self.findMethodMissing(r.get()) orelse return self.raiseNoMethod(r.get(), id);
+                const full = try self.mem.alloc(Value, args.len + 1);
+                defer self.mem.free(full);
+                full[0] = Value.fromSymbolId(id);
+                @memcpy(full[1..], args);
+                return self.dispatchEntryWithBlock(mm, self.id_method_missing, r.get(), full, b.get());
             },
             .zsuper => unreachable, // `resolveZSuper` returns no such entry
         }

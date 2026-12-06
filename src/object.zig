@@ -1248,7 +1248,7 @@ pub const RObject = struct {
         if (args.len > 0 and !args[0].isTruthy()) {
             return RClass.objSingletonMethods(rt, recv, args);
         }
-        return RClass.collectInstanceMethods(rt, rt.classOf(recv), args, .instance);
+        return RClass.collectInstanceMethods(rt, rt.classOf(recv), args, .instance, true);
     }
 
     fn objSingletonMethods(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
@@ -1256,15 +1256,15 @@ pub const RObject = struct {
     }
 
     fn objPublicMethods(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
-        return RClass.collectInstanceMethods(rt, rt.classOf(recv), args, .public);
+        return RClass.collectInstanceMethods(rt, rt.classOf(recv), args, .public, true);
     }
 
     fn objProtectedMethods(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
-        return RClass.collectInstanceMethods(rt, rt.classOf(recv), args, .protected);
+        return RClass.collectInstanceMethods(rt, rt.classOf(recv), args, .protected, true);
     }
 
     fn objPrivateMethods(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
-        return RClass.collectInstanceMethods(rt, rt.classOf(recv), args, .private);
+        return RClass.collectInstanceMethods(rt, rt.classOf(recv), args, .private, true);
     }
 
     pub fn initialize(rt: *Runtime) !void {
@@ -1791,7 +1791,7 @@ pub fn forEachReference(
                     if (d.block.isHeapObject()) visit(ctx, &d.block);
                 },
                 // A code address, a symbol id, or no body at all; none has a cref.
-                .native, .cext, .block_given, .block_call, .zsuper, .send, .public_send, .method_call, .ivar_get, .ivar_set, .struct_aref, .struct_aset, .binding => {},
+                .native, .cext, .block_given, .block_call, .zsuper, .send, .public_send, .method_call, .missing, .ivar_get, .ivar_set, .struct_aref, .struct_aset, .binding => {},
             }
         },
         .method_type => {
@@ -2257,7 +2257,7 @@ test "Object#dup returns a copy with ivars and runs initialize_dup, leaving froz
         \\  end
         \\end
         \\p1 = Person.new("Ada", 36)
-        \\def p1.singleton_method; :nope; end
+        \\def p1.only_on_p1; :nope; end
         \\p1.freeze
         \\p2 = p1.dup
         \\c1 = CustomCopy.new(10)
@@ -2266,7 +2266,7 @@ test "Object#dup returns a copy with ivars and runs initialize_dup, leaving froz
         \\s2 = s1.dup
         \\h1 = { a: 1, b: 2 }
         \\h2 = h1.dup
-        \\[p2.equal?(p1), p2.name, p2.age, p2.frozen?, p2.respond_to?(:singleton_method), p2.object_id != p1.object_id,
+        \\[p2.equal?(p1), p2.name, p2.age, p2.frozen?, p2.respond_to?(:only_on_p1), p2.object_id != p1.object_id,
         \\ c2.seen, c2.x,
         \\ s2.equal?(s1), s2.a, s2.b,
         \\ h2.equal?(h1), h2[:a], h2[:b],

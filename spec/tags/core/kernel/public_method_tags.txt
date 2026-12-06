@@ -1,2 +1,0 @@
-fails:Kernel#public_method returns a method object if respond_to_missing?(method) is true
-fails:Kernel#public_method the returned method object if respond_to_missing?(method) calls #method_missing with a Symbol name

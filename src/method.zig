@@ -12,6 +12,7 @@ const Arity = @import("frontend/function.zig").Arity;
 const Lock = @import("frontend/function.zig").Lock;
 const line_program = @import("line_program.zig");
 const IdentityHash = @import("hash.zig").IdentityHash;
+const IdTable = @import("id_table.zig").IdTable;
 
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
@@ -114,6 +115,7 @@ pub const RMethodDef = struct {
         send,
         public_send,
         method_call,
+        missing,
         ivar_get,
         ivar_set,
         binding,
@@ -219,6 +221,10 @@ pub const RMethodDef = struct {
 
     pub fn initZSuper(rt: *Runtime, original_id: SymbolId) !Value {
         return Value.fromHeapPtr(try alloc(rt, .zsuper, .{ .none = 0 }, 0, original_id));
+    }
+
+    pub fn initMissing(rt: *Runtime, original_id: SymbolId) !Value {
+        return Value.fromHeapPtr(try alloc(rt, .missing, .{ .none = 0 }, -1, original_id));
     }
 
     pub fn initISeq(rt: *Runtime, seq_v: Value, cref: Value, original_id: SymbolId) !Value {
@@ -407,8 +413,10 @@ pub const RMethod = struct {
         try rt.defineFrozenMethod(rt.cMethod, "source_location", getSourceLocation);
         try rt.defineFrozenMethod(rt.cMethod, "==", methodEqual);
         try rt.defineFrozenMethod(rt.cMethod, "eql?", methodEqual);
+        try rt.defineFrozenMethod(rt.cMethod, "unbind", methodUnbind);
         try rt.defineFrozenMethod(rt.mKernel, "method", objMethod);
         try rt.defineFrozenMethod(rt.mKernel, "public_method", objPublicMethod);
+        try rt.defineFrozenMethod(rt.mKernel, "singleton_method", objSingletonMethod);
 
         rt.cUnboundMethod = try rt.defineClass("UnboundMethod", rt.cObject);
         try rt.undefAllocFunc(rt.cUnboundMethod);
@@ -473,6 +481,23 @@ pub const RMethod = struct {
         return out.get();
     }
 
+    fn findMissingMethod(rt: *Runtime, obj_in: Value, id: SymbolId, include_all: bool) runtime.Error!?Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const obj = scope.holdRef(obj_in);
+        const id_rtm = try rt.intern("respond_to_missing?");
+        if (rt.findMethod(obj.get(), id_rtm) != null) {
+            const res = try rt.dispatch(id_rtm, obj.get(), &.{ Value.fromSymbolId(id), Value.fromBool(include_all) });
+            if (res.isTruthy()) {
+                const def = scope.holdRef(try RMethodDef.initMissing(rt, id));
+                const owner = scope.holdRef(rt.realClassOf(obj.get()));
+                const entry = scope.holdRef(try RMethod.init(rt, def.get(), owner.get(), id, .public, false));
+                return try RMethodObj.init(rt, rt.cMethod, obj.get(), owner.get(), owner.get(), entry.get());
+            }
+        }
+        return null;
+    }
+
     fn objMethod(rt: *Runtime, recv: Value, name: Value) runtime.Error!Value {
         const scope = rt.newScope();
         defer scope.release();
@@ -484,11 +509,14 @@ pub const RMethod = struct {
         // through. `owner` still comes from the slot the lookup landed in.
         const found = rt.findMethodWithCref(obj.get(), id, rt.currentCref());
         const entry = if (found) |f| rt.resolveZSuper(rt.classOf(obj.get()), f) else null;
-        if (entry == null) return rt.raisef(
-            rt.eNameError,
-            "undefined method '{s}' for class '{s}'",
-            .{ rt.shared.symbols.nameOf(id), rt.nameOfClassOf(obj.get()) },
-        );
+        if (entry == null) {
+            if (try findMissingMethod(rt, obj.get(), id, true)) |m| return m;
+            return rt.raisef(
+                rt.eNameError,
+                "undefined method '{s}' for class '{s}'",
+                .{ rt.shared.symbols.nameOf(id), rt.nameOfClassOf(obj.get()) },
+            );
+        }
 
         return RMethodObj.init(
             rt,
@@ -508,11 +536,14 @@ pub const RMethod = struct {
 
         const found = rt.findMethodWithCref(obj.get(), id, rt.currentCref());
         const entry = if (found) |f| rt.resolveZSuper(rt.classOf(obj.get()), f) else null;
-        if (entry == null or entry.?.cast(RMethod).visibility != .public) return rt.raisef(
-            rt.eNameError,
-            "undefined method '{s}' for class '{s}'",
-            .{ rt.shared.symbols.nameOf(id), rt.nameOfClassOf(obj.get()) },
-        );
+        if (entry == null or entry.?.cast(RMethod).visibility != .public) {
+            if (try findMissingMethod(rt, obj.get(), id, false)) |m| return m;
+            return rt.raisef(
+                rt.eNameError,
+                "undefined method '{s}' for class '{s}'",
+                .{ rt.shared.symbols.nameOf(id), rt.nameOfClassOf(obj.get()) },
+            );
+        }
 
         return RMethodObj.init(
             rt,
@@ -524,12 +555,60 @@ pub const RMethod = struct {
         );
     }
 
+    fn objSingletonMethod(rt: *Runtime, recv: Value, name: Value) runtime.Error!Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const obj = scope.holdRef(recv);
+        const id = try rt.nameArgToId(name);
+
+        const cur = rt.classOf(obj.get());
+        if (cur.isHeapObject() and cur.cast(RClass).attached == obj.get()) {
+            var c = cur;
+            while (c.isHeapObject() and (c == cur or c.isLayout(.iclass))) : (c = c.cast(RClass).getSuper()) {
+                const mt = RClass.chainMethodTable(c);
+                if (mt.isHeapObject()) {
+                    if (mt.cast(IdTable).get(id)) |mv| {
+                        if (mv == Value.qundef) break;
+                        const entry = rt.resolveZSuper(cur, mv) orelse break;
+                        return RMethodObj.init(
+                            rt,
+                            rt.cMethod,
+                            obj.get(),
+                            rt.realClassOf(obj.get()),
+                            mv.cast(RMethod).owner,
+                            entry,
+                        );
+                    }
+                }
+            }
+        }
+        return rt.raisef(
+            rt.eNameError,
+            "undefined singleton method '{s}' for '{s}'",
+            .{ rt.shared.symbols.nameOf(id), rt.nameOfClassOf(obj.get()) },
+        );
+    }
+
+    fn methodUnbind(rt: *Runtime, recv: Value) runtime.Error!Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const m = scope.hold(RMethodObj, recv);
+        return RMethodObj.init(rt, rt.cUnboundMethod, Value.qnil, m.ptr().owner, m.ptr().owner, m.ptr().entry);
+    }
+
     fn methodEqual(_: *Runtime, recv: Value, other: Value) runtime.Error!Value {
         if (recv == other) return Value.qtrue;
         if (!other.isLayout(.bound_method) or other.header().class != recv.header().class) return Value.qfalse;
         const a = recv.cast(RMethodObj);
         const b = other.cast(RMethodObj);
-        return Value.fromBool(a.recv == b.recv and a.owner == b.owner and a.entry.cast(RMethod).def == b.entry.cast(RMethod).def);
+        if (a.recv != b.recv) return Value.qfalse;
+        const am = a.entry.cast(RMethod);
+        const bm = b.entry.cast(RMethod);
+        if (am.def == bm.def) return Value.qtrue;
+        if (am.body().kind == .missing and bm.body().kind == .missing) {
+            return Value.fromBool(am.name == bm.name);
+        }
+        return Value.qfalse;
     }
 
     fn unboundBind(rt: *Runtime, recv: Value, obj: Value) runtime.Error!Value {
