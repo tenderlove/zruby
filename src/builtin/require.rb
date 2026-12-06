@@ -85,8 +85,9 @@ module RubyVM
     # @frozen
     #: (String) -> bool
     def self.run_autoload feature
-      require feature
-      !held_by?(find_feature_or_file(feature), Thread.current)
+      Primitive.send(TOPLEVEL_BINDING.receiver, :require, feature)
+      path = find_feature_or_file(feature)
+      path.nil? || !held_by?(path, Thread.current)
     end
   end
 end
@@ -115,9 +116,28 @@ module Kernel
   end
 
   # @frozen
-  #: (Symbol | String, String) -> nil
+  #: (untyped, untyped) -> nil
   def autoload name, path
-    Primitive.rb_autoload(Primitive.rb_caller_cref, name, path)
+    Primitive.rb_autoload(Primitive.rb_caller_cref, name, File.path(path))
+  end
+
+  # @frozen
+  #: (untyped, ?boolish) -> String?
+  def autoload? name, inherit = true
+    Primitive.rb_autoload_path(Primitive.rb_caller_cref, name, inherit)
+  end
+
+  # @frozen
+  #: (untyped, untyped) -> nil
+  def autoload_relative name, path
+    path = File.path(path)
+    iseq = Primitive.rb_caller_iseq
+    base = iseq&.absolute_path
+    if base.nil?
+      raise LoadError, "cannot infer basepath (autoload_relative called without file context)"
+    end
+    abs = File.expand_path(path, File.expand_path(File.dirname(base)))
+    Primitive.rb_autoload(Primitive.rb_caller_cref, name, abs)
   end
 
   #: (String, ?bool) -> bool
@@ -138,5 +158,5 @@ module Kernel
     path = iseq&.absolute_path
     path.nil? ? nil : File.dirname(path)
   end
-  module_function :__dir__
+  module_function :autoload, :autoload?, :autoload_relative, :__dir__
 end

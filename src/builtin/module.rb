@@ -85,13 +85,26 @@ class Module
   end
 
   # @frozen
-  #: (Symbol | String, String) -> nil
+  #: (untyped, untyped) -> nil
   def autoload name, path
-    Primitive.rb_autoload(self, name, path)
+    Primitive.rb_autoload(self, name, File.path(path))
   end
 
   # @frozen
-  #: (Symbol | String, ?boolish) -> String?
+  #: (untyped, untyped) -> nil
+  def autoload_relative name, path
+    path = File.path(path)
+    iseq = Primitive.rb_caller_iseq
+    base = iseq&.absolute_path
+    if base.nil?
+      raise LoadError, "cannot infer basepath (autoload_relative called without file context)"
+    end
+    abs = File.expand_path(path, File.expand_path(File.dirname(base)))
+    Primitive.rb_autoload(self, name, abs)
+  end
+
+  # @frozen
+  #: (untyped, ?boolish) -> String?
   def autoload? name, inherit = true
     Primitive.rb_autoload_path(self, name, inherit)
   end

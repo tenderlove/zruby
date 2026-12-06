@@ -220,6 +220,7 @@ pub const RISeq = extern struct {
         const cls = scope.holdRef(class);
 
         const origin_path: SymbolId = if (origins.program.len == 0) @fromBackingInt(0) else try rt.intern(origins.path);
+        const absolute_path: SymbolId = if (std.mem.startsWith(u8, origins.path, "(eval at ")) @fromBackingInt(0) else origin_path;
 
         const cell = try rt.heap.allocCell(RISeq.cellSize(
             words.len,
@@ -236,7 +237,7 @@ pub const RISeq = extern struct {
             .header = .{ .bits = .{ .layout = .iseq }, .class = cls.get() },
             .name = name,
             .origin_path = origin_path,
-            .absolute_path = origin_path,
+            .absolute_path = absolute_path,
             .sym_len = @intCast(symbols.len),
             .catch_len = @intCast(catches.len),
             .origin_len = @intCast(origins.program.len),
@@ -440,9 +441,11 @@ pub const RISeq = extern struct {
     }
 
     pub fn setAbsolutePathTree(self: *RISeq, abs_id: SymbolId) void {
+        const orig = self.origin_path;
         self.absolute_path = abs_id;
         for (self.childSlice()) |child| {
-            child.cast(RISeq).setAbsolutePathTree(abs_id);
+            const c = child.cast(RISeq);
+            if (c.origin_path == orig) c.setAbsolutePathTree(abs_id);
         }
     }
 

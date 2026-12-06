@@ -727,7 +727,7 @@ pub const RClass = extern struct {
     pub fn primitiveAutoload(rt: *Runtime, target: Value, name: Value, path: Value) Error!Value {
         var mod = target;
         if (mod.isCref()) {
-            mod = mod.cast(RCRef).lexical().crefClass();
+            mod = mod.cast(RCRef).crefClass();
             while (mod.cast(RClass).attached != Value.absent) mod = mod.cast(RClass).getSuper();
         }
         if (!mod.isClass() and !mod.isModule()) {
@@ -756,16 +756,26 @@ pub const RClass = extern struct {
         return Value.qnil;
     }
 
-    /// `Primitive.rb_autoload_path(mod, name, inherit)`: the file a pending autoload
-    /// for `name` would load, nil when there is none.
-    pub fn primitiveAutoloadPath(rt: *Runtime, mod: Value, name: Value, inherit: Value) Error!Value {
-        const id = try autoloadName(rt, name);
-        const owner = if (inherit.isTruthy())
-            (rt.scopedConstGet(mod, id) orelse return Value.qnil).owner
+    /// `Primitive.rb_autoload_path(target, name, inherit)`: the file a pending autoload
+    /// for `name` would load, nil when there is none. `target` is a module, or for
+    /// `Kernel#autoload?` the caller's cref.
+    pub fn primitiveAutoloadPath(rt: *Runtime, target: Value, name: Value, inherit: Value) Error!Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        var mod = target;
+        if (mod.isCref()) {
+            mod = mod.cast(RCRef).crefClass();
+        }
+        const m = scope.holdRef(mod);
+        const inh = inherit.isTruthy();
+        const id = try rt.nameArgToId(name);
+        const owner = if (inh)
+            (rt.scopedConstGet(m.get(), id) orelse return Value.qnil).owner
         else
-            mod.resolveIClass();
+            m.get().resolveIClass();
         if (!owner.cast(RClass).isAutoload(id)) return Value.qnil;
-        const table = owner.readIvarInternal(rt, try rt.intern("__autoload__"));
+        const owner_h = scope.holdRef(owner);
+        const table = owner_h.get().readIvarInternal(rt, try rt.intern("__autoload__"));
         if (!table.isHeapObject()) return Value.qnil;
         return RHash.aref(rt, table, Value.fromSymbolId(id));
     }
