@@ -1056,6 +1056,8 @@ pub const Compiler = struct {
             });
         }
         const m_params = m_param_list.items;
+        const m_builtin_names = try ta.alloc([]const u8, method_scope.builtin_type_names.len);
+        for (method_scope.builtin_type_names, m_builtin_names) |n, *out| out.* = try ta.dupe(u8, n);
 
         const method_cfg = try method_scope.cfg(cc.allocator);
 
@@ -1066,6 +1068,8 @@ pub const Compiler = struct {
         // `dispatchArity` is a signed i8, so the positionals have to leave room for the
         // `-(required+1)` range encoding.
         if (positionals >= std.math.maxInt(i8)) return cc.notImplemented(@ptrCast(node), "more positional parameters than the arity encoding holds");
+
+        if (cc.builtin_table == null) try checkBuiltinTypeNames(scope, m_builtin_names);
 
         if (recv_op) |recv| {
             const cref = try scope.pushLoadCref();
@@ -1890,6 +1894,16 @@ pub const Compiler = struct {
         var phi_params: std.ArrayList(*Insn) = .empty;
         try phi_params.appendSlice(cc.allocator, &.{ obj, called });
         return try scope.pushPhi(phi_params);
+    }
+
+    /// An annotation's bare `Integer` is compiled as the builtin. Where the cref finds
+    /// another `Integer`, that's fatal at runtime.
+    fn checkBuiltinTypeNames(scope: *Scope, names: []const []const u8) !void {
+        if (names.len == 0) return;
+        const arr = try scope.pushNewArray(try scope.pushLoadi(names.len));
+        for (names, 0..) |n, i| try scope.pushAset(arr, try scope.pushLoadi(i), try scope.pushLoadSymbol(n));
+        const idx = comptime primitive.indexOf(&primitive.table, "rb_check_builtin_type_names").?;
+        _ = try scope.pushInvokeBuiltin(idx, "rb_check_builtin_type_names", &.{arr});
     }
 
     /// `recv[k]` and `recv[k] = v` in their plain form, as `cget`/`cset`. Answers the
@@ -3343,6 +3357,19 @@ pub const Compiler = struct {
             try scope.sealBlock(redo_target);
         }
 
+        // After the body, so a shadowing class it defines is there to find.
+        const is_class_body = c.PM_NODE_TYPE(ast_node) == c.PM_CLASS_NODE or c.PM_NODE_TYPE(ast_node) == c.PM_MODULE_NODE;
+        if (is_class_body and cc.builtin_table == null and !scope.currentBlock().isTerminated()) {
+            var names: std.ArrayList([]const u8) = .empty;
+            defer names.deinit(cc.allocator);
+            for (cc.enclosing_ivar_decls) |decl| for (decl.builtin_names) |n| {
+                for (names.items) |seen| {
+                    if (std.mem.eql(u8, seen, n)) break;
+                } else try names.append(cc.allocator, n);
+            };
+            try checkBuiltinTypeNames(scope, names.items);
+        }
+
         if (!scope.currentBlock().isTerminated()) _ = try scope.pushLeave(try cc.checkReturn(scope, scope, last_op));
 
         return scope;
@@ -3384,6 +3411,7 @@ pub const Compiler = struct {
         for (declared.warnings) |w| try cc.addWarning(prism.lineAt(cc.parser, def.*.base.location.start), w);
         scope.param_checks = declared.params;
         scope.return_check = declared.ret;
+        scope.builtin_type_names = declared.builtin_names;
         return declared;
     }
 

@@ -4140,6 +4140,58 @@ test "RBS annotations aren't checked when ZRUBY_ALLOW_REDEF is set" {
     try testing.expectEqualStrings(":sym", v.cast(RString).slice());
 }
 
+test "a bare builtin type means the builtin, and a shadowing constant is fatal" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\class Qualified
+        \\  class Integer; end
+        \\  #: (::Integer) -> ::Integer
+        \\  def top(x) = x
+        \\  #: (Qualified::Integer) -> nil
+        \\  def nested(x) = nil
+        \\end
+        \\q = Qualified.new
+        \\[q.top(1), q.nested(Qualified::Integer.new)].inspect
+    );
+    try testing.expectEqualStrings("[1, nil]", v.cast(RString).slice());
+
+    const cases = [_][]const u8{
+        \\class ShadowedParam
+        \\  class Integer; end
+        \\  #: (Integer) -> nil
+        \\  def f(x) = nil
+        \\end
+        ,
+        \\class ShadowedIvar
+        \\  #: String
+        \\  attr_reader :s
+        \\  class String; end
+        \\end
+        ,
+    };
+    for (cases) |body| {
+        var buf: [512]u8 = undefined;
+        const src = try std.fmt.bufPrint(&buf,
+            \\$state = []
+            \\begin
+            \\{s}
+            \\rescue Exception
+            \\  $state << :rescued
+            \\ensure
+            \\  $state << :ensured
+            \\end
+        , .{body});
+        try testing.expectError(error.RubyException, vm.evalString(mem, src));
+        const state = try vm.evalString(mem, "$state.inspect");
+        try testing.expectEqualStrings("[:ensured]", state.cast(RString).slice());
+    }
+    const defined = try vm.evalString(mem, "ShadowedParam.method_defined?(:f).inspect");
+    try testing.expectEqualStrings("false", defined.cast(RString).slice());
+}
+
 test "Time is an instant: now, at, arithmetic and comparison" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);

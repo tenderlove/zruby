@@ -327,6 +327,7 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_backref_set", regexp.backrefSet, .initMany(&.{ .object, .nil })),
     Builtin.of("rb_rescue_class", rescueClass, .initMany(&.{ .class, .module })),
     Builtin.of("rb_define_ivar_type", defineIvarType, .initOne(.nil)),
+    Builtin.of("rb_check_builtin_type_names", checkBuiltinTypeNames, .initOne(.nil)),
     Builtin.of("rb_define_type_params", defineTypeParams, .initOne(.nil)),
     Builtin.of("rb_bound_types_own_new", boundTypesOwnNew, .top),
     Builtin.of("rb_define_method_type", defineMethodType, .initOne(.nil)),
@@ -855,6 +856,23 @@ fn defineIvarType(rt: *Runtime, cls: Value, name: Value, atoms: Value, class_pat
     const path = if (class_path.isNil()) Value.absent else class_path;
     const p: u8 = if (param.isNil()) RIvarType.no_param else @intCast(param.toInt());
     try @import("class.zig").RClass.setIvarType(cls, rt, name.toSymbolId(), bits, p, path, rt.currentCref());
+    return Value.qnil;
+}
+
+/// `names` are builtins an annotation named bare, so it was compiled as them.
+fn checkBuiltinTypeNames(rt: *Runtime, names: Value) Error!Value {
+    const RClass = @import("class.zig").RClass;
+    for (names.cast(RArray).slice()) |n| {
+        const id = n.toSymbolId();
+        const hit = rt.crefConstGet(rt.currentCref(), id) orelse continue;
+        const top = rt.cObject.cast(RClass).constLookupEntry(id) orelse continue;
+        if (hit.value == top.value) continue;
+        var buf: [128]u8 = undefined;
+        const name = rt.shared.symbols.nameOf(id);
+        const owner = hit.owner.cast(RClass).class2name(&buf);
+        const err = rt.raisef(rt.eTypeError, "the type `{s}` means ::{s}, but {s}::{s} shadows it here; write ::{s} or {s}::{s}", .{ name, name, owner, name, name, owner, name });
+        return if (err == error.RubyException) rt.raiseFatal() else err;
+    }
     return Value.qnil;
 }
 

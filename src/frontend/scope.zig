@@ -148,6 +148,8 @@ pub const Scope = struct {
     /// Each flip-flop's state slot, by node: every copy of an overloaded body shares it.
     flip_flops: std.AutoHashMapUnmanaged(usize, u16) = .empty,
     param_checks: []const rbs.Param = &.{},
+    /// Builtins the method's annotations name without `::`.
+    builtin_type_names: []const []const u8 = &.{},
     lock: rbs.Lock = .none,
     self_class: ?[]const u8 = null,
     trusted: bool = false,

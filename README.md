@@ -251,6 +251,25 @@ Person.new.name
 If you declare parameter types and return types, they will be enforced.
 If you don't declare types, then it behaves like normal Ruby and nothing is enforced.
 
+Core class names like `Integer` and `String` always mean the core class in a type, even inside a namespace that defines its own constant with that name.
+If you mean your own class, qualify it.
+Shadowing a core class name you used in a type is a fatal error:
+
+```ruby
+module Types
+  class Integer
+  end
+
+  class Cast
+    #: (Types::Integer) -> ::Integer
+    def cast(value) = 1 # fine
+
+    #: (Integer) -> nil
+    def bad(value) = nil # boom: Types::Integer shadows Integer
+  end
+end
+```
+
 Instance variable types use [Sorbet's RBS comment syntax](https://sorbet.org/docs/rbs-support).
 Put a `#:` comment above an `attr_reader`, `attr_writer`, or `attr_accessor`, or after an assignment in `initialize`.
 The type applies to every method in the class, so the following code is an error:

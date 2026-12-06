@@ -29,12 +29,15 @@ pub const Annotations = struct {
     shapes: []const ShapeCheck = &.{},
     lock: Lock = .none,
     warnings: []const []const u8 = &.{},
+    /// The builtins named without `::`, which `def` checks resolve to the builtin.
+    builtin_names: []const []const u8 = &.{},
 };
 
 pub const IvarDecl = struct {
     name: []const u8,
     check: Check,
     line: i32 = 0,
+    builtin_names: []const []const u8 = &.{},
 };
 
 pub const IvarWarning = struct {
@@ -314,6 +317,7 @@ pub fn read(arena: std.mem.Allocator, comments: []const []const u8, shape: Shape
     // Held back until it's clear there's one method type: any one of several may
     // disagree with the method's shape.
     var first_warnings: std.ArrayList([]const u8) = .empty;
+    var builtins: std.ArrayList([]const u8) = .empty;
 
     for (comments) |text| {
         const body = if (text.len > 0 and text[0] == '#') text[1..] else continue;
@@ -342,18 +346,18 @@ pub fn read(arena: std.mem.Allocator, comments: []const []const u8, shape: Shape
         }
 
         const node: *c.rbs_node_t = @ptrCast(annotation orelse continue);
-        const r: Reader = .{ .arena = arena, .src = src, .warnings = &warnings, .type_params = shape.type_params };
+        const r: Reader = .{ .arena = arena, .src = src, .warnings = &warnings, .type_params = shape.type_params, .builtins = &builtins };
         switch (node.type) {
             c.RBS_AST_RUBY_ANNOTATIONS_COLON_METHOD_TYPE_ANNOTATION => {
                 method_types += 1;
                 const a = as(c.rbs_ast_ruby_annotations_colon_method_type_annotation_t, node);
                 if (method_types == 1) {
-                    const first: Reader = .{ .arena = arena, .src = src, .warnings = &first_warnings, .type_params = shape.type_params };
+                    const first: Reader = .{ .arena = arena, .src = src, .warnings = &first_warnings, .type_params = shape.type_params, .builtins = &builtins };
                     try first.methodType(a.method_type, shape, &params, &ret);
                 }
                 // An overload is picked by testing its types, which a type
                 // parameter can't be yet, so one reads as untyped there.
-                const untyped_params: Reader = .{ .arena = arena, .src = src, .warnings = &warnings };
+                const untyped_params: Reader = .{ .arena = arena, .src = src, .warnings = &warnings, .builtins = &builtins };
                 try overloads.append(arena, try untyped_params.overload(a.method_type));
             },
             c.RBS_AST_RUBY_ANNOTATIONS_PARAM_TYPE_ANNOTATION => {
@@ -383,7 +387,7 @@ pub fn read(arena: std.mem.Allocator, comments: []const []const u8, shape: Shape
         for (shapes) |sc| all.add(sc.ret);
         ret = all.get();
     } else try warnings.appendSlice(arena, first_warnings.items);
-    return .{ .params = params.items, .ret = ret, .shapes = shapes, .lock = lock, .warnings = warnings.items };
+    return .{ .params = params.items, .ret = ret, .shapes = shapes, .lock = lock, .warnings = warnings.items, .builtin_names = builtins.items };
 }
 
 pub fn readIvars(arena: std.mem.Allocator, comments: []const IvarComment, type_params: []const []const u8) Error!IvarAnnotations {
@@ -415,7 +419,8 @@ pub fn readIvars(arena: std.mem.Allocator, comments: []const IvarComment, type_p
         if (node.type != c.RBS_AST_RUBY_ANNOTATIONS_NODE_TYPE_ASSERTION) continue;
 
         var reader_warnings: std.ArrayList([]const u8) = .empty;
-        const r: Reader = .{ .arena = arena, .src = src, .warnings = &reader_warnings, .type_params = type_params };
+        var builtins: std.ArrayList([]const u8) = .empty;
+        const r: Reader = .{ .arena = arena, .src = src, .warnings = &reader_warnings, .type_params = type_params, .builtins = &builtins };
         const ck = try r.check(as(c.rbs_ast_ruby_annotations_node_type_assertion_t, node).type);
         for (reader_warnings.items) |w| try warnings.append(arena, .{ .line = cm.line, .message = w });
         const new = ck orelse continue;
@@ -427,7 +432,7 @@ pub fn readIvars(arena: std.mem.Allocator, comments: []const IvarComment, type_p
                 .message = try std.fmt.allocPrint(arena, "`{s}` already has a different type, declared on line {d}", .{ cm.name, d.line }),
             } };
             break;
-        } else try decls.append(arena, .{ .name = cm.name, .check = new, .line = cm.line });
+        } else try decls.append(arena, .{ .name = cm.name, .check = new, .line = cm.line, .builtin_names = builtins.items });
     }
 
     return .{ .decls = decls.items, .warnings = warnings.items };
@@ -596,6 +601,7 @@ const Reader = struct {
     warnings: *std.ArrayList([]const u8),
     /// The type variables a check may name, which read as untyped when empty.
     type_params: []const []const u8 = &.{},
+    builtins: ?*std.ArrayList([]const u8) = null,
 
     fn text(self: Reader, range: c.rbs_location_range) []const u8 {
         return self.src[@intCast(range.start_byte)..@intCast(range.end_byte)];
@@ -705,8 +711,14 @@ const Reader = struct {
         switch (ty.type) {
             c.RBS_TYPES_CLASS_INSTANCE => {
                 const name = self.text(as(c.rbs_types_class_instance_t, ty).name_range);
-                if (builtinAtoms(name)) |atoms| {
+                const top_level = std.mem.startsWith(u8, name, "::");
+                if (builtinAtoms(if (top_level) name[2..] else name)) |atoms| {
                     ck.atoms = ck.atoms.meet(atoms);
+                    if (!top_level) if (self.builtins) |list| {
+                        for (list.items) |seen| {
+                            if (std.mem.eql(u8, seen, name)) break;
+                        } else try list.append(self.arena, name);
+                    };
                     return true;
                 }
                 // One class operand per check.
@@ -751,8 +763,8 @@ const Reader = struct {
     }
 };
 
-/// What an unqualified builtin's instances look like, for the classes a guard can
-/// check by atom alone.
+/// What a builtin's instances look like, for the classes a guard can check by atom
+/// alone. A bare name means the builtin even where a lexical constant shadows it.
 fn builtinAtoms(name: []const u8) ?TypeSet {
     const table = [_]struct { []const u8, TypeSet }{
         .{ "Integer", .initMany(&.{ .fixnum, .bignum }) },
@@ -794,6 +806,24 @@ test "a method type checks positionals by place and keywords by name" {
     try testing.expectEqualStrings("key", a.params[2].name);
     // `Array[untyped]` checks the Array, not what is in it.
     try testing.expect(a.ret.?.atoms.isOnly(.array));
+}
+
+test "a builtin type checks by atom with or without ::, and a bare one is recorded" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = try readOne(arena.allocator(), &.{"#: (Integer, ::String, Integer?) -> ::Integer"}, .{
+        .requireds = &.{ "x", "y", "z" },
+        .optionals = &.{},
+        .posts = &.{},
+        .keywords = &.{},
+    });
+
+    try testing.expect(a.params[0].check.class == null);
+    try testing.expect(a.params[1].check.atoms.isOnly(.string));
+    try testing.expect(a.params[1].check.class == null);
+    try testing.expect(a.ret.?.atoms.eql(.initMany(&.{ .fixnum, .bignum })));
+    try testing.expectEqual(1, a.builtin_names.len);
+    try testing.expectEqualStrings("Integer", a.builtin_names[0]);
 }
 
 test "per-parameter annotations, and what can't be checked" {
