@@ -327,7 +327,10 @@ fn findImplicitLocal(rt: *Runtime, b: Value, name: SymbolId) Error!?Slot {
     const env = try field(rt, b, .env);
     if (code.isNil()) return null;
     const iseq = method_mod.codeIseq(code).cast(RISeq);
-    for (iseq.localIds(), 0..) |id, i| if (id == name) return .{ .env = env, .offset = i };
+    const it = std.mem.eql(u8, rt.id2name(name), "it");
+    for (iseq.localIds(), 0..) |id, i| {
+        if (if (it) std.mem.eql(u8, rt.id2name(id), Compiler.implicit_it) else id == name) return .{ .env = env, .offset = i };
+    }
     return null;
 }
 
@@ -343,8 +346,10 @@ pub fn primitiveImplicitParameters(rt: *Runtime, b_in: Value) Error!Value {
     while (i < local_len) : (i += 1) {
         const id = method_mod.codeIseq(code.get()).cast(RISeq).localIds()[i];
         const text = rt.id2name(id);
-        if (!Compiler.isNumberedParam(text)) continue;
-        _ = try RArray.arrayPush(rt, ary.get(), Value.fromSymbolId(id));
+        const shown = if (std.mem.eql(u8, text, Compiler.implicit_it))
+            try rt.intern("it")
+        else if (Compiler.isNumberedParam(text)) id else continue;
+        _ = try RArray.arrayPush(rt, ary.get(), Value.fromSymbolId(shown));
     }
     return ary.get();
 }

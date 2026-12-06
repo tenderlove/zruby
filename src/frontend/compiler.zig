@@ -490,6 +490,7 @@ pub const Compiler = struct {
             c.PM_LOCAL_VARIABLE_OPERATOR_WRITE_NODE => try cc.compileLocalVariableOperatorWriteNode(scope, @ptrCast(@alignCast(node))),
             c.PM_LOCAL_VARIABLE_OR_WRITE_NODE => try cc.compileLocalVariableOrWriteNode(scope, @ptrCast(@alignCast(node))),
             c.PM_LOCAL_VARIABLE_READ_NODE => try cc.compileLocalVariableReadNode(scope, @ptrCast(@alignCast(node))),
+            c.PM_IT_LOCAL_VARIABLE_READ_NODE => try cc.compileItLocalVariableReadNode(scope, node),
             c.PM_LOCAL_VARIABLE_WRITE_NODE => try cc.compileLocalVariableWriteNode(scope, @ptrCast(@alignCast(node))),
             c.PM_MATCH_WRITE_NODE => try cc.compileMatchWriteNode(scope, @ptrCast(@alignCast(node))),
             c.PM_MODULE_NODE => try cc.compileModuleNode(scope, @ptrCast(@alignCast(node))),
@@ -1132,6 +1133,7 @@ pub const Compiler = struct {
                         break :blk_req if (inner) |p| p.*.requireds.size else 0;
                     },
                     c.PM_NUMBERED_PARAMETERS_NODE => @as(*const c.pm_numbered_parameters_node_t, @ptrCast(@alignCast(bp))).*.maximum,
+                    c.PM_IT_PARAMETERS_NODE => 1,
                     else => return cc.notImplemented(bp, "block parameters of this kind"),
                 } else 0;
                 if (requireds > std.math.maxInt(u8)) return cc.notImplemented(blk_node, "more than 255 required block parameters");
@@ -1299,6 +1301,9 @@ pub const Compiler = struct {
 
     /// The rest `|a,|` implies, which `parameters` and `arity` leave out.
     pub const implicit_rest = "%*";
+
+    /// A block's `it`, hidden so `parameters` and `local_variables` leave it out.
+    pub const implicit_it = "%it";
 
     pub const numbered_param_names = [9][]const u8{ "_1", "_2", "_3", "_4", "_5", "_6", "_7", "_8", "_9" };
 
@@ -2582,7 +2587,7 @@ pub const Compiler = struct {
     /// The `defined?` answers known without running anything.
     fn staticDefined(node: *const c.pm_node_t) ?[]const u8 {
         return switch (node.*.type) {
-            c.PM_LOCAL_VARIABLE_READ_NODE => "local-variable",
+            c.PM_LOCAL_VARIABLE_READ_NODE, c.PM_IT_LOCAL_VARIABLE_READ_NODE => "local-variable",
             c.PM_SELF_NODE => "self",
             c.PM_NIL_NODE => "nil",
             c.PM_TRUE_NODE => "true",
@@ -2692,18 +2697,16 @@ pub const Compiler = struct {
                     const cast: *const c.pm_block_parameters_node_t = @ptrCast(@alignCast(params));
                     break :blk @ptrCast(cast.*.parameters);
                 },
-                c.PM_NUMBERED_PARAMETERS_NODE => null,
+                c.PM_NUMBERED_PARAMETERS_NODE, c.PM_IT_PARAMETERS_NODE => null,
                 else => return cc.notImplemented(params, "parameters of this kind"),
             }
         else
             null;
-        const numbered_max: u8 = if (node.*.parameters) |params|
-            (if (c.PM_NODE_TYPE(params) == c.PM_NUMBERED_PARAMETERS_NODE)
-                @as(*const c.pm_numbered_parameters_node_t, @ptrCast(@alignCast(params))).*.maximum
-            else
-                0)
-        else
-            0;
+        const implicit_names: []const []const u8 = if (node.*.parameters) |params| switch (c.PM_NODE_TYPE(params)) {
+            c.PM_NUMBERED_PARAMETERS_NODE => numbered_param_names[0..@as(*const c.pm_numbered_parameters_node_t, @ptrCast(@alignCast(params))).*.maximum],
+            c.PM_IT_PARAMETERS_NODE => &.{implicit_it},
+            else => &.{},
+        } else &.{};
 
         const ast_node = node.*.ast_node;
 
@@ -2821,12 +2824,9 @@ pub const Compiler = struct {
         var local_list: std.ArrayList(Local) = .empty;
         defer local_list.deinit(cc.allocator);
         if (parameters_node) |params| try cc.appendParamLocals(&local_list, params);
-        if (numbered_max > 0) {
-            for (0..numbered_max) |i| {
-                const name = numbered_param_names[i];
-                const id = c.pm_parser_constant_find(cc.parser, name.ptr, name.len);
-                try local_list.append(cc.allocator, .{ .name = name, .id = id });
-            }
+        for (implicit_names) |name| {
+            const id = if (name.ptr == implicit_it.ptr) 0 else c.pm_parser_constant_find(cc.parser, name.ptr, name.len);
+            try local_list.append(cc.allocator, .{ .name = name, .id = id });
         }
         const param_locals = local_list.items.len;
         if (node.*.locals.size > 0) {
@@ -2883,14 +2883,14 @@ pub const Compiler = struct {
         var bound: std.ArrayList(Var) = .empty;
         defer bound.deinit(cc.allocator);
 
-        if (numbered_max > 0) {
+        if (implicit_names.len > 0) {
             scope.arity = .{
-                .required = numbered_max,
+                .required = @intCast(implicit_names.len),
                 .lambda = scope.is_lambda,
             };
-            const req_names = try scope.arena.allocator().alloc([]const u8, numbered_max);
-            const req_vars = try scope.arena.allocator().alloc(Var, numbered_max);
-            for (0..numbered_max) |i| {
+            const req_names = try scope.arena.allocator().alloc([]const u8, implicit_names.len);
+            const req_vars = try scope.arena.allocator().alloc(Var, implicit_names.len);
+            for (0..implicit_names.len) |i| {
                 const value = try scope.pushGetParam(i + param_base);
                 req_names[i] = scope.locals[i];
                 req_vars[i] = scope.local_vars[i];
@@ -5450,6 +5450,13 @@ pub const Compiler = struct {
         return try cc.readLocalAt(scope, node.*.name, @intCast(node.*.depth));
     }
 
+    fn compileItLocalVariableReadNode(cc: *Compiler, scope: *Scope, node: *const c.pm_node_t) !*Insn {
+        const depth = realDepth(scope, 0);
+        const owner = scope.ancestor(depth) orelse return cc.notImplemented(node, "`it` outside a block");
+        const slot = owner.localSlotNamed(implicit_it) orelse return cc.notImplemented(node, "`it` outside a block");
+        return try cc.readSlotAt(scope, slot, depth);
+    }
+
     fn compileLocalVariableAndWriteNode(self: *Compiler, scope: *Scope, node: *const c.pm_local_variable_and_write_node_t) !*Insn {
         // Read the local
         const local = try self.readLocalAt(scope, node.*.name, @intCast(node.*.depth));
@@ -7786,6 +7793,33 @@ test "numbered parameters bind _1.._9 in blocks and lambdas" {
     , v.cast(RString).slice());
 }
 
+
+test "it binds a block's one implicit parameter" {
+    const Process = @import("../process.zig").Process;
+    const RString = @import("../string.zig").RString;
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\def it = :method
+        \\[
+        \\  [1, 2].map { it * 2 },
+        \\  [[1, 2]].map { it },
+        \\  [proc { it }.call(1, 2), proc { it }.call, -> { it }.call(3)],
+        \\  [proc { it }.arity, -> { it }.arity, proc { it }.parameters, -> { it }.parameters],
+        \\  [1].map { [1].map { it + 10 } + [it] },
+        \\  [5].map { for x in [1]; y = it; end; y },
+        \\  [1].map { it; it = 2; it },
+        \\  proc { [it, defined?(it), binding.local_variables, binding.implicit_parameters] }.call(4),
+        \\  proc { it; b = binding; [b.implicit_parameter_get(:it), b.implicit_parameter_defined?(:it), b.implicit_parameter_defined?(:_1)] }.call(3),
+        \\  (-> { it }.call(1, 2) rescue $!.message),
+        \\].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[[2, 4], [[1, 2]], [1, nil, 3], [1, 1, [[:opt]], [[:req]]], [[11, 1]], [5], [2], [4, "local-variable", [], [:it]], [3, true, false], "wrong number of arguments (given 2, expected 1)"]
+    , v.cast(RString).slice());
+}
 
 test "begin-while with unconditionally terminating body returns cleanly" {
     const Process = @import("../process.zig").Process;
