@@ -706,8 +706,7 @@ pub const REncoding = struct {
             }
             switch (ret) {
                 .invalid_byte_sequence, .incomplete_input, .undefined_conversion => {
-                    rt.ec().errinfo = try econvException(rt, ec);
-                    return error.RubyException;
+                    return rt.raiseException(try econvException(rt, ec));
                 },
                 .destination_buffer_full => {
                     try out.ensureTotalCapacity(rt.mem, (out.items.len + max_output) * 2);

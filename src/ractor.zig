@@ -938,10 +938,16 @@ fn pushChildren(rt: *Runtime, v: Value, stack: *std.ArrayList(Value), comptime p
         .exception => {
             const e = v.cast(RException);
             try stack.appendSlice(rt.mem, &.{ e.message, e.path });
+            if (e.cause.isHeapObject()) try stack.append(rt.mem, e.cause);
             if (e.backtrace.isArray()) {
                 try stack.append(rt.mem, e.backtrace);
             } else if (purpose == .share and e.backtrace.isHeapObject()) {
                 try stack.appendSlice(rt.mem, e.backtrace.cast(ArrayBuffer).slice());
+            }
+            if (e.backtrace_locations.isArray()) {
+                try stack.append(rt.mem, e.backtrace_locations);
+            } else if (purpose == .share and e.backtrace_locations.isHeapObject()) {
+                try stack.appendSlice(rt.mem, e.backtrace_locations.cast(ArrayBuffer).slice());
             }
         },
         .match_data => try stack.appendSlice(rt.mem, &.{ v.cast(RMatchData).str, v.cast(RMatchData).regexp }),
@@ -1157,7 +1163,9 @@ fn relink(rt: *Runtime, sources: []const Value, copies: []const Value, staged: [
                 const e = c.cast(RException);
                 r.slot(c, &e.message);
                 r.slot(c, &e.path);
+                if (e.cause.isHeapObject()) r.slot(c, &e.cause);
                 if (e.backtrace.isArray()) r.slot(c, &e.backtrace);
+                if (e.backtrace_locations.isArray()) r.slot(c, &e.backtrace_locations);
             },
             .hash => r.slot(c, &c.cast(hash.RHash).ifnone),
             .match_data => {

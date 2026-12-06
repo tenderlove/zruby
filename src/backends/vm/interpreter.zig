@@ -161,6 +161,7 @@ pub const ExecutionContext = struct {
     catch_tags: std.ArrayList(CatchTag) = .empty,
     /// The exception in flight, or nil.
     errinfo: Value = .qnil,
+    skip_backtrace_frame: bool = false,
 
     pub const CatchTag = struct { tag: Value, fp: usize };
 
@@ -839,13 +840,26 @@ pub const VM = struct {
     /// A fatal error's carrier has a backtrace of its own, so this fills in the
     /// exception it carries, as one raised from a native method has none yet.
     fn captureBacktrace(self: *VM, fp0: usize, pc0: usize) !void {
+        const skip = self.ec.skip_backtrace_frame;
+        self.ec.skip_backtrace_frame = false;
         const target = self.rt.unwrapFatal(self.ec.errinfo);
         if (!self.rt.isExceptionInstance(target)) return;
         if (!target.cast(RException).backtrace.isNil()) return;
 
+        var start_fp = fp0;
+        var start_pc = pc0;
+        if (skip) {
+            const prev = self.ec.stack[start_fp + frame_prev_fp];
+            const ret = self.frameCall(start_fp).pc;
+            if (prev.isFixnum() and ret != 0) {
+                start_fp = @intCast(prev.toInt());
+                start_pc = ret - 1;
+            }
+        }
+
         // Count frames
         var count: usize = 0;
-        var f = fp0;
+        var f = start_fp;
         while (true) {
             count += 1;
             const prev = self.ec.stack[f + frame_prev_fp];
@@ -863,8 +877,8 @@ pub const VM = struct {
 
         // Then fill in the backtrace
         var i: usize = 0;
-        f = fp0;
-        var pc = pc0;
+        f = start_fp;
+        var pc = start_pc;
         while (true) {
             const code = self.ec.stack[f + frame_method];
             const iseq = method_mod.codeIseq(code);
@@ -890,6 +904,7 @@ pub const VM = struct {
         // the barrier since it is not a fresh cell.
         const exc = self.rt.unwrapFatal(self.ec.errinfo);
         self.rt.heap.writeRef(exc, &exc.cast(RException).backtrace, buf);
+        self.rt.heap.writeRef(exc, &exc.cast(RException).backtrace_locations, buf);
     }
 
     noinline fn backEdge(self: *VM, sp: usize, fp: usize) RtError!void {

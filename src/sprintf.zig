@@ -6,6 +6,7 @@ const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const Error = runtime.Error;
 const RString = @import("string.zig").RString;
+const RMethod = @import("method.zig").RMethod;
 const bignum = @import("bignum.zig");
 const RBignum = bignum.RBignum;
 
@@ -20,8 +21,16 @@ const Flags = struct {
 const Out = std.ArrayList(u8);
 
 pub fn initialize(rt: *Runtime) !void {
-    try rt.defineFrozenMethod(rt.mKernel, "sprintf", kernelSprintf);
-    try rt.defineFrozenMethod(rt.mKernel, "format", kernelSprintf);
+    const scope = rt.newScope();
+    defer scope.release();
+    try rt.definePrivateFrozenMethod(rt.mKernel, "sprintf", kernelSprintf);
+    const id_sprintf = try rt.intern("sprintf");
+    const id_format = try rt.intern("format");
+    try rt.aliasMethod(rt.mKernel, id_format, id_sprintf);
+    const sclass = scope.holdRef(try rt.singletonClassOf(rt.mKernel));
+    const entry = rt.findInstanceMethod(rt.mKernel, id_sprintf).?;
+    try rt.defineEntry(sclass.get(), id_sprintf, .{ .existing = .{ .def = entry.cast(RMethod).def, .lock = .frozen } }, .public);
+    try rt.aliasMethod(sclass.get(), id_format, id_sprintf);
 }
 
 fn kernelSprintf(rt: *Runtime, _: Value, args: []const Value) Error!Value {

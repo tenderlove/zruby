@@ -381,8 +381,7 @@ pub fn builtinIoWrite(rt: *Runtime, recv: Value, str: Value) Error!Value {
             },
             .err => |e| {
                 if (e == .PIPE and io_h.ptr().fd == 1) {
-                    rt.ec().errinfo = try rt.callRuby(rt.eSignalException, "new", &.{Value.fromInt(@intCast(@backingInt(std.c.SIG.PIPE)))});
-                    return error.RubyException;
+                    return rt.raiseException(try rt.callRuby(rt.eSignalException, "new", &.{Value.fromInt(@intCast(@backingInt(std.c.SIG.PIPE)))}));
                 }
                 return errno.raise(rt, e, null, null);
             },
@@ -823,8 +822,7 @@ pub fn raiseIoConstError(rt: *Runtime, name: []const u8, msg: []const u8) Error 
     const cls = scope.holdRef(rt.cIO.cast(RClass).constGet(try rt.intern(name)) orelse rt.eIOError);
     const s = try rt.newString(msg);
     const exc = try rt.funcall(cls.get(), try rt.intern("new"), &.{s});
-    rt.ec().errinfo = exc;
-    return error.RubyException;
+    return rt.raiseException(exc);
 }
 
 fn writeOutbuf(rt: *Runtime, out_h: anytype, slice: []const u8) Error!Value {
@@ -1465,9 +1463,22 @@ pub fn builtinIoClose(rt: *Runtime, recv: Value) Error!Value {
 
 /// Parks until `pid` exits, then reaps it. Null when `waitpid` fails.
 fn reapChild(rt: *Runtime, pid: std.c.pid_t) Error!?c_int {
-    rt.scheduler.parkOnExit(pid) catch {};
     var status: c_int = 0;
     while (true) {
+        try rt.checkInterruptsBlocking();
+        const probe = std.c.waitpid(pid, &status, std.c.W.NOHANG);
+        if (probe > 0) return status;
+        if (probe < 0) {
+            if (std.c.errno(probe) == .INTR) {
+                try rt.checkInterruptsBlocking();
+                continue;
+            }
+            return null;
+        }
+        if (rt.scheduler.parkOnExit(pid)) |_| {
+            try rt.checkInterruptsBlocking();
+            continue;
+        } else |_| {}
         const reaped = std.c.waitpid(pid, &status, 0);
         if (reaped >= 0) return status;
         if (std.c.errno(reaped) == .INTR) {

@@ -270,6 +270,9 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_class_superclass", classSuperclass, .top).leaf(),
     Builtin.of("rb_class_alloc", @import("class.zig").RClass.classAllocate, .top).leaf(),
     Builtin.of("rb_new_load_error", @import("exception.zig").RException.newLoadErrorPrimitive, .top),
+    Builtin.of("rb_raise_exc", @import("exception.zig").RException.primRaiseExc, .top),
+    Builtin.of("rb_exc_backtrace_locations", @import("exception.zig").RException.primBacktraceLocationsRaw, .initMany(&.{ .array, .nil })),
+    Builtin.of("rb_exc_set_backtrace", @import("exception.zig").RException.primSetBacktrace, .initOne(.nil)),
     Builtin.of("rb_load_file", load.builtinLoadFile, .top),
     Builtin.of("rb_iseq_compile", load.builtinIseqCompile, .top),
     Builtin.of("rb_iseq_eval", load.builtinIseqEval, .top),
@@ -820,8 +823,7 @@ fn primThrow(rt: *Runtime, tag: Value, val: Value) Error!Value {
     const v = scope.holdRef(val);
     const msg = scope.holdRef(try rt.newString("uncaught throw %p"));
     const exc = try rt.callRuby(rt.eUncaughtThrowError, "new", &.{ t.get(), v.get(), msg.get() });
-    rt.ec().errinfo = exc;
-    return error.RubyException;
+    return rt.raiseException(exc);
 }
 
 fn primClassBreakNew(rt: *Runtime, val: Value) Error!Value {

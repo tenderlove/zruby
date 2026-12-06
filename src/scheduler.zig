@@ -794,6 +794,7 @@ pub const Scheduler = struct {
         current.wait_prev = null;
         current.wait_next = null;
         current.waiting_fd = -1;
+        current.waiting_pid = 0;
         current.interruptible = false;
         current.uninterruptible = false;
 

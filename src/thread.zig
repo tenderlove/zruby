@@ -441,6 +441,7 @@ pub const ThreadState = struct {
     wake_at: u64 = 0,
     timer_idx: ?usize = null,
     waiting_fd: i32 = -1,
+    waiting_pid: std.c.pid_t = 0,
     /// What `Thread#kill` (as `Runtime.kill_token`) and `Thread#raise` sent, oldest
     /// first, until `checkThreadInterrupt` takes it. An Array, absent until used.
     pending_interrupts: Value = Value.absent,
@@ -547,23 +548,50 @@ pub const RProcess = struct {
         const pid = pid_val.toInt();
         const flags = flags_val.toInt();
 
-        if (pid > 0 and (flags & 1) == 0) {
-            rt.scheduler.parkOnExit(@intCast(pid)) catch {};
-        }
+        while (true) {
+            if (pid > 0 and (flags & std.c.W.NOHANG) == 0) {
+                try rt.checkInterruptsBlocking();
+                var status: c_int = 0;
+                const probe = std.c.waitpid(@intCast(pid), &status, @intCast(flags | std.c.W.NOHANG));
+                if (probe > 0) {
+                    const ary = try RArray.init(rt, 2, rt.cArray);
+                    ary.cast(RArray).pushPresized(rt.heap, Value.fromInt(probe));
+                    ary.cast(RArray).pushPresized(rt.heap, Value.fromInt(status));
+                    return ary;
+                }
+                if (probe < 0) {
+                    const e = std.c.errno(probe);
+                    if (e == .INTR) {
+                        try rt.checkInterruptsBlocking();
+                        continue;
+                    }
+                    return errno.raise(rt, e, null, null);
+                }
+                if (rt.scheduler.parkOnExit(@intCast(pid))) |_| {
+                    try rt.checkInterruptsBlocking();
+                    continue;
+                } else |_| {}
+            }
 
-        var status: c_int = 0;
-        const reaped = std.c.waitpid(@intCast(pid), &status, @intCast(flags));
-        if (reaped < 0) {
-            return errno.raise(rt, std.c.errno(reaped), null, null);
-        }
-        if (reaped == 0) {
-            return Value.qnil;
-        }
+            var status: c_int = 0;
+            const reaped = std.c.waitpid(@intCast(pid), &status, @intCast(flags));
+            if (reaped < 0) {
+                const e = std.c.errno(reaped);
+                if (e == .INTR) {
+                    try rt.checkInterruptsBlocking();
+                    continue;
+                }
+                return errno.raise(rt, e, null, null);
+            }
+            if (reaped == 0) {
+                return Value.qnil;
+            }
 
-        const ary = try RArray.init(rt, 2, rt.cArray);
-        ary.cast(RArray).pushPresized(rt.heap, Value.fromInt(reaped));
-        ary.cast(RArray).pushPresized(rt.heap, Value.fromInt(status));
-        return ary;
+            const ary = try RArray.init(rt, 2, rt.cArray);
+            ary.cast(RArray).pushPresized(rt.heap, Value.fromInt(reaped));
+            ary.cast(RArray).pushPresized(rt.heap, Value.fromInt(status));
+            return ary;
+        }
     }
 
     const clock_names = [_][]const u8{

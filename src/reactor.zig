@@ -169,6 +169,14 @@ pub const Reactor = struct {
     /// may still be armed, and would otherwise wake it again later and count it twice.
     pub fn cancel(self: *Reactor, mem: std.mem.Allocator, ts: *ThreadState) void {
         std.debug.assert(ts.interruptible);
+        if (ts.waiting_pid > 0) {
+            self.backend.disarmExit(ts.waiting_pid, ts);
+            ts.waiting_pid = 0;
+            ts.waiting_fd = -1;
+            ts.interruptible = false;
+            self.parked -= 1;
+            return;
+        }
         if (ts.waiting_fd == -2) {
             self.cancelAllFor(mem, ts);
             return;
@@ -281,6 +289,8 @@ pub const Reactor = struct {
     pub fn registerExit(self: *Reactor, mem: std.mem.Allocator, pid: std.c.pid_t, ts: *ThreadState) !bool {
         try self.backend.open(mem);
         if (!try self.backend.armExit(pid, ts)) return false;
+        ts.waiting_pid = pid;
+        ts.interruptible = true;
         self.parked += 1;
         return true;
     }
@@ -303,7 +313,13 @@ pub const Reactor = struct {
         if (wakeup) self.drainWakeup();
 
         for (ready[0..n]) |ts| {
-            if (ts.interruptible) {
+            if (ts.waiting_pid > 0) {
+                ts.waiting_pid = 0;
+                ts.waiting_fd = -1;
+                ts.interruptible = false;
+                self.parked -= 1;
+                ts.setStatus(.runnable);
+            } else if (ts.interruptible) {
                 if (ts.waiting_fd == -2) {
                     self.cancelAllFor(mem, ts);
                     ts.setStatus(.runnable);
@@ -312,11 +328,6 @@ pub const Reactor = struct {
                     // retries its syscall, and whoever loses the race parks again.
                     self.wakeKey(mem, ts.waiting_fd, ts.waiting_wants);
                 }
-            } else if (ts.status == .io_wait) {
-                // A child-exit watch (`registerExit`), one thread each.
-                ts.setStatus(.runnable);
-                ts.waiting_fd = -1;
-                self.parked -= 1;
             }
         }
         return n;

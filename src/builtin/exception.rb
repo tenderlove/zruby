@@ -51,6 +51,51 @@ class Exception
     return "#<#{name}:#{str.inspect}>" if str.include?("\n")
     "#<#{name}: #{str}>"
   end
+
+  # @frozen
+  #: () -> Array[Thread::Backtrace::Location]?
+  def backtrace_locations
+    raw = Primitive.rb_exc_backtrace_locations(self)
+    return raw if raw.nil? || raw.empty? || raw[0].is_a?(Thread::Backtrace::Location)
+    out = []
+    i = 0
+    while i < raw.size
+      out << Thread::Backtrace::Location.new(raw[i], raw[i + 1], raw[i + 2], raw[i + 3])
+      i += 4
+    end
+    Primitive.rb_exc_set_backtrace(self, false, out)
+    out
+  end
+
+  # @frozen
+  #: (untyped) -> (Array[String] | Array[Thread::Backtrace::Location] | nil)
+  def set_backtrace bt
+    bad = "backtrace must be an Array of String or an Array of Thread::Backtrace::Location"
+    if bt.nil?
+      Primitive.rb_exc_set_backtrace(self, nil, false)
+      return nil
+    end
+    if Primitive.rb_builtin_is_string(bt)
+      ary = [bt]
+      Primitive.rb_exc_set_backtrace(self, ary, false)
+      return ary
+    end
+    ::Kernel.raise TypeError, bad unless bt.is_a?(Array)
+    if bt.empty?
+      Primitive.rb_exc_set_backtrace(self, bt, false)
+      return bt
+    end
+    if bt.all? { |el| el.is_a?(String) }
+      Primitive.rb_exc_set_backtrace(self, bt, false)
+      return bt
+    end
+    if bt.all? { |el| el.is_a?(Thread::Backtrace::Location) }
+      strs = bt.map(&:to_s)
+      Primitive.rb_exc_set_backtrace(self, strs, bt)
+      return bt
+    end
+    ::Kernel.raise TypeError, bad
+  end
 end
 
 class SystemExit
@@ -238,6 +283,64 @@ end
 
 module Kernel
   # @frozen
+  #: (*untyped, **untyped) -> bot
+  def raise *args, **kwargs
+    if kwargs.empty?
+      has_cause = false
+      cause = nil
+    elsif kwargs.key?(:cause)
+      has_cause = true
+      cause = kwargs.delete(:cause)
+      args << kwargs unless kwargs.empty?
+    else
+      has_cause = false
+      cause = nil
+      args << kwargs
+    end
+
+    if args.empty?
+      if has_cause
+        Primitive.rb_raise_exc(ArgumentError.new("only cause is given with no arguments"), false, nil, false, false)
+      end
+      cur = $!
+      if cur.nil?
+        Primitive.rb_raise_exc(RuntimeError.new(""), false, nil, false, true)
+      else
+        Primitive.rb_raise_exc(cur, false, nil, true, true)
+      end
+    end
+
+    if args.size == 1 && !has_cause && !Primitive.rb_exc_rescuable_p(args[0])
+      Primitive.rb_raise_exc(args[0], false, nil, true, true)
+    end
+
+    if args.size > 3
+      Primitive.rb_raise_exc(ArgumentError.new("wrong number of arguments (given #{args.size}, expected 0..3)"), false, nil, false, false)
+    end
+
+    first = args[0]
+    if args.size == 1 && !first.nil?
+      str = Primitive.rb_builtin_is_string(first) ? first : String.try_convert(first)
+      if str
+        Primitive.rb_raise_exc(RuntimeError.new(str), has_cause, cause, false, true)
+      end
+    end
+
+    if Primitive.rb_respond_to(first, :exception)
+      exc = args.size == 1 ? first.exception : first.exception(args[1])
+      unless exc.is_a?(Exception)
+        Primitive.rb_raise_exc(TypeError.new("exception object expected"), false, nil, false, false)
+      end
+    else
+      Primitive.rb_raise_exc(TypeError.new("exception class/object expected"), false, nil, false, false)
+    end
+
+    exc.set_backtrace(args[2]) if args.size == 3
+    Primitive.rb_raise_exc(exc, has_cause, cause, false, true)
+  end
+  alias fail raise
+
+  # @frozen
   #: (?untyped) -> bot
   def exit status = true
     raise SystemExit.new(exit_status(status), "exit")
@@ -269,6 +372,6 @@ module Kernel
     Primitive.coerce_to(status, :long)
   end
 
-  module_function :exit, :exit!, :abort
+  module_function :raise, :fail, :exit, :exit!, :abort
   private :exit_status
 end

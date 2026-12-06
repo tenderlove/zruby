@@ -23,6 +23,8 @@ pub const RException = struct {
     /// 4-tuples, which `Exception#backtrace` turns into an Array of Strings and
     /// caches here in their place.
     backtrace: Value = Value.qnil,
+    backtrace_locations: Value = Value.qnil,
+    cause: Value = Value.qundef,
 
     pub const frame_stride: usize = 4;
 
@@ -75,9 +77,8 @@ pub const RException = struct {
         try rt.defineFrozenMethod(rt.cException, "message", excMessage);
         try rt.defineFrozenMethod(rt.cException, "to_s", excMessage);
         try rt.defineFrozenMethod(rt.cException, "backtrace", excBacktrace);
-        try rt.defineFrozenMethod(rt.cException, "set_backtrace", excSetBacktrace);
+        try rt.defineFrozenMethod(rt.cException, "cause", excCause);
         try rt.defineFrozenMethod(rt.eLoadError, "path", loadErrorPath);
-        try rt.defineFrozenMethod(rt.mKernel, "raise", kernelRaise);
     }
 
     fn exceptionAlloc(rt: *Runtime, class: Value) Error!Value {
@@ -138,30 +139,117 @@ pub const RException = struct {
         return out.get();
     }
 
-    /// `Exception#set_backtrace`: a String, an Array of Strings, or nil.
-    fn excSetBacktrace(rt: *Runtime, recv: Value, bt: Value) Error!Value {
-        const bad = "backtrace must be an Array of String or an Array of Thread::Backtrace::Location";
-        if (bt.isNil()) {
-            rt.heap.writeRef(recv, &recv.cast(RException).backtrace, bt);
-            return bt;
+    fn excCause(_: *Runtime, recv: Value) Error!Value {
+        const c = recv.cast(RException).cause;
+        return if (c == Value.qundef) Value.qnil else c;
+    }
+
+    pub fn primBacktraceLocationsRaw(rt: *Runtime, recv: Value) Error!Value {
+        const locs = recv.cast(RException).backtrace_locations;
+        if (!locs.isHeapObject() or locs.isArray()) return locs;
+
+        const scope = rt.newScope();
+        defer scope.release();
+        const exc = scope.holdRef(recv);
+        const count = locs.cast(ArrayBuffer).slice().len / frame_stride;
+        if (count == 0) {
+            const empty = try RArray.init(rt, 0, rt.cArray);
+            rt.heap.writeRef(exc.get(), &exc.get().cast(RException).backtrace_locations, empty);
+            return empty;
         }
-        if (bt.isString()) {
-            const scope = rt.newScope();
-            defer scope.release();
-            const exc = scope.holdRef(recv);
-            const str = scope.holdRef(bt);
-            const out = try RArray.init(rt, 1, rt.cArray);
-            out.cast(RArray).pushPresized(rt.heap, str.get());
-            rt.heap.writeRef(exc.get(), &exc.get().cast(RException).backtrace, out);
-            return out;
+        const out = scope.hold(RArray, try RArray.init(rt, count * 4, rt.cArray));
+        var label_buf: std.Io.Writer.Allocating = .init(rt.mem);
+        defer label_buf.deinit();
+
+        for (0..count) |i| {
+            const frames = exc.get().cast(RException).backtrace_locations.cast(ArrayBuffer).slice();
+            const base = i * frame_stride;
+            const iseq = frames[base].cast(RISeq);
+            const pc: usize = @intCast(frames[base + 1].toInt());
+            const owner_v = frames[base + 3];
+            const pos = iseq.positionAt(pc);
+            const path_slice = if (pos) |p| rt.shared.symbols.nameOf(p.path) else "?";
+            const lineno: i64 = if (pos) |p| @intCast(p.line) else 0;
+            const base_label_slice = iseqBaseLabel(&rt.shared.symbols, iseq);
+            label_buf.clearRetainingCapacity();
+            writeIseqLabel(&label_buf.writer, &rt.shared.symbols, iseq, owner_v) catch return error.OutOfMemory;
+
+            const path_str = try rt.newString(path_slice);
+            out.ptr().pushPresized(rt.heap, path_str);
+            out.ptr().pushPresized(rt.heap, Value.fromInt(lineno));
+            const label_str = try rt.newString(label_buf.written());
+            out.ptr().pushPresized(rt.heap, label_str);
+            const base_str = try rt.newString(base_label_slice);
+            out.ptr().pushPresized(rt.heap, base_str);
         }
-        if (!bt.isArray()) return rt.raiseWith(rt.eTypeError, bad);
-        const ary = bt.cast(RArray);
-        for (0..ary.len()) |i| {
-            if (!(try ary.get(@intCast(i))).isString()) return rt.raiseWith(rt.eTypeError, bad);
+        return out.get();
+    }
+
+    pub fn primSetBacktrace(rt: *Runtime, recv: Value, bt: Value, locs: Value) Error!Value {
+        if (!bt.isFalse()) rt.heap.writeRef(recv, &recv.cast(RException).backtrace, bt);
+        if (!locs.isFalse()) rt.heap.writeRef(recv, &recv.cast(RException).backtrace_locations, locs);
+        return Value.qnil;
+    }
+
+    pub fn isInternalException(rt: *const Runtime, v: Value) bool {
+        if (!v.isHeapObject()) return false;
+        const cls = v.classOf();
+        return cls == rt.cThrowData or cls == rt.cFatal or cls == rt.cThreadKill or cls == rt.cClassBreak or cls == rt.cClassNext;
+    }
+
+    pub fn visibleErrinfo(rt: *Runtime) Value {
+        const err = rt.ec().errinfo;
+        if (!err.isHeapObject() or isInternalException(rt, err)) return Value.qnil;
+        return err;
+    }
+
+    pub fn setupCause(rt: *Runtime, exc: Value, explicit_cause: Value, is_bare_reraise: bool) Error!void {
+        if (!rt.isExceptionInstance(exc) or isInternalException(rt, exc)) return;
+        var cause = explicit_cause;
+
+        if (cause == Value.qundef) {
+            if (is_bare_reraise) {
+                return;
+            } else if (exc.cast(RException).cause == Value.qundef) {
+                cause = visibleErrinfo(rt);
+            } else {
+                return;
+            }
+        } else if (!cause.isNil()) {
+            if (!rt.isExceptionInstance(cause) or isInternalException(rt, cause)) {
+                return rt.raiseWith(rt.eTypeError, "exception object expected");
+            }
         }
-        rt.heap.writeRef(recv, &recv.cast(RException).backtrace, bt);
-        return bt;
+
+        if (!cause.isNil() and cause != Value.qundef and cause != exc) {
+            var c = cause;
+            while (c.isHeapObject() and rt.isExceptionInstance(c) and !isInternalException(rt, c)) {
+                if (c == exc) {
+                    return rt.raiseWith(rt.eArgumentError, "circular causes");
+                }
+                const next = c.cast(RException).cause;
+                if (next == Value.qundef or next.isNil()) break;
+                c = next;
+            }
+        }
+
+        if (!cause.isNil() and cause != Value.qundef and cause != exc) {
+            rt.heap.writeRef(exc, &exc.cast(RException).cause, cause);
+            if (cause.cast(RException).cause == Value.qundef) {
+                rt.heap.writeRef(cause, &cause.cast(RException).cause, Value.qnil);
+            }
+        }
+    }
+
+    pub fn primRaiseExc(rt: *Runtime, exc: Value, has_cause: Value, cause: Value, is_bare_reraise: Value, skip_frame: Value) Error!Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const held_exc = scope.holdRef(exc);
+        const explicit_cause = if (has_cause.isTruthy()) cause else Value.qundef;
+        try setupCause(rt, held_exc.get(), explicit_cause, is_bare_reraise.isTruthy());
+        rt.ec().errinfo = held_exc.get();
+        rt.ec().skip_backtrace_frame = skip_frame.isTruthy();
+        return error.RubyException;
     }
 
     /// One frame as CRuby prints it: `path:line:in 'name'`.
@@ -270,8 +358,7 @@ pub const RException = struct {
                 .{args.len},
             ),
         };
-        rt.ec().errinfo = exc;
-        return error.RubyException;
+        return rt.raiseException(exc);
     }
 };
 

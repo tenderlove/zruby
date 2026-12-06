@@ -443,8 +443,7 @@ pub fn primPutback(rt: *Runtime, self: Value, max: Value) Error!Value {
 /// `Primitive.rb_econv_raise(ec)`: raises the error the last conversion stopped on.
 pub fn primRaise(rt: *Runtime, self: Value) Error!Value {
     const c = try get(rt, self);
-    rt.ec().errinfo = try REncoding.econvException(rt, c.ec);
-    return error.RubyException;
+    return rt.raiseException(try REncoding.econvException(rt, c.ec));
 }
 
 pub fn initialize_class(rt: *Runtime) !void {

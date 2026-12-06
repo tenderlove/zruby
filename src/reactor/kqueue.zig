@@ -103,6 +103,20 @@ pub fn armExit(self: *Kqueue, pid: std.c.pid_t, ts: *ThreadState) !bool {
     return true;
 }
 
+pub fn disarmExit(self: *Kqueue, pid: std.c.pid_t, _: *ThreadState) void {
+    var ev = std.c.Kevent{
+        .ident = @intCast(pid),
+        .filter = std.c.EVFILT.PROC,
+        .flags = std.c.EV.DELETE,
+        .fflags = 0,
+        .data = 0,
+        .udata = 0,
+    };
+    const zero = std.c.timespec{ .sec = 0, .nsec = 0 };
+    var none: [0]std.c.Kevent = undefined;
+    _ = std.c.kevent(self.kq, (&ev)[0..1].ptr, 1, &none, 0, &zero);
+}
+
 pub fn armWakeup(self: *Kqueue, fd: i32) !void {
     var ev = std.c.Kevent{
         .ident = @intCast(fd),

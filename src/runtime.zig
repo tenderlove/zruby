@@ -3049,8 +3049,7 @@ pub const Runtime = struct {
                     .raise => return self.raiseSignal(s),
                     .exit => {
                         const msg = try self.newString("exit");
-                        self.ec().errinfo = try self.callRuby(self.eSystemExit, "new", &.{msg});
-                        return error.RubyException;
+                        return self.raiseException(try self.callRuby(self.eSystemExit, "new", &.{msg}));
                     },
                 };
                 try self.runTrapHandler(h, s);
@@ -3063,11 +3062,9 @@ pub const Runtime = struct {
     fn raiseSignal(self: *Runtime, signo: usize) Error {
         if (signo == @backingInt(std.c.SIG.INT)) {
             const empty = try self.newString("");
-            self.ec().errinfo = try self.callRuby(self.eInterrupt, "new", &.{empty});
-        } else {
-            self.ec().errinfo = try self.callRuby(self.eSignalException, "new", &.{Value.fromInt(@intCast(signo))});
+            return self.raiseException(try self.callRuby(self.eInterrupt, "new", &.{empty}));
         }
-        return error.RubyException;
+        return self.raiseException(try self.callRuby(self.eSignalException, "new", &.{Value.fromInt(@intCast(signo))}));
     }
 
     /// A String command is Ruby code, run at the top level.
@@ -3394,6 +3391,13 @@ pub const Runtime = struct {
         return v.isHeapObject() and v.header().bits.layout == .exception;
     }
 
+    /// Put `exc` in flight, chaining any current `$!` as its cause.
+    pub fn raiseException(self: *Runtime, exc: Value) Error {
+        RException.setupCause(self, exc, Value.qundef, false) catch {};
+        self.ec().errinfo = exc;
+        return error.RubyException;
+    }
+
     /// Build an exception and report it as in flight. Every interpreter site that
     /// used to `return error.SomethingRubyish` becomes a call to this.
     pub fn raiseWith(self: *Runtime, class: Value, message: []const u8) Error {
@@ -3411,8 +3415,8 @@ pub const Runtime = struct {
         // report than the allocation failure itself, so let it propagate: an
         // out-of-memory during a raise is not a Ruby-level condition.
         const msg = self.newString(message) catch |err| return err;
-        self.ec().errinfo = RException.init(self, cls.get(), msg) catch |err| return err;
-        return error.RubyException;
+        const exc = RException.init(self, cls.get(), msg) catch |err| return err;
+        return self.raiseException(exc);
     }
 
     /// `raiseWith` with a formatted message, for the ones that name a class or a method.

@@ -72,8 +72,7 @@ pub fn raise(rt: *Runtime, e: E, func: ?[]const u8, heap_detail: ?[]const u8) Er
         try rt.funcall(cls.get(), new, &.{ msg.get(), Value.fromInt(@intFromEnum(e)), fname.get() })
     else
         try rt.funcall(cls.get(), new, &.{ msg.get(), fname.get() });
-    rt.ec().errinfo = exc;
-    return error.RubyException;
+    return rt.raiseException(exc);
 }
 
 /// `raise` with a formatted detail.

@@ -1,1 +1,0 @@
-fails:Kernel#method converts the given name to a String using #to_str raises a NoMethodError if the given argument raises a NoMethodError during type coercion to a String

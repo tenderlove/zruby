@@ -136,6 +136,14 @@ pub fn armExit(self: *Epoll, pid: std.c.pid_t, ts: *ThreadState) !bool {
     return true;
 }
 
+pub fn disarmExit(self: *Epoll, _: std.c.pid_t, ts: *ThreadState) void {
+    if (ts.waiting_fd >= 0) {
+        _ = linux.epoll_ctl(self.ep, linux.EPOLL.CTL_DEL, ts.waiting_fd, null);
+        _ = std.c.close(ts.waiting_fd);
+        ts.waiting_fd = -1;
+    }
+}
+
 pub fn armWakeup(self: *Epoll, fd: i32) !void {
     var ev = linux.epoll_event{ .events = linux.EPOLL.IN, .data = .{ .u64 = wakeup_tag } };
     if (linux.errno(linux.epoll_ctl(self.ep, linux.EPOLL.CTL_ADD, fd, &ev)) != .SUCCESS) return error.ReactorRegisterFailed;

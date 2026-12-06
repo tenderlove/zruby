@@ -56,7 +56,7 @@ module Kernel
     Signal.trap(...)
   end
 
-  private :trap
+  module_function :trap
 end
 
 module Process

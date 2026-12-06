@@ -1313,6 +1313,8 @@ pub fn objInitCopy(rt: *Runtime, dest_val: Value, orig_val: Value) Error!Value {
         rt.heap.writeRef(dest_val, &dest_val.cast(RException).message, o.message);
         rt.heap.writeRef(dest_val, &dest_val.cast(RException).path, o.path);
         rt.heap.writeRef(dest_val, &dest_val.cast(RException).backtrace, o.backtrace);
+        rt.heap.writeRef(dest_val, &dest_val.cast(RException).backtrace_locations, o.backtrace_locations);
+        rt.heap.writeRef(dest_val, &dest_val.cast(RException).cause, o.cause);
     }
     const orig_shape = orig_val.header().shape();
     if (orig_shape.complex) {
@@ -1678,6 +1680,8 @@ pub fn forEachReference(
             if (exc.message.isHeapObject()) visit(ctx, &exc.message);
             if (exc.path.isHeapObject()) visit(ctx, &exc.path);
             if (exc.backtrace.isHeapObject()) visit(ctx, &exc.backtrace);
+            if (exc.backtrace_locations.isHeapObject()) visit(ctx, &exc.backtrace_locations);
+            if (exc.cause.isHeapObject()) visit(ctx, &exc.cause);
         },
         .class, .module, .iclass => {
             const cls = v.cast(RClass);

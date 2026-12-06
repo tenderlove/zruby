@@ -1,2 +1,0 @@
-fails:Kernel#fail is an alias of Kernel#raise
-fails:Kernel.fail is an alias of Kernel.raise
