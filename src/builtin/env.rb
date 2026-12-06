@@ -36,4 +36,18 @@ class << ENV
     raise KeyError.new("key not found: #{name.inspect}", receiver: self, key: name) if args.size == 1
     args[1]
   end
+
+  # @frozen
+  #: (String) ?{ (String) -> untyped } -> untyped
+  def delete name
+    key = Primitive.coerce_to(name, :str)
+    raise ArgumentError, "bad environment variable name: contains null byte" if key.include?("\0")
+    value = self[key]
+    if value.nil?
+      return yield(name) if block_given?
+      return nil
+    end
+    self[key] = nil
+    value
+  end
 end

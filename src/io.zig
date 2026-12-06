@@ -2740,6 +2740,22 @@ pub fn builtinIoPopen(
             .argv = argv,
             .environ_map = if (has_custom_env) &env_map else &rt.shared.environ_map,
         });
+        if (err == error.InvalidExe and !exe_h.get().isString()) {
+            const sh_argv = try rt.mem.alloc([]const u8, argv.len + 1);
+            defer rt.mem.free(sh_argv);
+            sh_argv[0] = "sh";
+            @memcpy(sh_argv[1..], argv);
+            const sh_err = std.process.replace(rt.io, .{
+                .exe = .{ .explicit = .{ .dir = std.Io.Dir.cwd(), .path = "/bin/sh" } },
+                .argv = sh_argv,
+                .environ_map = if (has_custom_env) &env_map else &rt.shared.environ_map,
+            });
+            return switch (sh_err) {
+                error.FileNotFound => errno.raise(rt, .NOENT, null, argv[0]),
+                error.AccessDenied => errno.raise(rt, .ACCES, null, argv[0]),
+                else => rt.raisef(rt.eIOError, "cannot exec {s} ({s})", .{ argv[0], @errorName(sh_err) }),
+            };
+        }
         return switch (err) {
             error.FileNotFound => errno.raise(rt, .NOENT, null, argv[0]),
             error.AccessDenied => errno.raise(rt, .ACCES, null, argv[0]),
@@ -2769,6 +2785,25 @@ pub fn builtinIoPopen(
                 .stdout = if (readable) .{ .file = child_file } else .inherit,
                 .stderr = if (err_fd) |efd| .{ .file = .{ .handle = efd, .flags = .{ .nonblocking = false } } } else if (err_to_out) .{ .file = if (readable) child_file else std.Io.File.stdout() } else .inherit,
             }) catch |err| switch (err) {
+                error.InvalidExe => if (!exe_h.get().isString()) blk: {
+                    const sh_argv = try rt.mem.alloc([]const u8, argv.len + 1);
+                    defer rt.mem.free(sh_argv);
+                    sh_argv[0] = "sh";
+                    @memcpy(sh_argv[1..], argv);
+                    break :blk std.process.spawn(rt.io, .{
+                        .exe = .{ .explicit = .{ .dir = std.Io.Dir.cwd(), .path = "/bin/sh" } },
+                        .argv = sh_argv,
+                        .cwd = cwd_opt,
+                        .environ_map = if (has_custom_env) &env_map else &rt.shared.environ_map,
+                        .stdin = if (writable) .{ .file = child_file } else .inherit,
+                        .stdout = if (readable) .{ .file = child_file } else .inherit,
+                        .stderr = if (err_fd) |efd| .{ .file = .{ .handle = efd, .flags = .{ .nonblocking = false } } } else if (err_to_out) .{ .file = if (readable) child_file else std.Io.File.stdout() } else .inherit,
+                    }) catch |sh_err| return switch (sh_err) {
+                        error.FileNotFound => errno.raise(rt, .NOENT, null, argv[0]),
+                        error.AccessDenied => errno.raise(rt, .ACCES, null, argv[0]),
+                        else => rt.raisef(rt.eIOError, "cannot spawn {s} ({s})", .{ argv[0], @errorName(sh_err) }),
+                    };
+                } else return rt.raisef(rt.eIOError, "cannot spawn {s} ({s})", .{ argv[0], @errorName(err) }),
                 error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => {
                     if (attempt < 3) {
                         attempt += 1;

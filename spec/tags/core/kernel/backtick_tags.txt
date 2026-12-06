@@ -1,5 +1,1 @@
-fails:Kernel#` lets the standard error stream pass through to the inherited stderr
-fails:Kernel#` produces a String in the default external encoding
-fails:Kernel#` raises an Errno::ENOENT if the command is not executable
-fails:Kernel#` sets $? to the exit status of the executed sub-process
-fails:Kernel.` tries to convert the given argument to String using #to_str
+incompatible(utf8-only):Kernel#` produces a String in the default external encoding

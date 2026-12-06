@@ -3143,6 +3143,11 @@ pub const Runtime = struct {
 
     pub fn runEndProcs(self: *Runtime, report: RescueFn, data: Value) bool {
         var ok = true;
+        const outer_scope = self.newScope();
+        defer outer_scope.release();
+        const initial_errinfo = outer_scope.holdRef(self.ec().errinfo);
+        defer self.ec().errinfo = initial_errinfo.get();
+
         // `trap("EXIT")` runs first, once.
         const trap_exit = self.trapHandler(0);
         if (!trap_exit.isNil()) {
@@ -3170,10 +3175,9 @@ pub const Runtime = struct {
             // the array slot it came from is no longer holding it.
             const blk = scope.holdRef(self.shared.end_procs.cast(RArray).pop());
 
-            // `errinfo` is restored after each handler, as `exec_end_procs_chain` does:
-            // a handler that rescues internally must not leave its own exception
-            // standing in for the one that ended the program.
-            const saved = scope.holdRef(self.ec().errinfo);
+            // `errinfo` is restored after each handler unless the handler itself
+            // raises, in which case the new exception becomes `$!` for later ones.
+            var saved = scope.holdRef(self.ec().errinfo);
             _ = self.vm.callBlock(blk.get(), &.{}) catch |err| {
                 if (err != error.RubyException) {
                     // Out of memory or a VM limit: there is nothing left to run
@@ -3181,9 +3185,10 @@ pub const Runtime = struct {
                     ok = false;
                     break;
                 }
-                const exc = self.ec().errinfo;
+                const exc = scope.holdRef(self.ec().errinfo);
                 self.ec().errinfo = Value.qnil;
-                _ = report(self, exc, data) catch {};
+                _ = report(self, exc.get(), data) catch {};
+                saved = exc;
                 ok = false;
             };
             self.ec().errinfo = saved.get();

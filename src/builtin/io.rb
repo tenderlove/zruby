@@ -1380,22 +1380,53 @@ module Kernel
 
   module_function :printf
 
-  #: (String) -> String
+  #: (untyped) -> String
   def ` cmd
-    out, pid, status = Primitive.rb_f_backquote(cmd)
-    $? = Process::Status.new(pid, status) if status
-    out
+    cmd = Primitive.coerce_to(cmd, :str)
+    exe = nil
+    if cmd.b.match?(/[*?{}\[\]<>()~&|\\$;'`"\n#]/n)
+      exe = "/bin/sh"
+      argv = ["sh", "-c", cmd]
+    else
+      argv = cmd.b.split(/[ \t]+/n)
+      argv.shift if argv[0] == ""
+      raise Errno::ENOENT, cmd if argv.empty?
+      if argv[0].include?("=") || %w[
+        ! . : break case continue do done elif else esac eval exec exit export
+        fi for if in readonly return set shift then times trap until unset while
+      ].include?(argv[0])
+        exe = "/bin/sh"
+        argv = ["sh", "-c", cmd]
+      end
+    end
+    $stdout.flush
+    $stderr.flush
+    io = Primitive.rb_builtin_io_popen(IO, argv, exe, nil, "r", nil, false, false)
+    begin
+      io.read
+    ensure
+      io.close
+    end
   end
 
-  private :`
+  module_function :`
 
   # @frozen
-  #: (*untyped, ?exception: bool, **untyped) -> bool?
+  #: (*untyped, ?exception: untyped, **untyped) -> bool?
   def system *args, exception: false, **opts
-    __run_command(args, exception, opts, false)
+    unless exception == true || exception == false || exception.nil?
+      raise ArgumentError, "expected true or false as exception: #{exception.inspect}"
+    end
+    __run_command(args, exception == true, opts, :system)
   end
 
-  def __run_command args, exception, opts, mode_is_exec
+  # @frozen
+  #: (*untyped, **untyped) -> Integer
+  def spawn *args, **opts
+    __run_command(args, true, opts, :spawn)
+  end
+
+  def __run_command args, exception, opts, mode
     if args.size >= 2 && (args[0].is_a?(Hash) || Primitive.rb_respond_to(args[0], :to_hash))
       env = args.shift
       env = env.to_hash unless env.is_a?(Hash)
@@ -1423,10 +1454,11 @@ module Kernel
       name = cmd
       if !args.empty?
         argv = [cmd]
-      elsif cmd.match?(/[*?{}\[\]<>()~&|\\$;'`"\n#]/)
-        argv = ["/bin/sh", "-c", cmd]
+      elsif cmd.b.match?(/[*?{}\[\]<>()~&|\\$;'`"\n#]/n)
+        exe = "/bin/sh"
+        argv = ["sh", "-c", cmd]
       else
-        argv = cmd.split(/[ \t]+/)
+        argv = cmd.b.split(/[ \t]+/n)
         argv.shift if argv[0] == ""
         if argv.empty?
           raise Errno::ENOENT, cmd if exception
@@ -1436,7 +1468,8 @@ module Kernel
           ! . : break case continue do done elif else esac eval exec exit export
           fi for if in readonly return set shift then times trap until unset while
         ].include?(argv[0])
-          argv = ["/bin/sh", "-c", cmd]
+          exe = "/bin/sh"
+          argv = ["sh", "-c", cmd]
         end
       end
     end
@@ -1468,7 +1501,7 @@ module Kernel
 
     $stdout.flush
     $stderr.flush
-    if mode_is_exec
+    if mode == :exec
       Primitive.rb_builtin_io_popen(IO, argv, exe, env_pairs, false, chdir, err_to_out, unsetenv)
     end
     begin
@@ -1478,6 +1511,7 @@ module Kernel
       $? = Process::Status.new(-1, 127 << 8)
       return nil
     end
+    return pid if mode == :spawn
     Process.waitpid(pid)
     return true if $?.success?
     if exception
@@ -1490,7 +1524,7 @@ module Kernel
   # @frozen
   #: (*untyped, **untyped) -> bot
   def exec *args, **opts
-    __run_command(args, true, opts, true)
+    __run_command(args, true, opts, :exec)
   end
 
   # @frozen
@@ -1516,8 +1550,8 @@ module Kernel
     end
   end
 
-  module_function :open
-  private :__run_command, :system, :exec
+  module_function :open, :system, :exec, :spawn
+  private :__run_command
 end
 
 STDERR.sync = true

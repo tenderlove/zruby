@@ -1017,9 +1017,17 @@ pub const Compiler = struct {
     /// `rescue => e`: the exception is already in hand, so this is an assignment
     /// like any other, env write-through included.
     fn bindRescueRef(cc: *Compiler, scope: *Scope, ref: *c.pm_node_t, exc: *Insn) !void {
-        if (c.PM_NODE_TYPE(ref) != c.PM_LOCAL_VARIABLE_TARGET_NODE) return cc.notImplemented(ref, "rescue binding to anything but a local");
-        const target: *const c.pm_local_variable_target_node_t = @ptrCast(@alignCast(ref));
-        try cc.writeLocalAt(scope, target.*.name, @intCast(target.*.depth), exc);
+        switch (c.PM_NODE_TYPE(ref)) {
+            c.PM_LOCAL_VARIABLE_TARGET_NODE => {
+                const target: *const c.pm_local_variable_target_node_t = @ptrCast(@alignCast(ref));
+                try cc.writeLocalAt(scope, target.*.name, @intCast(target.*.depth), exc);
+            },
+            c.PM_GLOBAL_VARIABLE_TARGET_NODE => {
+                const target: *const c.pm_global_variable_target_node_t = @ptrCast(@alignCast(ref));
+                try writeGlobalVariable(scope, cc.stringFromId(target.*.name), exc);
+            },
+            else => return cc.notImplemented(ref, "rescue binding to anything but a local or global"),
+        }
     }
 
     fn compileDefNode(cc: *Compiler, scope: *Scope, node: *const c.pm_def_node_t) !*Insn {

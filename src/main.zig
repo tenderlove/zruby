@@ -663,28 +663,26 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
     var e: E = .{ .io = io, .label = label };
     const data = Value.fromRaw(@intFromPtr(&e));
 
-    const compiled = if (eval.len != 0)
-        vm.compileString(gpa, try std.mem.join(arena.allocator(), "\n", eval))
-    else
-        vm.compileFile(gpa, io, label);
-    const iseq = compiled catch |err| switch (err) {
-        // A `SyntaxError`: nothing ran, so no `at_exit` handler is registered either.
-        error.RubyException => {
-            const rt = vm.runtime();
-            e.print(rt, rt.ec().errinfo);
-            std.process.exit(1);
-        },
-        error.FileNotFound => {
-            var ebuf: [512]u8 = undefined;
-            var efw = std.Io.File.stderr().writerStreaming(io, &ebuf);
-            efw.interface.print("zruby: No such file or directory -- {s} (LoadError)\n", .{label}) catch {};
-            efw.interface.flush() catch {};
-            std.process.exit(1);
-        },
-        else => |other| return other,
-    };
-
     if (res.args.check != 0) {
+        const compiled = if (eval.len != 0)
+            vm.compileString(gpa, try std.mem.join(arena.allocator(), "\n", eval))
+        else
+            vm.compileFile(gpa, io, label);
+        _ = compiled catch |err| switch (err) {
+            error.RubyException => {
+                const rt = vm.runtime();
+                e.print(rt, rt.ec().errinfo);
+                std.process.exit(1);
+            },
+            error.FileNotFound => {
+                var ebuf: [512]u8 = undefined;
+                var efw = std.Io.File.stderr().writerStreaming(io, &ebuf);
+                efw.interface.print("zruby: No such file or directory -- {s} (LoadError)\n", .{label}) catch {};
+                efw.interface.flush() catch {};
+                std.process.exit(1);
+            },
+            else => |other| return other,
+        };
         var obuf: [64]u8 = undefined;
         var ofw = std.Io.File.stdout().writerStreaming(io, &obuf);
         try ofw.interface.writeAll("Syntax OK\n");
@@ -701,14 +699,33 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
     // `at_exit` handlers below run Ruby
     const scope = vm.newScope();
     defer scope.release();
-    const held_iseq = scope.holdRef(iseq);
     var failure = scope.holdRef(Value.qnil);
     for (res.args.r) |lib| {
         failure = scope.holdRef(try vm.requireRescue(lib, E.capture, data));
         if (e.rt != null) break;
     }
     if (e.rt == null) {
-        failure = scope.holdRef(try vm.rescueISeq(held_iseq.get(), E.capture, data));
+        const compiled = if (eval.len != 0)
+            vm.compileString(gpa, try std.mem.join(arena.allocator(), "\n", eval))
+        else
+            vm.compileFile(gpa, io, label);
+        if (compiled) |iseq| {
+            const held_iseq = scope.holdRef(iseq);
+            failure = scope.holdRef(try vm.rescueISeq(held_iseq.get(), E.capture, data));
+        } else |err| switch (err) {
+            error.RubyException => {
+                const rt = vm.runtime();
+                failure = scope.holdRef(try E.capture(rt, rt.ec().errinfo, data));
+            },
+            error.FileNotFound => {
+                var ebuf: [512]u8 = undefined;
+                var efw = std.Io.File.stderr().writerStreaming(io, &ebuf);
+                efw.interface.print("zruby: No such file or directory -- {s} (LoadError)\n", .{label}) catch {};
+                efw.interface.flush() catch {};
+                std.process.exit(1);
+            },
+            else => |other| return other,
+        }
     }
 
     // An `at_exit` handler sees what ended the program in `$!`.

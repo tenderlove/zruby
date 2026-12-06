@@ -130,9 +130,10 @@ class File < IO
   end
 
   # @frozen
-  #: (String, ?String?) -> String
+  #: (untyped, ?untyped) -> String
   def self.expand_path(path, *rest)
-    Primitive.rb_file_expand_path(path, rest[0])
+    base = rest[0].nil? ? nil : path_of(rest[0])
+    Primitive.rb_file_expand_path(path_of(path), base)
   end
 
   # @frozen
@@ -335,6 +336,14 @@ class File < IO
     return false if mode.nil?
     (mode & Stat::S_IFMT) == Stat::S_IFLNK
   end
+
+  # @frozen
+  #: () -> String?
+  def path
+    @path
+  end
+
+  alias to_path path
 
   # @frozen
   #: () -> Time
@@ -592,4 +601,63 @@ end
 
 class IO
   IO.include File::Constants
+end
+
+module Kernel
+  # @frozen
+  #: (String | Integer, untyped, ?untyped) -> untyped
+  def test cmd, file1, file2 = (no_file2 = true; nil)
+    c = if cmd.is_a?(Integer)
+      (cmd & 0xff).chr
+    else
+      s = Primitive.coerce_to(cmd, :str)
+      raise ArgumentError, "empty string" if s.empty?
+      s[0]
+    end
+
+    if c == "=" || c == "<" || c == ">" || c == "-"
+      raise ArgumentError, "wrong number of arguments (given 2, expected 3)" if no_file2
+      case c
+      when "=" then File.mtime(file1) == File.mtime(file2)
+      when "<" then File.mtime(file1) < File.mtime(file2)
+      when ">" then File.mtime(file1) > File.mtime(file2)
+      when "-"
+        s1 = File.stat(file1)
+        s2 = File.stat(file2)
+        s1.dev == s2.dev && s1.ino == s2.ino
+      end
+    else
+      raise ArgumentError, "wrong number of arguments (given 3, expected 2)" unless no_file2
+      case c
+      when "r" then File.readable?(file1)
+      when "R" then File.readable_real?(file1)
+      when "w" then File.writable?(file1)
+      when "W" then File.writable_real?(file1)
+      when "x" then File.executable?(file1)
+      when "X" then File.executable_real?(file1)
+      when "f" then File.file?(file1)
+      when "d" then File.directory?(file1)
+      when "e" then File.exist?(file1)
+      when "l" then File.symlink?(file1)
+      when "p" then File.pipe?(file1)
+      when "S" then File.socket?(file1)
+      when "b" then File.blockdev?(file1)
+      when "c" then File.chardev?(file1)
+      when "u" then File.setuid?(file1)
+      when "g" then File.setgid?(file1)
+      when "k" then File.sticky?(file1)
+      when "z" then File.zero?(file1)
+      when "s" then File.size?(file1)
+      when "o" then File.owned?(file1)
+      when "O" then File.stat(file1).uid == Process.uid
+      when "G" then File.grpowned?(file1)
+      when "A" then File.atime(file1)
+      when "C" then File.ctime(file1)
+      when "M" then File.mtime(file1)
+      else raise ArgumentError, "unknown command ?#{c}"
+      end
+    end
+  end
+
+  module_function :test
 end

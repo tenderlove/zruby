@@ -317,8 +317,8 @@ module Kernel
     false
   end
 
-  module_function :catch, :throw, :caller_locations, :caller, :loop, :proc, :lambda
-  private :at_exit, :initialize_clone, :initialize_dup, :initialize_copy, :respond_to_missing?
+  module_function :at_exit, :catch, :throw, :caller_locations, :caller, :loop, :proc, :lambda
+  private :initialize_clone, :initialize_dup, :initialize_copy, :respond_to_missing?
 
   # @frozen
   #: (untyped, ?Integer, ?exception: bool) -> Integer?

@@ -104,7 +104,13 @@ module Process
   # @frozen
   #: (*untyped, **untyped) -> bot
   def self.exec *args, **opts
-    Kernel.send(:exec, *args, **opts)
+    Kernel.exec(*args, **opts)
+  end
+
+  # @frozen
+  #: (*untyped, **untyped) -> Integer
+  def self.spawn *args, **opts
+    Kernel.spawn(*args, **opts)
   end
 
   # @frozen
