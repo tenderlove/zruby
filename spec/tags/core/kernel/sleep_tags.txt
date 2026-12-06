@@ -1,6 +1,0 @@
-fails:Kernel#sleep is a private method
-fails:Kernel#sleep accepts any Object that responds to divmod
-fails:Kernel#sleep Kernel#sleep with Fiber scheduler calls the scheduler without arguments when no duration is given
-fails:Kernel#sleep Kernel#sleep with Fiber scheduler calls the scheduler with the given duration
-fails:Kernel#sleep Kernel#sleep with Fiber scheduler does not call the scheduler if the fiber is blocking
-fails:Kernel.sleep is a public method

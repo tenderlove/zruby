@@ -1,3 +1,0 @@
-fails:Kernel#srand is a private method
-fails:Kernel#srand returns the system-initialized seed value on the first call
-fails:Kernel.srand is a public method
