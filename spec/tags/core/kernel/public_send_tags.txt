@@ -1,2 +1,0 @@
-fails:Kernel#public_send includes `public_send` in the backtrace when passed not enough arguments
-fails:Kernel#public_send includes `public_send` in the backtrace when passed a single incorrect argument

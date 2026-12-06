@@ -312,12 +312,24 @@ module Kernel
   end
 
   # @frozen
+  #: () -> Array[Symbol]
+  def local_variables
+    Primitive.rb_binding_local_variables(nil)
+  end
+
+  # @frozen
+  #: () -> Array[Symbol]
+  def global_variables
+    Primitive.rb_global_variables
+  end
+
+  # @frozen
   #: (Symbol | String, ?bool) -> bool
   def respond_to_missing? method_name, include_all = false
     false
   end
 
-  module_function :at_exit, :catch, :throw, :caller_locations, :caller, :loop, :proc, :lambda
+  module_function :at_exit, :catch, :throw, :caller_locations, :caller, :loop, :proc, :lambda, :local_variables, :global_variables
   private :initialize_clone, :initialize_dup, :initialize_copy, :respond_to_missing?
 
   # @frozen

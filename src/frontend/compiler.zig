@@ -102,7 +102,15 @@ pub const Compiler = struct {
         // Read the file source
         const src = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .unlimited);
         defer allocator.free(src);
-        return try Compiler.compileStringNamed(allocator, rt, src, path);
+        const scope = rt.newScope();
+        defer scope.release();
+        const iseq = scope.holdRef(try Compiler.compileStringNamed(allocator, rt, src, path));
+        if (std.Io.Dir.cwd().realPathFileAlloc(io, path, allocator)) |real| {
+            defer allocator.free(real);
+            const abs_id = try rt.intern(real);
+            iseq.get().cast(RISeq).setAbsolutePathTree(abs_id);
+        } else |_| {}
+        return iseq.get();
     }
 
     pub fn compileString(allocator: std.mem.Allocator, rt: *Runtime, code: []const u8) !Value {
@@ -1717,6 +1725,21 @@ pub const Compiler = struct {
         return try scope.pushPhi(phi_params);
     }
 
+    fn isKernelReceiver(cc: *Compiler, recv: ?*const c.pm_node_t) bool {
+        const node = recv orelse return false;
+        return switch (c.PM_NODE_TYPE(node)) {
+            c.PM_CONSTANT_READ_NODE => blk: {
+                const n: *const c.pm_constant_read_node_t = @ptrCast(@alignCast(node));
+                break :blk std.mem.eql(u8, cc.stringFromId(n.*.name), "Kernel");
+            },
+            c.PM_CONSTANT_PATH_NODE => blk: {
+                const n: *const c.pm_constant_path_node_t = @ptrCast(@alignCast(node));
+                break :blk n.*.parent == null and std.mem.eql(u8, cc.stringFromId(n.*.name), "Kernel");
+            },
+            else => false,
+        };
+    }
+
     /// The arguments, block and dispatch of a call whose receiver is already compiled.
     /// `bound_types` are what a `new` binds, from `typedNew`.
     fn compileCallWithReceiver(cc: *Compiler, scope: *Scope, node: *const c.pm_call_node_t, recv_op: Scope.Receiver, is_self_call: bool, bound_types: ?rbs.TypeApplication) !*Insn {
@@ -1752,7 +1775,7 @@ pub const Compiler = struct {
         const eval_site = block_op == null and (std.mem.eql(u8, name, "instance_eval") or
             std.mem.eql(u8, name, "class_eval") or std.mem.eql(u8, name, "module_eval") or
             (is_self_call and std.mem.eql(u8, name, "eval")));
-        const binding_site = is_self_call and std.mem.eql(u8, name, "binding");
+        const binding_site = (is_self_call or cc.isKernelReceiver(node.*.receiver)) and std.mem.eql(u8, name, "binding");
         if (!flags.super and (eval_site or binding_site)) try cc.prepareEscapeSite(scope);
 
         if (block_op != null and literal_block) {

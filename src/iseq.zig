@@ -170,6 +170,7 @@ pub const RISeq = extern struct {
     arity: Arity,
     name: SymbolId,
     origin_path: SymbolId,
+    absolute_path: SymbolId,
     sym_len: u32,
     catch_len: u32,
     origin_len: u32,
@@ -235,6 +236,7 @@ pub const RISeq = extern struct {
             .header = .{ .bits = .{ .layout = .iseq }, .class = cls.get() },
             .name = name,
             .origin_path = origin_path,
+            .absolute_path = origin_path,
             .sym_len = @intCast(symbols.len),
             .catch_len = @intCast(catches.len),
             .origin_len = @intCast(origins.program.len),
@@ -437,9 +439,22 @@ pub const RISeq = extern struct {
         return buf.cast(ArrayBuffer).slice();
     }
 
+    pub fn setAbsolutePathTree(self: *RISeq, abs_id: SymbolId) void {
+        self.absolute_path = abs_id;
+        for (self.childSlice()) |child| {
+            child.cast(RISeq).setAbsolutePathTree(abs_id);
+        }
+    }
+
     fn originPath(rt: *Runtime, recv: Value) !Value {
         const name = rt.shared.symbols.nameOf(recv.cast(Self).origin_path);
         return try rt.newFrozenString(name);
+    }
+
+    fn absolutePath(rt: *Runtime, recv: Value) !Value {
+        const id = recv.cast(Self).absolute_path;
+        if (@backingInt(id) == 0) return Value.qnil;
+        return try rt.newFrozenString(rt.shared.symbols.nameOf(id));
     }
 
     fn iseqOf(_: *Runtime, _: Value, method: Value) !Value {
@@ -472,6 +487,7 @@ pub const RISeq = extern struct {
         rt.mRubyVM = try rt.defineModule("RubyVM");
         rt.cISeq = try rt.defineClassUnder(rt.mRubyVM, "InstructionSequence", rt.cObject);
         try rt.defineFrozenMethod(rt.cISeq, "path", originPath);
+        try rt.defineFrozenMethod(rt.cISeq, "absolute_path", absolutePath);
         try rt.defineFrozenMethod(rt.cISeq, "disasm", iseqDisasm);
         try rt.defineSingletonFrozenMethod(rt.cISeq, "of", iseqOf);
     }

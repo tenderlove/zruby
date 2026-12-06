@@ -160,7 +160,8 @@ fn evalBlock(rt: *Runtime, self_v: Value, src: Value, binding: Value, file: Valu
     const code = try alloc.dupe(u8, src.cast(RString).slice());
 
     const caller = try rt.vm.callerFrame(false);
-    const path = if (!file.isNil())
+    const has_file = !file.isNil();
+    const path = if (has_file)
         try alloc.dupe(u8, file.cast(RString).slice())
     else if (caller) |cf|
         try std.fmt.allocPrint(alloc, "(eval at {s}:{d})", .{ rt.id2name(method_mod.codeIseq(cf.code).cast(RISeq).origin_path), cf.line orelse 0 })
@@ -198,6 +199,7 @@ fn evalBlock(rt: *Runtime, self_v: Value, src: Value, binding: Value, file: Valu
         error.RubyException => return error.RubyException,
         else => return rt.raisef(rt.eScriptError, "cannot compile eval ({t})", .{err}),
     });
+    if (!has_file) iseq.get().cast(RISeq).setAbsolutePathTree(@fromBackingInt(0));
 
     const b = scope.holdRef(try RBlock.init(rt, rt.cProc, iseq.get(), cref.get(), recv.get(), blk.get(), env.get()));
     const home = if (outer_code.get().isLayout(.method))
@@ -279,13 +281,18 @@ pub fn primitiveLocalDefined(rt: *Runtime, b: Value, name: Value) Error!Value {
     return if (try findLocal(rt, held_b.get(), id) != null) .qtrue else .qfalse;
 }
 
-/// `Primitive.rb_binding_local_variables(binding)`: innermost scope first, as CRuby.
+/// `Primitive.rb_binding_local_variables(binding)`: innermost scope first, or the
+/// caller's frame when `binding` is `nil`.
 pub fn primitiveLocalVariables(rt: *Runtime, b_in: Value) Error!Value {
     const scope = rt.newScope();
     defer scope.release();
     const b = scope.holdRef(b_in);
     const ary = scope.holdRef(try RArray.init(rt, 0, rt.cArray));
-    const code = scope.holdRef(try field(rt, b.get(), .code));
+    const initial_code: Value = if (b.get().isNil()) blk: {
+        const cf = try rt.vm.callerFrame(false) orelse return ary.get();
+        break :blk cf.code;
+    } else try field(rt, b.get(), .code);
+    const code = scope.holdRef(initial_code);
     while (!code.get().isNil()) {
         const local_len = method_mod.codeIseq(code.get()).cast(RISeq).local_len;
         var i: usize = 0;
@@ -295,7 +302,15 @@ pub fn primitiveLocalVariables(rt: *Runtime, b_in: Value) Error!Value {
             // Hidden locals the compiler adds aren't Ruby's to see.
             if (text.len == 0 or !(std.ascii.isLower(text[0]) or text[0] == '_' or text[0] >= 0x80)) continue;
             if (Compiler.isNumberedParam(text)) continue;
-            _ = try RArray.arrayPush(rt, ary.get(), Value.fromSymbolId(id));
+            const sym = Value.fromSymbolId(id);
+            var seen = false;
+            for (ary.get().cast(RArray).slice()) |existing| {
+                if (existing.raw() == sym.raw()) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) _ = try RArray.arrayPush(rt, ary.get(), sym);
         }
         if (!code.get().isLayout(.block)) break;
         const next = rt.vm.outerLevel(code.get()) orelse break;

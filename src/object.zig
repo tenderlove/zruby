@@ -1291,6 +1291,16 @@ pub const RObject = struct {
         try rt.defineEntry(rt.mKernel, try rt.intern("public_send"), .{ .frame_special = .{ .kind = .public_send, .arity = -1, .lock = .frozen } }, .public);
         try rt.defineFrameSpecialFrozenMethod(rt.mKernel, "block_given?", .block_given, 0);
         try rt.defineFrameSpecialFrozenMethod(rt.mKernel, "binding", .binding, 0);
+        {
+            const scope = rt.newScope();
+            defer scope.release();
+            const sclass = scope.holdRef(try rt.singletonClassOf(rt.mKernel));
+            inline for (.{ "block_given?", "binding" }) |name| {
+                const id = try rt.intern(name);
+                const entry = rt.findInstanceMethod(rt.mKernel, id).?;
+                try rt.defineEntry(sclass.get(), id, .{ .existing = .{ .def = entry.cast(RMethod).def, .lock = .frozen } }, .public);
+            }
+        }
         try rt.defineFrozenMethod(rt.cBasicObject, "==", objEqual);
         try rt.defineFrozenMethod(rt.cBasicObject, "equal?", objEqual);
         try rt.defineFrozenMethod(rt.cBasicObject, "__id__", objObjectId);

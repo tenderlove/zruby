@@ -1,6 +1,0 @@
-fails:Kernel#local_variables is a private method
-fails:Kernel#local_variables contains locals as they are added
-fails:Kernel#local_variables is accessible from bindings
-fails:Kernel#local_variables is accessible in eval
-fails:Kernel#local_variables includes only unique variable names
-fails:Kernel.local_variables is a public method

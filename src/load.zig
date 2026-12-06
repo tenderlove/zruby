@@ -6,6 +6,7 @@ const Error = runtime.Error;
 const Value = @import("value.zig").Value;
 const RString = @import("string.zig").RString;
 const Compiler = @import("frontend/compiler.zig").Compiler;
+const RISeq = @import("iseq.zig").RISeq;
 const RArray = @import("array.zig").RArray;
 const io = @import("io.zig");
 
@@ -40,6 +41,11 @@ pub fn builtinLoadFile(rt: *Runtime, path_arg: Value) Error!Value {
         error.RubyException => return error.RubyException,
         else => return rt.raisef(rt.eScriptError, "cannot compile {s} ({t})", .{ path, err }),
     });
+    if (std.Io.Dir.cwd().realPathFileAlloc(rt.io, path, rt.mem)) |real| {
+        defer rt.mem.free(real);
+        const abs_id = try rt.intern(real);
+        iseq.get().cast(RISeq).setAbsolutePathTree(abs_id);
+    } else |_| {}
     _ = try runTopLevel(rt, iseq.get());
     return .qtrue;
 }

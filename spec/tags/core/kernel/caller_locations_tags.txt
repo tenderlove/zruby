@@ -1,1 +1,0 @@
-fails:Kernel#caller_locations does not include core library methods defined in Ruby

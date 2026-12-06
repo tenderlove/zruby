@@ -11,6 +11,7 @@ const RString = @import("string.zig").RString;
 const RArray = @import("array.zig").RArray;
 const ArrayBuffer = @import("array.zig").ArrayBuffer;
 const RISeq = @import("iseq.zig").RISeq;
+const RMethod = @import("method.zig").RMethod;
 const SymbolTable = @import("symbol.zig").SymbolTable;
 
 pub const RException = struct {
@@ -170,9 +171,17 @@ pub const RException = struct {
             const pos = iseq.positionAt(pc);
             const path_slice = if (pos) |p| rt.shared.symbols.nameOf(p.path) else "?";
             const lineno: i64 = if (pos) |p| @intCast(p.line) else 0;
-            const base_label_slice = iseqBaseLabel(&rt.shared.symbols, iseq);
+            const base_label_slice = if (owner_v.isLayout(.method))
+                rt.shared.symbols.nameOf(owner_v.cast(RMethod).name)
+            else
+                iseqBaseLabel(&rt.shared.symbols, iseq);
             label_buf.clearRetainingCapacity();
-            writeIseqLabel(&label_buf.writer, &rt.shared.symbols, iseq, owner_v) catch return error.OutOfMemory;
+            if (owner_v.isLayout(.method)) {
+                const m = owner_v.cast(RMethod);
+                writeQualifiedName(&label_buf.writer, rt.shared.symbols.nameOf(m.name), m.backtraceOwner()) catch return error.OutOfMemory;
+            } else {
+                writeIseqLabel(&label_buf.writer, &rt.shared.symbols, iseq, owner_v) catch return error.OutOfMemory;
+            }
 
             const path_str = try rt.newString(path_slice);
             out.ptr().pushPresized(rt.heap, path_str);
@@ -284,7 +293,12 @@ pub const RException = struct {
         } else {
             try w.writeAll("?:in '");
         }
-        try writeIseqLabel(w, syms, iseq, owner_v);
+        if (owner_v.isLayout(.method)) {
+            const m = owner_v.cast(RMethod);
+            try writeQualifiedName(w, syms.nameOf(m.name), m.backtraceOwner());
+        } else {
+            try writeIseqLabel(w, syms, iseq, owner_v);
+        }
         try w.writeByte('\'');
     }
 

@@ -1372,6 +1372,49 @@ pub const Runtime = struct {
         bridge.onGlobalSet(self, id, held.get());
     }
 
+    pub fn primitiveGlobalVariables(self: *Runtime) Error!Value {
+        var ids: std.ArrayList(SymbolId) = .empty;
+        defer ids.deinit(self.mem);
+
+        const Collector = struct {
+            mem: std.mem.Allocator,
+            list: *std.ArrayList(SymbolId),
+            err: ?error{OutOfMemory} = null,
+
+            fn add(ctx: *@This(), id: SymbolId) void {
+                if (ctx.err != null) return;
+                for (ctx.list.items) |existing| {
+                    if (existing == id) return;
+                }
+                ctx.list.append(ctx.mem, id) catch |e| {
+                    ctx.err = e;
+                };
+            }
+        };
+
+        var collector: Collector = .{ .mem = self.mem, .list = &ids };
+        const shared_tbl = @atomicLoad(Value, &self.shared.global_variables, .acquire);
+        if (shared_tbl.isHeapObject()) shared_tbl.cast(IdTable).forEachKey(&collector, Collector.add);
+        if (self.ractor_id != 0 and self.ractor_globals.isHeapObject()) {
+            self.ractor_globals.cast(IdTable).forEachKey(&collector, Collector.add);
+        }
+        if (collector.err) |e| return e;
+
+        collector.add(self.id_last_status);
+        inline for (.{ "$!", "$~" }) |name| {
+            collector.add(try self.intern(name));
+        }
+        for (global_aliases.keys()) |name| {
+            collector.add(try self.intern(name));
+        }
+        if (collector.err) |e| return e;
+
+        const ary = try RArray.init(self, ids.items.len, self.cArray);
+        const a = ary.cast(RArray);
+        for (ids.items) |id| a.pushPresized(self.heap, Value.fromSymbolId(id));
+        return ary;
+    }
+
     /// `Primitive.rb_gvar_check(name, val)`: what assigning `val` to the special
     /// global `name` stores. Raises the way Ruby's setter for it does.
     pub fn primitiveGvarCheck(self: *Runtime, name: Value, val: Value) Error!Value {

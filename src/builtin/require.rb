@@ -134,6 +134,9 @@ module Kernel
   # @frozen
   #: () -> String?
   def __dir__
-    File.dirname(Primitive.rb_caller_iseq.path)
+    iseq = Primitive.rb_caller_iseq
+    path = iseq&.absolute_path
+    path.nil? ? nil : File.dirname(path)
   end
+  module_function :__dir__
 end

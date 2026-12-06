@@ -761,7 +761,7 @@ pub const VM = struct {
     /// this `eval` claims, is passed on to the caller.
     inline fn intoHandler(self: *VM, err: Error, at: Cursor, entry_sp: usize) Error!void {
         if (err != error.RubyException) return err;
-        if (self.throwTarget() == null) self.captureBacktrace(at.fp.*, at.pc.*) catch {};
+        if (self.throwTarget() == null) self.captureBacktrace(at.fp.*, at.pc.*, .qnil) catch {};
         const landing = switch (self.unwind(at.fp.*, at.pc.*, entry_sp) orelse return error.RubyException) {
             .pad => |pad| pad,
             .leave => |done| {
@@ -833,18 +833,22 @@ pub const VM = struct {
     fn declaredMismatch(self: *VM, val: Value, atoms: object.TypeSet.Bits, class: ?Value, arg: ?shape_mod.BoundType, fp: usize, pc: usize) Error {
         const err = if (arg) |a| shape_mod.raiseBoundTypeMismatch(self.rt, val, atoms, class, a) else self.rt.raiseDeclaredMismatch(val, atoms, class);
         if (err != error.RubyException) return err;
-        self.captureBacktrace(fp, pc) catch {};
+        self.captureBacktrace(fp, pc, .qnil) catch {};
         return self.rt.raiseFatal();
     }
 
     /// A fatal error's carrier has a backtrace of its own, so this fills in the
     /// exception it carries, as one raised from a native method has none yet.
-    fn captureBacktrace(self: *VM, fp0: usize, pc0: usize) !void {
+    fn captureBacktrace(self: *VM, fp0: usize, pc0: usize, extra_v: Value) !void {
         const skip = self.ec.skip_backtrace_frame;
         self.ec.skip_backtrace_frame = false;
         const target = self.rt.unwrapFatal(self.ec.errinfo);
         if (!self.rt.isExceptionInstance(target)) return;
         if (!target.cast(RException).backtrace.isNil()) return;
+
+        const scope = self.rt.newScope();
+        defer scope.release();
+        const extra = scope.holdRef(extra_v);
 
         var start_fp = fp0;
         var start_pc = pc0;
@@ -858,7 +862,7 @@ pub const VM = struct {
         }
 
         // Count frames
-        var count: usize = 0;
+        var count: usize = if (extra.get().isHeapObject()) 1 else 0;
         var f = start_fp;
         while (true) {
             count += 1;
@@ -877,6 +881,19 @@ pub const VM = struct {
 
         // Then fill in the backtrace
         var i: usize = 0;
+        if (extra.get().isHeapObject()) {
+            const code = self.ec.stack[start_fp + frame_method];
+            const iseq = method_mod.codeIseq(code);
+            const node_id: u32 = if (iseq.isHeapObject())
+                iseq.cast(RISeq).nodeAt(start_pc) orelse 0
+            else
+                0;
+            self.rt.heap.writeRef(buf, &slots[0], iseq);
+            self.rt.heap.writeRef(buf, &slots[1], Value.fromInt(@intCast(start_pc)));
+            self.rt.heap.writeRef(buf, &slots[2], Value.fromInt(@intCast(node_id)));
+            self.rt.heap.writeRef(buf, &slots[3], extra.get());
+            i += RException.frame_stride;
+        }
         f = start_fp;
         var pc = start_pc;
         while (true) {
@@ -3065,14 +3082,28 @@ pub const VM = struct {
                     const public_only = def.kind == .public_send;
                     if (cc.given == 0) {
                         self.ec.sp = cc.sp;
+                        const scope = self.rt.newScope();
+                        defer scope.release();
+                        const held_target = scope.holdRef(target);
                         const err = self.rt.raiseArityAtLeast(0, 1);
+                        if (public_only and err == error.RubyException) {
+                            self.captureBacktrace(fp, pc, held_target.get()) catch {};
+                        }
                         try self.intoHandler(err, cursor, entry_sp);
                         continue :vm v.step(publish, pc);
                     }
                     self.ec.sp = cc.sp;
-                    const target_id = self.rt.nameArgToId(cc.get(0)) catch |err| {
-                        try self.intoHandler(err, cursor, entry_sp);
-                        continue :vm v.step(publish, pc);
+                    const target_id = blk: {
+                        const scope = self.rt.newScope();
+                        defer scope.release();
+                        const held_target = scope.holdRef(target);
+                        break :blk self.rt.nameArgToId(cc.get(0)) catch |err| {
+                            if (public_only and err == error.RubyException) {
+                                self.captureBacktrace(fp, pc, held_target.get()) catch {};
+                            }
+                            try self.intoHandler(err, cursor, entry_sp);
+                            continue :vm v.step(publish, pc);
+                        };
                     };
                     v.reload();
                     info = CallInfo.fromValue(v.iseq.callInfoSlice()[x.ci]);
@@ -3303,8 +3334,10 @@ pub const VM = struct {
                         self.ec.sp = sp;
                         self.ec.fp = fp;
                         const iseq = method_mod.codeIseq(self.ec.stack[fp + frame_method]).cast(RISeq);
-                        const direct = info.name == self.rt.id_binding and info.flags.self_call and iseq.locals_escape;
-                        const made = if (direct) eval_mod.frameBinding(self.rt, regs[lir.arg(0)], fp) else self.rt.raiseLocalsEscape("binding");
+                        const self_call = info.name == self.rt.id_binding and info.flags.self_call and iseq.locals_escape;
+                        const kernel_call = info.name == self.rt.id_binding and regs[lir.arg(0)] == self.rt.mKernel and iseq.locals_escape;
+                        const self_v = if (kernel_call) self.ec.stack[fp + frame_self] else regs[lir.arg(0)];
+                        const made = if (self_call or kernel_call) eval_mod.frameBinding(self.rt, self_v, fp) else self.rt.raiseLocalsEscape("binding");
                         const result = made catch |err| {
                             try self.intoHandler(err, cursor, entry_sp);
                             continue :vm v.step(publish, pc);
