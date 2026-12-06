@@ -187,7 +187,7 @@ module Kernel
   # @frozen
   #: () { (*untyped) -> untyped } -> untyped
   def lambda
-    Primitive.rb_block_lambda
+    Primitive.rb_block_lambda true
   end
 
   # @frozen

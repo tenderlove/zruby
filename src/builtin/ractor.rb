@@ -230,6 +230,31 @@ class Ractor
   end
 
   # @frozen
+  #: (?self: untyped) { (*untyped) -> untyped } -> Proc
+  def self.shareable_proc self: nil, &block
+    raise ArgumentError, "tried to create Proc object without a block" unless block
+    __shareable_proc block, binding.local_variable_get(:self)
+  end
+
+  # No `&block` parameter: binding one would turn a literal block into a Proc
+  # before the primitive could tell the two apart.
+  # @frozen
+  #: (?self: untyped) { (*untyped) -> untyped } -> Proc
+  def self.shareable_lambda self: nil
+    __shareable_proc Primitive.rb_block_lambda(false), binding.local_variable_get(:self)
+  end
+
+  # @frozen
+  #: (Proc, untyped) -> Proc
+  def self.__shareable_proc pr, receiver
+    raise Ractor::IsolationError, "self should be shareable: #{receiver}" unless shareable?(receiver)
+    pr = Primitive.rb_proc_rebind(pr, receiver)
+    __make_proc_shareable pr
+    pr
+  end
+  private_class_method :__shareable_proc
+
+  # @frozen
   #: (Proc) -> void
   def self.__make_proc_shareable pr
     raise RuntimeError, "not supported yet" if Primitive.rb_getiv(pr, :__method__)

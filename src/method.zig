@@ -883,11 +883,16 @@ pub fn primitiveSetEndProc(rt: *Runtime, blk: Value) Error!Value {
     return rt.setEndProc(blk);
 }
 
-pub fn primitiveBlockLambda(rt: *Runtime) Error!Value {
+/// `Primitive.rb_block_lambda(strict)`: the method's block as a lambda. A Proc
+/// passed with `&` raises when `strict`, and is returned as it is otherwise.
+pub fn primitiveBlockLambda(rt: *Runtime, strict: Value) Error!Value {
     const blk = rt.vm.methodBlock();
     if (!blk.isLayout(.block)) return rt.raiseWith(rt.eArgumentError, "tried to create Proc object without a block");
     if (blk.cast(RBlock).isLambda()) return blk;
-    if (blk.cast(RBlock).isProc()) return rt.raiseWith(rt.eArgumentError, "the lambda method requires a literal block");
+    if (blk.cast(RBlock).isProc()) {
+        if (!strict.isTruthy()) return blk;
+        return rt.raiseWith(rt.eArgumentError, "the lambda method requires a literal block");
+    }
     const reified = try rt.vm.reifyBlock(blk);
     reified.cast(RBlock).markLambda();
     return reified;

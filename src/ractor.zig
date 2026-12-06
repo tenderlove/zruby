@@ -465,6 +465,11 @@ pub fn primitiveProcIsolate(rt: *Runtime, blk: Value) Error!Value {
     return rebind(rt, blk, Value.qnil, true);
 }
 
+/// `Primitive.rb_proc_rebind(proc, self)`: a copy of `proc` with `self` swapped.
+pub fn primitiveProcRebind(rt: *Runtime, blk: Value, self_v: Value) Error!Value {
+    return rebind(rt, blk, self_v, false);
+}
+
 /// Raises unless the block's code reaches nothing outside itself: no outer local,
 /// no `yield` to the method's block, and no instance variables of its own.
 fn checkIsolated(rt: *Runtime, blk: Value) Error!void {
@@ -1323,6 +1328,38 @@ test "make_shareable takes a Proc's outer locals along only when they're shareab
             "\"cannot make a shareable Proc because the outer variable 'r' may be reassigned.\", " ++
             "\"can not make a Proc shareable because it accesses outer variables (w).\", " ++
             "\"Proc's self is not shareable: #<Proc:0x0>\", \"X\", 2, false]",
+        out.cast(@import("string.zig").RString).slice(),
+    );
+}
+
+test "shareable_proc and shareable_lambda copy the block with a shareable self" {
+    const mem = testing.allocator;
+    const proc = try @import("process.zig").Process.init(mem);
+    defer proc.deinit(mem);
+    const out = try proc.evalString(mem,
+        \\t = ->(&b) { b.() rescue [$!.class, $!.message] }
+        \\a = 1
+        \\b = []
+        \\o = proc { a }
+        \\pr = Ractor.shareable_proc { a + 1 }
+        \\l = Ractor.shareable_lambda { |x| x * a }
+        \\[
+        \\  [Ractor.shareable?(pr), pr.lambda?, pr.call, self.frozen?],
+        \\  [Ractor.shareable?(l), l.lambda?, l.call(3)],
+        \\  Ractor.new(l) { |f| f.(4) }.value,
+        \\  Ractor.shareable_proc(self: 5) { self + a }.call,
+        \\  t.() { s = Ractor.shareable_proc(&o); [s.equal?(o), o.frozen?, s.call] },
+        \\  Ractor.shareable_lambda(&o).lambda?,
+        \\  t.() { Ractor.shareable_proc { b } },
+        \\  t.() { Ractor.shareable_proc(self: []) { 1 } },
+        \\  t.() { Ractor.shareable_lambda },
+        \\].inspect
+    );
+    try testing.expectEqualStrings(
+        "[[true, false, 2, false], [true, true, 3], 4, 6, [false, false, 1], false, " ++
+            "[Ractor::IsolationError, \"cannot make a shareable Proc because it can refer unshareable object [] from variable 'b'\"], " ++
+            "[Ractor::IsolationError, \"self should be shareable: []\"], " ++
+            "[ArgumentError, \"tried to create Proc object without a block\"]]",
         out.cast(@import("string.zig").RString).slice(),
     );
 }
