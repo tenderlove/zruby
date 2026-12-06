@@ -1149,14 +1149,54 @@ module Kernel
   # Parks this thread in the scheduler, so other threads run meanwhile. Returns the
   # whole seconds slept.
   # @frozen
-  #: (?Numeric?) -> Integer
-  def sleep duration = nil
-    unless duration.nil?
-      raise TypeError, "can't convert #{duration.class} into time interval" unless duration.is_a?(Numeric)
-      raise ArgumentError, "time interval must not be negative" if duration < 0
-    end
+  #: (*untyped) -> Integer
+  def sleep *args
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..1)" if args.size > 1
     start = Process.clock_gettime(Process::CLOCK_REALTIME, :second)
-    Primitive.rb_thread_sleep(duration.nil? ? nil : (duration * 1_000_000_000).to_i, false)
+    sched = Fiber.current_scheduler
+    if args.empty?
+      if sched
+        sched.kernel_sleep
+      else
+        Primitive.rb_thread_sleep(nil, false)
+      end
+      return Process.clock_gettime(Process::CLOCK_REALTIME, :second) - start
+    end
+
+    duration = args[0]
+    if duration.nil?
+      if sched
+        sched.kernel_sleep(nil)
+      else
+        Primitive.rb_thread_sleep(nil, false)
+      end
+      return Process.clock_gettime(Process::CLOCK_REALTIME, :second) - start
+    end
+
+    ns = sleep_duration_ns(duration)
+    if sched
+      sched.kernel_sleep(duration)
+    else
+      Primitive.rb_thread_sleep(ns, false)
+    end
     Process.clock_gettime(Process::CLOCK_REALTIME, :second) - start
   end
+
+  # @frozen
+  #: (untyped) -> Integer
+  def sleep_duration_ns duration
+    if duration.is_a?(Integer) || duration.is_a?(Float) || duration.is_a?(Rational)
+      raise ArgumentError, "time interval must not be negative" if duration < 0
+      return (duration * 1_000_000_000).to_i
+    end
+    if !duration.is_a?(String) && Primitive.rb_respond_to(duration, :divmod)
+      sec, subsec = duration.divmod(1)
+      raise ArgumentError, "time interval must not be negative" if sec < 0 || subsec < 0
+      return (sec * 1_000_000_000).to_i + (subsec * 1_000_000_000).to_i
+    end
+    raise TypeError, "can't convert #{duration.class} into time interval"
+  end
+
+  module_function :sleep
+  private :sleep_duration_ns
 end

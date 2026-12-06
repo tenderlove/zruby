@@ -481,6 +481,8 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
         \\-c, --check      Check syntax only: compile the program, print "Syntax OK", and exit.
         \\--enable-frozen-string-literal   String literals are frozen where no magic comment says.
         \\--disable-frozen-string-literal  String literals are mutable where no magic comment says.
+        \\--disable-gems                   Accepted for compatibility (RubyGems is not loaded).
+        \\--enable-gems                    Accepted for compatibility.
         \\
     ++ (if (profile)
         \\-o, --out <str>  Write a Firefox Profiler profile here instead of printing a table.

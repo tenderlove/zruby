@@ -4,6 +4,7 @@ class Fiber
   #: (?blocking: bool, ?storage: untyped) { (*untyped) -> untyped } -> void
   def initialize blocking: false, storage: true, &block
     ::Kernel.raise ArgumentError, "tried to create Proc object without a block" if block.nil?
+    @blocking_depth = blocking ? 1 : 0
     @storage = if storage.equal?(true)
       inherited = Primitive.send(Fiber.current, :storage_hash)
       inherited.nil? ? nil : {}.merge!(inherited)
@@ -117,7 +118,56 @@ class Fiber
   # @frozen
   #: () -> bool
   def blocking?
-    false
+    blocking_depth > 0
+  end
+
+  # @frozen
+  #: () -> (Integer | false)
+  def self.blocking?
+    d = Primitive.send(Fiber.current, :blocking_depth)
+    d > 0 ? d : false
+  end
+
+  # @frozen
+  #: () { (Fiber) -> untyped } -> untyped
+  def self.blocking
+    f = Fiber.current
+    prev = Primitive.send(f, :blocking_depth)
+    Primitive.send(f, :blocking_depth=, prev + 1)
+    begin
+      yield f
+    ensure
+      Primitive.send(f, :blocking_depth=, prev)
+    end
+  end
+
+  # @frozen
+  #: () -> untyped
+  def self.scheduler
+    Primitive.rb_getiv(Thread.current, :__fiber_scheduler__)
+  end
+
+  # @frozen
+  #: () -> untyped
+  def self.current_scheduler
+    Fiber.current.blocking? ? nil : scheduler
+  end
+
+  # @frozen
+  #: (untyped) -> untyped
+  def self.set_scheduler scheduler
+    prev = Primitive.rb_getiv(Thread.current, :__fiber_scheduler__)
+    if scheduler.nil?
+      Primitive.rb_setiv(Thread.current, :__fiber_scheduler__, nil)
+      prev.close if !prev.nil? && prev.respond_to?(:close)
+      return nil
+    end
+    [:block, :unblock, :kernel_sleep, :io_wait].each do |m|
+      ::Kernel.raise ArgumentError, "Scheduler must implement ##{m}" unless scheduler.respond_to?(m)
+    end
+    ::Kernel.raise ArgumentError, "Scheduler already set" unless prev.nil?
+    Primitive.rb_setiv(Thread.current, :__fiber_scheduler__, scheduler)
+    scheduler
   end
 
   # @frozen
@@ -172,6 +222,18 @@ class Fiber
   #: (Hash?) -> Hash?
   def storage_hash= value
     @storage = value
+  end
+
+  # @frozen
+  #: () -> Integer
+  def blocking_depth
+    @blocking_depth.nil? ? (Primitive.rb_fiber_root(self) ? 1 : 0) : @blocking_depth
+  end
+
+  # @frozen
+  #: (Integer) -> Integer
+  def blocking_depth= value
+    @blocking_depth = value
   end
 
   # @frozen

@@ -32,20 +32,143 @@ class Random
   end
 
   # @frozen
-  #: (?Integer) -> (Integer | Float)
-  def self.rand max = 0
-    if max == 0
-      Primitive.rb_random_real(Random, true)
-    elsif max.is_a?(Float)
-      Primitive.rb_random_real(Random, true) * max
-    else
-      raise ArgumentError, "invalid argument - #{max}" if max < 0
-      Primitive.rb_random_ulong_limited(Random, max - 1)
-    end
+  #: (*untyped) -> untyped
+  def self.rand *args
+    rand_random(Random, args)
   end
 
   class << self
     private
+
+    # @frozen
+    #: (untyped) -> Integer?
+    def check_to_int v
+      return v if v.is_a?(Integer)
+      return nil unless Primitive.rb_respond_to(v, :to_int)
+      res = v.to_int
+      raise TypeError, "can't convert #{v.class} to Integer (#{v.class}#to_int gives #{res.class})" unless res.is_a?(Integer)
+      res
+    end
+
+    # @frozen
+    #: (untyped) -> Float?
+    def check_to_float v
+      return v if v.is_a?(Float)
+      return nil unless v.is_a?(Numeric)
+      return nil unless Primitive.rb_respond_to(v, :to_f)
+      res = v.to_f
+      raise TypeError, "can't convert #{v.class} to Float (#{v.class}#to_f gives #{res.class})" unless res.is_a?(Float)
+      res
+    end
+
+    # @frozen
+    #: (untyped, Integer, bool) -> Integer?
+    def rand_int rng, vmax, restrictive
+      return nil if vmax == 0
+      if vmax < 0
+        return nil if restrictive
+        vmax = -vmax
+      end
+      Primitive.rb_random_ulong_limited(rng, vmax - 1)
+    end
+
+    # @frozen
+    #: (untyped, untyped) -> untyped
+    def rand_range rng, range
+      return false unless range.is_a?(Range)
+      beg = range.begin
+      fin = range.end
+      excl = range.exclude_end?
+      raise Errno::EDOM if beg.nil? || fin.nil?
+      return false unless Primitive.rb_respond_to(fin, :-)
+      vmax = fin - beg
+      v = nil
+
+      int_v = vmax.is_a?(Float) ? nil : check_to_int(vmax)
+      if !int_v.nil?
+        max = excl ? int_v - 1 : int_v
+        v = Primitive.rb_random_ulong_limited(rng, max) if max >= 0
+      else
+        float_v = check_to_float(vmax)
+        if !float_v.nil?
+          raise Errno::EDOM if float_v.nan?
+          if float_v.infinite?
+            min_h = beg.to_f / 2.0
+            max_h = fin.to_f / 2.0
+            raise Errno::EDOM unless min_h.finite? && max_h.finite?
+            mid = max_h + min_h
+            span = max_h - min_h
+            if span > 0.0
+              r = Primitive.rb_random_real(rng, excl)
+              return ((r - 0.5) * span) * 2.0 + mid
+            end
+          elsif float_v > 0.0
+            v = Primitive.rb_random_real(rng, excl) * float_v
+          elsif float_v == 0.0 && !excl
+            v = 0.0
+          end
+        end
+      end
+
+      return nil if v.nil?
+      return beg + v if beg.is_a?(Integer) && v.is_a?(Integer)
+      if v.is_a?(Float)
+        f = check_to_float(beg)
+        return f + v unless f.nil?
+      end
+      beg + v
+    end
+
+    # @frozen
+    #: (untyped, Array) -> untyped
+    def rand_random rng, args
+      raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..1)" if args.size > 1
+      return Primitive.rb_random_real(rng, true) if args.empty?
+      vmax = args[0]
+      raise ArgumentError, "invalid argument - #{vmax}" if vmax.nil?
+
+      unless vmax.is_a?(Float)
+        int_v = check_to_int(vmax)
+        unless int_v.nil?
+          v = rand_int(rng, int_v, true)
+          raise ArgumentError, "invalid argument - #{vmax}" if v.nil?
+          return v
+        end
+      end
+
+      float_v = check_to_float(vmax)
+      unless float_v.nil?
+        raise Errno::EDOM unless float_v.finite?
+        raise ArgumentError, "invalid argument - #{vmax}" if float_v < 0.0
+        r = Primitive.rb_random_real(rng, true)
+        return float_v > 0.0 ? r * float_v : r
+      end
+
+      v = rand_range(rng, vmax)
+      if v.equal?(false)
+        to_seed(vmax)
+      elsif v.nil?
+        raise ArgumentError, "invalid argument - #{vmax}"
+      end
+      v
+    end
+
+    # @frozen
+    #: (Array) -> untyped
+    def kernel_rand args
+      raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..1)" if args.size > 1
+      if !args.empty? && !args[0].nil?
+        vmax = args[0]
+        v = rand_range(Random, vmax)
+        return v unless v.equal?(false)
+        int_v = to_seed(vmax)
+        if int_v != 0
+          v = rand_int(Random, int_v, false)
+          return v unless v.nil?
+        end
+      end
+      Primitive.rb_random_real(Random, true)
+    end
 
     # @frozen
     #: () -> Integer
@@ -91,6 +214,12 @@ class Random
   end
 
   # @frozen
+  #: (*untyped) -> untyped
+  def rand *args
+    Random.__send__(:rand_random, self, args)
+  end
+
+  # @frozen
   #: (untyped) -> String
   def bytes n
     Primitive.rb_random_bytes(self, Primitive.coerce_to(n, :long))
@@ -128,9 +257,9 @@ end
 
 module Kernel
   # @frozen
-  #: (?Integer) -> (Integer | Float)
-  def rand max = 0
-    Random.rand max
+  #: (*untyped) -> untyped
+  def rand *args
+    Random.__send__(:kernel_rand, args)
   end
 
   # @frozen
@@ -138,4 +267,6 @@ module Kernel
   def srand seed = Random.new_seed
     Random.srand seed
   end
+
+  module_function :rand, :srand
 end
