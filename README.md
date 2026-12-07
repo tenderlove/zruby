@@ -55,8 +55,8 @@ Build out the middle-end optimizations that both AOT and JIT code generation dep
 Move from single-method bytecode interpretation to native code generation optimized for large Ruby apps:
 
 * **Large compilation units / closed-world compilation** ([#22](https://github.com/tenderlove/zruby/issues/22)): Compile an entire gem or a whole application as a single compilation unit, enabling cross-file inlining, devirtualization, and whole-hierarchy optimization across closed boundaries.
-* **Ahead-of-Time (AOT) compilation**: Compile closed, statically-known, and typed code directly to native machine code (or precompiled ISeqs) ahead of execution, paired with an ISeq compile cache ([#20](https://github.com/tenderlove/zruby/issues/20)) and stand-alone binary distribution ([#21](https://github.com/tenderlove/zruby/issues/21)).
-* **Speculative JIT**: Compile dynamic and unannotated code that remains interpreted at runtime using profiling feedback and speculation, targeting maximum steady-state throughput rather than minimal memory footprint.
+* **Ahead-of-Time (AOT) compilation** ([#25](https://github.com/tenderlove/zruby/issues/25)): Compile closed, statically-known, and typed code directly to native machine code (or precompiled ISeqs) ahead of execution, paired with an ISeq compile cache ([#20](https://github.com/tenderlove/zruby/issues/20)) and stand-alone binary distribution ([#21](https://github.com/tenderlove/zruby/issues/21)).
+* **Speculative JIT** ([#26](https://github.com/tenderlove/zruby/issues/26)): Compile dynamic and unannotated code that remains interpreted at runtime using profiling feedback and speculation, targeting maximum steady-state throughput rather than minimal memory footprint.
 
 ### Phase 4: Ecosystem & runtime polish
 
