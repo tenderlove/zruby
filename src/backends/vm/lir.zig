@@ -97,6 +97,29 @@ pub const Immediate = union(enum) {
             .method => |n| other == .method and std.mem.eql(u8, other.method, n),
         };
     }
+
+    pub fn hash(self: Immediate) u64 {
+        var h = std.hash.Wyhash.init(@intFromEnum(std.meta.activeTag(self)));
+        switch (self) {
+            .imm => |v| h.update(std.mem.asBytes(&v)),
+            .str => |b| h.update(b.bytes),
+            .big => |b| h.update(std.mem.sliceAsBytes(b.digits)),
+            .float => |d| h.update(std.mem.asBytes(&d)),
+            .encoding => |e| h.update(std.mem.asBytes(&e)),
+            .regexp => |r| h.update(r.bytes),
+            .class, .method => |n| h.update(n),
+        }
+        return h.final();
+    }
+
+    pub const HashContext = struct {
+        pub fn hash(_: HashContext, k: Immediate) u64 {
+            return k.hash();
+        }
+        pub fn eql(_: HashContext, a: Immediate, b: Immediate) bool {
+            return a.eql(b);
+        }
+    };
 };
 
 pub const CmpKind = enum { lt, lte, gt, gte };
