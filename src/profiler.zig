@@ -1105,7 +1105,7 @@ test "ZRuby::Profiler.run returns a Firefox profile whose samples resolve to the
     const json = try proc.evalString(mem,
         \\def spin
         \\  i = 0
-        \\  i += 1 while i < 300_000
+        \\  i += 1 while i < 5_000_000
         \\end
         \\def outer = spin
         \\ZRuby::Profiler.run(interval: 200) { outer }
@@ -1163,7 +1163,7 @@ test "writeTop ranks methods by self samples, counting only running threads" {
     _ = try proc.evalString(mem,
         \\def spin
         \\  i = 0
-        \\  i += 1 while i < 300_000
+        \\  i += 1 while i < 5_000_000
         \\end
         \\def outer = spin
     );
