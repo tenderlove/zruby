@@ -154,7 +154,7 @@ fn takesName(name: []const u8) bool {
 pub fn plainSymbol(s: []const u8) bool {
     if (s.len == 0) return false;
     const yes = c.PM_STRING_QUERY_TRUE;
-    if (c.pm_string_query_method_name(s.ptr, s.len, "UTF-8") == yes) return true;
+    if (c.pm_string_query_method_name(s.ptr, s.len, "UTF-8", "UTF-8".len, null, 0) == yes) return true;
     // `$!`, `$0`, `$~`: the special globals.
     if (s.len == 2 and s[0] == '$' and std.mem.indexOfScalar(u8, "!@~=/\\,;.<>_0*$?:\"&`'+", s[1]) != null) return true;
     if (s.len >= 2 and s[0] == '$' and std.ascii.isDigit(s[1])) {
@@ -163,8 +163,8 @@ pub fn plainSymbol(s: []const u8) bool {
     }
     if (s[0] == '@' or s[0] == '$') {
         const rest = std.mem.trimStart(u8, s, "@$");
-        return (rest.len > 0 and c.pm_string_query_local(rest.ptr, rest.len, "UTF-8") == yes) or
-            (rest.len > 0 and c.pm_string_query_constant(rest.ptr, rest.len, "UTF-8") == yes);
+        return (rest.len > 0 and c.pm_string_query_local(rest.ptr, rest.len, "UTF-8", "UTF-8".len, null, 0) == yes) or
+            (rest.len > 0 and c.pm_string_query_constant(rest.ptr, rest.len, "UTF-8", "UTF-8".len, null, 0) == yes);
     }
     return false;
 }

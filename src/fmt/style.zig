@@ -704,7 +704,7 @@ fn returnArray(t: *Tree, ret: *Node, args: *Node) !void {
 
 /// Whether `name` is a Ruby keyword, by Prism.
 pub fn isKeyword(name: []const u8) bool {
-    return c.pm_string_query_keyword(name.ptr, name.len, "UTF-8") == c.PM_STRING_QUERY_TRUE;
+    return c.pm_string_query_keyword(name.ptr, name.len, "UTF-8", "UTF-8".len, null, 0) == c.PM_STRING_QUERY_TRUE;
 }
 
 /// `self.foo` → `foo`, unless `foo` is a local, a keyword, a setter or an
