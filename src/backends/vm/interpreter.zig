@@ -5057,6 +5057,8 @@ const Pools = struct {
     mem: std.mem.Allocator,
     pairs: std.ArrayList(Pair) = .empty,
     consts: std.ArrayList(lir.Immediate) = .empty,
+    /// Where each `constIndex` value sits in `consts`.
+    const_index: std.HashMapUnmanaged(lir.Immediate, u16, lir.Immediate.HashContext, std.hash_map.default_max_load_percentage) = .empty,
     symbols: std.ArrayList([]const u8) = .empty,
     call_infos: std.ArrayList(CallInfoEntry) = .empty,
 
@@ -5069,21 +5071,21 @@ const Pools = struct {
     fn deinit(self: *Pools) void {
         self.pairs.deinit(self.mem);
         self.consts.deinit(self.mem);
+        self.const_index.deinit(self.mem);
         self.symbols.deinit(self.mem);
         self.call_infos.deinit(self.mem);
     }
 
-    /// Append-if-absent, linear. Dedup matters — the swap fixture loads `0` three
-    /// times — and the tables are small enough that a hash map is more code and more
-    /// allocation than the scan it replaces.
+    /// Append-if-absent. Dedup matters: the swap fixture loads `0` three times.
     fn constIndex(self: *Pools, val: lir.Immediate) !u16 {
         std.debug.assert(val != .imm or !val.imm.isHeapObject());
-        for (self.consts.items, 0..) |k, i| {
-            if (k.eql(val)) return @intCast(i);
-        }
+        const slot = try self.const_index.getOrPut(self.mem, val);
+        if (slot.found_existing) return slot.value_ptr.*;
+        errdefer self.const_index.removeByPtr(slot.key_ptr);
         if (self.consts.items.len == std.math.maxInt(u16)) return error.TooManyConstants;
         try self.consts.append(self.mem, val);
-        return @intCast(self.consts.items.len - 1);
+        slot.value_ptr.* = @intCast(self.consts.items.len - 1);
+        return slot.value_ptr.*;
     }
 
     /// A bound site's class and method, as two adjacent entries so the method's slot can
