@@ -1,6 +1,6 @@
 # C Extension Support and Stable Handle Design
 
-> **Status: PROTOTYPED ON WORKTREE `cext`**. Tested against normal C extensions and `strlen`.
+> **Status: Experimental, landed on `main`.** Supports real C extensions compiled via `mkmf` / `extconf.rb` against ZRuby's headers (`zig-out/include/zruby-4.1.0`).
 
 ## Problem
 
@@ -87,42 +87,20 @@ On macOS (Darwin), dynamically loaded `.bundle` libraries resolve symbols agains
 
 ---
 
-## Roadmap: From Prototype to "Good Enough to Use"
+## Implemented C-API Surface
 
-To run real C extensions like `stringio` (required for `minitest`), the remaining work is divided into these concrete items:
+`src/capi/bridge.zig` and `src/capi/c_bridge.c` export 330+ C-API entry points alongside `src/capi/include/ruby.h` and standard `ruby/*.h` shim headers (`encoding.h`, `intern.h`, `io.h`, `ractor.h`, `st.h`, `thread.h`, etc.):
 
-### 1. `TypedData` / Data Wrapping (`TypedData_Wrap_Struct` & `Data_Wrap_Struct`)
-Almost all real gems wrap C structs in Ruby objects:
-- `rb_data_type_t`: Struct holding `wrap_struct_name`, `function.dmark`, `function.dfree`, `function.dsize`, and flags.
-- `TypedData_Wrap_Struct` / `TypedData_Make_Struct` / `Data_Wrap_Struct`: Allocates an `RData` Ruby object holding the C pointer and type definition.
-- `rb_check_typeddata` / `rb_check_datatype` / `RTYPEDDATA_DATA`: Validates and extracts the C struct pointer.
-- **GC Integration**:
-  - During GC heap tracing, when visiting an `RData` object, invoke `dmark(ptr)` so it calls `rb_gc_mark` on any nested `VALUE`s inside the C struct.
-  - During GC object sweeping / finalization, invoke `dfree(ptr)` to release the C struct.
+- **`TypedData` & `Data_Wrap_Struct`**: `rb_data_type_t`, `TypedData_Wrap_Struct` / `TypedData_Make_Struct` / `Data_Wrap_Struct`, `rb_check_typeddata`, `rb_typeddata_is_kind_of`, `rb_typeddata_inherited_p`, with full GC `dmark` tracing and `dfree` finalization.
+- **Memory management**: `ruby_xmalloc`, `ruby_xmalloc2`, `ruby_xcalloc`, `ruby_xrealloc`, `ruby_xrealloc2`, `ruby_xfree`, and the `ALLOC` / `ALLOC_N` / `xfree` macros.
+- **Argument parsing**: `rb_scan_args` and `rb_scan_args_kw`.
+- **Blocks, calls, and exceptions**: `rb_yield`, `rb_yield_values`, `rb_yield_values2`, `rb_yield_splat`, `rb_block_given_p`, `rb_block_proc`, `rb_funcall*`, `rb_call_super`, `rb_class_new_instance`, `rb_ensure`, and `rb_rescue`.
+- **String & encoding primitives**: `rb_enc_get`, `rb_enc_associate`, `rb_enc_find_index`, `rb_enc_check`, `rb_enc_compatible`, `rb_str_subseq`, `rb_str_buf_cat`, `rb_str_modify`, `rb_str_resize`, `rb_str_dup`, `rb_str_freeze`, etc. (subject to ZRuby's UTF-8 / Binary string encoding model).
+- **GC root registration**: `rb_gc_mark`, `rb_gc_mark_movable`, `rb_gc_location`, `rb_gc_register_mark_object`, `rb_gc_register_address` / `rb_global_variable`, and `rb_gc_unregister_address`.
+- **Build tooling**: `mkmf` and `rbconfig` support so `extconf.rb` can configure and generate a `Makefile` pointing at ZRuby's installed headers.
 
-### 2. C Memory Management (`ruby_xmalloc`, `ruby_xfree`, `ALLOC_N`)
-Extensions allocate their internal C structs using Ruby's wrappers:
-- Export `ruby_xmalloc`, `ruby_xcalloc`, `ruby_xrealloc`, `ruby_xfree`, `rb_xmalloc`, `rb_xfree`.
-- Provide macros `ALLOC(type)`, `ALLOC_N(type, n)`, `xfree(p)`.
+## Current Limitations
 
-### 3. Argument Parsing (`rb_scan_args`)
-Standard helper used across C extensions for optional, rest, and keyword arguments:
-- Implement `rb_scan_args(argc, argv, spec, ...)` supporting format strings like `"11:"`, `"01"`, `"2*"`.
-
-### 4. Yielding, Blocks, and Method Invocation
-- `rb_yield(val)`, `rb_yield_values(n, ...)`
-- `rb_block_given_p()`
-- `rb_call_super(argc, argv)`
-- `rb_class_new_instance(argc, argv, klass)`
-
-### 5. String & Encoding Primitives (Crucial for `stringio`)
-- **Encoding**: `rb_enc_get`, `rb_enc_associate`, `rb_enc_str_new`, `rb_utf8_encindex`, `rb_usascii_encoding`, `rb_enc_find_index`.
-- **String mutation**: `rb_str_subseq`, `rb_str_modify`, `rb_str_resize`, `rb_str_dup`, `rb_str_freeze`, `rb_str_buf_new`, `rb_str_buf_cat`.
-
-### 6. Address Registration List (`rb_gc_register_address`)
-- Maintain a dynamic array of registered addresses `std.ArrayList(*usize)`.
-- During `forEachRoot`, dereference `addr.*` and mark the handle slot (supporting globals assigned *after* registration).
-- `rb_gc_unregister_address` removes the address from the list.
-
-### 7. Builtins for `mkmf` / `extconf.rb`
-- Implement `Kernel#printf`, `Array#last`, `Array#flatten` so `extconf.rb` can run out of the box in ZRuby and produce a standard `Makefile`.
+- **Source compatibility only**: Extensions must be compiled against ZRuby's `ruby.h`; `.bundle`/`.so` binaries built for CRuby will not load, and extensions that reach directly into CRuby's internal struct layouts rather than using macros/functions are not supported.
+- **Incremental C-API coverage**: The C API is curated rather than exhaustive; less common CRuby C functions are added on demand as real extensions need them.
+- **FFI**: For calling plain C libraries without writing a C extension, native compiler-aware FFI (`ZRuby::FFI`) is planned separately ([#23](https://github.com/tenderlove/zruby/issues/23)).

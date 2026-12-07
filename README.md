@@ -18,7 +18,51 @@ My goal now is to write a Ruby implementation in Zig that makes language level t
 Don't expect ZRuby to be 100% compatible with CRuby.
 Expect it to be VERY compatible with commonly used code and idioms, and incompatible with rarely used features.
 
-ZRuby is slower than CRuby today, but I plan on making it faster over time!
+ZRuby is slower than CRuby today, but the goal is high speed on large Ruby applications — combining ahead-of-time (AOT) compilation over large compilation units with a speculative JIT for dynamic code.
+
+## Roadmap
+
+### Where ZRuby is today
+
+ZRuby already runs a substantial subset of Ruby 4.1:
+
+* **Compiler & VM**: Prism AST to SSA HIR with type lattice, constant folding, linear-scan register allocation, LIR, a register bytecode interpreter, and an LIR-to-HIR lifter.
+* **Memory & Concurrency**: Two moving garbage collectors (a Zig semi-space collector for testing and [MMTk](https://www.mmtk.io)), green threads with non-blocking IO (kqueue/epoll), and Ractors for true CPU parallelism.
+* **Static Guarantees**: Enforced RBS type annotations (methods, instance variables, and generic `Array`/`Hash`), sealed builtins, and `# @frozen` / `# @final` directives on methods and classes.
+* **Extensions & Tooling**: Experimental C extension support (`ruby.h` + `mkmf`), built-in `zruby fmt` formatter, and a sampling profiler (`zruby profile`) with Firefox Profiler export.
+* **Test Coverage**: CRuby's bootstrap suite (`btest`) passes with 7 known failures, and ~2,970 of ~3,790 `ruby/spec` files run in CI.
+
+### Phase 1: Compatibility for large Ruby applications
+
+Get real-world Ruby applications, gems, and test suites running reliably:
+
+* Burn down remaining `ruby/spec` failures and exclusions ([#2](https://github.com/tenderlove/zruby/issues/2)) and stand up CRuby's `test-all` harness ([#12](https://github.com/tenderlove/zruby/issues/12)).
+* Implement pattern matching ([#3](https://github.com/tenderlove/zruby/issues/3)) and clear the remaining compiler `NotImplemented` tail ([#6](https://github.com/tenderlove/zruby/issues/6)).
+* Finish remaining CRuby default gems — `json` over `ZRuby::JSON`, `psych`, pure-Ruby `strscan` via `Regexp#match_at` ([#4](https://github.com/tenderlove/zruby/issues/4)), `etc`, `io-console`, `io-wait` ([#5](https://github.com/tenderlove/zruby/issues/5)).
+* Close core runtime gaps: wide re-entrant native calls ([#7](https://github.com/tenderlove/zruby/issues/7)), `$~` across escaped nested blocks ([#8](https://github.com/tenderlove/zruby/issues/8)), `ObjectSpace` ([#10](https://github.com/tenderlove/zruby/issues/10)), and `TracePoint` ([#11](https://github.com/tenderlove/zruby/issues/11)).
+
+### Phase 2: Optimizing compiler
+
+Build out the middle-end optimizations that both AOT and JIT code generation depend on:
+
+* Method and block inlining over lifted HIR ([#16](https://github.com/tenderlove/zruby/issues/16)) and Global Value Numbering ([#17](https://github.com/tenderlove/zruby/issues/17)).
+* Richer type information: exact class facts and lazy-bound `@final` calls ([#13](https://github.com/tenderlove/zruby/issues/13)) plus implicit shape-based instance variable type tracking ([#14](https://github.com/tenderlove/zruby/issues/14)).
+* Keep captured locals out of heap environments inside loops ([#15](https://github.com/tenderlove/zruby/issues/15)).
+* IR/LIR infrastructure improvements: operand pool ([#18](https://github.com/tenderlove/zruby/issues/18)) and real basic blocks in LIR ([#19](https://github.com/tenderlove/zruby/issues/19)).
+
+### Phase 3: Large compilation units, AOT, and speculative JIT
+
+Move from single-method bytecode interpretation to native code generation optimized for large Ruby apps:
+
+* **Large compilation units / closed-world compilation** ([#22](https://github.com/tenderlove/zruby/issues/22)): Compile an entire gem or a whole application as a single compilation unit, enabling cross-file inlining, devirtualization, and whole-hierarchy optimization across closed boundaries.
+* **Ahead-of-Time (AOT) compilation**: Compile closed, statically-known, and typed code directly to native machine code (or precompiled ISeqs) ahead of execution, paired with an ISeq compile cache ([#20](https://github.com/tenderlove/zruby/issues/20)) and stand-alone binary distribution ([#21](https://github.com/tenderlove/zruby/issues/21)).
+* **Speculative JIT**: Compile dynamic and unannotated code that remains interpreted at runtime using profiling feedback and speculation, targeting maximum steady-state throughput rather than minimal memory footprint.
+
+### Phase 4: Ecosystem & runtime polish
+
+* Native, compiler-aware FFI (`ZRuby::FFI`) so Ruby can call C libraries directly without C-extension wrapper overhead ([#23](https://github.com/tenderlove/zruby/issues/23)).
+* Public `ZRuby::Types.of` runtime type introspection returning real classes ([#24](https://github.com/tenderlove/zruby/issues/24)).
+* Non-blocking long regular expression matches so slow regexps don't starve other green threads in the same Ractor ([#9](https://github.com/tenderlove/zruby/issues/9)).
 
 ## Getting Started
 
@@ -43,15 +87,31 @@ If you already cloned without `--recursive`, run `git submodule update --recursi
 
 The binary ends up in `zig-out/bin/zruby`.
 
+#### Build options
+
+| Flag | Description |
+|---|---|
+| `-Doptimize=ReleaseFast` / `ReleaseSafe` | Optimization mode (`ReleaseSafe` is recommended for development and tests; `Debug` is much slower at boot). |
+| `-Dgc=mmtk` | Build with the [MMTk](https://www.mmtk.io) collector instead of the default Zig semi-space collector (runs `cargo build --release` in `mmtk-zruby`). |
+| `-Dgc-stress` | Trigger a moving collection on every allocation (Zig collector); used to catch GC rooting bugs. |
+| `-Dgc-verify-barriers` | Assert that no reference slot is overwritten without a write barrier (Zig collector). |
+| `-Dlift-round-trip` | Lift every compiled ISeq from LIR back to HIR and re-lower it, verifying the lifter. |
+| `-Ddebug-types` | Enable `ZRuby::Types` introspection (on by default in `Debug` builds only). |
+
 ### Running Tests
 
-I recommend running tests like this:
+I recommend running unit tests like this:
 
 ```
 $ zig build test -Doptimize=ReleaseSafe
 ```
 
 Boot allocates a lot of Ruby objects, so Debug builds make the tests several times slower.
+To run a subset of unit tests, pass `-Dtest-filter`:
+
+```
+$ zig build test -Doptimize=ReleaseSafe -Dtest-filter='substring of test name'
+```
 
 CRuby's bootstrap tests run against ZRuby too, from the `test/cruby` submodule:
 
@@ -62,6 +122,13 @@ $ zig build btest -Doptimize=ReleaseSafe
 Assertions listed in `test/btest/known_failures.txt` are skipped, so the step fails only on a new failure.
 `zig build btest -- --all` also runs the known failures and lists the ones that pass now, and `-- --record` rewrites the list.
 
+Ruby specs (`spec/ruby`, run via `spec/mspec`) can be run individually or as the full CI suite:
+
+```
+$ zig build spec -Doptimize=ReleaseSafe -- spec/ruby/language/and_spec.rb
+$ zig build spec-ci -Doptimize=ReleaseSafe
+```
+
 ## Running Code
 
 `zruby` runs code like `ruby` does:
@@ -71,12 +138,34 @@ $ zruby file.rb
 $ zruby -e 'puts :hi'
 ```
 
-It also has a few subcommands:
+Common execution flags (accepted by both `zruby` and `zruby run`):
 
-* `zruby run`: run a file or `-e` script.
-* `zruby compile`: print the HIR, LIR, and control flow graphs in ASCII or IONGraph (which you can graph [here](https://mozilla-spidermonkey.github.io/iongraph/)), for example `zruby compile --hir file.rb`.
-* `zruby profile`: run a script under the sampling profiler.
-* `zruby fmt`: format Ruby code (see below).
+* `-e`, `--eval <str>`: Execute Ruby code (may be repeated).
+* `-r <lib>`: Require a library before running (may be repeated).
+* `-I <dir>`: Add colon-delimited directories to `$LOAD_PATH` (may be repeated).
+* `-c`, `--check`: Compile and check syntax only (`Syntax OK`).
+* `-v`, `--verbose`: Print the version banner and set `$VERBOSE = true`.
+* `-W0` / `-W1` / `-W2`: Set warning level (`$VERBOSE`).
+* `--enable-frozen-string-literal` / `--disable-frozen-string-literal`: Control default string literal mutability when no magic comment is present.
+
+ZRuby also has subcommands:
+
+* `zruby run`: Run a file or `-e` script (same flags as above).
+* `zruby compile`: Inspect the parser, IR, register allocation, and bytecode:
+  * `--parse`: Print the Prism AST and exit.
+  * `--hir`: Print the high-level IR (HIR).
+  * `--lir`: Print the low-level IR (LIR) disassembled from the encoded ISeq.
+  * `--cfg ascii` / `--cfg iongraph`: Print the HIR CFG as ASCII or [IONGraph](https://mozilla-spidermonkey.github.io/iongraph/) JSON.
+  * `--types`, `--memory-ssa`, `--origins`: Annotate `--hir` / `--cfg ascii` with inferred types, MemorySSA, or source positions.
+  * `--live-ranges`: Show HIR CFG with live-range columns.
+  * `--regalloc <NUM>`: Allocate `<NUM>` registers and show the assignments.
+* `zruby profile`: Run a script under the built-in sampling profiler:
+  * `--open`: Serve the captured profile to the Firefox Profiler and open it in your browser.
+  * `-o`, `--out <file>`: Write a Firefox Profiler JSON profile to disk instead of printing a text table.
+  * `-i`, `--interval <us>`: Microseconds between samples (default `1000`).
+  * `-n`, `--top <count>`: Rows in the printed table (default `20`).
+  * You can also control profiling from Ruby via `ZRuby::Profiler.start`, `ZRuby::Profiler.stop`, and `ZRuby::Profiler.run(out: "profile.json") { ... }`.
+* `zruby fmt`: Format Ruby code (see below).
 
 ## Formatting Code
 
@@ -87,6 +176,8 @@ You can format your code like this:
 ```
 $ zruby fmt .
 ```
+
+Useful formatter flags include `-n`/`--dry-run` (print formatted output without modifying files), `--check` (exit 1 if any file would change), and `--verify` (re-parse output to verify AST preservation).
 
 If you're working in a Rails codebase, and you want to use the [Rails Omakase rules](https://github.com/rails/rubocop-rails-omakase), add the `--rails` flag:
 
@@ -173,6 +264,8 @@ If you want them to not be frozen, you need to opt in by adding `# frozen_string
 
 ZRuby doesn't support `ruby2_keywords`.  You can call `ruby2_keywords`, but it doesn't do anything.
 
+ZRuby also doesn't support `set_trace_func`, `trace_var`, or `untrace_var`.
+
 ### RBS comments are enforced
 
 RBS comments (`#: (Integer) -> String`) in your code are enforced.
@@ -190,8 +283,9 @@ See [Monkey Patch Restrictions](#monkey-patch-restrictions).
 
 ### C extensions
 
-C extension support is experimental, but seems to be working.
+C extension support is experimental, but working for real extensions compiled with `mkmf`.
 Extensions have to be compiled against ZRuby's own `ruby.h`, and extensions built for CRuby won't load.
+See [docs/c-extensions.md](docs/c-extensions.md) for the handle design and details.
 
 ## Architecture
 
@@ -376,6 +470,8 @@ class Neat < Person
   end
 end
 ```
+
+`# @final` also works on a class definition to prevent subclassing it.
 
 ### Monkey Patch Restrictions
 
