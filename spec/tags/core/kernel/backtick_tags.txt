@@ -1,1 +1,2 @@
 incompatible(utf8-only):Kernel#` produces a String in the default external encoding
+fails(https://codeberg.org/ziglang/zig/pulls/37839):Kernel#` raises an Errno::ENOENT if the command is not executable

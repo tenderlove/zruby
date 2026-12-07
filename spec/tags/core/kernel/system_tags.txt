@@ -1,0 +1,4 @@
+fails(https://codeberg.org/ziglang/zig/pulls/37839):Kernel#system raises Errno::ENOENT when `exception: true` is given and the specified command does not exist
+fails(https://codeberg.org/ziglang/zig/pulls/37839):Kernel#system returns nil when command execution fails
+fails(https://codeberg.org/ziglang/zig/pulls/37839):Kernel#system does not write to stderr when command execution fails
+fails(https://codeberg.org/ziglang/zig/pulls/37839):Kernel#system executes with `sh` if the command is executable but not binary and there is no shebang
