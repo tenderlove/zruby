@@ -602,7 +602,7 @@ pub const Value = enum(u64) {
     }
 
     /// `@x`, not a cvar (stored as an ivar named `@@x`) or a hidden field.
-    fn isInstanceVarName(rt: *const Runtime, name: SymbolId) bool {
+    pub fn isInstanceVarName(rt: *const Runtime, name: SymbolId) bool {
         const s = rt.shared.symbols.nameOf(name);
         return s.len > 1 and s[0] == '@' and s[1] != '@';
     }

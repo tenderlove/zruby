@@ -1,2 +1,2 @@
-fails:Kernel#set_trace_func is a private method
-fails:Kernel.set_trace_func is a public method
+incompatible(no-set-trace-func):Kernel#set_trace_func is a private method
+incompatible(no-set-trace-func):Kernel.set_trace_func is a public method

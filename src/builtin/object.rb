@@ -239,19 +239,19 @@ module Kernel
   end
 
   # @frozen
-  #: (Symbol | String) -> untyped
+  #: (untyped) -> untyped
   def instance_variable_get name
     Primitive.rb_getiv self, name
   end
 
   # @frozen
-  #: (Symbol | String) -> bool
+  #: (untyped) -> bool
   def instance_variable_defined? name
     Primitive.rb_ivar_defined_p self, name
   end
 
   # @frozen
-  #: (Symbol | String) -> untyped
+  #: (untyped) -> untyped
   def remove_instance_variable name
     Primitive.rb_remove_ivar self, name
   end

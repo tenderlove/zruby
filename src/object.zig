@@ -1123,7 +1123,7 @@ pub const RObject = struct {
         defer scope.release();
         const obj = scope.holdRef(recv);
         const val = scope.holdRef(value);
-        const id = try rt.nameArgToId(name);
+        const id = (try ivarNameArg(rt, name, true)).?;
 
         try obj.get().writeIvar(rt, id, val.get());
         return val.get();
@@ -1131,9 +1131,12 @@ pub const RObject = struct {
 
     /// `instance_variable_get(name)`, and `Primitive.rb_getiv(obj, name)`.
     pub fn objInstanceVariableGet(rt: *Runtime, recv: Value, name: Value) Error!Value {
-        const id = try rt.nameArgToId(name);
+        const scope = rt.newScope();
+        defer scope.release();
+        const obj = scope.holdRef(recv);
+        const id = try ivarNameArg(rt, name, false) orelse return Value.qnil;
 
-        return recv.readIvar(rt, id);
+        return obj.get().readIvar(rt, id);
     }
 
     /// `instance_variable_defined?(name)`, and `Primitive.rb_ivar_defined_p(obj, name)`
@@ -1173,6 +1176,16 @@ pub const RObject = struct {
         return val.get();
     }
 
+    fn isValidIvarName(slice: []const u8) bool {
+        if (slice.len < 2 or slice[0] != '@') return false;
+        const first = slice[1];
+        if (!(std.ascii.isAlphabetic(first) or first == '_' or first >= 0x80)) return false;
+        for (slice[2..]) |ch| {
+            if (!(std.ascii.isAlphanumeric(ch) or ch == '_' or ch >= 0x80)) return false;
+        }
+        return true;
+    }
+
     /// An ivar name: a Symbol, or a String (or something with `to_str`) spelled `@x`.
     /// Null when `intern` is off and nothing has interned the name yet.
     fn ivarNameArg(rt: *Runtime, name: Value, comptime intern: bool) Error!?SymbolId {
@@ -1186,14 +1199,14 @@ pub const RObject = struct {
                 const converted = try rt.dispatch(id_to_str, str_val.get(), &.{});
                 if (!converted.isString()) {
                     return rt.raisef(rt.eTypeError, "can't convert {s} into String ({s}#to_str gives {s})", .{
-                        rt.nameOfClassOf(name),
-                        rt.nameOfClassOf(name),
+                        rt.nameOfClassOf(str_val.get()),
+                        rt.nameOfClassOf(str_val.get()),
                         rt.nameOfClassOf(converted),
                     });
                 }
                 str_val = scope.holdRef(converted);
             } else {
-                return rt.raisef(rt.eTypeError, "{s} is not a symbol nor a string", .{rt.nameOfClassOf(name)});
+                return rt.raisef(rt.eTypeError, "{s} is not a symbol nor a string", .{rt.nameOfClassOf(str_val.get())});
             }
         }
 
@@ -1202,7 +1215,7 @@ pub const RObject = struct {
         else
             str_val.get().cast(RString).slice();
 
-        if (slice.len < 2 or slice[0] != '@' or slice[1] == '@' or (slice[1] >= '0' and slice[1] <= '9')) {
+        if (!isValidIvarName(slice)) {
             return rt.raisef(rt.eNameError, "'{s}' is not allowed as an instance variable name", .{slice});
         }
 
@@ -1223,7 +1236,7 @@ pub const RObject = struct {
             defer names.deinit(rt.mem);
             var entries = obj.get().header().complexTable().iterator();
             while (entries.next()) |e| {
-                if (e.key != rt.id_object_id and e.value.* != Value.qundef) try names.append(rt.mem, e.key);
+                if (Value.isInstanceVarName(rt, e.key) and e.value.* != Value.qundef) try names.append(rt.mem, e.key);
             }
             for (names.items) |n| try out.ptr().push(rt, Value.fromSymbolId(n));
             return out.get();
@@ -1236,7 +1249,7 @@ pub const RObject = struct {
         while (it.next()) |f| names[f.slot] = f.name;
 
         for (0..count) |i| {
-            if (names[i] == rt.id_object_id) continue;
+            if (!Value.isInstanceVarName(rt, names[i])) continue;
             if (obj.get().header().fieldsBase()[i] == Value.qundef) continue;
             try out.ptr().push(rt, Value.fromSymbolId(names[i]));
         }

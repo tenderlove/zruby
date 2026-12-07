@@ -1,2 +1,2 @@
-fails:Kernel#untrace_var is a private method
-fails:Kernel.untrace_var is a public method
+incompatible(no-trace-var):Kernel#untrace_var is a private method
+incompatible(no-trace-var):Kernel.untrace_var is a public method
