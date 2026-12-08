@@ -1,2 +1,0 @@
-fails:Array#map! when frozen raises a FrozenError when empty
-fails:Array#map! when frozen raises a FrozenError when calling #each on the returned Enumerator when empty

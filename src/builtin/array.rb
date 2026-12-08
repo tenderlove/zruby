@@ -238,10 +238,12 @@ class Array
     length.equal? 0
   end
 
+  alias size length
+
   # @frozen
-  #: () -> fix
-  def size
-    length
+  #: () -> self
+  def deconstruct
+    self
   end
 
   # @frozen
@@ -309,10 +311,13 @@ class Array
     out
   end
 
+  alias collect map
+
   # @frozen
   #: () ?{ (untyped) -> untyped } -> (Array | Enumerator)
   def map!
     return to_enum(:map!) { size } unless block_given?
+    raise FrozenError, "can't modify frozen #{self.class}: #{inspect}" if frozen?
     i = 0
     until i >= length
       self[i] = yield self[i]
@@ -487,8 +492,9 @@ class Array
     i = 0
     while i < length
       item = self[i]
-      if item.is_a?(Array) && item.length > 0 && item[0] == key
-        return item
+      arr = Primitive.rb_builtin_is_array(item) ? item : Array.try_convert(item)
+      if arr && arr.length > 0 && arr[0] == key
+        return arr
       end
       i = i.saturating_succ
     end
@@ -501,8 +507,9 @@ class Array
     i = 0
     while i < length
       item = self[i]
-      if item.is_a?(Array) && item.length > 1 && item[1] == value
-        return item
+      arr = Primitive.rb_builtin_is_array(item) ? item : Array.try_convert(item)
+      if arr && arr.length > 1 && arr[1] == value
+        return arr
       end
       i = i.saturating_succ
     end
@@ -513,6 +520,7 @@ class Array
   # @frozen
   #: (*Array) -> Array
   def concat *others
+    raise FrozenError, "can't modify frozen #{self.class}: #{inspect}" if frozen?
     items = []
     i = 0
     until i >= others.length
@@ -634,6 +642,7 @@ class Array
     raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..1)" if args.size > 1
     i = 0
     if args.size == 1
+      warn "warning: given block not used" if block_given?
       obj = args[0]
       until i >= length
         item = self[i]
@@ -674,6 +683,7 @@ class Array
   # @frozen
   #: () -> Array?
   def compact!
+    raise FrozenError, "can't modify frozen #{self.class}: #{inspect}" if frozen?
     i = 0
     w = 0
     while i < length
@@ -781,6 +791,7 @@ class Array
   # @frozen
   #: (*untyped) -> Array
   def push *items
+    raise FrozenError, "can't modify frozen #{self.class}: #{inspect}" if frozen?
     i = 0
     until i >= items.length
       self << items[i]
@@ -937,8 +948,10 @@ class Array
       other = others[i]
       coerced = if Primitive.rb_builtin_is_array(other)
         other
-      elsif Primitive.rb_respond_to(other, :to_ary)
-        other.to_ary
+      else
+        sentinel = Object.new
+        res = Primitive.rb_check_funcall(other, :to_ary, sentinel)
+        res.equal?(sentinel) ? nil : res
       end
       unless Primitive.rb_builtin_is_array(coerced)
         raise TypeError, "no implicit conversion of #{other.class} into Array"
@@ -1873,12 +1886,64 @@ class Array
 
   # @frozen
   #: (*(Integer | Range[Integer])) -> Array[untyped]
+  # @frozen
+  #: (?untyped) ?{ (untyped, untyped) -> untyped } -> untyped
+  public def max n = nil, &block
+    super
+  end
+
+  # @frozen
+  #: (?untyped) ?{ (untyped, untyped) -> untyped } -> untyped
+  public def min n = nil, &block
+    super
+  end
+
+  # @frozen
+  #: (?untyped) ?{ (untyped) -> untyped } -> untyped
+  public def sum init = 0
+    memo = init
+    comp = 0.0
+    has_block = block_given?
+    i = 0
+    while i < length
+      v = has_block ? yield(self[i]) : self[i]
+      if memo.is_a?(Float) && (v.is_a?(Float) || v.is_a?(Integer))
+        y = v - comp
+        t = memo + y
+        comp = t.finite? ? (t - memo) - y : 0.0
+        memo = t
+      elsif memo.is_a?(Integer) && v.is_a?(Float)
+        f = memo.to_f
+        y = v - comp
+        t = f + y
+        comp = t.finite? ? (t - f) - y : 0.0
+        memo = t
+      else
+        memo = memo + v
+      end
+      i = i.saturating_succ
+    end
+    memo
+  end
+
+  # @frozen
+  #: (*(Integer | Range[Integer])) -> Array[untyped]
   public def values_at *selectors
     out = []
+    len = length
     selectors.each do |sel|
       if sel.is_a?(Range)
-        slice = self[sel]
-        out.concat(slice) if slice
+        beg = sel.begin.nil? ? 0 : Primitive.coerce_to(sel.begin, :long)
+        beg += len if beg < 0
+        raise RangeError, "#{sel} out of range" if beg < 0
+        fin = sel.end.nil? ? len - 1 : Primitive.coerce_to(sel.end, :long)
+        fin += len if fin < 0 && !sel.end.nil?
+        fin -= 1 if sel.exclude_end? && !sel.end.nil?
+        k = beg
+        while k <= fin
+          out << (k < len ? self[k] : nil)
+          k += 1
+        end
       else
         out << self[Primitive.coerce_to(sel, :long)]
       end

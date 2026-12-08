@@ -71,6 +71,7 @@ module Enumerable
   def count *args
     n = 0
     if args.length > 0
+      warn "warning: given block not used" if block_given?
       each { |item, argc| Primitive.pack_args; n = n.saturating_succ if item == args[0] }
     elsif block_given?
       each { |item, argc| Primitive.pack_args; n = n.saturating_succ if (argc.equal?(1) ? yield(item) : yield(*item)) }

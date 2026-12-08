@@ -1,1 +1,0 @@
-fails:Array#length is an alias of Array#size

@@ -1,1 +1,0 @@
-fails:Array#concat raises a FrozenError when Array is frozen and no modification occurs

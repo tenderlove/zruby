@@ -236,6 +236,7 @@ pub const RArray = struct {
         defer scope.release();
         const arr = scope.hold(Self, recv);
         const target = scope.holdRef(item);
+        const blk = scope.holdRef(rt.vm.ec.passed_block);
         const last = scope.holdRef(Value.qnil);
         const elem = scope.holdRef(Value.qnil);
         var found = false;
@@ -255,7 +256,10 @@ pub const RArray = struct {
             dst += 1;
         }
 
-        if (!found) return Value.qnil;
+        if (!found) {
+            if (!blk.get().isNil()) return rt.vm.callBlock(blk.get(), &.{});
+            return Value.qnil;
+        }
         arr.ptr().buffer().truncate(dst);
         return last.get();
     }
@@ -395,7 +399,7 @@ pub const RArray = struct {
         const scope = rt.newScope();
         defer scope.release();
         const from = scope.holdRef(src);
-        const out = try copyAs(rt, src, src.cast(Self).header.class);
+        const out = try copyAs(rt, src, rt.realClassOf(src));
         out.cast(Self).inheritBoundType(rt, from.get().cast(Self));
         return out;
     }
