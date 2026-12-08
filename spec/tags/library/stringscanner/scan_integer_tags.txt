@@ -1,0 +1,1 @@
+fails:StringScanner#scan_integer raises Encoding::CompatibilityError when a scanned string not is ASCII-compatible encoding

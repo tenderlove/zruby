@@ -227,12 +227,16 @@ pub const RRegexp = struct {
     /// handles each try: an interrupted match runs the interrupt, which can move
     /// both, and goes again. Raises `Regexp::TimeoutError` past `due`.
     fn searchHeld(rt: *Runtime, re: handle.Ref, subject: handle.Ref, due: u64, at: usize, how: How, region: ?*c.OnigRegion) Error!c.OnigPosition {
+        return searchHeldFrom(rt, re, subject, due, 0, at, how, region);
+    }
+
+    fn searchHeldFrom(rt: *Runtime, re: handle.Ref, subject: handle.Ref, due: u64, start: usize, at: usize, how: How, region: ?*c.OnigRegion) Error!c.OnigPosition {
         while (true) {
             const r = re.get().cast(RRegexp);
             const reg = try r.prepare(rt, subject.get());
             const bytes = subject.get().cast(RString).slice();
-            if (at > bytes.len) return c.ONIG_MISMATCH;
-            if (try r.exec(rt, reg, due, bytes, at, how, region)) |pos| return pos;
+            if (start > at or at > bytes.len) return c.ONIG_MISMATCH;
+            if (try r.exec(rt, reg, due, bytes[start..], at - start, how, region)) |pos| return pos;
             try rt.checkInterrupts();
         }
     }
@@ -301,6 +305,48 @@ pub const RRegexp = struct {
     /// front of `str`, setting `$~` either way. CRuby's `rb_reg_start_with_p`.
     pub fn builtinRegStartWithP(rt: *Runtime, re: Value, str: Value) Error!Value {
         return Value.fromBool(!(try matchAgainst(rt, re, str, 0, true)).isNil());
+    }
+
+    pub fn builtinRegMatchAt(
+        rt: *Runtime,
+        re_val: Value,
+        subject: Value,
+        pos_val: Value,
+        start_val: Value,
+        anchored_val: Value,
+        match_data_val: Value,
+    ) Error!Value {
+        const re = try castRegexp(rt, re_val);
+        const at: usize = @intCast(pos_val.toInt());
+        const start: usize = @intCast(start_val.toInt());
+        const anchored = anchored_val.isTruthy();
+        const want_md = match_data_val.isTruthy();
+        const how: How = if (anchored) .anchored else .search;
+
+        const scope = rt.newScope();
+        defer scope.release();
+        const re_h = scope.holdRef(re_val);
+        const sub_h = scope.holdRef(subject);
+
+        if (!want_md and anchored) {
+            const len = try searchHeldFrom(rt, re_h, sub_h, re.deadline(rt), start, at, .anchored, null);
+            if (len < 0) return .qnil;
+            return Value.fromInt(@intCast(at + @as(usize, @intCast(len))));
+        }
+
+        var region: c.OnigRegion = undefined;
+        c.onig_region_init(&region);
+        defer c.onig_region_free(&region, 0);
+
+        const pos = try searchHeldFrom(rt, re_h, sub_h, re.deadline(rt), start, at, how, &region);
+        if (pos < 0) {
+            if (want_md) return try rt.setBackref(.qnil);
+            return .qnil;
+        }
+        if (!want_md) {
+            return Value.fromInt(@intCast(start + @as(usize, @intCast(region.end[0]))));
+        }
+        return try rt.setBackref(try RMatchData.initWithOffset(rt, re_h.get(), sub_h.get(), &region, start));
     }
 
     pub fn builtinRegByteindex(rt: *Runtime, re_val: Value, subject: Value, pos_byte_val: Value) Error!Value {
@@ -395,6 +441,7 @@ pub const RRegexp = struct {
         try rt.defineFrozenMethod(rt.cRegexp, "source", reSource);
         try rt.defineFrozenMethod(rt.cRegexp, "to_s", reToS);
         try rt.defineFrozenMethod(rt.cRegexp, "options", reOptions);
+        try rt.defineFrozenMethod(rt.cRegexp, "named_captures", reNamedCaptures);
         try rt.defineFrozenMethod(rt.cRegexp, "match?", reMatchP);
         try rt.defineFrozenMethod(rt.cRegexp, "match", reMatch);
         try rt.defineFrozenMethod(rt.cRegexp, "===", reCaseEq);
@@ -430,6 +477,10 @@ pub const RMatchData = struct {
     num_regs: usize,
 
     pub fn init(rt: *Runtime, re: Value, subject: Value, region: *const c.OnigRegion) Error!Value {
+        return initWithOffset(rt, re, subject, region, 0);
+    }
+
+    pub fn initWithOffset(rt: *Runtime, re: Value, subject: Value, region: *const c.OnigRegion, base: usize) Error!Value {
         const n: usize = @intCast(region.num_regs);
 
         const scope = rt.newScope();
@@ -445,9 +496,10 @@ pub const RMatchData = struct {
             .header = .{ .bits = .{ .layout = .match_data }, .class = rt.cMatchData },
             .num_regs = n,
         };
+        const off: Offset = @intCast(base);
         for (0..n) |i| {
-            obj.offsets()[2 * i] = region.beg[i];
-            obj.offsets()[2 * i + 1] = region.end[i];
+            obj.offsets()[2 * i] = if (region.beg[i] >= 0) region.beg[i] + off else region.beg[i];
+            obj.offsets()[2 * i + 1] = if (region.end[i] >= 0) region.end[i] + off else region.end[i];
         }
         const v = Value.fromHeapPtr(obj);
         rt.heap.writeRef(v, &obj.str, held_str.get());
@@ -1354,6 +1406,63 @@ fn matchSubject(rt: *Runtime, arg: Value) Error!?Value {
     return arg;
 }
 
+fn reNamedCaptures(rt: *Runtime, recv: Value) Error!Value {
+    const RHash = @import("hash.zig").RHash;
+    const re = try castRegexp(rt, recv);
+    const ptr = re.ptr;
+    const n: usize = @intCast(c.onig_number_of_names(ptr));
+    const scope = rt.newScope();
+    defer scope.release();
+    const h = scope.holdRef(try RHash.init(rt, n, rt.cHash));
+    if (n == 0) return h.get();
+
+    const Ctx = struct {
+        rt: *Runtime,
+        hash: handle.Ref,
+        err: ?Error = null,
+    };
+    const iter = struct {
+        fn f(
+            name: [*c]const c.OnigUChar,
+            name_end: [*c]const c.OnigUChar,
+            ngroups: c_int,
+            group_nums: [*c]c_int,
+            _: c.OnigRegex,
+            arg: ?*anyopaque,
+        ) callconv(.c) c_int {
+            const ctx: *Ctx = @ptrCast(@alignCast(arg));
+            const inner = ctx.rt.newScope();
+            defer inner.release();
+            const len = @intFromPtr(name_end) - @intFromPtr(name);
+            const key = inner.holdRef(ctx.rt.newString(name[0..len]) catch |e| {
+                ctx.err = e;
+                return -1;
+            });
+            const count: usize = @intCast(ngroups);
+            const ary = inner.holdRef(RArray.init(ctx.rt, count, ctx.rt.cArray) catch |e| {
+                ctx.err = e;
+                return -1;
+            });
+            for (0..count) |i| {
+                ary.get().cast(RArray).push(ctx.rt, Value.fromInt(group_nums[i])) catch |e| {
+                    ctx.err = e;
+                    return -1;
+                };
+            }
+            ctx.hash.get().cast(RHash).put(ctx.rt, key.get(), ary.get()) catch |e| {
+                ctx.err = e;
+                return -1;
+            };
+            return 0;
+        }
+    }.f;
+
+    var ctx: Ctx = .{ .rt = rt, .hash = h };
+    _ = c.onig_foreach_name(ptr, iter, &ctx);
+    if (ctx.err) |e| return e;
+    return h.get();
+}
+
 fn reMatch(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
     if (args.len == 0 or args.len > 2) {
         return rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 1..2)", .{args.len});
@@ -2051,5 +2160,65 @@ test "Regexp#=== matches Symbols and to_str objects and updates backref" {
         \\[res, non_match, $~].inspect
     );
     try testing.expectEqualStrings("[[[:foo=, \"foo\"], [:obj, \"bar\"]], false, nil]", v.cast(RString).slice());
+}
+
+test "Regexp#match_at matches at a byte offset with configurable string start and anchoring" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\s = "xxab"
+        \\m1 = /\A(a)(b)/.match_at(s, 2)
+        \\r1 = [m1.to_a, m1.byteoffset(0), m1.byteoffset(1), m1.pre_match, m1.post_match, $~[0]]
+        \\m2 = /(?<=x)ab/.match_at(s, 2)
+        \\r2 = [m2, $~]
+        \\m3 = /(?<=x)ab/.match_at(s, 2, start: 0)
+        \\r3 = [m3.to_a, m3.byteoffset(0), /\Aab/.match_at(s, 2, start: 0)]
+        \\m4 = /ab/.match_at(s, 1, anchored: false)
+        \\r4 = [m4.to_a, m4.byteoffset(0), m4.pre_match, /ab/.match_at(s, 1)]
+        \\m5 = /^b/.match_at("ab", 1)
+        \\m6 = /^b/.match_at("ab", 1, start: 0)
+        \\blk = /a(b)/.match_at(s, 2) { |m| m[1] }
+        \\oob = /a/.match_at(s, 10)
+        \\nil_sub = /a/.match_at(nil, 0)
+        \\utf = "あいう"
+        \\m7 = /\Aい/.match_at(utf, 3)
+        \\r7 = [m7[0], m7.byteoffset(0), m7.pre_match, m7.post_match]
+        \\errs = []
+        \\errs << begin; /./.match_at(utf, 1); rescue IndexError; :index; end
+        \\errs << begin; /./.match_at(utf, 3, start: 1); rescue IndexError; :index; end
+        \\errs << begin; /a/.match_at(s, 1, start: 2); rescue ArgumentError; :arg; end
+        \\errs << begin; /a/.match_at(s, 1, start: -1); rescue ArgumentError; :arg; end
+        \\[r1, r2, r3, r4, m5[0], m6, blk, oob, nil_sub, r7, errs].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[[["ab", "a", "b"], [2, 4], [2, 3], "xx", "", "ab"], [nil, nil], [["ab"], [2, 4], nil], [["ab"], [2, 4], "xx", nil], "b", nil, "b", nil, nil, ["い", [3, 6], "あ", "う"], [:index, :index, :arg, :arg]]
+    , v.cast(RString).slice());
+}
+
+test "Regexp#match_at? returns end byte offset without touching backref" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\s = "xxab"
+        \\"keep" =~ /(keep)/
+        \\r = [
+        \\  /\Aab/.match_at?(s, 2),
+        \\  /(?<=x)ab/.match_at?(s, 2),
+        \\  /(?<=x)ab/.match_at?(s, 2, start: 0),
+        \\  /\Aab/.match_at?(s, 2, start: 0),
+        \\  /ab/.match_at?(s, 1),
+        \\  /ab/.match_at?(s, 1, anchored: false),
+        \\  //.match_at?(s, 0),
+        \\  /a/.match_at?(s, 10),
+        \\  /a/.match_at?(nil, 0),
+        \\  $~[0],
+        \\]
+        \\r.inspect
+    );
+    try testing.expectEqualStrings("[4, nil, 4, nil, nil, 4, 0, nil, nil, \"keep\"]", v.cast(RString).slice());
 }
 
