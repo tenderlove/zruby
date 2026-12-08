@@ -112,9 +112,27 @@ pub const RArray = struct {
     }
 
     /// `Array#pop`: remove and return the last element, or nil when empty.
-    fn arrayPop(rt: *Runtime, recv: Value) Error!Value {
+    fn arrayPop(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        if (args.len > 1) return rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 0..1)", .{args.len});
         if (recv.isFrozen()) return rt.raiseFrozen(recv);
-        return recv.cast(Self).pop();
+        if (args.len == 0) return recv.cast(Self).pop();
+
+        const scope = rt.newScope();
+        defer scope.release();
+        const arr = scope.hold(Self, recv);
+        const n = try @import("numeric.zig").RNumeric.toLong(rt, args[0]);
+        if (n < 0) return rt.raiseWith(rt.eArgumentError, "negative array size");
+        if (arr.get().isFrozen()) return rt.raiseFrozen(arr.get());
+
+        const cur_len = arr.ptr().buffer().len;
+        const count: usize = @min(@as(usize, @intCast(n)), cur_len);
+        const out = scope.hold(Self, try RArray.init(rt, count, rt.cArray));
+        const start = arr.ptr().buffer().len - count;
+        for (0..count) |i| {
+            try out.ptr().push(rt, arr.ptr().buffer().get(start + i));
+        }
+        arr.ptr().buffer().truncate(start);
+        return out.get();
     }
 
     pub fn pop(self: *const RArray) Value {
@@ -153,13 +171,32 @@ pub const RArray = struct {
     /// `Array#shift`: remove and return the first element, or nil when empty. The
     /// frozen check comes before the empty one, so `[].freeze.shift` raises rather
     /// than answering nil — CRuby's `rb_ary_shift` checks in that order too.
-    fn arrayShift(rt: *Runtime, recv: Value) Error!Value {
+    fn arrayShift(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        if (args.len > 1) return rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 0..1)", .{args.len});
         if (recv.isFrozen()) return rt.raiseFrozen(recv);
-        const buf = recv.cast(Self).buffer();
-        if (buf.len == 0) return Value.qnil;
-        const front = buf.get(0);
-        buf.behead(1);
-        return front;
+        if (args.len == 0) {
+            const buf = recv.cast(Self).buffer();
+            if (buf.len == 0) return Value.qnil;
+            const front = buf.get(0);
+            buf.behead(1);
+            return front;
+        }
+
+        const scope = rt.newScope();
+        defer scope.release();
+        const arr = scope.hold(Self, recv);
+        const n = try @import("numeric.zig").RNumeric.toLong(rt, args[0]);
+        if (n < 0) return rt.raiseWith(rt.eArgumentError, "negative array size");
+        if (arr.get().isFrozen()) return rt.raiseFrozen(arr.get());
+
+        const cur_len = arr.ptr().buffer().len;
+        const count: usize = @min(@as(usize, @intCast(n)), cur_len);
+        const out = scope.hold(Self, try RArray.init(rt, count, rt.cArray));
+        for (0..count) |i| {
+            try out.ptr().push(rt, arr.ptr().buffer().get(i));
+        }
+        arr.ptr().buffer().behead(count);
+        return out.get();
     }
 
     fn arrayUnshift(rt: *Runtime, recv: Value, args: []const Value) Error!Value {

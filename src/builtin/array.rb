@@ -764,7 +764,18 @@ class Array
   # @frozen
   #: (?untyped) -> String
   def join sep = nil
-    sep = sep.nil? ? "" : Primitive.coerce_to(sep, :str)
+    if sep.nil?
+      if !$,.nil?
+        warn "warning: $, is set to non-nil value"
+        sep = Primitive.coerce_to($,, :str)
+      else
+        sep = ""
+      end
+      return +"" if empty?
+    else
+      return +"" if empty?
+      sep = Primitive.coerce_to(sep, :str)
+    end
 
     # The same walk as `inspect`: explicit stacks, so a nested array joins in
     # place, and a `seen` set each frame leaves on its way out — the same array
@@ -782,10 +793,19 @@ class Array
         idxs[top] = idx.saturating_succ
         out << sep if idx > 0
         item = ary[idx]
-        if item.is_a?(Array)
+        if item.is_a?(String)
+          out << item
+        elsif item.is_a?(Array)
           raise ArgumentError, "recursive array join" if seen.include?(item)
           seen.add(item)
           arys << item
+          idxs << 0
+        elsif (str = String.try_convert(item))
+          out << str
+        elsif (sub = Array.try_convert(item))
+          raise ArgumentError, "recursive array join" if seen.include?(sub)
+          seen.add(sub)
+          arys << sub
           idxs << 0
         else
           out << item.to_s
