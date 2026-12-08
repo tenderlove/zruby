@@ -228,6 +228,7 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_reg_timeout", regexp.builtinRegTimeout, .top).leaf(),
     Builtin.of("rb_reg_set_timeout", regexp.builtinRegSetTimeout, .initOne(.nil)).leaf(),
     Builtin.of("rb_reg_start_with_p", regexp.RRegexp.builtinRegStartWithP, .initMany(&.{ .true_, .false_ })),
+    Builtin.of("rb_reg_match_at", regexp.RRegexp.builtinRegMatchAt, .top),
     Builtin.of("rb_builtin_sym_to_s", symToS, .top),
     Builtin.of("rb_sym_all_symbols", symAllSymbols, .initOne(.array)),
     Builtin.of("rb_sym_inspect", symInspect, .initOne(.string)),

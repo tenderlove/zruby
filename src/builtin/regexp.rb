@@ -34,6 +34,46 @@ class Regexp
   end
 
   # @frozen
+  #: (untyped, ?Integer, ?start: Integer?, ?anchored: bool) -> MatchData?
+  def match_at str, pos = 0, start: nil, anchored: true
+    if str.nil?
+      Primitive.rb_backref_set(nil)
+      return nil
+    end
+    s = str.is_a?(Symbol) ? str.name : Primitive.coerce_to(str, :str)
+    bs = s.bytesize
+    p = Primitive.coerce_to(pos, :long)
+    p += bs if p < 0
+    st = start.nil? ? p : Primitive.coerce_to(start, :long)
+    if p < 0 || p > bs
+      Primitive.rb_backref_set(nil)
+      return nil
+    end
+    raise ArgumentError, "start offset out of range" if st < 0 || st > p
+    Primitive.rb_str_check_byte_boundary(s, p)
+    Primitive.rb_str_check_byte_boundary(s, st) if st != p
+    m = Primitive.rb_reg_match_at(self, s, p, st, anchored, true)
+    return yield m if m && block_given?
+    m
+  end
+
+  # @frozen
+  #: (untyped, ?Integer, ?start: Integer?, ?anchored: bool) -> Integer?
+  def match_at? str, pos = 0, start: nil, anchored: true
+    return nil if str.nil?
+    s = str.is_a?(Symbol) ? str.name : Primitive.coerce_to(str, :str)
+    bs = s.bytesize
+    p = Primitive.coerce_to(pos, :long)
+    p += bs if p < 0
+    st = start.nil? ? p : Primitive.coerce_to(start, :long)
+    return nil if p < 0 || p > bs
+    raise ArgumentError, "start offset out of range" if st < 0 || st > p
+    Primitive.rb_str_check_byte_boundary(s, p)
+    Primitive.rb_str_check_byte_boundary(s, st) if st != p
+    Primitive.rb_reg_match_at(self, s, p, st, anchored, false)
+  end
+
+  # @frozen
   #: (?untyped) -> (MatchData | String)?
   def self.last_match n = (no_arg = true; nil)
     m = Primitive.rb_backref_get
