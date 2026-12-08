@@ -51,11 +51,35 @@ pub const RArray = struct {
 
     pub fn arrayGet(rt: *Runtime, recv: Value, index: Value) Error!Value {
         if (index.isLayout(.range)) return sliceRange(rt, recv, index);
+        if (index.isHeapObject() and index.header().bits.layout == .object) {
+            if (isArithmeticSequence(rt, index)) {
+                const scope = rt.newScope();
+                defer scope.release();
+                const ary = scope.holdRef(recv);
+                const idx_h = scope.holdRef(index);
+                const id = try rt.intern("__slice_aseq__");
+                return rt.dispatch(id, ary.get(), &.{idx_h.get()});
+            }
+        }
         const scope = rt.newScope();
         defer scope.release();
         const ary = scope.hold(Self, recv);
         const idx = try indexArg(rt, index);
         return ary.ptr().get(idx);
+    }
+
+    fn isArithmeticSequence(rt: *Runtime, v: Value) bool {
+        const enum_id = rt.shared.symbols.lookup("Enumerator") orelse return false;
+        const c_enum = rt.constGet(enum_id) orelse return false;
+        const aseq_id = rt.shared.symbols.lookup("ArithmeticSequence") orelse return false;
+        const c_aseq = c_enum.cast(RClass).constGet(aseq_id) orelse return false;
+        var cur: ?Value = rt.realClassOf(v);
+        while (cur) |cls| {
+            if (cls.raw() == c_aseq.raw()) return true;
+            const sup = cls.cast(RClass).super;
+            cur = if (sup.isNil() or sup.isAbsent()) null else sup;
+        }
+        return false;
     }
 
     /// `a[b..e]`: a new Array of the elements the range covers, or nil when it starts

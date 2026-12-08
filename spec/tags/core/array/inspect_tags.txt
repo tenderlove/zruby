@@ -1,2 +1,2 @@
-fails:Array#inspect with encoding use US-ASCII encoding if the default external encoding is not ascii compatible
-fails:Array#inspect with encoding does not raise if inspected result is not default external encoding
+incompatible(utf8-only):Array#inspect with encoding use US-ASCII encoding if the default external encoding is not ascii compatible
+incompatible(utf8-only):Array#inspect with encoding does not raise if inspected result is not default external encoding

@@ -173,6 +173,72 @@ class Enumerator
     inspect
   end
 
+  class ArithmeticSequence < Enumerator
+    # @frozen
+    #: (untyped, untyped, untyped, boolish) -> void
+    def initialize beg, fin, step, exclude_end = false
+      @begin = beg
+      @end = fin
+      @step = step
+      @exclude_end = exclude_end ? true : false
+    end
+
+    # @frozen
+    #: () -> untyped
+    def begin
+      @begin
+    end
+
+    # @frozen
+    #: () -> untyped
+    def end
+      @end
+    end
+
+    # @frozen
+    #: () -> untyped
+    def step
+      @step
+    end
+
+    # @frozen
+    #: () -> bool
+    def exclude_end?
+      @exclude_end
+    end
+
+    # @frozen
+    #: () ?{ (untyped) -> untyped } -> untyped
+    def each &block
+      return self if block.nil?
+      b = @begin
+      e = @end
+      s = @step.nil? ? 1 : @step
+      ::Kernel.raise ArgumentError, "step can't be 0" if s == 0
+      ::Kernel.raise TypeError, "can't iterate from NilClass" if b.nil?
+      i = b
+      if s > 0
+        while e.nil? || (@exclude_end ? i < e : i <= e)
+          yield i
+          i += s
+        end
+      else
+        while e.nil? || (@exclude_end ? i > e : i >= e)
+          yield i
+          i += s
+        end
+      end
+      self
+    end
+
+    # @frozen
+    #: () -> String
+    def inspect
+      op = @exclude_end ? "..." : ".."
+      "((#{@begin.inspect}#{op}#{@end.inspect}).step(#{@step.inspect}))"
+    end
+  end
+
   private
 
   # @frozen

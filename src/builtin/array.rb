@@ -1954,6 +1954,65 @@ class Array
   end
 
   # @frozen
+  #: (untyped) -> Array?
+  private def __slice_aseq__ aseq
+    step = aseq.step.nil? ? 1 : Primitive.coerce_to(aseq.step, :long)
+    raise ArgumentError, "slice step cannot be zero" if step == 0
+    b = aseq.begin
+    e = aseq.end
+    excl = aseq.exclude_end?
+
+    if step < 0
+      if excl && !e.nil?
+        e = Primitive.coerce_to(e, :long) + 1
+        excl = false
+      end
+      b, e = e, b
+    end
+
+    n = length
+    has_beg = !b.nil?
+    has_end = !e.nil?
+    beg = has_beg ? Primitive.coerce_to(b, :long) : 0
+    fin = has_end ? Primitive.coerce_to(e, :long) : -1
+
+    beg += n if beg < 0
+    fin += n if has_end && fin < 0
+    fin = n - 1 unless has_end
+    fin -= 1 if excl && has_end
+
+    if step < -1 || step > 1
+      raise RangeError, "#{aseq.inspect} out of range" if beg < 0 || beg > n
+      rlen = fin >= beg ? fin - beg + 1 : 0
+      raise RangeError, "#{aseq.inspect} out of range" if rlen > n
+    else
+      return nil if beg < 0 || beg > n
+      rlen = fin >= beg ? fin - beg + 1 : 0
+    end
+
+    max_len = n - beg
+    rlen = max_len if rlen > max_len
+    return [] if rlen <= 0
+
+    out = []
+    if step > 0
+      i = beg
+      limit = beg + rlen
+      while i < limit
+        out << self[i]
+        i += step
+      end
+    else
+      i = beg + rlen - 1
+      while i >= beg
+        out << self[i]
+        i += step
+      end
+    end
+    out
+  end
+
+  # @frozen
   #: (Integer) -> Array
   #: (String) -> String
   public def * arg

@@ -265,6 +265,24 @@ class Range
     e
   end
 
+  # @frozen
+  #: (?untyped) ?{ (untyped) -> untyped } -> untyped
+  def step n = 1, &block
+    if n.is_a?(Numeric)
+      raise ArgumentError, "step can't be 0" if n == 0
+    end
+    seq = Enumerator::ArithmeticSequence.new(self.begin, self.end, n, exclude_end?)
+    return seq if block.nil?
+    seq.each(&block)
+    self
+  end
+
+  # @frozen
+  #: (untyped) -> Enumerator::ArithmeticSequence
+  def % n
+    step(n)
+  end
+
   private def coerce_count n
     return n if n.is_a?(Integer)
     unless Primitive.rb_respond_to(n, :to_int)
