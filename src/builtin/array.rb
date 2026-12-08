@@ -231,10 +231,16 @@ class Array
   end
 
   # @frozen
-  #: () ?{ (untyped) -> boolish } -> bool
-  def any?
+  #: (?untyped) ?{ (untyped) -> boolish } -> bool
+  def any? pattern = no_pat = true
     i = 0
-    if block_given?
+    if !no_pat
+      warn "given block not used" if block_given?
+      until i >= length
+        return true if pattern === self[i]
+        i = i.saturating_succ
+      end
+    elsif block_given?
       until i >= length
         return true if yield self[i]
         i = i.saturating_succ
@@ -246,6 +252,34 @@ class Array
       end
     end
     false
+  end
+
+  # @frozen
+  #: (?untyped) ?{ (untyped) -> boolish } -> untyped
+  def find ifnone = nil
+    return to_enum(:find, ifnone) unless block_given?
+    i = 0
+    while i < length
+      el = self[i]
+      return el if yield(el)
+      i = i.saturating_succ
+    end
+    ifnone.nil? ? nil : ifnone.call
+  end
+
+  # @frozen
+  #: (?untyped) ?{ (untyped) -> boolish } -> untyped
+  def rfind ifnone = nil
+    return to_enum(:rfind, ifnone) unless block_given?
+    i = length - 1
+    while i >= 0
+      i = length - 1 if i >= length
+      break if i < 0
+      el = self[i]
+      return el if yield(el)
+      i -= 1
+    end
+    ifnone.nil? ? nil : ifnone.call
   end
 
   # @frozen
@@ -1484,8 +1518,7 @@ class Array
   # The same draws in the same order as CRuby, so a seeded generator picks the
   # same elements.
   # @frozen
-  #: (?random: untyped) -> untyped
-  #: (Integer, ?random: untyped) -> Array
+  #: (?Integer, ?random: untyped) -> untyped
   def sample n = single = true, random: Random
     len = length
     return self[len < 2 ? 0 : rand_upto(random, len)] if single

@@ -1,7 +1,0 @@
-fails:Array#find returns the value of the ifnone proc if the block is false
-fails:Array#find doesn't call the ifnone proc if an element is found
-fails:Array#find calls the ifnone proc only once when the block is false
-fails:Array#find calls the ifnone proc when there are no elements
-fails:Array#find ignores the ifnone argument when nil
-fails:Array#find raises a NoMethodError if the ifnone argument does not respond to #call and no element is found
-fails:Array#find passes the ifnone proc to the enumerator

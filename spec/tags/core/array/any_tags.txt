@@ -1,1 +1,0 @@
-fails:Array#any? when given a pattern argument ignores the block if there is an argument

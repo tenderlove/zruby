@@ -175,9 +175,12 @@ module Enumerable
   end
 
   # @frozen
-  #: () ?{ (untyped) -> boolish } -> bool
-  def any?
-    if block_given?
+  #: (?untyped) ?{ (untyped) -> boolish } -> bool
+  def any? pattern = no_pat = true
+    if !no_pat
+      warn "given block not used" if block_given?
+      each { |item, argc| Primitive.pack_args; return true if pattern === item }
+    elsif block_given?
       each { |item, argc| Primitive.pack_args; return true if (argc.equal?(1) ? yield(item) : yield(*item)) }
     else
       # Without a block an element stands for itself, so the test is truthiness.
@@ -187,9 +190,12 @@ module Enumerable
   end
 
   # @frozen
-  #: () ?{ (untyped) -> boolish } -> bool
-  def all?
-    if block_given?
+  #: (?untyped) ?{ (untyped) -> boolish } -> bool
+  def all? pattern = no_pat = true
+    if !no_pat
+      warn "given block not used" if block_given?
+      each { |item, argc| Primitive.pack_args; return false unless pattern === item }
+    elsif block_given?
       each { |item, argc| Primitive.pack_args; return false unless (argc.equal?(1) ? yield(item) : yield(*item)) }
     else
       each { |item, argc| Primitive.pack_args; return false unless item }
@@ -198,9 +204,12 @@ module Enumerable
   end
 
   # @frozen
-  #: () ?{ (untyped) -> boolish } -> bool
-  def none?
-    if block_given?
+  #: (?untyped) ?{ (untyped) -> boolish } -> bool
+  def none? pattern = no_pat = true
+    if !no_pat
+      warn "given block not used" if block_given?
+      each { |item, argc| Primitive.pack_args; return false if pattern === item }
+    elsif block_given?
       each { |item, argc| Primitive.pack_args; return false if (argc.equal?(1) ? yield(item) : yield(*item)) }
     else
       each { |item, argc| Primitive.pack_args; return false if item }
@@ -209,10 +218,18 @@ module Enumerable
   end
 
   # @frozen
-  #: () ?{ (untyped) -> boolish } -> bool
-  def one?
+  #: (?untyped) ?{ (untyped) -> boolish } -> bool
+  def one? pattern = no_pat = true
     n = 0
-    if block_given?
+    if !no_pat
+      warn "given block not used" if block_given?
+      each do |item, argc|
+        Primitive.pack_args
+        next unless pattern === item
+        n = n.saturating_succ
+        return false if n > 1
+      end
+    elsif block_given?
       each do |item, argc|
         Primitive.pack_args
         next unless (argc.equal?(1) ? yield(item) : yield(*item))
