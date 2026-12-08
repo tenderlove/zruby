@@ -495,20 +495,42 @@ pub const RArray = struct {
     }
 
     pub fn put(self: *const RArray, rt: *Runtime, idx: Value, v: Value) Error!Value {
-        // A Range index is a later feature.
-        var signed = try indexArg(rt, idx);
-        // A negative index counts back from the end, as in Ruby.
-        if (signed < 0) signed += @intCast(self.len());
-        if (signed < 0) return error.NotImplemented; // past the front -> IndexError, later
-
-        const i: usize = @intCast(signed);
-        try self.checkElement(rt, v);
-        if (i > self.len()) try self.checkElement(rt, Value.qnil);
-
         const scope = rt.newScope();
         defer scope.release();
         const arr = scope.hold(RArray, Value.fromHeapPtr(@constCast(self)));
         const hv = scope.holdRef(v);
+
+        if (idx.isLayout(.range)) {
+            const r_h = scope.holdRef(idx);
+            const r0 = r_h.get().cast(RRange);
+            const has_beg = !r0.begin.isNil();
+            const has_end = !r0.end.isNil();
+            const excl = r0.exclude_end;
+            var b: i64 = if (has_beg) try indexArg(rt, r0.begin) else 0;
+            var e: i64 = if (has_end) try indexArg(rt, r_h.get().cast(RRange).end) else -1;
+            const cur_len: i64 = @intCast(arr.ptr().len());
+            if (b < 0) b += cur_len;
+            if (b < 0) return rt.raiseWith(rt.eRangeError, "range out of range");
+            if (has_end) {
+                if (e < 0) e += cur_len;
+                if (!excl) e += 1;
+            } else {
+                e = cur_len;
+            }
+            const slice_len: i64 = if (e > b) e - b else 0;
+            return arr.ptr().putSlice(rt, Value.fromInt(b), Value.fromInt(slice_len), hv.get());
+        }
+
+        const orig_signed = try indexArg(rt, idx);
+        var signed = orig_signed;
+        // A negative index counts back from the end, as in Ruby.
+        const cur_len = arr.ptr().len();
+        if (signed < 0) signed += @intCast(cur_len);
+        if (signed < 0) return rt.raisef(rt.eIndexError, "index {d} too small for array; minimum: -{d}", .{ orig_signed, cur_len });
+
+        const i: usize = @intCast(signed);
+        try arr.ptr().checkElement(rt, hv.get());
+        if (i > cur_len) try arr.ptr().checkElement(rt, Value.qnil);
 
         // Room for `i + 1` elements: index `i` needs slot `i` to exist.
         try arr.ptr().ensureCapacity(rt, i + 1);

@@ -1,4 +1,3 @@
-NotImplemented	spec/ruby/core/array/element_set_spec.rb
 load_error	spec/ruby/core/binding/implicit_parameter_defined_spec.rb
 load_error	spec/ruby/core/binding/implicit_parameter_get_spec.rb
 load_error	spec/ruby/core/binding/implicit_parameters_spec.rb

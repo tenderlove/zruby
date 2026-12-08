@@ -283,6 +283,8 @@ class Array
     ifnone.nil? ? nil : ifnone.call
   end
 
+  alias detect find
+
   # @frozen
   #: (?untyped) ?{ (untyped) -> boolish } -> untyped
   def rfind ifnone = nil
