@@ -5084,22 +5084,24 @@ pub const Compiler = struct {
     }
 
     fn loadInteger(scope: *Scope, int: *const c.pm_integer_t) !*Insn {
-        if (int.values == null) {
-            const v: i64 = int.value;
-            return try scope.pushLoadi(@bitCast(if (int.negative) -v else v));
+        if (int.length <= 2) {
+            const mag = c.pm_integer_uint64_value(int);
+            if (mag <= std.math.maxInt(i64)) {
+                const signed: i64 = @intCast(mag);
+                const v = if (int.negative) -signed else signed;
+                if (Value.fixnumFits(v)) return try scope.pushLoadi(@bitCast(v));
+            }
+            const digits = try scope.arena.allocator().dupe(u64, &.{mag});
+            return try scope.pushLoadBignum(digits, int.negative);
         }
 
         // Paired up into 64-bit digits, which is what a bignum holds.
-        const words = int.values[0..int.length];
+        var len: u32 = 0;
+        const words = c.pm_integer_words(int, &len)[0..len];
         const digits = try scope.arena.allocator().alloc(u64, (words.len + 1) / 2);
         for (digits, 0..) |*d, i| {
             const hi: u64 = if (2 * i + 1 < words.len) words[2 * i + 1] else 0;
             d.* = (hi << 32) | words[2 * i];
-        }
-        if (digits.len == 1 and digits[0] <= std.math.maxInt(i64)) {
-            const mag: i64 = @intCast(digits[0]);
-            const v = if (int.negative) -mag else mag;
-            if (Value.fixnumFits(v)) return try scope.pushLoadi(@bitCast(v));
         }
         return try scope.pushLoadBignum(digits, int.negative);
     }

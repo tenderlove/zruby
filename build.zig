@@ -290,6 +290,40 @@ fn prismGeneratedTree(b: *std.Build) std.Build.LazyPath {
     return wf.getDirectory();
 }
 
+/// prism's Ruby library, rendered like the C sources, for `require "prism"`.
+const prism_generated_lib = [_][]const u8{
+    "lib/prism/compiler.rb",
+    "lib/prism/dispatcher.rb",
+    "lib/prism/dot_visitor.rb",
+    "lib/prism/dsl.rb",
+    "lib/prism/inspect_visitor.rb",
+    "lib/prism/mutation_compiler.rb",
+    "lib/prism/node.rb",
+    "lib/prism/reflection.rb",
+    "lib/prism/serialize.rb",
+    "lib/prism/visitor.rb",
+};
+
+/// Our lib/prism/ffi.rb replaces the gem's, which needs the ffi gem.
+fn installPrismLib(b: *std.Build) void {
+    b.installDirectory(.{
+        .source_dir = b.path("prism/lib"),
+        .install_dir = .{ .custom = ruby_lib_dir },
+        .install_subdir = "",
+        .exclude_extensions = &.{"prism/ffi.rb"},
+    });
+    for (prism_generated_lib) |name| {
+        const run = b.addSystemCommand(&.{"ruby"});
+        run.addFileArg(b.path("prism/templates/template.rb"));
+        run.addArg(name);
+        const rendered = run.addOutputFileArg(std.fs.path.basename(name));
+        run.addFileInput(b.path("prism/config.yml"));
+        run.addFileInput(b.path(b.fmt("prism/templates/{s}.erb", .{name})));
+        const install = b.addInstallFileWithDir(rendered, .{ .custom = ruby_lib_dir ++ "/prism" }, std.fs.path.basename(name));
+        b.getInstallStep().dependOn(&install.step);
+    }
+}
+
 fn addPrismGenerated(b: *std.Build, mod: *std.Build.Module, tree: std.Build.LazyPath) void {
     mod.addIncludePath(tree.path(b, "include"));
     for (prism_generated_sources) |name| {
@@ -784,6 +818,7 @@ pub fn build(b: *std.Build) void {
         .install_dir = .{ .custom = ruby_lib_dir },
         .install_subdir = "",
     });
+    installPrismLib(b);
     b.installDirectory(.{
         .source_dir = b.path("src/capi/include"),
         .install_dir = .{ .custom = "include/zruby-" ++ ruby_version },

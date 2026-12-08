@@ -103,13 +103,13 @@ pub const Options = struct {
 
     /// Read the source as UTF-8 whatever its magic comment says.
     pub fn lockUtf8(self: Options) void {
-        c.pm_options_encoding_set(self.raw, "UTF-8");
+        c.pm_options_encoding_set(self.raw, "UTF-8", "UTF-8".len);
         c.pm_options_encoding_locked_set(self.raw, true);
     }
 
     /// The name syntax errors are reported under.
     pub fn filepath(self: Options, path: [:0]const u8) void {
-        c.pm_options_filepath_set(self.raw, path.ptr);
+        c.pm_options_filepath_set(self.raw, path.ptr, path.len);
     }
 
     /// Room for `count` enclosing scopes, outermost first.
@@ -254,7 +254,7 @@ pub fn sourceAsUtf8(alloc: std.mem.Allocator, code: []const u8) error{ OutOfMemo
 pub fn pmNewScopeNode(node: *const c.pm_node_t) !pm_scope_node_t {
     var scope_node: pm_scope_node_t = .{ .base = .{
         .type = c.PM_SCOPE_NODE,
-    }, .previous = null, .ast_node = node, .parameters = null, .body = null, .locals = .{ .size = 0, .capacity = 0, .ids = null } };
+    }, .previous = null, .ast_node = node, .parameters = null, .body = null, .locals = .{ .size = 0, .ids = null } };
     try scope_node_init(node, &scope_node, null);
     return scope_node;
 }

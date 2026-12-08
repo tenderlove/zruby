@@ -3,7 +3,7 @@
 class StringIO
   include Enumerable
 
-  #: (?String, ?(String | Integer)) -> void
+  #: (?String, ?(String | Integer)?) -> void
   def initialize string = +"", mode = nil
     string = String.try_convert(string) || raise(TypeError, "no implicit conversion of #{string.class} into String")
     @string = string
@@ -176,7 +176,7 @@ class StringIO
     nil
   end
 
-  #: (?(Encoding | String), ?(Encoding | String), **untyped) -> self
+  #: ((Encoding | String)?, ?(Encoding | String)?, **untyped) -> self
   def set_encoding ext_enc, int_enc = nil, **opts
     if ext_enc
       enc = ext_enc.is_a?(Encoding) ? ext_enc : Encoding.find(ext_enc.to_str)

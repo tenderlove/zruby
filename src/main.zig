@@ -920,6 +920,7 @@ test {
     _ = @import("fiber.zig");
     _ = @import("regexp.zig");
     _ = @import("marshal.zig");
+    _ = @import("prism_backend.zig");
     _ = @import("utils/min_heap.zig");
     _ = @import("fmt/fmt.zig");
     _ = @import("capi/handle_pool.zig");

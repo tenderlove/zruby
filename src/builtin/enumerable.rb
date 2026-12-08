@@ -10,6 +10,23 @@ module Enumerable
   end
 
   # @frozen
+  #: () -> Hash[untyped, untyped]
+  #: () { (untyped) -> [untyped, untyped] } -> Hash[untyped, untyped]
+  def to_h
+    h = {}
+    has_block = block_given?
+    each do |item, argc|
+      Primitive.pack_args
+      item = yield item if has_block
+      pair = Array.try_convert(item)
+      raise TypeError, "wrong element type #{item.class} (expected array)" unless pair
+      raise ArgumentError, "element has wrong array length (expected 2, was #{pair.length})" unless pair.length.equal?(2)
+      h[pair[0]] = pair[1]
+    end
+    h
+  end
+
+  # @frozen
   #: () ?{ (untyped) -> void } -> (self | Enumerator)
   def reverse_each
     return to_enum(:reverse_each) { enum_size } unless block_given?

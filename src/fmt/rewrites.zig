@@ -110,7 +110,7 @@ pub fn visit(t: *Tree, rules: Rules, node: *Node) !void {
 fn symbol(t: *Tree, name: []const u8) ![]const u8 {
     // Prism's query leaves out the unary operator names.
     const unary = std.mem.eql(u8, name, "+@") or std.mem.eql(u8, name, "-@") or std.mem.eql(u8, name, "!@") or std.mem.eql(u8, name, "~@");
-    const plain = unary or (name.len > 0 and c.pm_string_query_method_name(name.ptr, name.len, "UTF-8") == c.PM_STRING_QUERY_TRUE);
+    const plain = unary or (name.len > 0 and c.pm_string_query_method_name(name.ptr, name.len, "UTF-8", "UTF-8".len, null, 0) == c.PM_STRING_QUERY_TRUE);
     if (plain) return std.mem.concat(t.arena, u8, &.{ ":", name });
     return std.mem.concat(t.arena, u8, &.{ ":\"", name, "\"" });
 }
