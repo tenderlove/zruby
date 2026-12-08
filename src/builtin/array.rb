@@ -40,6 +40,11 @@ class Array
   #: (*untyped) ?{ (Integer) -> untyped } -> Array
   def initialize *args
     if args.empty?
+      if block_given? && $VERBOSE
+        loc = caller_locations(1, 1)&.first
+        prefix = loc ? "#{loc.path}:#{loc.lineno}: " : ""
+        warn "#{prefix}warning: given block not used"
+      end
       clear
       return self
     end
@@ -59,9 +64,18 @@ class Array
       end
     end
 
-    n = Primitive.coerce_to(args[0], :long)
+    n = begin
+      Primitive.coerce_to(args[0], :long)
+    rescue RangeError
+      if args[0].is_a?(Integer) && args[0] >= -(1 << 63) && args[0] < (1 << 63)
+        raise ArgumentError, "array size too big"
+      end
+      raise
+    end
     raise ArgumentError, "negative array size" if n < 0
+    raise ArgumentError, "array size too big" if n > (1 << 30)
 
+    warn "warning: block supersedes default value argument" if args.size == 2 && block_given?
     default = args.size == 2 ? args[1] : nil
     clear
     i = 0
@@ -600,7 +614,11 @@ class Array
       h = Primitive.rb_hash_start(length)
       i = 0
       until i >= length
-        h = Primitive.rb_hash_uint(h, self[i].hash)
+        eh = self[i].hash
+        if !eh.is_a?(Integer) && eh.respond_to?(:to_int)
+          eh = eh.to_int
+        end
+        h = Primitive.rb_hash_uint(h, eh)
         i = i.saturating_succ
       end
       h
@@ -709,19 +727,32 @@ class Array
   #: () ?{ (untyped) -> boolish } -> (Array? | Enumerator)
   def reject!
     return to_enum(:reject!) { size } unless block_given?
+    raise FrozenError, "can't modify frozen #{self.class}: #{inspect}" if frozen?
     i = 0
     w = 0
-    while i < length
-      item = self[i]
-      unless yield item
-        self[w] = item if w != i
-        w = w.saturating_succ
+    changed = false
+    begin
+      while i < length
+        item = self[i]
+        if yield item
+          changed = true
+        else
+          self[w] = item if w != i
+          w = w.saturating_succ
+        end
+        i = i.saturating_succ
       end
-      i = i.saturating_succ
+    ensure
+      if w != i
+        while i < length
+          self[w] = self[i]
+          w = w.saturating_succ
+          i = i.saturating_succ
+        end
+        Primitive.rb_ary_set_len self, w
+      end
     end
-    return nil if w == length
-    Primitive.rb_ary_set_len self, w
-    self
+    changed ? self : nil
   end
 
   # @frozen
@@ -848,6 +879,7 @@ class Array
           else
             s = item.inspect
             s = s.to_s unless Primitive.rb_builtin_is_string(s)
+            s = Kernel.instance_method(:to_s).bind_call(s) unless Primitive.rb_builtin_is_string(s)
             out = out + s
           end
         else
@@ -1814,8 +1846,16 @@ class Array
         item = ary[i]
         nested = if Primitive.rb_builtin_is_array(item)
           item
-        elsif Primitive.rb_respond_to(item, :to_ary)
-          item.to_ary
+        else
+          sentinel = Object.new
+          conv = Primitive.rb_check_funcall(item, :to_ary, sentinel)
+          if conv.equal?(sentinel) || conv.nil?
+            nil
+          elsif Primitive.rb_builtin_is_array(conv)
+            conv
+          else
+            raise TypeError, "can't convert #{item.class} to Array (#{item.class}#to_ary gives #{conv.class})"
+          end
         end
         if Primitive.rb_builtin_is_array(nested)
           modified = true

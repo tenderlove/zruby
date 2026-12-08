@@ -1,3 +1,0 @@
-fails:Array#delete_if raises a FrozenError on a frozen array
-fails:Array#delete_if raises a FrozenError on an empty frozen array
-fails:Array#delete_if only removes elements for which the block returns true, keeping the element which raised an error.
