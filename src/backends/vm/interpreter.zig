@@ -2051,6 +2051,19 @@ pub const VM = struct {
         return method_mod.codeIseq(self.ec.stack[caller_fp + frame_method]).cast(RISeq);
     }
 
+    pub fn callerMethodName(self: *VM, callee: bool) Value {
+        const method_fp = self.rubyFrameAt(self.ec.fp orelse return .qnil) orelse return .qnil;
+        const prev = self.ec.stack[method_fp + frame_prev_fp];
+        if (prev.isNil()) return .qnil;
+        const caller_fp = self.rubyFrameAt(@intCast(prev.toInt())) orelse return .qnil;
+        var running = self.ec.stack[caller_fp + frame_method];
+        if (running.isLayout(.block)) running = running.cast(RBlock).home;
+        if (!running.isLayout(.method)) return .qnil;
+        const m = running.cast(RMethod);
+        const id = if (callee) m.name else m.body().original_id;
+        return if (id == RMethod.no_name) .qnil else Value.fromSymbolId(id);
+    }
+
     pub const CallerFrame = struct {
         code: Value,
         block: Value,

@@ -7922,3 +7922,44 @@ test "Binding#dup and Binding#clone copy the binding and keep new locals separat
     );
     try testing.expectEqualStrings("[true, true, false, true, :ok, :ok, false, true, 2, 2, false, 10, false, false, 20]", v.cast(RString).slice());
 }
+
+test "Kernel#__method__ and __callee__ return the enclosing method name" {
+    const Process = @import("../process.zig").Process;
+    const RString = @import("../string.zig").RString;
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\top = [__method__, __callee__]
+        \\class C
+        \\  @@cls = [__method__, __callee__]
+        \\  def self.cls = @@cls
+        \\  def orig = [__method__, __callee__]
+        \\  alias aliased orig
+        \\  def in_block = [1].map { [__method__, __callee__] }
+        \\  def in_eval = eval("[__method__, __callee__]")
+        \\  def in_send = [send(:__method__), send(:__callee__)]
+        \\  def make_binding = binding
+        \\  define_method(:dm) { [__method__, __callee__] }
+        \\  alias_method :dm2, :dm
+        \\end
+        \\c = C.new
+        \\[
+        \\  top,
+        \\  C.cls,
+        \\  c.orig,
+        \\  c.aliased,
+        \\  c.in_block,
+        \\  c.in_eval,
+        \\  c.in_send,
+        \\  c.make_binding.eval("[__method__, __callee__]"),
+        \\  c.dm,
+        \\  c.dm2,
+        \\].inspect
+    );
+    try testing.expectEqualStrings(
+        "[[nil, nil], [nil, nil], [:orig, :orig], [:orig, :aliased], [[:in_block, :in_block]], [:in_eval, :in_eval], [:in_send, :in_send], [:make_binding, :make_binding], [:dm, :dm], [:dm, :dm2]]",
+        v.cast(RString).slice(),
+    );
+}

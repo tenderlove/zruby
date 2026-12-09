@@ -287,6 +287,7 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_find_feature", load.builtinFindFeature, .top),
     Builtin.of("rb_expand_relative", load.builtinExpandRelative, .top),
     Builtin.of("rb_caller_iseq", getCallerISeq, .top),
+    Builtin.of("rb_caller_method", getCallerMethod, .initMany(&.{ .symbol, .nil })),
     Builtin.of("rb_eval_compile", @import("eval.zig").primitiveEvalCompile, .top),
     Builtin.of("rb_eval_under", @import("eval.zig").primitiveEvalUnder, .top),
     Builtin.of("rb_binding_alloc", @import("eval.zig").primitiveBindingAlloc, .top),
@@ -564,6 +565,10 @@ fn getCallerISeq(rt: *Runtime) Error!Value {
     } else {
         return Value.qnil;
     }
+}
+
+fn getCallerMethod(rt: *Runtime, callee: Value) Error!Value {
+    return rt.vm.callerMethodName(callee.isTruthy());
 }
 
 const sym_proc_slots = 67;

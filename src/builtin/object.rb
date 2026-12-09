@@ -324,12 +324,24 @@ module Kernel
   end
 
   # @frozen
+  #: () -> Symbol?
+  def __method__
+    Primitive.rb_caller_method(false)
+  end
+
+  # @frozen
+  #: () -> Symbol?
+  def __callee__
+    Primitive.rb_caller_method(true)
+  end
+
+  # @frozen
   #: (Symbol | String, ?bool) -> bool
   def respond_to_missing? method_name, include_all = false
     false
   end
 
-  module_function :at_exit, :catch, :throw, :caller_locations, :caller, :loop, :proc, :lambda, :local_variables, :global_variables
+  module_function :at_exit, :catch, :throw, :caller_locations, :caller, :loop, :proc, :lambda, :local_variables, :global_variables, :__method__, :__callee__
   private :initialize_clone, :initialize_dup, :initialize_copy, :respond_to_missing?
 
   # @frozen
