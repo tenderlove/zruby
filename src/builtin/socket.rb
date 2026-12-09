@@ -21,11 +21,30 @@ class BasicSocket < IO
   # @frozen
   #: (Integer) -> BasicSocket
   def self.for_fd fd
-    Primitive.rb_socket_for_fd self, fd
+    init_socket(Primitive.rb_socket_for_fd(self, fd))
+  end
+
+  # @frozen
+  #: (*untyped, **untyped) ?{ (BasicSocket) -> untyped } -> untyped
+  def self.open *args, **kwargs
+    sock = kwargs.empty? ? new(*args) : new(*args, **kwargs)
+    return sock unless block_given?
+    begin
+      yield sock
+    ensure
+      sock.close unless sock.closed?
+    end
   end
 
   class << self
     private
+
+    # @frozen
+    #: (BasicSocket) -> BasicSocket
+    def init_socket sock
+      sock.do_not_reverse_lookup = BasicSocket.do_not_reverse_lookup
+      sock
+    end
 
     # @frozen
     #: (untyped) -> Integer
@@ -65,37 +84,48 @@ class BasicSocket < IO
   # @frozen
   #: (?(Symbol | String | Integer)) -> Integer
   def shutdown how = :RDWR
-    code = case how
-           when :RD, :SHUT_RD, "RD", "SHUT_RD", Socket::SHUT_RD
-             Socket::SHUT_RD
-           when :WR, :SHUT_WR, "WR", "SHUT_WR", Socket::SHUT_WR
-             Socket::SHUT_WR
-           when :RDWR, :SHUT_RDWR, "RDWR", "SHUT_RDWR", Socket::SHUT_RDWR
-             Socket::SHUT_RDWR
-           else
-             raise ArgumentError, "unknown shutdown argument: #{how.inspect}"
-           end
+    code = if Primitive.rb_builtin_is_fixnum(how)
+      unless how == Socket::SHUT_RD || how == Socket::SHUT_WR || how == Socket::SHUT_RDWR
+        raise ArgumentError, "argument should be 0, 1, or 2"
+      end
+      how
+    elsif Symbol === how || Primitive.rb_builtin_is_string(how) || Primitive.rb_respond_to(how, :to_str)
+      name = Symbol === how ? how.to_s : Primitive.coerce_to(how, :str)
+      case name
+      when "RD", "SHUT_RD" then Socket::SHUT_RD
+      when "WR", "SHUT_WR" then Socket::SHUT_WR
+      when "RDWR", "SHUT_RDWR" then Socket::SHUT_RDWR
+      else
+        raise SocketError, "unknown shutdown argument: #{name}"
+      end
+    else
+      v = Primitive.coerce_to(how, :int)
+      unless v == Socket::SHUT_RD || v == Socket::SHUT_WR || v == Socket::SHUT_RDWR
+        raise ArgumentError, "argument should be 0, 1, or 2"
+      end
+      v
+    end
     Primitive.rb_socket_shutdown self, code
   end
 
   # @frozen
   #: () -> nil
   def close_read
-    shutdown Socket::SHUT_RD
-    nil
+    raise IOError, "closed stream" if closed?
+    super
   end
 
   # @frozen
   #: () -> nil
   def close_write
-    shutdown Socket::SHUT_WR
-    nil
+    raise IOError, "closed stream" if closed?
+    super
   end
 
   # @frozen
-  #: (Integer, ?Integer) -> String
-  def recv maxlen, flags = 0
-    Primitive.rb_socket_recv self, maxlen, flags, 0, nil
+  #: (Integer, ?Integer, ?String?) -> String?
+  def recv maxlen, flags = 0, outbuf = nil
+    Primitive.rb_socket_recv self, maxlen, flags, 0, outbuf
   end
 
   # @frozen
@@ -105,10 +135,18 @@ class BasicSocket < IO
   end
 
   # @frozen
-  #: (String, Integer, ?(String | Addrinfo)?) -> Integer
+  #: (untyped, Integer, ?(String | Addrinfo)?) -> Integer
   def send mesg, flags, dest_sockaddr = nil
-    dest = Addrinfo === dest_sockaddr ? dest_sockaddr.to_sockaddr : dest_sockaddr
-    Primitive.rb_socket_send self, mesg, flags, dest
+    m = Primitive.coerce_to(mesg, :str)
+    fl = Primitive.coerce_to(flags, :int)
+    dest = if dest_sockaddr.nil?
+      nil
+    elsif Addrinfo === dest_sockaddr
+      dest_sockaddr.to_sockaddr
+    else
+      Primitive.coerce_to(dest_sockaddr, :str)
+    end
+    Primitive.rb_socket_send self, m, fl, dest
   end
 
   # @frozen
@@ -203,6 +241,24 @@ end
 
 class IPSocket < BasicSocket
   # @frozen
+  #: (untyped) -> String
+  def self.getaddress host
+    Socket.getaddrinfo(host, nil, nil, nil, nil, 0, false)[0][3]
+  end
+
+  # @frozen
+  #: () -> String
+  def inspect
+    return super if closed?
+    begin
+      af, port, _, ip = addr(false)
+      "#<#{self.class}:fd #{fileno}, #{af}, #{ip}, #{port}>"
+    rescue SystemCallError, IOError, SocketError
+      super
+    end
+  end
+
+  # @frozen
   #: (?(bool | Symbol)?) -> [String, Integer, String, String]
   def addr reverse_lookup = nil
     norev = Socket.__send__(:const_get, :ConstLookup).norevlookup_arg(reverse_lookup, do_not_reverse_lookup)
@@ -217,64 +273,111 @@ class IPSocket < BasicSocket
   end
 
   # @frozen
-  #: (Integer, ?Integer) -> [String, [String, Integer, String, String]]
+  #: (Integer, ?Integer) -> [String, [String, Integer, String, String]]?
   def recvfrom maxlen, flags = 0
-    Primitive.rb_socket_recv self, maxlen, flags, 1, nil
+    mode = do_not_reverse_lookup ? 1 : 3
+    Primitive.rb_socket_recv self, maxlen, flags, mode, nil
   end
 
   # @frozen
   #: (Integer, ?Integer, ?String?, ?exception: bool) -> ([String, [String, Integer, String, String]] | Symbol | nil)
   def recvfrom_nonblock maxlen, flags = 0, outbuf = nil, exception: true
-    Primitive.rb_socket_recv_nonblock self, maxlen, flags, 1, outbuf, exception
+    mode = do_not_reverse_lookup ? 1 : 3
+    Primitive.rb_socket_recv_nonblock self, maxlen, flags, mode, outbuf, exception
   end
 end
 
 class TCPSocket < IPSocket
   # @frozen
-  #: (String?, (Integer | String), ?String?, ?(Integer | String)?) -> TCPSocket
-  def self.new remote_host, remote_port, local_host = nil, local_port = nil
-    Primitive.rb_socket_tcp_connect self, remote_host, remote_port, local_host, local_port
-  end
+  #: (untyped, untyped, ?untyped, ?untyped, ?connect_timeout: Numeric?, ?resolv_timeout: Numeric?, ?open_timeout: Numeric?, ?fast_fallback: bool) -> TCPSocket
+  def self.new remote_host, remote_port, local_host = nil, local_port = nil, connect_timeout: nil, resolv_timeout: nil, open_timeout: nil, fast_fallback: Socket.tcp_fast_fallback
+    warn "warning: #{self}::new() does not take block; use #{self}::open() instead" if block_given?
+    if open_timeout && (connect_timeout || resolv_timeout)
+      raise ArgumentError, "Cannot specify open_timeout along with connect_timeout or resolv_timeout"
+    end
+    lookup = Socket.__send__(:const_get, :ConstLookup)
+    rh = lookup.coerce_host(remote_host)
+    rp = lookup.coerce_service(remote_port)
+    lh = lookup.coerce_host(local_host)
+    lp = lookup.coerce_service(local_port)
 
-  class << self
-    alias open new
+    if connect_timeout.nil? && resolv_timeout.nil? && open_timeout.nil?
+      return init_socket(Primitive.rb_socket_tcp_connect(self, rh, rp, lh, lp))
+    end
+
+    local_addr_list = nil
+    if !lh.nil? || !lp.nil?
+      local_addr_list = Addrinfo.getaddrinfo(lh, lp, nil, :STREAM)
+    end
+
+    starts_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    last_error = nil
+    Addrinfo.foreach(rh, rp, nil, :STREAM) do |ai|
+      local_addr = nil
+      if local_addr_list
+        local_addr = local_addr_list.find { |lai| lai.afamily == ai.afamily }
+        next unless local_addr
+      end
+      sock = Primitive.rb_socket_create(self, ai.pfamily, ai.socktype, ai.protocol)
+      begin
+        Primitive.rb_socket_bind(sock, local_addr.to_sockaddr) if local_addr
+        timeout = if open_timeout
+          t = open_timeout - (Process.clock_gettime(Process::CLOCK_MONOTONIC) - starts_at)
+          t < 0 ? 0 : t
+        else
+          connect_timeout
+        end
+        loop do
+          res = Primitive.rb_socket_connect_nonblock(sock, ai.to_sockaddr, false)
+          break if res == 0
+          if res == :wait_writable
+            unless sock.wait_writable(timeout)
+              raise IO::TimeoutError, "user specified timeout for #{ai.ip_address}:#{ai.ip_port}"
+            end
+            err = sock.getsockopt(Socket::SOL_SOCKET, Socket::SO_ERROR).int
+            unless err == 0
+              raise SystemCallError.new("connect(2) for #{ai.ip_address}:#{ai.ip_port}", err)
+            end
+            break
+          end
+        end
+        return init_socket(sock)
+      rescue SystemCallError => e
+        sock.close unless sock.closed?
+        last_error = e
+      rescue Exception
+        sock.close unless sock.closed?
+        raise
+      end
+    end
+    raise last_error if last_error
+    raise SocketError, "no appropriate local address"
   end
 end
 
 class TCPServer < TCPSocket
   # @frozen
-  #: ((String | Integer | nil), ?(Integer | String)?) -> TCPServer
-  def self.new hostname, port = nil
-    if port.nil? && (Integer === hostname || hostname.nil?)
-      port = hostname
-      hostname = nil
-    end
-    Primitive.rb_socket_tcp_server self, hostname, port
-  end
-
-  # @frozen
-  #: ((String | Integer | nil), ?(Integer | String)?) -> TCPServer
-  #: ((String | Integer | nil), ?(Integer | String)?) { (TCPServer) -> untyped } -> untyped
-  def self.open hostname, port = nil
-    sock = new(hostname, port)
-    return sock unless block_given?
-    begin
-      yield sock
-    ensure
-      sock.close unless sock.closed?
-    end
+  #: (?untyped, untyped) -> TCPServer
+  def self.new hostname = nil, port
+    warn "warning: #{self}::new() does not take block; use #{self}::open() instead" if block_given?
+    lookup = Socket.__send__(:const_get, :ConstLookup)
+    h = lookup.coerce_host(hostname)
+    p = lookup.coerce_service(port)
+    init_socket(Primitive.rb_socket_tcp_server(self, h, p))
   end
 
   # @frozen
   #: () -> TCPSocket
   def accept
-    Primitive.rb_socket_accept self, TCPSocket, 0
+    BasicSocket.__send__(:init_socket, Primitive.rb_socket_accept(self, TCPSocket, 0))
   end
 
   # @frozen
   #: (?exception: bool) -> (TCPSocket | Symbol)
   def accept_nonblock exception: true
-    Primitive.rb_socket_accept_nonblock self, TCPSocket, 0, exception
+    res = Primitive.rb_socket_accept_nonblock self, TCPSocket, 0, exception
+    return res if res == :wait_readable
+    BasicSocket.__send__(:init_socket, res)
   end
 
   # @frozen
@@ -294,52 +397,59 @@ class UDPSocket < IPSocket
   # @frozen
   #: (?(Integer | Symbol | String)) -> UDPSocket
   def self.new address_family = Socket::AF_INET
-    Primitive.rb_socket_create self, coerce_domain(address_family), Socket::SOCK_DGRAM, 0
-  end
-
-  class << self
-    alias open new
+    warn "warning: #{self}::new() does not take block; use #{self}::open() instead" if block_given?
+    init_socket(Primitive.rb_socket_create(self, coerce_domain(address_family), Socket::SOCK_DGRAM, 0))
   end
 
   # @frozen
-  #: (String?, (Integer | String)) -> Integer
+  #: (untyped, untyped) -> Integer
   def bind host, port
-    Primitive.rb_socket_udp_bind self, host, port
+    lookup = Socket.__send__(:const_get, :ConstLookup)
+    Primitive.rb_socket_udp_bind self, lookup.coerce_host(host), lookup.coerce_service(port)
   end
 
   # @frozen
-  #: (String?, (Integer | String)) -> Integer
+  #: (untyped, untyped) -> Integer
   def connect host, port
-    Primitive.rb_socket_udp_connect self, host, port
+    lookup = Socket.__send__(:const_get, :ConstLookup)
+    Primitive.rb_socket_udp_connect self, lookup.coerce_host(host), lookup.coerce_service(port)
   end
 
   # @frozen
-  #: (String, Integer, ?String?, ?(Integer | String)?) -> Integer
-  def send mesg, flags, host = nil, port = nil
-    if host.nil? && port.nil?
-      Primitive.rb_socket_send self, mesg, flags, nil
+  #: (untyped, Integer, *untyped) -> Integer
+  def send mesg, flags, *args
+    case args.size
+    when 0
+      super(mesg, flags)
+    when 1
+      super(mesg, flags, args[0])
+    when 2
+      lookup = Socket.__send__(:const_get, :ConstLookup)
+      m = Primitive.coerce_to(mesg, :str)
+      fl = Primitive.coerce_to(flags, :int)
+      Primitive.rb_socket_udp_send self, m, fl, lookup.coerce_host(args[0]), lookup.coerce_service(args[1])
     else
-      Primitive.rb_socket_udp_send self, mesg, flags, host, port
+      raise ArgumentError, "wrong number of arguments (given #{args.size + 2}, expected 2..4)"
     end
   end
 end
 
 class UNIXSocket < BasicSocket
   # @frozen
-  #: (String) -> UNIXSocket
+  #: (untyped) -> UNIXSocket
   def self.new path
-    Primitive.rb_socket_unix_connect self, path
-  end
-
-  class << self
-    alias open new
+    warn "warning: #{self}::new() does not take block; use #{self}::open() instead" if block_given?
+    init_socket(Primitive.rb_socket_unix_connect(self, Primitive.coerce_to(path, :str)))
   end
 
   # @frozen
   #: (?(Integer | Symbol | String), ?Integer?) -> [UNIXSocket, UNIXSocket]
   def self.pair type = Socket::SOCK_STREAM, protocol = 0
     protocol = protocol.nil? ? 0 : Primitive.coerce_to(protocol, :int)
-    Primitive.rb_socket_pair self, Socket::AF_UNIX, coerce_socktype(type), protocol
+    pair = Primitive.rb_socket_pair self, Socket::AF_UNIX, coerce_socktype(type), protocol
+    init_socket(pair[0])
+    init_socket(pair[1])
+    pair
   end
 
   class << self
@@ -363,29 +473,48 @@ class UNIXSocket < BasicSocket
   def path
     addr[1]
   end
+
+  # @frozen
+  #: () -> [Integer, Integer]
+  def getpeereid
+    Primitive.rb_socket_getpeereid self
+  end
+
+  # @frozen
+  #: (Integer, ?Integer, ?String?) -> [String, [String, String]]?
+  def recvfrom maxlen, flags = 0, outbuf = nil
+    res = Primitive.rb_socket_recv self, maxlen, flags, 2, outbuf
+    return nil if res.nil?
+    sa = res[1]
+    path = if sa.nil? || sa.empty?
+      ""
+    else
+      Primitive.rb_socket_sockaddr_info(sa)[2] || ""
+    end
+    [res[0], ["AF_UNIX", path]]
+  end
 end
 
 class UNIXServer < UNIXSocket
   # @frozen
-  #: (String) -> UNIXServer
+  #: (untyped) -> UNIXServer
   def self.new path
-    Primitive.rb_socket_unix_server self, path
-  end
-
-  class << self
-    alias open new
+    warn "warning: #{self}::new() does not take block; use #{self}::open() instead" if block_given?
+    init_socket(Primitive.rb_socket_unix_server(self, Primitive.coerce_to(path, :str)))
   end
 
   # @frozen
   #: () -> UNIXSocket
   def accept
-    Primitive.rb_socket_accept self, UNIXSocket, 0
+    BasicSocket.__send__(:init_socket, Primitive.rb_socket_accept(self, UNIXSocket, 0))
   end
 
   # @frozen
   #: (?exception: bool) -> (UNIXSocket | Symbol)
   def accept_nonblock exception: true
-    Primitive.rb_socket_accept_nonblock self, UNIXSocket, 0, exception
+    res = Primitive.rb_socket_accept_nonblock self, UNIXSocket, 0, exception
+    return res if res == :wait_readable
+    BasicSocket.__send__(:init_socket, res)
   end
 
   # @frozen
@@ -1024,19 +1153,19 @@ class Socket < BasicSocket
   # @frozen
   #: ((Integer | Symbol | String), (Integer | Symbol | String), ?Integer?) -> Socket
   def self.new domain, socktype, protocol = 0
+    warn "warning: #{self}::new() does not take block; use #{self}::open() instead" if block_given?
     protocol = protocol.nil? ? 0 : Primitive.coerce_to(protocol, :int)
-    Primitive.rb_socket_create self, coerce_domain(domain), coerce_socktype(socktype), protocol
-  end
-
-  class << self
-    alias open new
+    init_socket(Primitive.rb_socket_create(self, coerce_domain(domain), coerce_socktype(socktype), protocol))
   end
 
   # @frozen
   #: ((Integer | Symbol | String), (Integer | Symbol | String), ?Integer?) -> [Socket, Socket]
   def self.pair domain, type, protocol = 0
     protocol = protocol.nil? ? 0 : Primitive.coerce_to(protocol, :int)
-    Primitive.rb_socket_pair self, coerce_domain(domain), coerce_socktype(type), protocol
+    pair = Primitive.rb_socket_pair self, coerce_domain(domain), coerce_socktype(type), protocol
+    init_socket(pair[0])
+    init_socket(pair[1])
+    pair
   end
 
   class << self
@@ -1095,6 +1224,7 @@ class Socket < BasicSocket
   #: () -> [Socket, Addrinfo]
   def accept
     sock, sa = Primitive.rb_socket_accept self, Socket, 1
+    BasicSocket.__send__(:init_socket, sock)
     [sock, wrap_peer_addrinfo(sa)]
   end
 
@@ -1103,6 +1233,7 @@ class Socket < BasicSocket
   def accept_nonblock exception: true
     res = Primitive.rb_socket_accept_nonblock self, Socket, 1, exception
     return res if res == :wait_readable
+    BasicSocket.__send__(:init_socket, res[0])
     [res[0], wrap_peer_addrinfo(res[1])]
   end
 

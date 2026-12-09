@@ -1,4 +1,0 @@
-fails:IPSocket#inspect returns a String with the fd, family, address and port for TCPSocket
-fails:IPSocket#inspect returns a String with the fd, family, address and port for UDPSocket
-fails:IPSocket#inspect returns a String marking the socket as closed for a closed TCPSocket
-fails:IPSocket#inspect returns a String marking the socket as closed for a closed UDPSocket

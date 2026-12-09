@@ -28,6 +28,9 @@ class IO
     include WaitWritable
   end
 
+  class TimeoutError < IOError
+  end
+
   # @frozen
   #: (Integer, ?(String | Integer | nil), **untyped) -> self
   def initialize fd, mode = (mode_omitted = true; nil), **opts
