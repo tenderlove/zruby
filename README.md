@@ -486,7 +486,7 @@ class Integer
 end
 ```
 
-If you really want to redefine built-ins, you can, but you have to pass an environment variable to do so (`ZRUBY_ALLOW_REDEF=1`).
+If you really want to relax these restrictions (builtin redefinition, `@frozen`/`@final` locks, and RBS type checks), pass `ZRUBY_RELAXED=1`.
 
 ### GC
 

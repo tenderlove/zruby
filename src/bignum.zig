@@ -1283,7 +1283,7 @@ test "Integer.sqrt and pow with a modulus" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
-    vm.allowRedefinition();
+    vm.setRelaxed();
 
     const v = try vm.evalString(mem,
         \\def raised

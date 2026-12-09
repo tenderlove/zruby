@@ -8573,7 +8573,7 @@ test "** refuses an argument it cannot coerce" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
-    vm.allowRedefinition();
+    vm.setRelaxed();
 
     const out = (try vm.evalString(mem,
         \\ def t
@@ -9786,7 +9786,7 @@ test "Float#>= refuses an argument it cannot coerce" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
-    vm.allowRedefinition();
+    vm.setRelaxed();
 
     const out = (try vm.evalString(mem,
         \\ def t
@@ -9882,7 +9882,7 @@ test "Integer#<< refuses a width it cannot convert" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
-    vm.allowRedefinition();
+    vm.setRelaxed();
 
     const out = (try vm.evalString(mem,
         \\ def t
@@ -10281,7 +10281,7 @@ test "eval reports a method it cannot dispatch" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
-    vm.allowRedefinition();
+    vm.setRelaxed();
 
     // `main` is the receiver, since a bare call at the top level is a call on `self`.
     try expectRaise(mem, vm, "no_such_method 1", vm.eNoMethodError(), "undefined method 'no_such_method' for main");
@@ -12102,7 +12102,7 @@ test "a mixed `**` call merges its keywords at the site" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
-    vm.allowRedefinition();
+    vm.setRelaxed();
 
     // `foo(a: 1, **h)` and `foo(**h, **g)` build one Hash at the call site, so the
     // callee sees the shape a lone `**h` gives it.
@@ -14033,7 +14033,7 @@ fn expectStringEval(mem: std.mem.Allocator, src: []const u8, want: []const u8) !
 fn expectStringEvalAllowingRedef(mem: std.mem.Allocator, src: []const u8, want: []const u8) !void {
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
-    vm.allowRedefinition();
+    vm.setRelaxed();
     const result = try vm.evalString(mem, src);
     try testing.expectEqualStrings(want, result.cast(RString).slice());
 }

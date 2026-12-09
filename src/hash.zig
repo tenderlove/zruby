@@ -388,7 +388,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         fn checkEntryTyped(self: *const Self, rt: *Runtime, key: ?Value, value: Value) Error!void {
             var buf: [shape.max_bound_types]shape.BoundType = undefined;
             const args = rt.shared.shapes.boundTypes(self.header.shape().id, &buf) orelse return;
-            if (args.len != 2 or rt.allow_redef) return;
+            if (args.len != 2 or rt.relaxed) return;
             if (key) |k| try args[0].check(rt, k);
             return args[1].check(rt, value);
         }

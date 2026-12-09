@@ -868,7 +868,7 @@ pub fn build(b: *std.Build) void {
     btest_cmd.addArg("--timeout=30");
     btest_cmd.addArg(b.fmt("-j{d}", .{std.Thread.getCpuCount() catch 1}));
     btest_cmd.addPassthruArgs();
-    btest_cmd.setEnvironmentVariable("ZRUBY_ALLOW_REDEF", "1");
+    btest_cmd.setEnvironmentVariable("ZRUBY_RELAXED", "1");
     // The runner's progress and failure report are the point of the step.
     btest_cmd.stdio = .inherit;
     btest_cmd.step.dependOn(b.getInstallStep());
@@ -880,7 +880,7 @@ pub fn build(b: *std.Build) void {
     const spec_cmd = b.addRunArtifact(exe);
     spec_cmd.addArgs(&.{ "run", "-Ispec/mspec/lib", "spec/mspec/bin/mspec-run" });
     spec_cmd.addPassthruArgs();
-    spec_cmd.setEnvironmentVariable("ZRUBY_ALLOW_REDEF", "1");
+    spec_cmd.setEnvironmentVariable("ZRUBY_RELAXED", "1");
     spec_cmd.setEnvironmentVariable("RUBY_FLAGS", "run");
     spec_cmd.stdio = .inherit;
     spec_cmd.step.dependOn(b.getInstallStep());
@@ -890,7 +890,7 @@ pub fn build(b: *std.Build) void {
     const spec_ci_cmd = b.addRunArtifact(exe);
     spec_ci_cmd.addArgs(&.{ "run", "-Ispec/mspec/lib", "spec/mspec/bin/mspec-ci", "-B", "spec/zruby.mspec" });
     spec_ci_cmd.addPassthruArgs();
-    spec_ci_cmd.setEnvironmentVariable("ZRUBY_ALLOW_REDEF", "1");
+    spec_ci_cmd.setEnvironmentVariable("ZRUBY_RELAXED", "1");
     spec_ci_cmd.setEnvironmentVariable("RUBY_FLAGS", "run");
     spec_ci_cmd.stdio = .inherit;
     spec_ci_cmd.step.dependOn(b.getInstallStep());

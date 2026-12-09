@@ -468,7 +468,7 @@ pub const RArray = struct {
     fn checkElementTyped(self: *const RArray, rt: *Runtime, v: Value) Error!void {
         var buf: [shape.max_bound_types]shape.BoundType = undefined;
         const args = rt.shared.shapes.boundTypes(self.header.shape().id, &buf) orelse return;
-        if (args.len == 0 or rt.allow_redef) return;
+        if (args.len == 0 or rt.relaxed) return;
         return args[0].check(rt, v);
     }
 
@@ -1044,7 +1044,7 @@ test "Array#index finds by identity-then-==, or by block, and an argument wins" 
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
-    vm.allowRedefinition();
+    vm.setRelaxed();
 
     const v = try vm.evalString(mem,
         \\def t

@@ -908,7 +908,7 @@ test "unpack raises ArgumentError for an unknown directive, NotImplementedError 
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
-    vm.allowRedefinition();
+    vm.setRelaxed();
 
     const tilde = try vm.expectRaises(mem, vm.eArgumentError(), "\"abc\".unpack(\"~\")");
     try testing.expectEqualStrings("unknown unpack directive '~' in '~'", tilde.getMessage().?.slice());

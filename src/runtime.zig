@@ -178,9 +178,9 @@ pub const Runtime = struct {
     mem: std.mem.Allocator,
     heap: *Heap,
     booting: bool = true,
-    /// `ZRUBY_ALLOW_REDEF`, read once at boot. Off, a method that existed at boot
-    /// can't be redefined on a class that did, so compiled code binds to it.
-    allow_redef: bool = false,
+    /// `ZRUBY_RELAXED`, read once at boot. Off, builtin locks, `@frozen`/`@final`,
+    /// and RBS type checks are enforced.
+    relaxed: bool = false,
     /// `--enable-frozen-string-literal` or `--disable-frozen-string-literal`
     frozen_string_literal: ?bool = null,
     shared: *Shared,
@@ -514,7 +514,7 @@ pub const Runtime = struct {
 
         self.shared.environ_map = try environ.createMap(self.mem);
         self.shared.environ_initialized = true;
-        if (self.shared.environ_map.get("ZRUBY_ALLOW_REDEF")) |v| self.allow_redef = v.len > 0 and !std.mem.eql(u8, v, "0");
+        if (self.shared.environ_map.get("ZRUBY_RELAXED")) |v| self.relaxed = v.len > 0 and !std.mem.eql(u8, v, "0");
         errdefer {
             self.shared.environ_map.deinit();
             self.shared.environ_initialized = false;
@@ -1721,10 +1721,10 @@ pub const Runtime = struct {
     }
 
     fn checkConstRebindable(self: *Runtime, target: Value, id: SymbolId) Error!void {
-        if (self.booting or self.allow_redef or target != self.cObject) return;
+        if (self.booting or self.relaxed or target != self.cObject) return;
         const existing = self.cObject.cast(RClass).constGet(id) orelse return;
         if (!(existing.isClass() or existing.isModule()) or !existing.cast(RClass).builtin) return;
-        return self.raisef(self.eRuntimeError, "can't reassign builtin constant {s} (set ZRUBY_ALLOW_REDEF=1 to allow)", .{self.shared.symbols.nameOf(id)});
+        return self.raisef(self.eRuntimeError, "can't reassign builtin constant {s} (set ZRUBY_RELAXED=1 to allow)", .{self.shared.symbols.nameOf(id)});
     }
 
     pub fn defineMethod(self: *Runtime, class: Value, name: []const u8, comptime f: anytype) !void {
@@ -1738,7 +1738,7 @@ pub const Runtime = struct {
     }
 
     /// `defineMethod`, locked like a `# @final` def: nothing may override it unless
-    /// `ZRUBY_ALLOW_REDEF` is set, so the compiler can fold a call to it.
+    /// `ZRUBY_RELAXED` is set, so the compiler can fold a call to it.
     pub fn defineFinalMethod(self: *Runtime, class: Value, name: []const u8, comptime f: anytype) !void {
         const w = comptime nativeWrap(f);
         return self.defineMethodRawWithVisiAndLock(class, name, w.func, w.arity, .public, .final);
@@ -1855,13 +1855,13 @@ pub const Runtime = struct {
         };
         // However it is made, a method of a final class is final. A visibility
         // change's entry only points at the method above.
-        if (cls.get().cast(RClass).final and spec != .zsuper and !self.allow_redef) entry.get().cast(RMethod).lock = .final;
+        if (cls.get().cast(RClass).final and spec != .zsuper and !self.relaxed) entry.get().cast(RMethod).lock = .final;
 
         try self.methodTableSet(cls.get(), id, entry.get());
 
         // A final method can't land above something that already overrides it.
         const made = entry.get().cast(RMethod);
-        if (made.lock != .final or self.booting or self.allow_redef) return;
+        if (made.lock != .final or self.booting or self.relaxed) return;
         const definer = self.definerBelow(cls.get().cast(RClass).getSuper(), cls.get(), entry.get()) orelse return;
         made.lock = .none;
         return self.raiseRedefinitionError(.{ .kind = .final, .class = definer, .method = entry.get() });
@@ -1889,7 +1889,7 @@ pub const Runtime = struct {
     }
 
     pub fn checkRedefinable(self: *Runtime, class: Value, id: SymbolId) Error!void {
-        if (self.booting or self.allow_redef) return;
+        if (self.booting or self.relaxed) return;
         if (self.findInstanceMethod(class, id)) |existing| {
             if (self.redefinitionError(class, class, existing)) |r| return self.raiseRedefinitionError(r);
         }
@@ -1909,7 +1909,7 @@ pub const Runtime = struct {
     }
 
     fn checkIncludable(self: *Runtime, class: Value, mod: Value, above: Value) Error!void {
-        if (self.booting or self.allow_redef) return;
+        if (self.booting or self.relaxed) return;
         const Shadow = struct {
             rt: *Runtime,
             class: Value,
@@ -4392,7 +4392,7 @@ test "a core class outlives its own constant, because the class table roots it t
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
     // Sealed, the rebinding raises.
-    vm.allowRedefinition();
+    vm.setRelaxed();
 
     // Rebinding the `Integer` constant to `1` does not lose the class: `1.class` still
     // answers the same class object, because the class table roots it too.
@@ -4814,7 +4814,7 @@ test "Kernel owns hash, class and block_given?, and Object finds them through it
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
-    vm.allowRedefinition();
+    vm.setRelaxed();
 
     // `Probe` is included into `Object` itself, which puts it *below* `Object`'s own
     // method table and *above* `Kernel`'s iclass. So it wins exactly for the names

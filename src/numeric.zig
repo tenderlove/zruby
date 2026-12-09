@@ -839,7 +839,7 @@ test "numeric coercion errors are CRuby's" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
-    vm.allowRedefinition();
+    vm.setRelaxed();
     const out = try vm.evalString(mem,
         \\class Meters
         \\  def initialize(n) = @n = n

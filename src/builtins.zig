@@ -192,7 +192,7 @@ test "a builtin's call into a builtin class runs the builtin, whatever the progr
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
-    vm.allowRedefinition();
+    vm.setRelaxed();
 
     // `String#[]=` reads `length` as an Integer it can add to an index.
     try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
@@ -262,7 +262,7 @@ test "the program's own calls still reach its overrides and patches" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
-    vm.allowRedefinition();
+    vm.setRelaxed();
 
     try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
         \\class S < String
@@ -275,7 +275,7 @@ test "the program's own calls still reach its overrides and patches" {
     ));
 }
 
-test "a builtin method can't be redefined unless ZRUBY_ALLOW_REDEF is set" {
+test "a builtin method can't be redefined unless ZRUBY_RELAXED is set" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
@@ -293,7 +293,7 @@ test "a builtin method can't be redefined unless ZRUBY_ALLOW_REDEF is set" {
     }
 }
 
-test "Kernel#require, require_relative, and load can be redefined without ZRUBY_ALLOW_REDEF" {
+test "Kernel#require, require_relative, and load can be redefined without ZRUBY_RELAXED" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
@@ -667,7 +667,7 @@ test "@frozen stops redefinition, and @final overriding too" {
 
     const open = try Process.init(mem);
     defer open.deinit(mem);
-    open.allowRedefinition();
+    open.setRelaxed();
     try testing.expectEqual(Value.fromInt(10), try open.evalString(mem,
         \\class A
         \\  # @final
@@ -724,11 +724,11 @@ test "a top-level builtin class constant can't be reassigned, but can be shadowe
         \\  try_it { Fresh = 1 },
         \\].inspect
     );
-    try testing.expectEqualStrings("[\"can't reassign builtin constant String (set ZRUBY_ALLOW_REDEF=1 to allow)\", \"can't reassign builtin constant Integer (set ZRUBY_ALLOW_REDEF=1 to allow)\", \"can't reassign builtin constant Kernel (set ZRUBY_ALLOW_REDEF=1 to allow)\", :allowed, :allowed]", got.cast(RString).slice());
+    try testing.expectEqualStrings("[\"can't reassign builtin constant String (set ZRUBY_RELAXED=1 to allow)\", \"can't reassign builtin constant Integer (set ZRUBY_RELAXED=1 to allow)\", \"can't reassign builtin constant Kernel (set ZRUBY_RELAXED=1 to allow)\", :allowed, :allowed]", got.cast(RString).slice());
 
     const open = try Process.init(mem);
     defer open.deinit(mem);
-    open.allowRedefinition();
+    open.setRelaxed();
     try testing.expectEqual(Value.fromInt(1), try open.evalString(mem, "String = 1; String"));
 }
 
@@ -1300,7 +1300,7 @@ test "Array#each survives redefinition of the methods it used to depend on" {
     }) |patch| {
         const vm = try Process.init(mem);
         defer vm.deinit(mem);
-        vm.allowRedefinition();
+        vm.setRelaxed();
 
         const src = try std.mem.concat(mem, u8, &.{
             patch,
@@ -1680,7 +1680,7 @@ test "puts and print use a String argument as-is, without calling to_s" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
-    vm.allowRedefinition();
+    vm.setRelaxed();
 
     // Pid-unique, and never fd 1: raw bytes on the test runner's stdout deadlock the
     // build. `$stdout` is a plain global, so redirecting it captures what `puts` writes.
@@ -1744,7 +1744,7 @@ test "block_given? is a real method, so redefinition shadows it" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
-    vm.allowRedefinition();
+    vm.setRelaxed();
 
     // Own VM: this pollutes Object's method table on purpose.
     const shadowed = try vm.evalString(mem,
@@ -2359,7 +2359,7 @@ test "Module#=== does not go through the argument's is_a?" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
-    vm.allowRedefinition();
+    vm.setRelaxed();
 
     // Own VM: this redefines `is_a?` on a class, and the point is what that does
     // *not* affect. `===` walks the ancestry itself, so a `rescue` filter cannot be
@@ -3352,7 +3352,7 @@ test "a failure the VM used to report as a Zig error is a rescuable exception" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
-    vm.allowRedefinition();
+    vm.setRelaxed();
 
     // Top-level `self` is `main`, and CRuby names an object that has a singleton by
     // itself rather than by its class — so not "an instance of Object".
@@ -4047,7 +4047,7 @@ test "coerce_to :str converts implicitly, the way CRuby's String arguments do" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
-    vm.allowRedefinition();
+    vm.setRelaxed();
 
     const v = try vm.evalString(mem,
         \\def t
@@ -4119,11 +4119,11 @@ test "RBS annotation warnings route through Warning.warn" {
     ));
 }
 
-test "RBS annotations aren't checked when ZRUBY_ALLOW_REDEF is set" {
+test "RBS annotations aren't checked when ZRUBY_RELAXED is set" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
-    vm.allowRedefinition();
+    vm.setRelaxed();
 
     const v = try vm.evalString(mem,
         \\class Unchecked

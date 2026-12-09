@@ -215,12 +215,12 @@ pub const Process = struct {
     }
 
     pub fn compileCFG(self: *Process, mem: std.mem.Allocator, code: []const u8, path: []const u8) !*Function {
-        return try Compiler.compileCFG(mem, code, path, .{ .sealed = !self.vm.rt.allow_redef, .frozen_string_literal = self.vm.rt.frozen_string_literal });
+        return try Compiler.compileCFG(mem, code, path, .{ .sealed = !self.vm.rt.relaxed, .frozen_string_literal = self.vm.rt.frozen_string_literal });
     }
 
     /// With `record_passes`, each function keeps its graph after every pass.
     pub fn compileCFGReporting(self: *Process, mem: std.mem.Allocator, code: []const u8, path: []const u8, message: *?[]const u8, record_passes: bool) !*Function {
-        return try Compiler.compileCFGReporting(mem, code, path, .{ .sealed = !self.vm.rt.allow_redef, .frozen_string_literal = self.vm.rt.frozen_string_literal, .record_passes = record_passes }, message);
+        return try Compiler.compileCFGReporting(mem, code, path, .{ .sealed = !self.vm.rt.relaxed, .frozen_string_literal = self.vm.rt.frozen_string_literal, .record_passes = record_passes }, message);
     }
 
     pub fn compileStringWithPath(self: *Process, mem: std.mem.Allocator, path: []const u8, code: []const u8) !Value {
@@ -241,9 +241,9 @@ pub const Process = struct {
         return try self.vm.eval(iseq);
     }
 
-    /// `ZRUBY_ALLOW_REDEF`, which is read during boot and so can't be set after it.
-    pub fn allowRedefinition(self: *Process) void {
-        self.vm.rt.allow_redef = true;
+    /// `ZRUBY_RELAXED`, which is read during boot and so can't be set after it.
+    pub fn setRelaxed(self: *Process) void {
+        self.vm.rt.relaxed = true;
     }
 
     pub fn setEnv(self: *Process, name: []const u8, value: []const u8) !void {

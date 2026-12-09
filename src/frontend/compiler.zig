@@ -133,7 +133,7 @@ pub const Compiler = struct {
         var message: ?[]const u8 = null;
         var warnings: std.ArrayList(Warning) = .empty;
         const encoded = compileISeqReportingInternal(alloc, code, path, .{
-            .sealed = !rt.allow_redef,
+            .sealed = !rt.relaxed,
             .frozen_string_literal = rt.frozen_string_literal,
             .top_label = top_label,
         }, &message, &warnings) catch |err| switch (err) {
@@ -274,7 +274,7 @@ pub const Compiler = struct {
 
         const cc = try Compiler.initWithLine(alloc, parser, path, @intCast(@max(1, line)));
         defer cc.deinit(alloc);
-        cc.sealed = !rt.allow_redef;
+        cc.sealed = !rt.relaxed;
         cc.frozen_string_literal = rt.frozen_string_literal;
         cc.eval_binding = through_binding;
 

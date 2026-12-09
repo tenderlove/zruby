@@ -350,7 +350,7 @@ pub const RClass = extern struct {
     /// declared ivar types or its ancestors changed. Under `Runtime.lockHierarchy`.
     pub fn rebuildStarts(class: Value, rt: *Runtime) Error!void {
         std.debug.assert(rt.shared.hierarchy.heldBy(rt));
-        if (rt.allow_redef) return;
+        if (rt.relaxed) return;
         const start = try buildStart(class, rt);
         const cls = class.cast(RClass);
         if (start == cls.startShape()) return;
@@ -671,14 +671,14 @@ pub const RClass = extern struct {
     }
 
     pub fn checkInheritable(self: *RClass, rt: *Runtime) Error!void {
-        if (!self.final or rt.allow_redef) return;
+        if (!self.final or rt.relaxed) return;
         var buf: [128]u8 = undefined;
         return rt.raisef(rt.eRuntimeError, "{s} was declared as final and cannot be inherited", .{self.class2name(&buf)});
     }
 
     /// Marks this class as one nothing may inherit from.
     pub fn declareFinal(self: *RClass, rt: *Runtime) Error!void {
-        if (self.final or rt.allow_redef) return;
+        if (self.final or rt.relaxed) return;
         const subs = self.weakList("subclasses");
         if (subs.isHeapObject()) for (subs.cast(WeakList).slots()) |sub| {
             if (!sub.isHeapObject() or sub.cast(RClass).attached != Value.absent) continue;

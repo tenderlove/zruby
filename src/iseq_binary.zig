@@ -818,7 +818,7 @@ test "iseq_binary can serialize and reload all builtins" {
 
     const vm = try Process.init(testing.allocator);
     defer vm.deinit(testing.allocator);
-    vm.allowRedefinition();
+    vm.setRelaxed();
 
     try builtins.loadEncoded(scratch, vm.vm, reloaded);
 }
