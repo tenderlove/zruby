@@ -539,6 +539,51 @@ pub const RProcess = struct {
         }
     }
 
+    const WaitpidJob = struct {
+        job: Job = .{ .run = run },
+        pid: std.c.pid_t,
+        flags: c_int,
+        reaped: std.c.pid_t = -1,
+        status: c_int = 0,
+        err: std.c.E = .INTR,
+
+        fn run(j: *Job) void {
+            const self: *WaitpidJob = @fieldParentPtr("job", j);
+            while (true) {
+                const rc = std.c.waitpid(self.pid, &self.status, self.flags);
+                if (rc >= 0) {
+                    self.reaped = rc;
+                    self.err = .SUCCESS;
+                    return;
+                }
+                const e = std.c.errno(rc);
+                if (e != .INTR or j.isInterrupted()) {
+                    self.err = e;
+                    return;
+                }
+            }
+        }
+    };
+
+    pub const WaitpidResult = struct {
+        reaped: std.c.pid_t,
+        status: c_int,
+        err: std.c.E,
+    };
+
+    pub fn waitpidBlocking(rt: *Runtime, pid: std.c.pid_t, flags: c_int) Error!WaitpidResult {
+        while (true) {
+            var job: WaitpidJob = .{ .pid = pid, .flags = flags };
+            try rt.checkThreadInterrupt(true);
+            rt.scheduler.runBlocking(&job.job);
+            if (job.err == .INTR) {
+                try rt.checkInterruptsBlocking();
+                continue;
+            }
+            return .{ .reaped = job.reaped, .status = job.status, .err = job.err };
+        }
+    }
+
     pub fn primWaitpid(rt: *Runtime, pid_val: Value, flags_val: Value) Error!Value {
         if (builtin.os.tag == .windows or builtin.os.tag == .wasi) {
             return rt.raiseWith(rt.eNotImplementedError, "waitpid is not available on this platform");
@@ -574,14 +619,22 @@ pub const RProcess = struct {
             }
 
             var status: c_int = 0;
-            const reaped = std.c.waitpid(@intCast(pid), &status, @intCast(flags));
-            if (reaped < 0) {
-                const e = std.c.errno(reaped);
-                if (e == .INTR) {
-                    try rt.checkInterruptsBlocking();
-                    continue;
+            var reaped: std.c.pid_t = 0;
+            if ((flags & std.c.W.NOHANG) != 0) {
+                reaped = std.c.waitpid(@intCast(pid), &status, @intCast(flags));
+                if (reaped < 0) {
+                    const e = std.c.errno(reaped);
+                    if (e == .INTR) {
+                        try rt.checkInterruptsBlocking();
+                        continue;
+                    }
+                    return errno.raise(rt, e, null, null);
                 }
-                return errno.raise(rt, e, null, null);
+            } else {
+                const res = try waitpidBlocking(rt, @intCast(pid), @intCast(flags));
+                if (res.err != .SUCCESS) return errno.raise(rt, res.err, null, null);
+                reaped = res.reaped;
+                status = res.status;
             }
             if (reaped == 0) {
                 return Value.qnil;
@@ -2085,4 +2138,27 @@ test "Thread.handle_interrupt queues every raise, lets one past a held kill, and
     try testing.expectEqualStrings(
         \\[["one", true, "two"], nil, "boom", "after"]
     , out.cast(RString).slice());
+}
+
+test "Process.waitpid(-1) runs on blocking pool without stalling other green threads" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\r, w = IO.pipe
+        \\pid = Process.fork do
+        \\  w.close
+        \\  r.read
+        \\  exit! 0
+        \\end
+        \\r.close
+        \\waiter = Thread.new { Process.waitpid(-1) }
+        \\Thread.pass
+        \\ran = true
+        \\w.close
+        \\reaped = waiter.value
+        \\[ran, reaped == pid].inspect
+    );
+    try testing.expectEqualStrings("[true, true]", out.cast(RString).slice());
 }
