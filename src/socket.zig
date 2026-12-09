@@ -806,6 +806,10 @@ pub fn builtinSocketConstants(rt: *Runtime, mod: Value) Error!Value {
         const id = try rt.intern("IPPROTO_HOPOPTS");
         try rt.constSet(mod_h.get(), id, Value.fromInt(0));
     }
+    if (!@hasDecl(std.c.IPPROTO, "IGMP")) {
+        const id = try rt.intern("IPPROTO_IGMP");
+        try rt.constSet(mod_h.get(), id, Value.fromInt(2));
+    }
     if (builtin.os.tag == .linux) {
         try defineBitpackConsts(rt, mod_h, "IFF_", std.os.linux.IFF);
     } else if (builtin.os.tag.isDarwin()) {
@@ -1982,6 +1986,350 @@ pub fn builtinSocketGetpeereid(rt: *Runtime, recv: Value) Error!Value {
     return ary;
 }
 
+fn cmsgAlign(len: usize) usize {
+    return std.mem.alignForward(usize, len, std.c.cmsg_align);
+}
+
+fn cmsgLen(len: usize) usize {
+    return cmsgAlign(@sizeOf(std.c.cmsghdr)) + len;
+}
+
+fn cmsgSpace(len: usize) usize {
+    return cmsgAlign(@sizeOf(std.c.cmsghdr)) + cmsgAlign(len);
+}
+
+fn discardCmsgRights(ctrl_buf: []const u8, ctrl_len: usize, is_peek: bool) void {
+    // BSD/Darwin kernels do not allocate new fds on recvmsg(..., MSG_PEEK).
+    if (is_peek and builtin.os.tag != .linux) return;
+    const hdr_aligned = cmsgAlign(@sizeOf(std.c.cmsghdr));
+    var off: usize = 0;
+    while (off + @sizeOf(std.c.cmsghdr) <= ctrl_len) {
+        const cmh: *const std.c.cmsghdr = @ptrCast(@alignCast(ctrl_buf.ptr + off));
+        const clen: usize = @intCast(cmh.len);
+        if (clen < hdr_aligned) break;
+        const data_start = off + hdr_aligned;
+        const data_end = @min(off + clen, ctrl_len);
+        if (cmh.level == std.c.SOL.SOCKET and cmh.type == std.c.SCM.RIGHTS and data_start < data_end) {
+            var pos = data_start;
+            while (pos + @sizeOf(c_int) <= data_end) : (pos += @sizeOf(c_int)) {
+                const fd = std.mem.bytesToValue(c_int, ctrl_buf[pos .. pos + @sizeOf(c_int)]);
+                _ = std.c.close(fd);
+            }
+        }
+        off += cmsgAlign(clen);
+    }
+}
+
+pub fn builtinSocketSendmsg(
+    rt: *Runtime,
+    recv: Value,
+    mesg_val: Value,
+    flags_val: Value,
+    dest_val: Value,
+    controls_val: Value,
+    blocking_val: Value,
+    exception_val: Value,
+) Error!Value {
+    const rio0 = try io.castIO(rt, recv);
+    if (rio0.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    if (!mesg_val.isString()) {
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(mesg_val)});
+    }
+    const flags = try cIntArg(rt, flags_val);
+    const blocking = blocking_val.isTruthy();
+    const raise_exc = exception_val.isTruthy();
+
+    var dest_storage: [128]u8 align(@alignOf(std.c.sockaddr)) = undefined;
+    var dest_len: usize = 0;
+    if (!dest_val.isNil()) {
+        if (!dest_val.isString()) {
+            return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(dest_val)});
+        }
+        const dbytes = dest_val.cast(RString).slice();
+        if (dbytes.len < @sizeOf(std.c.sockaddr) or dbytes.len > dest_storage.len) {
+            return rt.raiseWith(rt.eArgumentError, "invalid sockaddr");
+        }
+        @memcpy(dest_storage[0..dbytes.len], dbytes);
+        dest_len = dbytes.len;
+    }
+
+    var ctrl_buf: ?[]align(@alignOf(std.c.cmsghdr)) u8 = null;
+    defer if (ctrl_buf) |b| rt.mem.free(b);
+    if (!controls_val.isNil()) {
+        if (!controls_val.isArray()) {
+            return rt.raiseWith(rt.eTypeError, "controls must be an Array");
+        }
+        const controls = controls_val.cast(RArray).slice();
+        var total_space: usize = 0;
+        for (controls) |c| {
+            if (!c.isArray()) return rt.raiseWith(rt.eTypeError, "control entry must be an Array");
+            const tuple = c.cast(RArray).slice();
+            if (tuple.len != 3 or !tuple[2].isString()) {
+                return rt.raiseWith(rt.eTypeError, "invalid control entry");
+            }
+            total_space += cmsgSpace(tuple[2].cast(RString).len);
+        }
+        if (total_space > 0) {
+            const buf = try rt.mem.alignedAlloc(u8, .fromByteUnits(@alignOf(std.c.cmsghdr)), total_space);
+            @memset(buf, 0);
+            const hdr_aligned = cmsgAlign(@sizeOf(std.c.cmsghdr));
+            var off: usize = 0;
+            for (controls) |c| {
+                const tuple = c.cast(RArray).slice();
+                const level = try cIntArg(rt, tuple[0]);
+                const ctype = try cIntArg(rt, tuple[1]);
+                const data = tuple[2].cast(RString).slice();
+                const hdr: *std.c.cmsghdr = @ptrCast(@alignCast(buf.ptr + off));
+                hdr.* = std.mem.zeroes(std.c.cmsghdr);
+                hdr.len = @intCast(cmsgLen(data.len));
+                hdr.level = level;
+                hdr.type = ctype;
+                if (data.len > 0) {
+                    @memcpy(buf[off + hdr_aligned .. off + hdr_aligned + data.len], data);
+                }
+                off += cmsgSpace(data.len);
+            }
+            ctrl_buf = buf;
+        }
+    }
+
+    const scope = rt.newScope();
+    defer scope.release();
+    const io_h = scope.hold(RIO, recv);
+    const mesg_h = scope.hold(RString, mesg_val);
+
+    while (true) {
+        const cur_io = io_h.ptr();
+        if (cur_io.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+        const mbytes = mesg_h.ptr().slice();
+        var iov = std.c.iovec_const{ .base = mbytes.ptr, .len = mbytes.len };
+        var mh = std.mem.zeroes(std.c.msghdr_const);
+        mh.iov = @ptrCast(&iov);
+        mh.iovlen = 1;
+        if (dest_len > 0) {
+            mh.name = @ptrCast(&dest_storage);
+            mh.namelen = @intCast(dest_len);
+        }
+        if (ctrl_buf) |b| {
+            mh.control = b.ptr;
+            mh.controllen = @intCast(b.len);
+        }
+        const n = std.c.sendmsg(cur_io.fd, &mh, @bitCast(flags));
+        if (n >= 0) return Value.fromInt(@intCast(n));
+        const e = errno.last();
+        switch (e) {
+            .AGAIN => {
+                if (blocking) {
+                    try rt.checkThreadInterrupt(true);
+                    rt.scheduler.parkOnFd(cur_io.fd, .write, false) catch
+                        return rt.raiseWith(rt.eIOError, "IO wait failed");
+                    try rt.checkInterruptsBlocking();
+                } else {
+                    if (!raise_exc) return Value.fromSymbolId(try rt.intern("wait_writable"));
+                    return io.raiseIoConstError(rt, "EAGAINWaitWritable", "sendmsg(2) would block");
+                }
+            },
+            .INTR => try rt.checkInterruptsBlocking(),
+            else => return errno.raise(rt, e, "sendmsg(2)", null),
+        }
+    }
+}
+
+pub fn builtinSocketRecvmsg(
+    rt: *Runtime,
+    recv: Value,
+    maxdatlen_val: Value,
+    flags_val: Value,
+    maxctllen_val: Value,
+    scm_rights_val: Value,
+    blocking_val: Value,
+    exception_val: Value,
+) Error!Value {
+    const rio0 = try io.castIO(rt, recv);
+    if (rio0.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+
+    const grow_data = maxdatlen_val.isNil();
+    const grow_ctrl = maxctllen_val.isNil();
+    var maxdatlen: usize = if (grow_data) 4096 else blk: {
+        const n = try intArg(rt, maxdatlen_val);
+        if (n < 0) return rt.raiseWith(rt.eArgumentError, "negative string size");
+        break :blk @intCast(n);
+    };
+    var maxctllen: usize = if (grow_ctrl) 4096 else blk: {
+        const n = try intArg(rt, maxctllen_val);
+        if (n < 0) return rt.raiseWith(rt.eArgumentError, "negative control length");
+        break :blk @intCast(n);
+    };
+    const orig_flags = try cIntArg(rt, flags_val);
+    const request_scm_rights = scm_rights_val.isTruthy();
+    const blocking = blocking_val.isTruthy();
+    const raise_exc = exception_val.isTruthy();
+
+    var grow_buffer = grow_data or grow_ctrl;
+    var cur_flags = orig_flags;
+
+    const scope = rt.newScope();
+    defer scope.release();
+    const io_h = scope.hold(RIO, recv);
+
+    var dat_buf = try rt.mem.alloc(u8, @max(maxdatlen, 1));
+    defer rt.mem.free(dat_buf);
+    var ctrl_buf = try rt.mem.alignedAlloc(u8, .fromByteUnits(@alignOf(std.c.cmsghdr)), @max(maxctllen, 1));
+    defer rt.mem.free(ctrl_buf);
+
+    var name_storage: std.c.sockaddr.storage = undefined;
+    var got: usize = 0;
+    var namelen: std.c.socklen_t = 0;
+    var rflags: u32 = 0;
+    var ctrl_len: usize = 0;
+    var final_peek: bool = false;
+
+    while (true) {
+        if (maxdatlen > dat_buf.len) {
+            rt.mem.free(dat_buf);
+            dat_buf = try rt.mem.alloc(u8, maxdatlen);
+        }
+        if (maxctllen > ctrl_buf.len) {
+            rt.mem.free(ctrl_buf);
+            ctrl_buf = try rt.mem.alignedAlloc(u8, .fromByteUnits(@alignOf(std.c.cmsghdr)), maxctllen);
+        }
+
+        const cur_io = io_h.ptr();
+        if (cur_io.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+
+        name_storage = std.mem.zeroes(std.c.sockaddr.storage);
+        var iov = std.c.iovec{ .base = dat_buf.ptr, .len = maxdatlen };
+        var mh = std.mem.zeroes(std.c.msghdr);
+        mh.name = @ptrCast(&name_storage);
+        mh.namelen = @sizeOf(std.c.sockaddr.storage);
+        mh.iov = @ptrCast(&iov);
+        mh.iovlen = 1;
+        mh.control = if (maxctllen > 0) ctrl_buf.ptr else null;
+        mh.controllen = @intCast(maxctllen);
+
+        const call_flags: c_int = if (grow_buffer) (cur_flags | std.c.MSG.PEEK) else cur_flags;
+        const is_peek = (call_flags & std.c.MSG.PEEK) != 0;
+        const n = std.c.recvmsg(cur_io.fd, &mh, @bitCast(call_flags));
+        if (n == 0 and fdSocktype(cur_io.fd) == std.c.SOCK.STREAM) {
+            if (mh.controllen > 0) discardCmsgRights(ctrl_buf, @intCast(mh.controllen), is_peek);
+            return Value.qnil;
+        }
+        if (n < 0) {
+            const e = errno.last();
+            switch (e) {
+                .AGAIN => {
+                    if (blocking) {
+                        try rt.checkThreadInterrupt(true);
+                        rt.scheduler.parkOnFd(cur_io.fd, .read, false) catch
+                            return rt.raiseWith(rt.eIOError, "IO wait failed");
+                        try rt.checkInterruptsBlocking();
+                        continue;
+                    } else {
+                        if (!raise_exc) return Value.fromSymbolId(try rt.intern("wait_readable"));
+                        return io.raiseIoConstError(rt, "EAGAINWaitReadable", "recvmsg(2) would block");
+                    }
+                },
+                .INTR => {
+                    try rt.checkInterruptsBlocking();
+                    continue;
+                },
+                else => return errno.raise(rt, e, "recvmsg(2)", null),
+            }
+        }
+
+        const n_u: usize = @intCast(n);
+        const clen_u: usize = @intCast(mh.controllen);
+        if (grow_buffer) {
+            var grown = false;
+            if (grow_data and n_u == maxdatlen and maxdatlen < 16 * 1024 * 1024) {
+                maxdatlen *= 2;
+                grown = true;
+            }
+            if (grow_ctrl and (mh.flags & std.c.MSG.CTRUNC) != 0 and maxctllen < 16 * 1024 * 1024) {
+                maxctllen *= 2;
+                grown = true;
+            }
+            if (grown) {
+                if (clen_u > 0) discardCmsgRights(ctrl_buf, clen_u, is_peek);
+                continue;
+            }
+            grow_buffer = false;
+            if (call_flags != orig_flags) {
+                if (clen_u > 0) discardCmsgRights(ctrl_buf, clen_u, is_peek);
+                cur_flags = orig_flags;
+                continue;
+            }
+        }
+
+        got = n_u;
+        namelen = mh.namelen;
+        rflags = mh.flags;
+        ctrl_len = clen_u;
+        final_peek = is_peek;
+        break;
+    }
+
+    const data_h = scope.holdRef(try rt.newStringIn(dat_buf[0..got], .ascii_8bit));
+    const clamped_name: usize = @min(@as(usize, @intCast(namelen)), @sizeOf(std.c.sockaddr.storage));
+    const name_bytes: [*]const u8 = @ptrCast(&name_storage);
+    const sa_h = scope.holdRef(try rt.newStringIn(name_bytes[0..clamped_name], .ascii_8bit));
+    const ctls_h = scope.hold(RArray, try RArray.init(rt, 0, rt.cArray));
+
+    const hdr_aligned = cmsgAlign(@sizeOf(std.c.cmsghdr));
+    var off: usize = 0;
+    while (off + @sizeOf(std.c.cmsghdr) <= ctrl_len) {
+        const cmh: *const std.c.cmsghdr = @ptrCast(@alignCast(ctrl_buf.ptr + off));
+        const clen: usize = @intCast(cmh.len);
+        if (clen < hdr_aligned) break;
+        const data_start = off + hdr_aligned;
+        const data_end = @min(off + clen, ctrl_len);
+        const cdata = if (data_start < data_end) ctrl_buf[data_start..data_end] else ctrl_buf[0..0];
+
+        const inner = rt.newScope();
+        defer inner.release();
+        const cdata_h = inner.holdRef(try rt.newStringIn(cdata, .ascii_8bit));
+        var rights_v: Value = Value.qnil;
+
+        if (cmh.level == std.c.SOL.SOCKET and cmh.type == std.c.SCM.RIGHTS and cdata.len >= @sizeOf(c_int)) {
+            if (request_scm_rights and !final_peek) {
+                const count = cdata.len / @sizeOf(c_int);
+                const r_h = inner.hold(RArray, try RArray.init(rt, count, rt.cArray));
+                var pos: usize = 0;
+                while (pos + @sizeOf(c_int) <= cdata.len) : (pos += @sizeOf(c_int)) {
+                    const fd = std.mem.bytesToValue(c_int, cdata[pos .. pos + @sizeOf(c_int)]);
+                    setCloexec(fd) catch {};
+                    r_h.ptr().pushPresized(rt.heap, Value.fromInt(@intCast(fd)));
+                }
+                rights_v = r_h.get();
+            } else if (!final_peek or builtin.os.tag == .linux) {
+                var pos: usize = 0;
+                while (pos + @sizeOf(c_int) <= cdata.len) : (pos += @sizeOf(c_int)) {
+                    const fd = std.mem.bytesToValue(c_int, cdata[pos .. pos + @sizeOf(c_int)]);
+                    _ = std.c.close(fd);
+                }
+            }
+        }
+
+        const rights_h = inner.holdRef(rights_v);
+        const tuple_h = inner.hold(RArray, try RArray.init(rt, 4, rt.cArray));
+        tuple_h.ptr().pushPresized(rt.heap, Value.fromInt(@intCast(cmh.level)));
+        tuple_h.ptr().pushPresized(rt.heap, Value.fromInt(@intCast(cmh.type)));
+        tuple_h.ptr().pushPresized(rt.heap, cdata_h.get());
+        tuple_h.ptr().pushPresized(rt.heap, rights_h.get());
+        try ctls_h.ptr().push(rt, tuple_h.get());
+
+        off += cmsgAlign(clen);
+    }
+
+    const out = try rt.newArray(4);
+    const a = out.cast(RArray);
+    a.pushPresized(rt.heap, data_h.get());
+    a.pushPresized(rt.heap, sa_h.get());
+    a.pushPresized(rt.heap, Value.fromInt(@intCast(rflags)));
+    a.pushPresized(rt.heap, ctls_h.get());
+    return out;
+}
+
 const testing = std.testing;
 const Process = @import("process.zig").Process;
 
@@ -2340,6 +2688,56 @@ test "BasicSocket, IPSocket, TCPSocket, UDPSocket, and UNIXSocket Group 4 behavi
     );
     try testing.expectEqualStrings(
         "[true, false, true, \"127.0.0.1\", \"hello\", \"AF_INET\", true, [\"ux\", [\"AF_UNIX\", \"\"]], true]",
+        v.cast(RString).slice(),
+    );
+}
+
+test "Socket::AncillaryData, sendmsg/recvmsg, and UNIXSocket#send_io/#recv_io" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\p4 = Socket::AncillaryData.ip_pktinfo(Addrinfo.ip("127.0.0.1"), 4, Addrinfo.ip("127.0.0.5"))
+        \\a4, idx4, sd4 = p4.ip_pktinfo
+        \\p6 = Socket::AncillaryData.ipv6_pktinfo(Addrinfo.ip("::1"), 4)
+        \\
+        \\u1 = Socket.new(:INET, :DGRAM)
+        \\u1.bind(Socket.sockaddr_in(0, "127.0.0.1"))
+        \\u2 = Socket.new(:INET, :DGRAM)
+        \\sent = u2.sendmsg("msg", 0, u1.local_address)
+        \\m, from, fl = u1.recvmsg
+        \\u1.close
+        \\u2.close
+        \\
+        \\r, w = IO.pipe
+        \\w.write("passed")
+        \\w.close
+        \\s1, s2 = UNIXSocket.pair
+        \\s1.send_io(r)
+        \\r.close
+        \\got_io = s2.recv_io
+        \\passed_data = got_io.read
+        \\got_io.close
+        \\s1.close
+        \\s2.close
+        \\
+        \\[
+        \\  a4.ip_address,
+        \\  idx4,
+        \\  sd4.ip_address,
+        \\  p6.ipv6_pktinfo_addr.ip_address,
+        \\  p6.ipv6_pktinfo_ifindex,
+        \\  p6.cmsg_is?(:IPV6, :PKTINFO),
+        \\  sent,
+        \\  m,
+        \\  from.ip_address,
+        \\  fl.is_a?(Integer),
+        \\  passed_data,
+        \\].inspect
+    );
+    try testing.expectEqualStrings(
+        "[\"127.0.0.1\", 4, \"127.0.0.5\", \"::1\", 4, true, 3, \"msg\", \"127.0.0.1\", true, \"passed\"]",
         v.cast(RString).slice(),
     );
 }
