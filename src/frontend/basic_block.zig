@@ -53,6 +53,8 @@ pub const BasicBlock = struct {
     // Nothing reaches it. Decided by `Scope.sealBlock`, once the predecessors are final.
     dead: bool = false,
     defs: std.ArrayList(?*Insn) = .empty,
+    /// Local slots written in SSA after this block's last own-env `setlocal`.
+    dirty_locals: BitMap = .{},
 
     pub const DepthFirstIterator = struct {
         seen: BitMap,
@@ -372,6 +374,7 @@ pub const BasicBlock = struct {
         }
         self.predecessors.deinit(alloc);
         self.defs.deinit(alloc);
+        self.dirty_locals.deinit(alloc);
         alloc.destroy(self);
     }
 };

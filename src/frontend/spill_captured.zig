@@ -22,9 +22,11 @@ pub fn run(scope: *Scope, order: Numbered) error{OutOfMemory}!void {
     while (try syncOnce(scope, order)) {}
 }
 
-/// Per block: the slots it stores, and the ones it reads before storing them.
+/// Per block: the slots it leaves synced in the env, the ones it leaves stale
+/// (written in SSA without a later store), and the ones it reads before storing.
 const Facts = struct {
     stores: BitSet,
+    kills: BitSet,
     reads: BitSet,
 };
 
@@ -44,7 +46,11 @@ fn syncOnce(scope: *Scope, order: Numbered) error{OutOfMemory}!bool {
     const facts = try a.alloc(Facts, rpo.len);
     var needs = try BitSet.initEmpty(a, n);
     for (rpo, facts) |bb, *f| {
-        f.* = .{ .stores = try BitSet.initEmpty(a, n), .reads = try BitSet.initEmpty(a, n) };
+        f.* = .{
+            .stores = try BitSet.initEmpty(a, n),
+            .kills = try BitSet.initEmpty(a, n),
+            .reads = try BitSet.initEmpty(a, n),
+        };
         var it = bb.instructionIter(.{});
         while (it.next()) |insn| {
             if (insn.alias != null) continue;
@@ -61,6 +67,14 @@ fn syncOnce(scope: *Scope, order: Numbered) error{OutOfMemory}!bool {
                 if (made.data == .makeblock and !verify.isEscaped(made.data.makeblock.ep) and try own.is(made.data.makeblock.ep)) {
                     try closureReads(a, made.data.makeblock.func, &needs, f);
                 }
+            }
+        }
+        // An SSA-only write after the block's last store leaves the env slot stale at exit.
+        var dirty = bb.dirty_locals.iterator(.{});
+        while (dirty.next()) |k| {
+            if (k < n) {
+                f.kills.set(k);
+                f.stores.unset(k);
             }
         }
     }
@@ -99,11 +113,15 @@ fn syncOnce(scope: *Scope, order: Numbered) error{OutOfMemory}!bool {
                 changed = assign(&may_in[i], tmp2) or changed;
             }
             tmp.unsetAll();
-            tmp.setUnion(must_in[i]);
+            tmp.setUnion(facts[i].kills);
+            tmp.toggleAll();
+            tmp.setIntersection(must_in[i]);
             tmp.setUnion(facts[i].stores);
             changed = assign(&must_out[i], tmp) or changed;
             tmp.unsetAll();
-            tmp.setUnion(may_in[i]);
+            tmp.setUnion(facts[i].kills);
+            tmp.toggleAll();
+            tmp.setIntersection(may_in[i]);
             tmp.setUnion(facts[i].stores);
             changed = assign(&may_out[i], tmp) or changed;
         }
@@ -127,6 +145,7 @@ fn syncOnce(scope: *Scope, order: Numbered) error{OutOfMemory}!bool {
             }
             tmp2.unsetAll();
             tmp2.setUnion(facts[i].stores);
+            tmp2.setUnion(facts[i].kills);
             tmp2.toggleAll();
             tmp.setIntersection(tmp2);
             tmp.setUnion(facts[i].reads);
@@ -170,6 +189,7 @@ fn syncOnce(scope: *Scope, order: Numbered) error{OutOfMemory}!bool {
         else
             try scope.insertBeforeTerminator(fx.block, .{ .get_ep = .{ .depth = 0 } });
         _ = try scope.insertBeforeTerminator(fx.block, .{ .setlocal = .{ .ep = ep, .offset = @intCast(fx.slot), .value = value } });
+        if (fx.slot < fx.block.dirty_locals.bit_length) fx.block.dirty_locals.unset(fx.slot);
     }
     scope.locals_in_env = true;
     return true;
@@ -318,4 +338,48 @@ test "a lambda's write reaches the loop header through the back edge's env reloa
         \\[lam_loop, do_while, with_next, nested].inspect
     );
     try testing.expectEqualStrings("[3, 3, [5, 3], [[0, 1], [0, 2], [1, 1], [1, 2]]]", v.cast(RString).slice());
+}
+
+test "an SSA write after an earlier non-capturing block spill is synced before a later env read" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\def assign_from_block flag
+        \\  x = [1].map { |e| e }
+        \\  1.times { x } if flag
+        \\  x
+        \\end
+        \\def overwrite_after_block flag
+        \\  x = 1
+        \\  1.times {}
+        \\  x = 2
+        \\  1.times { x } if flag
+        \\  x
+        \\end
+        \\def nested_branches a, b
+        \\  x = 1
+        \\  1.times {}
+        \\  x = 2
+        \\  if a
+        \\    1.times {}
+        \\    x = 3
+        \\  end
+        \\  1.times { x } if b
+        \\  x
+        \\end
+        \\def opt_param a = [7].map { |e| e }, flag = false
+        \\  1.times { a } if flag
+        \\  a
+        \\end
+        \\[
+        \\  assign_from_block(true), assign_from_block(false),
+        \\  overwrite_after_block(true), overwrite_after_block(false),
+        \\  nested_branches(true, true), nested_branches(true, false),
+        \\  nested_branches(false, true), nested_branches(false, false),
+        \\  opt_param, opt_param([9], false),
+        \\].inspect
+    );
+    try testing.expectEqualStrings("[[1], [1], 2, 2, 3, 3, 2, 2, [7], [9]]", v.cast(RString).slice());
 }

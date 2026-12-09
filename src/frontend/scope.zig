@@ -217,11 +217,31 @@ pub const Scope = struct {
         return Function.reversePostOrder(self.allocator, self.entry_block, self.block_name);
     }
 
-    pub fn writeVariable(self: *Scope, v: Var, block: *BasicBlock, value: *Insn) !void {
+    fn setDef(self: *Scope, v: Var, block: *BasicBlock, value: *Insn) !void {
         const i = @backingInt(v);
         if (i >= block.defs.items.len) try block.defs.appendNTimes(self.allocator, null, i + 1 - block.defs.items.len);
         block.defs.items[i] = value;
         self.info(v).defined = true;
+    }
+
+    fn markLocalDirty(self: *Scope, block: *BasicBlock, slot: u16, dirty: bool) !void {
+        if (dirty) {
+            if (slot >= block.dirty_locals.bit_length) try block.dirty_locals.resize(self.allocator, slot + 1, false);
+            block.dirty_locals.set(slot);
+        } else if (slot < block.dirty_locals.bit_length) {
+            block.dirty_locals.unset(slot);
+        }
+    }
+
+    pub fn writeVariable(self: *Scope, v: Var, block: *BasicBlock, value: *Insn) !void {
+        try self.setDef(v, block, value);
+        if (self.info(v).slot) |slot| try self.markLocalDirty(block, slot, true);
+    }
+
+    /// Record a definition without marking the local's env slot stale — for
+    /// Braun memoization and reloads straight from the env.
+    pub fn bindVariable(self: *Scope, v: Var, block: *BasicBlock, value: *Insn) !void {
+        try self.setDef(v, block, value);
     }
 
     fn tryRemoveTrivialPhi(phi: *Insn) !*Insn {
@@ -272,11 +292,11 @@ pub const Scope = struct {
         } else {
             // Break potential cycles with operandless phi
             val = try self.newPhiAtStart(block);
-            try self.writeVariable(v, block, val);
+            try self.bindVariable(v, block, val);
             val = try self.addPhiOperands(v, block, val);
         }
 
-        try self.writeVariable(v, block, val);
+        try self.bindVariable(v, block, val);
         return val;
     }
 
@@ -410,7 +430,10 @@ pub const Scope = struct {
 
         try spill_captured.run(self, order.numbered);
         if (pass_log) |log| try log.record("spill captured locals", .{}, blocks);
-        for (self.blocks.items) |block| block.defs.clearAndFree(self.allocator);
+        for (self.blocks.items) |block| {
+            block.defs.clearAndFree(self.allocator);
+            block.dirty_locals.deinit(self.allocator);
+        }
 
         // Drop blocks unreachable from the entry, detaching each dead block from
         // its live successors and dropping the matching phi operands. Takes
@@ -669,6 +692,9 @@ pub const Scope = struct {
 
     pub fn pushSetLocal(self: *Scope, ep: *Insn, offset: u16, value: *Insn) !void {
         _ = try self.pushInsn(.{ .setlocal = .{ .ep = ep, .offset = offset, .value = value } });
+        if (offset < self.locals.len and !(ep.data == .get_ep and ep.data.get_ep.depth > 0)) {
+            try self.markLocalDirty(self.currentBlock(), offset, false);
+        }
     }
 
     pub fn envSize(self: *Scope) u16 {

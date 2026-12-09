@@ -611,7 +611,7 @@ pub const Compiler = struct {
         const ep = try scope.pushGetEp(0);
         for (scope.local_vars, 0..) |v, i| {
             const r = try scope.pushGetLocal(ep, @intCast(i));
-            try scope.writeVariable(v, pad, r);
+            try scope.bindVariable(v, pad, r);
         }
     }
 
@@ -2338,7 +2338,7 @@ pub const Compiler = struct {
                 break :blk e;
             };
             const r = try scope.pushGetLocal(env, @intCast(i));
-            try scope.writeVariable(v, scope.currentBlock(), r);
+            try scope.bindVariable(v, scope.currentBlock(), r);
         }
     }
 
@@ -5433,7 +5433,7 @@ pub const Compiler = struct {
                 try scope.pushSetLocal(try scope.readVariable(.ep, scope.currentBlock()), slot, val);
                 // Reads compiled before the capture was known are SSA, like a loop
                 // header's, and only see the write through its definition.
-                try scope.writeVariable(v, scope.currentBlock(), val);
+                try scope.bindVariable(v, scope.currentBlock(), val);
                 return;
             }
             try scope.writeVariable(v, scope.currentBlock(), val);
@@ -6716,7 +6716,7 @@ pub const Compiler = struct {
         for (scope.local_vars, 0..) |v, off| {
             if (!scope.isCaptured(v) or !scope.hasDef(v)) continue;
             const env = try scope.readVariable(.ep, scope.currentBlock());
-            try scope.writeVariable(v, scope.currentBlock(), try scope.pushGetLocal(env, @intCast(off)));
+            try scope.bindVariable(v, scope.currentBlock(), try scope.pushGetLocal(env, @intCast(off)));
         }
     }
 
