@@ -1523,12 +1523,8 @@ fn reapChild(rt: *Runtime, pid: std.c.pid_t) Error!?c_int {
             try rt.checkInterruptsBlocking();
             continue;
         } else |_| {}
-        const reaped = std.c.waitpid(pid, &status, 0);
-        if (reaped >= 0) return status;
-        if (std.c.errno(reaped) == .INTR) {
-            try rt.checkInterruptsBlocking();
-            continue;
-        }
+        const res = try @import("thread.zig").RProcess.waitpidBlocking(rt, pid, 0);
+        if (res.err == .SUCCESS and res.reaped >= 0) return res.status;
         return null;
     }
 }
@@ -1736,6 +1732,44 @@ pub fn builtinIoAdvise(rt: *Runtime, recv: Value, advice_v: Value, offset_v: Val
     return Value.qnil;
 }
 
+const IoctlCode = @FieldType(std.Io.Operation.DeviceIoControl, "code");
+
+// Direct posix.system.ioctl rather than rt.io.operate: Threaded.deviceIoControl
+// retries EINTR internally and would not yield to Blocking.interrupt's signal.
+const IoctlJob = struct {
+    job: Job = .{ .run = run },
+    fd: i32,
+    code: IoctlCode,
+    arg: ?*anyopaque,
+    rc: i32 = 0,
+    err: std.c.E = .INTR,
+
+    fn run(j: *Job) void {
+        const self: *IoctlJob = @fieldParentPtr("job", j);
+        while (true) {
+            const rc = std.posix.system.ioctl(self.fd, @bitCast(self.code), @intFromPtr(self.arg));
+            switch (std.posix.errno(rc)) {
+                .SUCCESS => {
+                    self.rc = if (@TypeOf(rc) == usize) @bitCast(@as(u32, @truncate(rc))) else rc;
+                    self.err = .SUCCESS;
+                    return;
+                },
+                .INTR => {
+                    if (j.isInterrupted()) {
+                        self.err = .INTR;
+                        return;
+                    }
+                    continue;
+                },
+                else => |e| {
+                    self.err = @enumFromInt(@intFromEnum(e));
+                    return;
+                },
+            }
+        }
+    }
+};
+
 pub fn builtinIoIoctl(rt: *Runtime, recv: Value, cmd_v: Value, arg_v: Value) Error!Value {
     const scope = rt.newScope();
     defer scope.release();
@@ -1745,6 +1779,8 @@ pub fn builtinIoIoctl(rt: *Runtime, recv: Value, cmd_v: Value, arg_v: Value) Err
     const rio0 = try castIO(rt, io_h.get());
     if (rio0.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
 
+    var staged: ?[]u8 = null;
+    defer if (staged) |s| rt.mem.free(s);
     const arg_ptr: ?*anyopaque = if (arg_h.get().isNil() or arg_h.get() == Value.qfalse)
         null
     else if (arg_h.get() == Value.qtrue)
@@ -1754,26 +1790,38 @@ pub fn builtinIoIoctl(rt: *Runtime, recv: Value, cmd_v: Value, arg_v: Value) Err
         break :blk if (n == 0) null else @ptrFromInt(n);
     } else if (arg_h.get().isString()) blk: {
         const rs = arg_h.get().cast(RString);
-        if (rs.len == 0) {
+        if (rs.byteLen() == 0) {
             try RString.resize(rt, arg_h.get(), 256);
             @memset(arg_h.get().cast(RString).mutablePtr()[0..256], 0);
         }
-        break :blk arg_h.get().cast(RString).mutablePtr();
+        staged = try rt.mem.dupe(u8, arg_h.get().cast(RString).slice());
+        break :blk staged.?.ptr;
     } else {
         return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(arg_h.get())});
     };
 
-    const res = rt.io.operate(.{ .device_io_control = .{
-        .file = .{ .handle = io_h.ptr().fd, .flags = .{ .nonblocking = false } },
-        .code = @truncate(@as(u64, @bitCast(cmd_v.toInt()))),
-        .arg = arg_ptr,
-    } }) catch return errno.raise(rt, .INTR, "ioctl", null);
-    const rc = res.device_io_control;
-    if (rc < 0) {
-        const e: std.c.E = @enumFromInt(@as(u16, @intCast(-rc)));
-        return errno.raise(rt, e, "ioctl", null);
+    const code: IoctlCode = @truncate(@as(u64, @bitCast(cmd_v.toInt())));
+    while (true) {
+        const rio = io_h.ptr();
+        if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+        var job: IoctlJob = .{ .fd = rio.fd, .code = code, .arg = arg_ptr };
+        try rt.checkThreadInterrupt(true);
+        rt.scheduler.runBlocking(&job.job);
+        if (job.err == .INTR) {
+            try rt.checkInterruptsBlocking();
+            continue;
+        }
+        if (staged) |s| {
+            const cur_len = arg_h.get().cast(RString).byteLen();
+            const n = @min(s.len, cur_len);
+            if (n > 0) {
+                try RString.resize(rt, arg_h.get(), cur_len);
+                @memcpy(arg_h.get().cast(RString).mutablePtr()[0..n], s[0..n]);
+            }
+        }
+        if (job.err != .SUCCESS) return errno.raise(rt, job.err, "ioctl", null);
+        return Value.fromInt(job.rc);
     }
-    return Value.fromInt(rc);
 }
 
 fn readOneByte(rt: *Runtime, io_h: anytype) Error!?u8 {
@@ -1918,17 +1966,48 @@ pub fn builtinIoDup(rt: *Runtime, recv: Value) Error!Value {
     return dup_v;
 }
 
-pub fn builtinIoFsync(rt: *Runtime, recv: Value) Error!Value {
-    const rio = try castIO(rt, recv);
-    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
-    const rc = std.c.fsync(rio.fd);
-    if (rc < 0) {
-        const e = std.c.errno(rc);
-        if (e != .INVAL and e != .ROFS and e != .OPNOTSUPP) {
-            return errno.raise(rt, e, "fsync", null);
+const FsyncJob = struct {
+    job: Job = .{ .run = run },
+    fd: i32,
+    err: std.c.E = .INTR,
+
+    fn run(j: *Job) void {
+        const self: *FsyncJob = @fieldParentPtr("job", j);
+        while (true) {
+            const rc = std.c.fsync(self.fd);
+            if (rc == 0) {
+                self.err = .SUCCESS;
+                return;
+            }
+            const e = std.c.errno(rc);
+            if (e != .INTR or j.isInterrupted()) {
+                self.err = e;
+                return;
+            }
         }
     }
-    return Value.fromInt(0);
+};
+
+pub fn builtinIoFsync(rt: *Runtime, recv: Value) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const io_h = scope.hold(RIO, recv);
+    _ = try castIO(rt, recv);
+    while (true) {
+        const rio = io_h.ptr();
+        if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+        var job: FsyncJob = .{ .fd = rio.fd };
+        try rt.checkThreadInterrupt(true);
+        rt.scheduler.runBlocking(&job.job);
+        if (job.err == .INTR) {
+            try rt.checkInterruptsBlocking();
+            continue;
+        }
+        if (job.err != .SUCCESS and job.err != .INVAL and job.err != .ROFS and job.err != .OPNOTSUPP) {
+            return errno.raise(rt, job.err, "fsync", null);
+        }
+        return Value.fromInt(0);
+    }
 }
 
 pub fn builtinIoStdioName(rt: *Runtime, recv: Value) Error!Value {
@@ -2988,21 +3067,92 @@ pub fn builtinFcntlConstants(rt: *Runtime) Error!Value {
     return ary;
 }
 
+const FcntlSetlkwJob = struct {
+    job: Job = .{ .run = run },
+    fd: i32,
+    cmd: c_int,
+    arg: ?*anyopaque,
+    rc: c_int = 0,
+    err: std.c.E = .INTR,
+
+    fn run(j: *Job) void {
+        const self: *FcntlSetlkwJob = @fieldParentPtr("job", j);
+        while (true) {
+            const rc = std.c.fcntl(self.fd, self.cmd, self.arg);
+            if (rc >= 0) {
+                self.rc = rc;
+                self.err = .SUCCESS;
+                return;
+            }
+            const e = std.c.errno(rc);
+            if (e != .INTR or j.isInterrupted()) {
+                self.err = e;
+                return;
+            }
+        }
+    }
+};
+
 pub fn builtinIoFcntl(rt: *Runtime, recv: Value, cmd_arg: Value, arg: Value) Error!Value {
-    const rio = try castIO(rt, recv);
-    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    const rio0 = try castIO(rt, recv);
+    if (rio0.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
     const cmd: c_int = std.math.cast(c_int, cmd_arg.toInt()) orelse
         return rt.raiseWith(rt.eRangeError, "integer too big to convert to 'int'");
+    if (cmd == std.c.F.SETLKW) {
+        const scope = rt.newScope();
+        defer scope.release();
+        const io_h = scope.hold(RIO, recv);
+        const arg_h = scope.holdRef(arg);
+        var staged: ?[]u8 = null;
+        defer if (staged) |s| rt.mem.free(s);
+        const arg_ptr: ?*anyopaque = if (arg_h.get().isNil() or arg_h.get() == Value.qfalse)
+            null
+        else if (arg_h.get() == Value.qtrue)
+            @ptrFromInt(1)
+        else if (arg_h.get().isFixnum()) blk: {
+            const v: usize = @bitCast(@as(isize, arg_h.get().toInt()));
+            break :blk if (v == 0) null else @ptrFromInt(v);
+        } else if (arg_h.get().isString()) blk: {
+            staged = try rt.mem.dupe(u8, arg_h.get().cast(RString).slice());
+            break :blk staged.?.ptr;
+        } else return rt.raiseWith(rt.eTypeError, "no implicit conversion into Integer or String");
+
+        while (true) {
+            const rio = io_h.ptr();
+            if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+            var job: FcntlSetlkwJob = .{ .fd = rio.fd, .cmd = cmd, .arg = arg_ptr };
+            try rt.checkThreadInterrupt(true);
+            rt.scheduler.runBlocking(&job.job);
+            if (job.err == .INTR) {
+                try rt.checkInterruptsBlocking();
+                continue;
+            }
+            if (staged) |s| {
+                const cur_len = arg_h.get().cast(RString).byteLen();
+                const n = @min(s.len, cur_len);
+                if (n > 0) {
+                    try RString.resize(rt, arg_h.get(), cur_len);
+                    @memcpy(arg_h.get().cast(RString).mutablePtr()[0..n], s[0..n]);
+                }
+            }
+            if (job.err != .SUCCESS) return errno.raise(rt, job.err, "fcntl", null);
+            return Value.fromInt(job.rc);
+        }
+    }
+    const fd = rio0.fd;
     const rc: c_int = if (arg.isNil() or arg == Value.qfalse)
-        std.c.fcntl(rio.fd, cmd, @as(c_int, 0))
+        std.c.fcntl(fd, cmd, @as(c_int, 0))
     else if (arg == Value.qtrue)
-        std.c.fcntl(rio.fd, cmd, @as(c_int, 1))
+        std.c.fcntl(fd, cmd, @as(c_int, 1))
     else if (arg.isFixnum()) blk: {
         const v: usize = @bitCast(@as(isize, arg.toInt()));
-        break :blk std.c.fcntl(rio.fd, cmd, v);
+        break :blk std.c.fcntl(fd, cmd, v);
     } else if (arg.isString()) blk: {
-        try RString.resize(rt, arg, arg.cast(RString).len);
-        break :blk std.c.fcntl(rio.fd, cmd, arg.cast(RString).mutablePtr());
+        const scope = rt.newScope();
+        defer scope.release();
+        const arg_h = scope.holdRef(arg);
+        try RString.resize(rt, arg_h.get(), arg_h.get().cast(RString).byteLen());
+        break :blk std.c.fcntl(fd, cmd, arg_h.get().cast(RString).mutablePtr());
     } else return rt.raiseWith(rt.eTypeError, "no implicit conversion into Integer or String");
     if (rc < 0) return errno.raise(rt, std.c.errno(rc), "fcntl", null);
     return Value.fromInt(rc);
@@ -4502,4 +4652,82 @@ test "system returns true, false, or nil and sets $?" {
         \\[ok, bad, code, missing, pair, shell, raised].inspect
     );
     try testing.expectEqualStrings("[true, false, 3, nil, true, true, \"Command failed with exit 1: false\"]", out.cast(RString).slice());
+}
+
+test "fsync, ioctl, and fcntl F_SETLKW run through the blocking pool" {
+    const mem = testing.allocator;
+    var scratch = try Scratch.init(mem);
+    defer scratch.deinit();
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const path = try scratch.lit("lock_fsync.txt");
+    defer mem.free(path);
+
+    const wrlck: std.c.Flock = .{ .type = std.c.F.WRLCK, .whence = std.c.SEEK.SET, .start = 0, .len = 0, .pid = 0 };
+    const unlck: std.c.Flock = .{ .type = std.c.F.UNLCK, .whence = std.c.SEEK.SET, .start = 0, .len = 0, .pid = 0 };
+    const wrlck_bytes = std.mem.asBytes(&wrlck);
+    const unlck_bytes = std.mem.asBytes(&unlck);
+
+    var wrlck_hex: [wrlck_bytes.len * 2]u8 = undefined;
+    var unlck_hex: [unlck_bytes.len * 2]u8 = undefined;
+    for (wrlck_bytes, 0..) |b, i| _ = std.fmt.bufPrint(wrlck_hex[i * 2 ..][0..2], "{x:0>2}", .{b}) catch unreachable;
+    for (unlck_bytes, 0..) |b, i| _ = std.fmt.bufPrint(unlck_hex[i * 2 ..][0..2], "{x:0>2}", .{b}) catch unreachable;
+
+    const fionread: u64 = if (@hasDecl(std.c.T, "FIONREAD")) std.c.T.FIONREAD else 0x4004667f;
+    const src = try std.fmt.allocPrint(mem,
+        \\require "fcntl"
+        \\wrlck = ["{s}"].pack("H*")
+        \\unlck = ["{s}"].pack("H*")
+        \\File.write({s}, "data")
+        \\
+        \\r, w = IO.pipe
+        \\w.write("abcd")
+        \\buf = "\0\0\0\0".b
+        \\t_io = Thread.new do
+        \\  f = File.open({s}, "r+")
+        \\  fsync_rc = f.fsync
+        \\  f.close
+        \\  ioctl_rc = r.ioctl({d}, buf)
+        \\  [fsync_rc, ioctl_rc, buf.unpack1("i")]
+        \\end
+        \\io_res = t_io.value
+        \\r.close
+        \\w.close
+        \\
+        \\ready_r, ready_w = IO.pipe
+        \\rel_r, rel_w = IO.pipe
+        \\child = Process.fork do
+        \\  ready_r.close
+        \\  rel_w.close
+        \\  cf = File.open({s}, "r+")
+        \\  cf.fcntl(Fcntl::F_SETLKW, wrlck)
+        \\  ready_w.write("L")
+        \\  ready_w.close
+        \\  rel_r.read
+        \\  cf.fcntl(Fcntl::F_SETLKW, unlck)
+        \\  cf.close
+        \\  exit! 0
+        \\end
+        \\ready_w.close
+        \\rel_r.close
+        \\ready_r.read(1)
+        \\ready_r.close
+        \\
+        \\pf = File.open({s}, "r+")
+        \\locker = Thread.new {{ pf.fcntl(Fcntl::F_SETLKW, wrlck) }}
+        \\Thread.pass
+        \\other_ran = true
+        \\rel_w.close
+        \\lock_rc = locker.value
+        \\pf.fcntl(Fcntl::F_SETLKW, unlck)
+        \\pf.close
+        \\Process.waitpid(child)
+        \\
+        \\[io_res, other_ran, lock_rc].inspect
+    , .{ wrlck_hex, unlck_hex, path, path, fionread, path, path });
+    defer mem.free(src);
+
+    const out = try vm.evalString(mem, src);
+    try testing.expectEqualStrings("[[0, 0, 4], true, 0]", out.cast(RString).slice());
 }
