@@ -2584,6 +2584,16 @@ pub const Compiler = struct {
                 try cc.definedPrecheckElements(scope, value, exits);
                 break :blk try scope.pushLoadString("expression", .utf_8);
             },
+            // `defined?(yield)` is "yield" while the method was passed a block.
+            c.PM_YIELD_NODE => blk: {
+                var owner = scope;
+                var levels: u16 = 0;
+                while (owner.is_block) : (levels += 1) owner = owner.parent orelse break;
+                if (!owner.is_method) break :blk try scope.pushLoadNil();
+                try scope.noteOuter("yield", levels, false);
+                try cc.definedPrecheckValue(scope, try scope.pushLoadBlock(), exits);
+                break :blk try scope.pushLoadString("yield", .utf_8);
+            },
             // `$1`, `$&` and the rest are defined while the frame's match has them.
             c.PM_NUMBERED_REFERENCE_READ_NODE, c.PM_BACK_REFERENCE_READ_NODE => blk: {
                 try cc.definedPrecheckValue(scope, try cc.compileNode(scope, value), exits);
