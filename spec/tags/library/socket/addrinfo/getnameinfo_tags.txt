@@ -1,5 +1,0 @@
-fails:Addrinfo#getnameinfo using an IP Addrinfo using IPv4 returns the node and service names
-fails:Addrinfo#getnameinfo using an IP Addrinfo using IPv4 accepts flags as an Integer as the first argument
-fails:Addrinfo#getnameinfo using an IP Addrinfo using IPv6 returns the node and service names
-fails:Addrinfo#getnameinfo using an IP Addrinfo using IPv6 accepts flags as an Integer as the first argument
-fails:Addrinfo#getnameinfo using a UNIX Addrinfo returns the hostname and UNIX socket path

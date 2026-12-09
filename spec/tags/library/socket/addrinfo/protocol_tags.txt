@@ -1,1 +1,0 @@
-fails:Addrinfo#protocol returns 0 by default

@@ -1,4 +1,0 @@
-fails:Addrinfo#ipv6_v4mapped? returns true for an IPv4 compatible address
-fails:Addrinfo#ipv6_v4mapped? returns false for an IPv4 compatible address
-fails:Addrinfo#ipv6_v4mapped? returns false for a regular IPv6 address
-fails:Addrinfo#ipv6_v4mapped? returns false for an IPv4 address

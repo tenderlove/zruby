@@ -740,7 +740,6 @@ combined_error	spec/ruby/library/delegate/delegator/protected_methods_spec.rb
 combined_error	spec/ruby/library/delegate/delegator/public_methods_spec.rb
 combined_error	spec/ruby/library/delegate/delegator/send_spec.rb
 combined_error	spec/ruby/library/delegate/delegator/tap_spec.rb
-combined_error	spec/ruby/library/socket/socket/bind_spec.rb
 combined_error	spec/ruby/library/tempfile/_close_spec.rb
 combined_error	spec/ruby/library/tempfile/close_spec.rb
 combined_error	spec/ruby/library/tempfile/create_spec.rb
