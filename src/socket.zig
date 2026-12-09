@@ -643,6 +643,20 @@ fn formatUnixAddrArray(rt: *Runtime, sa: *const std.c.sockaddr, len: std.c.sockl
     return ary;
 }
 
+const ConnectJob = struct {
+    job: Job = .{ .run = run },
+    fd: i32,
+    addr: std.c.sockaddr.storage = undefined,
+    addrlen: std.c.socklen_t,
+    err: std.c.E = .INTR,
+
+    fn run(j: *Job) void {
+        const self: *ConnectJob = @fieldParentPtr("job", j);
+        const rc = std.c.connect(self.fd, @ptrCast(&self.addr), self.addrlen);
+        self.err = if (rc == 0) .SUCCESS else errno.last();
+    }
+};
+
 fn connectFd(
     rt: *Runtime,
     io_h: anytype,
@@ -653,10 +667,18 @@ fn connectFd(
     while (true) {
         const rio = io_h.ptr();
         if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
-        const rc = std.c.connect(rio.fd, addr, addrlen);
-        if (rc == 0) return;
-
-        const e = errno.last();
+        const e: std.c.E = if (io.isBlockingFd(rio.fd)) blk: {
+            var job: ConnectJob = .{ .fd = rio.fd, .addrlen = addrlen };
+            const n = @min(@as(usize, @intCast(addrlen)), @sizeOf(std.c.sockaddr.storage));
+            @memcpy(@as([*]u8, @ptrCast(&job.addr))[0..n], @as([*]const u8, @ptrCast(addr))[0..n]);
+            try rt.checkThreadInterrupt(true);
+            rt.scheduler.runBlocking(&job.job);
+            break :blk job.err;
+        } else blk: {
+            const rc = std.c.connect(rio.fd, addr, addrlen);
+            break :blk if (rc == 0) .SUCCESS else errno.last();
+        };
+        if (e == .SUCCESS) return;
         switch (e) {
             .INTR => {
                 started = true;
@@ -989,6 +1011,32 @@ fn finishAccept(rt: *Runtime, cls_h: anytype, fd: i32, mode: i64, storage: *cons
     return ary;
 }
 
+const AcceptJob = struct {
+    job: Job = .{ .run = run },
+    fd: i32,
+    want_addr: bool,
+    storage: std.c.sockaddr.storage = std.mem.zeroes(std.c.sockaddr.storage),
+    addrlen: std.c.socklen_t = @sizeOf(std.c.sockaddr.storage),
+    out_fd: i32 = -1,
+    err: std.c.E = .INTR,
+
+    fn run(j: *Job) void {
+        const self: *AcceptJob = @fieldParentPtr("job", j);
+        const fd = std.c.accept(
+            self.fd,
+            if (self.want_addr) @ptrCast(&self.storage) else null,
+            if (self.want_addr) &self.addrlen else null,
+        );
+        if (fd >= 0) {
+            self.out_fd = fd;
+            self.err = .SUCCESS;
+        } else {
+            self.out_fd = -1;
+            self.err = errno.last();
+        }
+    }
+};
+
 pub fn builtinSocketAccept(rt: *Runtime, recv: Value, client_cls: Value, mode_val: Value) Error!Value {
     _ = try io.castIO(rt, recv);
     const mode = try intArg(rt, mode_val);
@@ -1006,16 +1054,28 @@ pub fn builtinSocketAccept(rt: *Runtime, recv: Value, client_cls: Value, mode_va
 
         var storage = std.mem.zeroes(std.c.sockaddr.storage);
         var addrlen: std.c.socklen_t = @sizeOf(std.c.sockaddr.storage);
-        const fd = std.c.accept(
-            rio.fd,
-            if (want_addr) @ptrCast(&storage) else null,
-            if (want_addr) &addrlen else null,
-        );
+        var e: std.c.E = .SUCCESS;
+        const fd: i32 = if (io.isBlockingFd(rio.fd)) blk: {
+            var job: AcceptJob = .{ .fd = rio.fd, .want_addr = want_addr };
+            try rt.checkThreadInterrupt(true);
+            rt.scheduler.runBlocking(&job.job);
+            storage = job.storage;
+            addrlen = job.addrlen;
+            e = job.err;
+            break :blk job.out_fd;
+        } else blk: {
+            const res = std.c.accept(
+                rio.fd,
+                if (want_addr) @ptrCast(&storage) else null,
+                if (want_addr) &addrlen else null,
+            );
+            if (res < 0) e = errno.last();
+            break :blk res;
+        };
         if (fd >= 0) {
             return finishAccept(rt, cls_h, fd, mode, &storage, addrlen);
         }
 
-        const e = errno.last();
         switch (e) {
             .AGAIN => {
                 try rt.checkThreadInterrupt(true);
@@ -1304,7 +1364,7 @@ pub fn builtinSocketRecv(rt: *Runtime, recv: Value, maxlen_val: Value, flags_val
             rio.fd,
             buf.ptr,
             maxlen,
-            @intCast(flags),
+            @bitCast(flags | std.c.MSG.DONTWAIT),
             if (with_addr) @ptrCast(&storage) else null,
             if (with_addr) &addrlen else null,
         );
@@ -1364,7 +1424,7 @@ pub fn builtinSocketSend(rt: *Runtime, recv: Value, mesg_val: Value, flags_val: 
             rio.fd,
             bytes.ptr,
             bytes.len,
-            @intCast(flags),
+            @bitCast(flags | std.c.MSG.DONTWAIT),
             if (has_dest) @ptrCast(&storage) else null,
             dest_len,
         );
@@ -1427,7 +1487,7 @@ pub fn builtinSocketUdpSend(
         if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
         const bytes = msg_h.ptr().slice();
 
-        const n = std.c.sendto(rio.fd, bytes.ptr, bytes.len, @intCast(flags), @ptrCast(&storage), dest_len);
+        const n = std.c.sendto(rio.fd, bytes.ptr, bytes.len, @bitCast(flags | std.c.MSG.DONTWAIT), @ptrCast(&storage), dest_len);
         if (n >= 0) return Value.fromInt(@intCast(n));
 
         const e = errno.last();
@@ -1666,6 +1726,7 @@ pub fn builtinSocketAcceptNonblock(rt: *Runtime, recv: Value, client_cls: Value,
     while (true) {
         const cur = io_h.ptr();
         if (cur.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+        io.setNonblock(cur.fd) catch {};
         var storage = std.mem.zeroes(std.c.sockaddr.storage);
         var addrlen: std.c.socklen_t = @sizeOf(std.c.sockaddr.storage);
         const fd = std.c.accept(
@@ -1708,6 +1769,7 @@ pub fn builtinSocketConnectNonblock(rt: *Runtime, recv: Value, addr_val: Value, 
     @memcpy(dst[0..bytes.len], bytes);
     const raise_exc = exception_val.isTruthy();
 
+    io.setNonblock(rio.fd) catch {};
     while (true) {
         const rc = std.c.connect(rio.fd, @ptrCast(&storage), @intCast(bytes.len));
         if (rc == 0) return Value.fromInt(0);
@@ -1763,13 +1825,14 @@ pub fn builtinSocketRecvNonblock(
     while (true) {
         const cur = io_h.ptr();
         if (cur.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+        if (builtin.os.tag != .linux) io.setNonblock(cur.fd) catch {};
         var storage = std.mem.zeroes(std.c.sockaddr.storage);
         var addrlen: std.c.socklen_t = @sizeOf(std.c.sockaddr.storage);
         const n = std.c.recvfrom(
             cur.fd,
             buf.ptr,
             maxlen,
-            @intCast(flags),
+            @bitCast(flags | std.c.MSG.DONTWAIT),
             if (with_addr) @ptrCast(&storage) else null,
             if (with_addr) &addrlen else null,
         );
@@ -2114,7 +2177,8 @@ pub fn builtinSocketSendmsg(
             mh.control = b.ptr;
             mh.controllen = @intCast(b.len);
         }
-        const n = std.c.sendmsg(cur_io.fd, &mh, @bitCast(flags));
+        if (!blocking and builtin.os.tag != .linux) io.setNonblock(cur_io.fd) catch {};
+        const n = std.c.sendmsg(cur_io.fd, &mh, @bitCast(flags | std.c.MSG.DONTWAIT));
         if (n >= 0) return Value.fromInt(@intCast(n));
         const e = errno.last();
         switch (e) {
@@ -2209,7 +2273,8 @@ pub fn builtinSocketRecvmsg(
 
         const call_flags: c_int = if (grow_buffer) (cur_flags | std.c.MSG.PEEK) else cur_flags;
         const is_peek = (call_flags & std.c.MSG.PEEK) != 0;
-        const n = std.c.recvmsg(cur_io.fd, &mh, @bitCast(call_flags));
+        if (!blocking and builtin.os.tag != .linux) io.setNonblock(cur_io.fd) catch {};
+        const n = std.c.recvmsg(cur_io.fd, &mh, @bitCast(call_flags | std.c.MSG.DONTWAIT));
         if (n == 0 and fdSocktype(cur_io.fd) == std.c.SOCK.STREAM) {
             if (mh.controllen > 0) discardCmsgRights(ctrl_buf, @intCast(mh.controllen), is_peek);
             return Value.qnil;
@@ -2760,4 +2825,43 @@ test "IO#timeout= with Socket#connect and Socket#ioctl with unsigned request cod
         \\[t0, t1, t2, neg_err == ArgumentError, str_err == TypeError].inspect
     );
     try testing.expectEqualStrings("[nil, 0.5, nil, true, true]", v.cast(RString).slice());
+}
+
+test "nonblock = false on sockets and pipes does not stall other green threads" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\srv = TCPServer.new("127.0.0.1", 0)
+        \\srv.nonblock = false
+        \\port = srv.addr[1]
+        \\t_accept = Thread.new do
+        \\  c = srv.accept
+        \\  c.nonblock = false
+        \\  m = c.recv(4)
+        \\  c.close
+        \\  m
+        \\end
+        \\Thread.pass
+        \\cli = TCPSocket.new("127.0.0.1", port)
+        \\cli.nonblock = false
+        \\cli.send("hi!", 0)
+        \\cli.close
+        \\got_sock = t_accept.value
+        \\srv.close
+        \\
+        \\r, w = IO.pipe
+        \\r.nonblock = false
+        \\w.nonblock = false
+        \\t_pipe = Thread.new { r.gets }
+        \\Thread.pass
+        \\w.write("pipe\n")
+        \\w.close
+        \\got_pipe = t_pipe.value
+        \\r.close
+        \\
+        \\[got_sock, got_pipe].inspect
+    );
+    try testing.expectEqualStrings("[\"hi!\", \"pipe\\n\"]", v.cast(RString).slice());
 }

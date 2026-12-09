@@ -56,6 +56,7 @@ pub const Blocking = struct {
     cond: std.c.pthread_cond_t = .{},
     head: ?*Job = null,
     tail: ?*Job = null,
+    queued: usize = 0,
     idle: usize = 0,
     stop: bool = false,
     workers: [max_workers]*Worker = undefined,
@@ -71,7 +72,7 @@ pub const Blocking = struct {
         _ = std.c.pthread_mutex_lock(&self.mutex);
         defer _ = std.c.pthread_mutex_unlock(&self.mutex);
 
-        if (self.idle == 0 and self.started < max_workers) {
+        if (self.idle <= self.queued and self.started < max_workers) {
             installHandler();
             // The new thread starts with our mask; blocked until it sets its own, so a
             // signal meant for the main thread can't land on it in between.
@@ -101,6 +102,7 @@ pub const Blocking = struct {
         job.next = null;
         if (self.tail) |t| t.next = job else self.head = job;
         self.tail = job;
+        self.queued += 1;
         self.pending += 1;
         _ = std.c.pthread_cond_signal(&self.cond);
     }
@@ -116,6 +118,7 @@ pub const Blocking = struct {
             if (j != job) continue;
             if (prev) |p| p.next = j.next else self.head = j.next;
             if (self.tail == j) self.tail = prev;
+            self.queued -= 1;
             return true;
         }
         return false;
@@ -144,6 +147,7 @@ pub const Blocking = struct {
             const job = self.head.?;
             self.head = job.next;
             if (self.head == null) self.tail = null;
+            self.queued -= 1;
             me.job = job;
             me.state.store(.busy, .release);
             _ = std.c.pthread_mutex_unlock(&self.mutex);
@@ -198,7 +202,11 @@ pub const Blocking = struct {
         _ = std.c.pthread_mutex_lock(&self.mutex);
         defer _ = std.c.pthread_mutex_unlock(&self.mutex);
         job.interrupted.store(true, .release);
-        if (self.unlink(job)) return self.pushDone(job);
+        if (self.unlink(job)) {
+            self.pending -= 1;
+            job.waiter.setStatus(.runnable);
+            return;
+        }
         for (self.workers[0..self.started], 0..) |w, i| {
             if (w.job != job) continue;
             if (!self.orphan(i)) return self.kick(w);
