@@ -780,7 +780,7 @@ pub fn builtinIoGets(rt: *Runtime, recv: Value, sep_val: Value, limit_val: Value
             io_h.ptr().offset += @intCast(n);
             break :blk n;
         } else readOnce(rio.fd, &byte) catch
-            return rt.raiseWith(rt.eIOError, "IO read failed");
+            return errno.raise(rt, errno.last(), "read(2)", null);
         if (got) |n| {
             if (n == 0) break;
             if (paragraph and buf.items.len == 0 and byte[0] == '\n') continue;
@@ -922,6 +922,7 @@ pub fn builtinIoReadNonblock(rt: *Runtime, recv: Value, len_arg: Value, outbuf_a
         if (cur_io.regular and !cur_io.append) {
             _ = std.c.lseek(cur_io.fd, cur_io.offset, std.c.SEEK.SET);
         }
+        if (!blocking and !cur_io.regular) setNonblock(cur_io.fd) catch {};
         const n = std.c.read(cur_io.fd, buf.ptr, maxlen);
         if (n >= 0) {
             if (n == 0) {
@@ -1038,6 +1039,7 @@ pub fn builtinIoWriteNonblock(rt: *Runtime, recv: Value, str: Value, exception_a
         if (cur_io.regular and !cur_io.append) {
             _ = std.c.lseek(cur_io.fd, cur_io.offset, std.c.SEEK.SET);
         }
+        if (!blocking and !cur_io.regular) setNonblock(cur_io.fd) catch {};
         const n = std.c.write(cur_io.fd, bytes.ptr, bytes.len);
         if (n >= 0) {
             if (io_h.ptr().regular and !io_h.ptr().append) {
@@ -1739,7 +1741,7 @@ fn readOneByte(rt: *Runtime, io_h: anytype) Error!?u8 {
             io_h.ptr().offset += @intCast(n);
             break :blk n;
         } else readOnce(rio.fd, &byte) catch
-            return rt.raiseWith(rt.eIOError, "IO read failed");
+            return errno.raise(rt, errno.last(), "read(2)", null);
         if (got) |n| {
             if (n == 0) return null;
             return byte[0];

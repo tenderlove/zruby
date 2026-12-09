@@ -1,6 +1,0 @@
-fails:Socket::BasicSocket#close_write closes the writing end of the socket
-fails:Socket::BasicSocket#close_write does not raise when called on a socket already closed for writing
-fails:Socket::BasicSocket#close_write does not fully close the socket
-fails:Socket::BasicSocket#close_write does not prevent reading
-fails:Socket::BasicSocket#close_write fully closes the socket if it was already closed for reading
-fails:Socket::BasicSocket#close_write returns nil

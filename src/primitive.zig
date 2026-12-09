@@ -170,6 +170,7 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_socket_getservbyname", socket.builtinSocketGetservbyname, .initOne(.fixnum)),
     Builtin.of("rb_socket_getservbyport", socket.builtinSocketGetservbyport, .initOne(.string)),
     Builtin.of("rb_socket_getifaddrs", socket.builtinSocketGetifaddrs, .initOne(.array)),
+    Builtin.of("rb_socket_getpeereid", socket.builtinSocketGetpeereid, .initOne(.array)),
     Builtin.of("rb_file_stat", io.builtinFileStat, .top),
     Builtin.of("rb_file_stat_mode", io.builtinFileStatMode, .top),
     Builtin.of("rb_file_realpath", io.builtinFileRealpath, .initOne(.string)),

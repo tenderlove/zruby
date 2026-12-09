@@ -856,6 +856,7 @@ pub fn builtinSocketFamily(rt: *Runtime, recv: Value) Error!Value {
 fn initSocketObj(rt: *Runtime, cls: Value, fd: i32) Error!Value {
     const v = try RIO.init(rt, cls, fd, true);
     const rio = v.cast(RIO);
+    rio.duplex = true;
     rio.binmode = true;
     rio.ext_enc = .ascii_8bit;
     return v;
@@ -873,9 +874,9 @@ pub fn builtinSocketCreate(rt: *Runtime, cls: Value, domain_val: Value, type_val
     defer scope.release();
     const cls_h = scope.holdRef(cls);
 
-    const domain = try cUintArg(rt, domain_val);
-    const sock_type = try cUintArg(rt, type_val);
-    const proto = try cUintArg(rt, proto_val);
+    const domain: c_uint = @bitCast(try cIntArg(rt, domain_val));
+    const sock_type: c_uint = @bitCast(try cIntArg(rt, type_val));
+    const proto: c_uint = @bitCast(try cIntArg(rt, proto_val));
     const fd = try createSocketFd(rt, domain, sock_type, proto);
     errdefer _ = std.c.close(fd);
     return initSocketObj(rt, cls_h.get(), fd);
@@ -886,9 +887,9 @@ pub fn builtinSocketPair(rt: *Runtime, cls: Value, domain_val: Value, type_val: 
     defer scope.release();
     const cls_h = scope.holdRef(cls);
 
-    const domain = try cUintArg(rt, domain_val);
-    const sock_type = try cUintArg(rt, type_val);
-    const proto = try cUintArg(rt, proto_val);
+    const domain: c_uint = @bitCast(try cIntArg(rt, domain_val));
+    const sock_type: c_uint = @bitCast(try cIntArg(rt, type_val));
+    const proto: c_uint = @bitCast(try cIntArg(rt, proto_val));
     const extra: c_uint = if (builtin.os.tag == .linux) std.c.SOCK.NONBLOCK | std.c.SOCK.CLOEXEC else 0;
 
     var fds: [2]std.c.fd_t = undefined;
@@ -1240,7 +1241,7 @@ fn finishRecv(
     addrlen: std.c.socklen_t,
     out_h: anytype,
 ) Error!Value {
-    if (mode == 2 and data.len == 0 and fdSocktype(fd) == std.c.SOCK.STREAM) {
+    if (data.len == 0 and fdSocktype(fd) == std.c.SOCK.STREAM) {
         return Value.qnil;
     }
     const scope = rt.newScope();
@@ -1257,7 +1258,7 @@ fn finishRecv(
             const ptr: [*]const u8 = @ptrCast(storage);
             break :blk try rt.newStringIn(ptr[0..clamped], .ascii_8bit);
         }
-        break :blk try formatIpAddrArray(rt, @ptrCast(storage), addrlen, false);
+        break :blk try formatIpAddrArray(rt, @ptrCast(storage), addrlen, mode == 3);
     } else Value.qnil);
     const ary = try rt.newArray(2);
     const a = ary.cast(RArray);
@@ -1946,6 +1947,41 @@ pub fn builtinSocketGetifaddrs(rt: *Runtime) Error!Value {
     return out.get();
 }
 
+// Zig std.c does not expose BSD/Darwin getpeereid(3).
+extern "c" fn getpeereid(fd: c_int, euid: *std.c.uid_t, egid: *std.c.gid_t) c_int;
+
+pub fn builtinSocketGetpeereid(rt: *Runtime, recv: Value) Error!Value {
+    const rio = try io.castIO(rt, recv);
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+
+    var euid: std.c.uid_t = 0;
+    var egid: std.c.gid_t = 0;
+    if (builtin.os.tag == .linux) {
+        const Ucred = extern struct {
+            pid: std.c.pid_t,
+            uid: std.c.uid_t,
+            gid: std.c.gid_t,
+        };
+        var cred: Ucred = std.mem.zeroes(Ucred);
+        var len: std.c.socklen_t = @sizeOf(Ucred);
+        if (std.c.getsockopt(rio.fd, std.c.SOL.SOCKET, std.c.SO.PEERCRED, &cred, &len) < 0) {
+            return errno.raise(rt, errno.last(), "getsockopt(SO_PEERCRED)", null);
+        }
+        euid = cred.uid;
+        egid = cred.gid;
+    } else {
+        if (getpeereid(rio.fd, &euid, &egid) < 0) {
+            return errno.raise(rt, errno.last(), "getpeereid(3)", null);
+        }
+    }
+
+    const ary = try rt.newArray(2);
+    const a = ary.cast(RArray);
+    a.pushPresized(rt.heap, Value.fromInt(@intCast(euid)));
+    a.pushPresized(rt.heap, Value.fromInt(@intCast(egid)));
+    return ary;
+}
+
 const testing = std.testing;
 const Process = @import("process.zig").Process;
 
@@ -2257,6 +2293,53 @@ test "Socket resolution, ifaddrs, accept/recvfrom, and tcp/udp server helpers" {
     );
     try testing.expectEqualStrings(
         "[[\"AF_INET\", 9, \"127.0.0.1\", \"127.0.0.1\"], [\"127.0.0.1\", \"9\"], 9, \"syslog\", true, true, true, [\"ping\", true, true], \"udp\", \"127.0.0.1\"]",
+        v.cast(RString).slice(),
+    );
+}
+
+test "BasicSocket, IPSocket, TCPSocket, UDPSocket, and UNIXSocket Group 4 behavior" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\srv = TCPServer.new("127.0.0.1", 0)
+        \\gets_err = begin; srv.gets; rescue SystemCallError => e; e.class; end
+        \\srv.close_read
+        \\half_closed = srv.closed?
+        \\srv.close_write
+        \\fully_closed = srv.closed?
+        \\
+        \\u1 = UDPSocket.new
+        \\u1.bind("127.0.0.1", 0)
+        \\u2 = UDPSocket.new
+        \\u2.send("hello", 0, u1.getsockname)
+        \\u_msg, u_from = u1.recvfrom(16)
+        \\u_insp = u1.inspect
+        \\u1.close
+        \\u2.close
+        \\
+        \\p1, p2 = UNIXSocket.pair
+        \\p1.write("ux")
+        \\ux_res = p2.recvfrom(8)
+        \\euid, egid = p1.getpeereid
+        \\p1.close
+        \\p2.close
+        \\
+        \\[
+        \\  gets_err == Errno::ENOTCONN,
+        \\  half_closed,
+        \\  fully_closed,
+        \\  IPSocket.getaddress("127.0.0.1"),
+        \\  u_msg,
+        \\  u_from[0],
+        \\  u_insp.start_with?("#<UDPSocket:fd ") && u_insp.include?(", AF_INET, 127.0.0.1, "),
+        \\  ux_res,
+        \\  euid == Process.euid && egid == Process.egid,
+        \\].inspect
+    );
+    try testing.expectEqualStrings(
+        "[true, false, true, \"127.0.0.1\", \"hello\", \"AF_INET\", true, [\"ux\", [\"AF_UNIX\", \"\"]], true]",
         v.cast(RString).slice(),
     );
 }
