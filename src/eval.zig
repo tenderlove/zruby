@@ -25,7 +25,12 @@ fn field(rt: *Runtime, b: Value, f: Field) Error!Value {
 }
 
 fn setField(rt: *Runtime, b: Value, f: Field, v: Value) Error!void {
-    try b.writeIvarInternal(rt, try rt.intern(@tagName(f)), v);
+    const scope = rt.newScope();
+    defer scope.release();
+    const hb = scope.holdRef(b);
+    const hv = scope.holdRef(v);
+    const id = try rt.intern(@tagName(f));
+    try hb.get().writeIvarUnchecked(rt, id, hv.get());
 }
 
 fn newBinding(rt: *Runtime, self_v: Value, cref: Value, block: Value, code: Value, env: Value) Error!Value {
@@ -73,8 +78,12 @@ pub fn primitiveBindingExtend(rt: *Runtime, b: Value) Error!Value {
     return .qnil;
 }
 
+pub fn primitiveBindingAlloc(rt: *Runtime) Error!Value {
+    return RObject.init(rt, rt.cBinding);
+}
+
 fn checkBinding(rt: *Runtime, b: Value) Error!void {
-    if (!b.isHeapObject() or rt.classOf(b) != rt.cBinding)
+    if (!b.isHeapObject() or rt.realClassOf(b) != rt.cBinding)
         return rt.raisef(rt.eTypeError, "wrong argument type {s} (expected binding)", .{rt.nameOfClassOf(b)});
 }
 

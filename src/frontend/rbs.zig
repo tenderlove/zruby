@@ -328,7 +328,7 @@ pub fn read(arena: std.mem.Allocator, comments: []const []const u8, shape: Shape
         }
         // Prose stays prose: only a line that starts like an annotation is parsed, and
         // one that does is held to the grammar.
-        if (!std.mem.startsWith(u8, body, ":") and !isRbsAnnotation(trimmed)) continue;
+        if (!isColonAnnotation(text) and !isRbsAnnotation(trimmed)) continue;
         if (std.mem.startsWith(u8, trimmed, "@rbs!") or std.mem.startsWith(u8, trimmed, "@rbs self:")) continue;
 
         const src = try arena.dupeSentinel(u8, body, 0);
@@ -395,8 +395,8 @@ pub fn readIvars(arena: std.mem.Allocator, comments: []const IvarComment, type_p
     var warnings: std.ArrayList(IvarWarning) = .empty;
 
     for (comments) |cm| {
-        const body = if (cm.text.len > 0 and cm.text[0] == '#') cm.text[1..] else continue;
-        if (!std.mem.startsWith(u8, body, ":")) continue;
+        if (!isColonAnnotation(cm.text)) continue;
+        const body = cm.text[1..];
 
         const src = try arena.dupeSentinel(u8, body, 0);
         const parser = newParser(src, type_params) orelse {
@@ -460,7 +460,7 @@ pub const TypeParamConstraints = struct {
 /// `#: [E, out F < Numeric]` above a class: its type parameters' names, in order.
 pub fn readTypeParams(arena: std.mem.Allocator, comments: []const []const u8) Error!TypeParams {
     for (comments) |text| {
-        if (!std.mem.startsWith(u8, text, "#:")) continue;
+        if (!isColonAnnotation(text)) continue;
         const body = text[2..];
         if (!std.mem.startsWith(u8, std.mem.trimStart(u8, body, " \t"), "[")) continue;
 
@@ -513,7 +513,7 @@ pub const TypeApplicationRead = struct {
 /// `#: Box[Integer, Foo?]` after `x = Box.new(...)`: the class and its type
 /// arguments. Nothing for a type with no arguments, which binds nothing.
 pub fn readTypeApplication(arena: std.mem.Allocator, text: []const u8, type_params: []const []const u8) Error!TypeApplicationRead {
-    if (!std.mem.startsWith(u8, text, "#:")) return .{};
+    if (!isColonAnnotation(text)) return .{};
     const body = text[1..];
     const src = try arena.dupeSentinel(u8, body, 0);
     const parser = newParser(src, type_params) orelse return .{ .warning = "the RBS parser would not start" };
@@ -571,6 +571,19 @@ fn tagLock(line: []const u8) ?Lock {
         if (rest.len == 0 or rest[0] == ' ' or rest[0] == '\t' or rest[0] == '\r' or rest[0] == '\n') return t[1];
     }
     return null;
+}
+
+pub fn isColonAnnotation(text: []const u8) bool {
+    return std.mem.startsWith(u8, text, "#:") and !isRdocDirective(text[1..]);
+}
+
+// RDoc directives match `:[\w-]+:` not followed by `:`.
+fn isRdocDirective(body: []const u8) bool {
+    if (body.len < 3 or body[0] != ':') return false;
+    var i: usize = 1;
+    while (i < body.len and (std.ascii.isAlphanumeric(body[i]) or body[i] == '_' or body[i] == '-')) : (i += 1) {}
+    if (i == 1 or i >= body.len or body[i] != ':') return false;
+    return i + 1 == body.len or body[i + 1] != ':';
 }
 
 fn isRbsAnnotation(trimmed: []const u8) bool {
@@ -944,9 +957,37 @@ test "rdoc directives are treated as prose" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const shape: Shape = .{ .requireds = &.{}, .optionals = &.{}, .posts = &.{}, .keywords = &.{} };
-    const a = try readOne(arena.allocator(), &.{ "# :stopdoc:", "# :nodoc:", "# :startdoc:" }, shape);
+    const a = try readOne(arena.allocator(), &.{
+        "# :stopdoc:",
+        "# :nodoc:",
+        "# :startdoc:",
+        "#:nodoc:",
+        "#:nodoc: all",
+        "#:nodoc: internal use only",
+        "#:stopdoc:",
+        "#:startdoc:",
+        "#:call-seq:",
+        "#:yield: +key+",
+    }, shape);
+    try testing.expectEqual(0, a.warnings.len);
     try testing.expectEqual(0, a.params.len);
     try testing.expect(a.ret == null);
+
+    const ivars = try readIvars(arena.allocator(), &.{
+        .{ .name = "@x", .text = "#:nodoc:", .line = 1 },
+        .{ .name = "@y", .text = "#:nodoc: internal use only", .line = 2 },
+    }, &.{});
+    try testing.expectEqual(0, ivars.warnings.len);
+    try testing.expectEqual(0, ivars.decls.len);
+
+    const app = try readTypeApplication(arena.allocator(), "#:nodoc: internal use only", &.{});
+    try testing.expect(app.app == null);
+    try testing.expect(app.warning == null);
+
+    // `::` after a name is not an RDoc directive, so a missing space still warns.
+    const bad = try readTypeApplication(arena.allocator(), "#:Foo::Bar", &.{});
+    try testing.expect(bad.app == null);
+    try testing.expect(bad.warning != null);
 }
 
 test "type parameters are read from #: [...] above a class" {

@@ -3698,7 +3698,7 @@ pub const Compiler = struct {
 
         var it = prism.leadingComments(cc.parser, @ptrCast(call));
         const cm = while (it.next()) |cm| {
-            if (std.mem.startsWith(u8, cm.text, "#:")) break cm;
+            if (rbs.isColonAnnotation(cm.text)) break cm;
         } else return;
         for (argnode.*.arguments.nodes[0..argnode.*.arguments.size]) |arg| {
             if (c.PM_NODE_TYPE(arg) != c.PM_SYMBOL_NODE) continue;
@@ -3731,7 +3731,7 @@ pub const Compiler = struct {
             if (first) try written.append(arena, ivar);
 
             const cm = prism.trailingComment(cc.parser, stmt);
-            if (cm == null or !std.mem.startsWith(u8, cm.?.text, "#:")) {
+            if (cm == null or !rbs.isColonAnnotation(cm.?.text)) {
                 if (!first) continue;
                 const check = cc.assignedParamCheck(params, def, write.*.value) orelse continue;
                 try inferred.append(arena, .{ .name = ivar, .check = check, .line = prism.lineAt(cc.parser, stmt.*.location.start) });
@@ -7879,4 +7879,46 @@ test "begin-while with unconditionally terminating body returns cleanly" {
         \\[f, g].inspect
     );
     try testing.expectEqualStrings("[42, 99]", v.cast(RString).slice());
+}
+
+test "Binding#dup and Binding#clone copy the binding and keep new locals separate" {
+    const Process = @import("../process.zig").Process;
+    const RString = @import("../string.zig").RString;
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\a = 1
+        \\b1 = binding
+        \\b1.instance_variable_set(:@tag, :ok)
+        \\def b1.extra = :hi
+        \\b1.freeze
+        \\
+        \\b2 = b1.dup
+        \\b3 = b1.clone
+        \\
+        \\eval("a = 2", b2)
+        \\eval("only_dup = 10", b2)
+        \\b3.local_variable_set(:only_clone, 20)
+        \\
+        \\[
+        \\  b1 != b2,
+        \\  b1 != b3,
+        \\  b2.frozen?,
+        \\  b3.frozen?,
+        \\  b2.instance_variable_get(:@tag),
+        \\  b3.instance_variable_get(:@tag),
+        \\  b2.respond_to?(:extra),
+        \\  b3.respond_to?(:extra),
+        \\  eval("a", b1),
+        \\  eval("a", b3),
+        \\  b1.local_variable_defined?(:only_dup),
+        \\  b2.local_variable_get(:only_dup),
+        \\  b3.local_variable_defined?(:only_dup),
+        \\  b1.local_variable_defined?(:only_clone),
+        \\  b3.local_variable_get(:only_clone),
+        \\].inspect
+    );
+    try testing.expectEqualStrings("[true, true, false, true, :ok, :ok, false, true, 2, 2, false, 10, false, false, 20]", v.cast(RString).slice());
 }

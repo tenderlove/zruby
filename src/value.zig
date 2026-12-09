@@ -550,7 +550,12 @@ pub const Value = enum(u64) {
 
     pub fn writeIvarInternal(self: Value, rt: *Runtime, name: SymbolId, val: Value) runtime.Error!void {
         if (self.isFrozen()) return rt.raiseFrozen(self);
+        return self.writeIvarUnchecked(rt, name, val);
+    }
 
+    /// Like `writeIvarInternal`, without the frozen check — for hidden fields
+    /// (like a `Binding`'s scope chain) that `freeze` does not lock.
+    pub fn writeIvarUnchecked(self: Value, rt: *Runtime, name: SymbolId, val: Value) runtime.Error!void {
         const scope = rt.newScope();
         defer scope.release();
         const obj = scope.hold(ObjectHeader, self);

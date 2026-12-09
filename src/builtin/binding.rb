@@ -73,4 +73,24 @@ class Binding
   def receiver
     Primitive.rb_binding_receiver(self)
   end
+
+  # @frozen
+  #: () -> self
+  def dup
+    d = Primitive.rb_binding_alloc
+    Primitive.rb_obj_init_copy d, self
+    Primitive.send d, :initialize_dup, self
+    d
+  end
+
+  # @frozen
+  #: () -> self
+  def clone
+    d = Primitive.rb_binding_alloc
+    Primitive.rb_obj_init_copy d, self
+    Primitive.rb_obj_clone_singleton_class d, self
+    Primitive.send d, :initialize_clone, self
+    d.freeze if frozen?
+    d
+  end
 end

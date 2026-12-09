@@ -1,4 +1,3 @@
-fails:Binding#eval does not leak variables to cloned bindings
 fails:Binding#eval starts with line 1 if the Binding is created with #send
 fails:Binding#eval with __method__ returns the method where the Binding was created
 fails:Binding#eval with __method__ returns the method where the Binding was created, ignoring #send

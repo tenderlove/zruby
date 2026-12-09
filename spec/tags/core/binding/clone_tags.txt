@@ -1,5 +1,1 @@
-fails:Binding#clone returns a copy of the Binding object
-fails:Binding#clone is a shallow copy of the Binding object
-fails:Binding#clone copies instance variables
 fails:Binding#clone copies the finalizer
-fails:Binding#clone preserves frozen status

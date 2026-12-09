@@ -1,6 +1,1 @@
-fails:Binding#dup returns a copy of the Binding object
-fails:Binding#dup is a shallow copy of the Binding object
-fails:Binding#dup copies instance variables
 fails:Binding#dup copies the finalizer
-fails:Binding#dup resets frozen status
-fails:Binding#dup retains original binding variables but the list is distinct
