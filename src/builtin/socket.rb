@@ -150,6 +150,30 @@ class BasicSocket < IO
   end
 
   # @frozen
+  #: (untyped, ?Integer, ?(String | Addrinfo)?, *untyped) -> Integer
+  def sendmsg mesg, flags = 0, dest_sockaddr = nil, *controls
+    sendmsg_internal(mesg, flags, dest_sockaddr, controls, true, true)
+  end
+
+  # @frozen
+  #: (untyped, ?Integer, ?(String | Addrinfo)?, *untyped, ?exception: bool) -> (Integer | Symbol)
+  def sendmsg_nonblock mesg, flags = 0, dest_sockaddr = nil, *controls, exception: true
+    sendmsg_internal(mesg, flags, dest_sockaddr, controls, false, exception)
+  end
+
+  # @frozen
+  #: (?Integer?, ?Integer, ?Integer?, ?scm_rights: bool) -> Array[untyped]?
+  def recvmsg maxmesglen = nil, flags = 0, maxcontrollen = nil, scm_rights: false
+    recvmsg_internal(maxmesglen, flags, maxcontrollen, scm_rights, true, true)
+  end
+
+  # @frozen
+  #: (?Integer?, ?Integer, ?Integer?, ?scm_rights: bool, ?exception: bool) -> (Array[untyped] | Symbol | nil)
+  def recvmsg_nonblock maxmesglen = nil, flags = 0, maxcontrollen = nil, scm_rights: false, exception: true
+    recvmsg_internal(maxmesglen, flags, maxcontrollen, scm_rights, false, exception)
+  end
+
+  # @frozen
   #: () -> String
   def getsockname
     Primitive.rb_socket_sockname self, false
@@ -236,6 +260,73 @@ class BasicSocket < IO
     opt = lookup.optname_arg(family, lev, optname)
     data = Primitive.rb_socket_getsockopt self, lev, opt
     Socket::Option.new(family, lev, opt, data)
+  end
+
+  private
+
+  # @frozen
+  #: (untyped, Integer, untyped, Array[untyped], bool, bool) -> (Integer | Symbol)
+  def sendmsg_internal mesg, flags, dest_sockaddr, controls, blocking, exception
+    m = Primitive.coerce_to(mesg, :str)
+    fl = Primitive.coerce_to(flags, :int)
+    dest = if dest_sockaddr.nil?
+      nil
+    elsif Addrinfo === dest_sockaddr
+      dest_sockaddr.to_sockaddr
+    else
+      Primitive.coerce_to(dest_sockaddr, :str)
+    end
+
+    ctls = if controls.empty?
+      nil
+    else
+      family = Primitive.rb_socket_family self
+      lookup = Socket.__send__(:const_get, :ConstLookup)
+      controls.map do |c|
+        if Socket::AncillaryData === c
+          [c.level, c.type, c.data]
+        elsif Array === c && c.size == 3
+          lev = lookup.level_arg(family, c[0])
+          typ = lookup.cmsg_type_arg(family, lev, c[1])
+          dat = Primitive.coerce_to(c[2], :str)
+          [lev, typ, dat]
+        else
+          raise TypeError, "expected Socket::AncillaryData or 3-element Array"
+        end
+      end
+    end
+    Primitive.rb_socket_sendmsg self, m, fl, dest, ctls, blocking, exception
+  end
+
+  # @frozen
+  #: (Integer?, Integer, Integer?, bool, bool, bool) -> (Array[untyped] | Symbol | nil)
+  def recvmsg_internal maxmesglen, flags, maxcontrollen, scm_rights, blocking, exception
+    dlen = maxmesglen.nil? ? nil : Primitive.coerce_to(maxmesglen, :int)
+    fl = Primitive.coerce_to(flags, :int)
+    clen = maxcontrollen.nil? ? nil : Primitive.coerce_to(maxcontrollen, :int)
+
+    res = Primitive.rb_socket_recvmsg self, dlen, fl, clen, scm_rights, blocking, exception
+    return res if res.nil? || res == :wait_readable
+
+    data, sa, rflags, raw_ctls = res
+    af = Primitive.rb_socket_sockaddr_info(sa)[0]
+    socktype = getsockopt(Socket::SOL_SOCKET, Socket::SO_TYPE).int
+    sender_ai = Addrinfo.new(sa, af, socktype, 0)
+
+    out = [data, sender_ai, rflags]
+    unless raw_ctls.empty?
+      family = Primitive.rb_socket_family self
+      raw_ctls.each do |entry|
+        lev, typ, cdata, fds = entry
+        anc = Socket::AncillaryData.new(family, lev, typ, cdata)
+        if fds
+          ios = fds.map { |fd| IO.for_fd(fd) }
+          anc.__send__(:set_unix_rights, ios)
+        end
+        out << anc
+      end
+    end
+    out
   end
 end
 
@@ -492,6 +583,45 @@ class UNIXSocket < BasicSocket
       Primitive.rb_socket_sockaddr_info(sa)[2] || ""
     end
     [res[0], ["AF_UNIX", path]]
+  end
+
+  # @frozen
+  #: ((IO | Integer)) -> nil
+  def send_io io
+    fd = Primitive.rb_builtin_is_fixnum(io) ? io : io.fileno
+    anc = Socket::AncillaryData.int(Socket::AF_UNIX, Socket::SOL_SOCKET, Socket::SCM_RIGHTS, fd)
+    sendmsg("\0", 0, nil, anc)
+    nil
+  end
+
+  # @frozen
+  #: (?Class?, ?(Integer | String)?) -> (IO | Integer)
+  def recv_io klass = IO, mode = nil
+    res = recvmsg(1, 0, nil, scm_rights: true)
+    raise SocketError, "file descriptor was not passed" if res.nil?
+    _, _, _, *controls = res
+    anc = controls.find { |c| c.cmsg_is?(:SOCKET, :RIGHTS) }
+    rights = anc ? anc.unix_rights : nil
+    raise SocketError, "file descriptor was not passed" if rights.nil? || rights.empty?
+
+    io = rights[0]
+    i = 1
+    while i < rights.size
+      rights[i].close unless rights[i].closed?
+      i += 1
+    end
+
+    if klass.nil?
+      fd = io.fileno
+      io.autoclose = false
+      fd
+    elsif klass == IO && mode.nil?
+      io
+    else
+      fd = io.fileno
+      io.autoclose = false
+      mode.nil? ? klass.for_fd(fd) : klass.for_fd(fd, mode)
+    end
   end
 end
 
@@ -777,8 +907,243 @@ class Socket < BasicSocket
       return service if service.nil? || Primitive.rb_builtin_is_fixnum(service) || Primitive.rb_builtin_is_string(service)
       Primitive.coerce_to(service, :str)
     end
+
+    # @frozen
+    #: (Integer, Integer, untyped) -> Integer
+    def self.cmsg_type_arg family, level, ctype
+      return ctype if Primitive.rb_builtin_is_fixnum(ctype)
+      prefix, errmsg = if level == Socket::SOL_SOCKET
+        ["SCM_", "unknown socket level control message type"]
+      elsif ip_family?(family)
+        case level
+        when Socket::IPPROTO_IP then ["IP_", "unknown IP level control message type"]
+        when Socket::IPPROTO_IPV6 then ["IPV6_", "unknown IPv6 level control message type"]
+        when Socket::IPPROTO_TCP then ["TCP_", "unknown TCP level control message type"]
+        when Socket::IPPROTO_UDP then ["UDP_", "unknown UDP level control message type"]
+        else [nil, nil]
+        end
+      else
+        [nil, nil]
+      end
+
+      return Primitive.coerce_to(ctype, :int) unless prefix
+
+      name = to_name(ctype)
+      return Primitive.coerce_to(ctype, :int) unless name
+
+      val = name.start_with?(prefix) ? const_value(name) : const_value("#{prefix}#{name}")
+      return val unless val.nil?
+      raise SocketError, "#{errmsg}: #{name}"
+    end
+
+    # @frozen
+    #: (Integer, Integer) -> String?
+    def self.cmsg_type_name level, ctype
+      if level == Socket::SOL_SOCKET
+        find_const_name("SCM_", ctype)
+      else
+        optname_name(level, ctype)
+      end
+    end
   end
   private_constant :ConstLookup
+
+  class AncillaryData
+    INT_SIZE = [0].pack("i").bytesize
+    private_constant :INT_SIZE
+
+    # @frozen
+    #: (untyped, untyped, untyped, untyped) -> void
+    def initialize family, cmsg_level, cmsg_type, cmsg_data
+      lookup = Socket.__send__(:const_get, :ConstLookup)
+      @family = lookup.family_arg(family)
+      @level = lookup.level_arg(@family, cmsg_level)
+      @type = lookup.cmsg_type_arg(@family, @level, cmsg_type)
+      @data = Primitive.coerce_to(cmsg_data, :str)
+      @unix_rights = nil
+    end
+
+    # @frozen
+    #: () -> Integer
+    def family
+      @family
+    end
+
+    # @frozen
+    #: () -> Integer
+    def level
+      @level
+    end
+
+    # @frozen
+    #: () -> Integer
+    def type
+      @type
+    end
+
+    # @frozen
+    #: () -> String
+    def data
+      @data
+    end
+
+    # @frozen
+    #: (untyped, untyped) -> bool
+    def cmsg_is? cmsg_level, cmsg_type
+      lookup = Socket.__send__(:const_get, :ConstLookup)
+      lev = lookup.level_arg(@family, cmsg_level)
+      typ = lookup.cmsg_type_arg(@family, lev, cmsg_type)
+      @level == lev && @type == typ
+    end
+
+    # @frozen
+    #: (untyped, untyped, untyped, untyped) -> Socket::AncillaryData
+    def self.int family, cmsg_level, cmsg_type, integer
+      v = Primitive.coerce_to(integer, :int)
+      new(family, cmsg_level, cmsg_type, [v].pack("i"))
+    end
+
+    # @frozen
+    #: () -> Integer
+    def int
+      if @data.bytesize != INT_SIZE
+        raise TypeError, "size differ.  expected as sizeof(int)=#{INT_SIZE} but #{@data.bytesize}"
+      end
+      @data.unpack1("i")
+    end
+
+    # @frozen
+    #: (*IO) -> Socket::AncillaryData
+    def self.unix_rights *ios
+      coerced = ios.map do |io|
+        if IO === io
+          io
+        elsif Primitive.rb_respond_to(io, :to_io)
+          res = io.to_io
+          raise TypeError, "can't convert #{io.class} to IO" unless IO === res
+          res
+        else
+          raise TypeError, "no implicit conversion of #{io.class} into IO"
+        end
+      end
+      fds = coerced.map(&:fileno).pack("i*")
+      anc = new(Socket::AF_UNIX, Socket::SOL_SOCKET, Socket::SCM_RIGHTS, fds)
+      anc.__send__(:set_unix_rights, coerced)
+      anc
+    end
+
+    # @frozen
+    #: () -> Array[IO]?
+    def unix_rights
+      unless @level == Socket::SOL_SOCKET && @type == Socket::SCM_RIGHTS
+        raise TypeError, "socket control message expected"
+      end
+      @unix_rights
+    end
+
+    # @frozen
+    #: ((Addrinfo | String), untyped, ?(Addrinfo | String)?) -> Socket::AncillaryData
+    def self.ip_pktinfo addr, ifindex, spec_dst = nil
+      a = Addrinfo === addr ? addr : Addrinfo.ip(addr)
+      raise ArgumentError, "IPv4 address expected" unless a.ipv4?
+      sd = spec_dst.nil? ? a : (Addrinfo === spec_dst ? spec_dst : Addrinfo.ip(spec_dst))
+      raise ArgumentError, "IPv4 address expected" unless sd.ipv4?
+      idx = Primitive.coerce_to(ifindex, :int)
+      a_bytes = Primitive.rb_socket_sockaddr_info(a.to_sockaddr)[2]
+      sd_bytes = Primitive.rb_socket_sockaddr_info(sd.to_sockaddr)[2]
+      new(Socket::AF_INET, Socket::IPPROTO_IP, Socket::IP_PKTINFO, [idx].pack("I") + sd_bytes + a_bytes)
+    end
+
+    # @frozen
+    #: () -> [Addrinfo, Integer, Addrinfo]
+    def ip_pktinfo
+      unless @level == Socket::IPPROTO_IP && @type == Socket::IP_PKTINFO
+        raise TypeError, "IP_PKTINFO expected"
+      end
+      if @data.bytesize != 12
+        raise TypeError, "size differ.  expected as sizeof(struct in_pktinfo)=12 but #{@data.bytesize}"
+      end
+      idx = @data.byteslice(0, 4).unpack1("I")
+      sd_ip = "#{@data.getbyte(4)}.#{@data.getbyte(5)}.#{@data.getbyte(6)}.#{@data.getbyte(7)}"
+      a_ip = "#{@data.getbyte(8)}.#{@data.getbyte(9)}.#{@data.getbyte(10)}.#{@data.getbyte(11)}"
+      [
+        Addrinfo.new(Socket.pack_sockaddr_in(0, a_ip), Socket::PF_INET, 0, 0),
+        idx,
+        Addrinfo.new(Socket.pack_sockaddr_in(0, sd_ip), Socket::PF_INET, 0, 0),
+      ]
+    end
+
+    # @frozen
+    #: ((Addrinfo | String), untyped) -> Socket::AncillaryData
+    def self.ipv6_pktinfo addr, ifindex
+      a = Addrinfo === addr ? addr : Addrinfo.ip(addr)
+      raise ArgumentError, "IPv6 address expected" unless a.ipv6?
+      idx = Primitive.coerce_to(ifindex, :int)
+      a_bytes = Primitive.rb_socket_sockaddr_info(a.to_sockaddr)[2]
+      new(Socket::AF_INET6, Socket::IPPROTO_IPV6, Socket::IPV6_PKTINFO, a_bytes + [idx].pack("I"))
+    end
+
+    # @frozen
+    #: () -> [Addrinfo, Integer]
+    def ipv6_pktinfo
+      unless @level == Socket::IPPROTO_IPV6 && @type == Socket::IPV6_PKTINFO
+        raise TypeError, "IPV6_PKTINFO expected"
+      end
+      if @data.bytesize != 20
+        raise TypeError, "size differ.  expected as sizeof(struct in6_pktinfo)=20 but #{@data.bytesize}"
+      end
+      ip6_str = @data.byteslice(0, 16).unpack("n8").map { |w| sprintf("%x", w) }.join(":")
+      idx = @data.byteslice(16, 4).unpack1("I")
+      [Addrinfo.new(Socket.pack_sockaddr_in(0, ip6_str), Socket::PF_INET6, 0, 0), idx]
+    end
+
+    # @frozen
+    #: () -> Addrinfo
+    def ipv6_pktinfo_addr
+      ipv6_pktinfo[0]
+    end
+
+    # @frozen
+    #: () -> Integer
+    def ipv6_pktinfo_ifindex
+      ipv6_pktinfo[1]
+    end
+
+    # @frozen
+    #: () -> String
+    def inspect
+      lookup = Socket.__send__(:const_get, :ConstLookup)
+      fname = lookup.family_name(@family)
+      fstr = fname ? fname : "family:#{@family}"
+      if @level == Socket::SOL_SOCKET
+        lstr = "SOCKET"
+        tname = lookup.cmsg_type_name(@level, @type)
+        tstr = tname ? tname : "type:#{@type}"
+      elsif lookup.ip_family?(@family)
+        lname = lookup.ip_level_name(@level)
+        lstr = lname ? lname : "level:#{@level}"
+        tname = lookup.cmsg_type_name(@level, @type)
+        tstr = tname ? tname : "type:#{@type}"
+      else
+        lstr = "level:#{@level}"
+        tstr = "type:#{@type}"
+      end
+      vstr = if @level == Socket::SOL_SOCKET && @type == Socket::SCM_RIGHTS && (@data.bytesize % INT_SIZE) == 0 && @data.bytesize > 0
+        @data.unpack("i*").join(" ")
+      else
+        @data.dump
+      end
+      "#<#{self.class}: #{fstr} #{lstr} #{tstr} #{vstr}>"
+    end
+
+    private
+
+    # @frozen
+    #: (Array[IO]) -> Array[IO]
+    def set_unix_rights ios
+      @unix_rights = ios
+    end
+  end
 
   class ResolutionError < SocketError
     # @frozen
@@ -1541,6 +1906,15 @@ class Socket < BasicSocket
   def self.udp_server_sockets host = nil, port
     last_error = nil
     sockets = []
+
+    ipv6_recvpktinfo = if defined?(Socket::IPV6_RECVPKTINFO)
+      Socket::IPV6_RECVPKTINFO
+    elsif defined?(Socket::IPV6_PKTINFO)
+      Socket::IPV6_PKTINFO
+    else
+      nil
+    end
+
     local_addrs = Socket.ip_address_list
 
     ip_list = []
@@ -1550,7 +1924,7 @@ class Socket < BasicSocket
           next unless a.ipv4?
           ip_list << Addrinfo.new(a.to_sockaddr, :INET, :DGRAM, 0)
         end
-      elsif ai.ipv6? && ai.ip_address == "::"
+      elsif ai.ipv6? && ai.ip_address == "::" && !ipv6_recvpktinfo
         local_addrs.each do |a|
           next unless a.ipv6?
           ip_list << Addrinfo.new(a.to_sockaddr, :INET6, :DGRAM, 0)
@@ -1577,6 +1951,13 @@ class Socket < BasicSocket
       raise last_error if sockets.empty?
     end
 
+    sockets.each do |s|
+      ai = s.local_address
+      if ipv6_recvpktinfo && ai.ipv6? && ai.ip_address == "::"
+        s.setsockopt(:IPV6, ipv6_recvpktinfo, 1)
+      end
+    end
+
     if block_given?
       begin
         yield sockets
@@ -1592,13 +1973,21 @@ class Socket < BasicSocket
   #: (Array[Socket]) { (String, Socket::UDPSource) -> untyped } -> void
   def self.udp_server_recv sockets
     sockets.each do |r|
-      res = r.recvfrom_nonblock(65536, 0, exception: false)
+      res = r.recvmsg_nonblock(exception: false)
       next if res == :wait_readable || res.nil?
-      msg, sender_addrinfo = res
+      msg, sender_addrinfo, _, *controls = res
       ai = r.local_address
-      yield msg, UDPSource.new(sender_addrinfo, ai) { |reply_msg|
-        r.send(reply_msg, 0, sender_addrinfo)
-      }
+      pktinfo = ai.ipv6? ? controls.find { |c| c.cmsg_is?(:IPV6, :PKTINFO) } : nil
+      if pktinfo
+        ai = Addrinfo.udp(pktinfo.ipv6_pktinfo_addr.ip_address, ai.ip_port)
+        yield msg, UDPSource.new(sender_addrinfo, ai) { |reply_msg|
+          r.sendmsg(reply_msg, 0, sender_addrinfo, pktinfo)
+        }
+      else
+        yield msg, UDPSource.new(sender_addrinfo, ai) { |reply_msg|
+          r.send(reply_msg, 0, sender_addrinfo)
+        }
+      end
     end
   end
 
