@@ -1703,26 +1703,34 @@ pub fn builtinIoIoctl(rt: *Runtime, recv: Value, cmd_v: Value, arg_v: Value) Err
     const rio0 = try castIO(rt, io_h.get());
     if (rio0.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
 
-    const cmd: u64 = @bitCast(cmd_v.toInt());
-    var rc: c_int = undefined;
-    if (arg_h.get().isNil() or arg_h.get() == Value.qfalse) {
-        rc = std.c.ioctl(rio0.fd, @intCast(cmd), @as(c_long, 0));
-    } else if (arg_h.get() == Value.qtrue) {
-        rc = std.c.ioctl(rio0.fd, @intCast(cmd), @as(c_long, 1));
-    } else if (arg_h.get().isFixnum()) {
-        rc = std.c.ioctl(rio0.fd, @intCast(cmd), @as(c_long, arg_h.get().toInt()));
-    } else if (arg_h.get().isString()) {
+    const arg_ptr: ?*anyopaque = if (arg_h.get().isNil() or arg_h.get() == Value.qfalse)
+        null
+    else if (arg_h.get() == Value.qtrue)
+        @ptrFromInt(1)
+    else if (arg_h.get().isFixnum()) blk: {
+        const n: usize = @bitCast(@as(isize, @intCast(arg_h.get().toInt())));
+        break :blk if (n == 0) null else @ptrFromInt(n);
+    } else if (arg_h.get().isString()) blk: {
         const rs = arg_h.get().cast(RString);
         if (rs.len == 0) {
             try RString.resize(rt, arg_h.get(), 256);
             @memset(arg_h.get().cast(RString).mutablePtr()[0..256], 0);
         }
-        const ptr = arg_h.get().cast(RString).mutablePtr();
-        rc = std.c.ioctl(io_h.ptr().fd, @intCast(cmd), ptr);
+        break :blk arg_h.get().cast(RString).mutablePtr();
     } else {
         return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(arg_h.get())});
+    };
+
+    const res = rt.io.operate(.{ .device_io_control = .{
+        .file = .{ .handle = io_h.ptr().fd, .flags = .{ .nonblocking = false } },
+        .code = @truncate(@as(u64, @bitCast(cmd_v.toInt()))),
+        .arg = arg_ptr,
+    } }) catch return errno.raise(rt, .INTR, "ioctl", null);
+    const rc = res.device_io_control;
+    if (rc < 0) {
+        const e: std.c.E = @enumFromInt(@as(u16, @intCast(-rc)));
+        return errno.raise(rt, e, "ioctl", null);
     }
-    if (rc < 0) return errno.raise(rt, std.c.errno(rc), "ioctl", null);
     return Value.fromInt(rc);
 }
 
