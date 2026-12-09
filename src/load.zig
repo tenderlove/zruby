@@ -120,7 +120,7 @@ pub fn builtinFileDirname(rt: *Runtime, path_arg: Value) Error!Value {
     // the heap. A directory part over the path limit is not a real path.
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = path_arg.cast(RString).slice();
-    const dir = std.fs.path.dirname(path) orelse ".";
+    const dir = std.fs.path.dirname(path) orelse if (path.len > 0 and path[0] == '/') "/" else ".";
     if (dir.len >= buf.len) return rt.raiseWith(rt.eArgumentError, "path too long");
     @memcpy(buf[0..dir.len], dir);
     return try rt.newString(buf[0..dir.len]);
