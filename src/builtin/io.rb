@@ -796,6 +796,26 @@ class IO
   end
 
   # @frozen
+  #: () -> Numeric?
+  def timeout
+    @timeout
+  end
+
+  # @frozen
+  #: (Numeric?) -> Numeric?
+  def timeout= duration
+    if duration.nil?
+      @timeout = nil
+      return nil
+    end
+    unless Integer === duration || Float === duration || Rational === duration
+      raise TypeError, "can't convert #{duration.class} into time interval"
+    end
+    raise ArgumentError, "time interval must not be negative" if duration < 0
+    @timeout = duration
+  end
+
+  # @frozen
   #: () -> bool
   def autoclose?
     Primitive.rb_builtin_io_autoclose_p(self)

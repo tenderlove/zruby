@@ -2741,3 +2741,23 @@ test "Socket::AncillaryData, sendmsg/recvmsg, and UNIXSocket#send_io/#recv_io" {
         v.cast(RString).slice(),
     );
 }
+
+test "IO#timeout= with Socket#connect and Socket#ioctl with unsigned request codes" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\s = Socket.new(:INET, :DGRAM)
+        \\t0 = s.timeout
+        \\s.timeout = 0.5
+        \\t1 = s.timeout
+        \\s.timeout = nil
+        \\t2 = s.timeout
+        \\neg_err = begin; s.timeout = -1; rescue ArgumentError => e; e.class; end
+        \\str_err = begin; s.timeout = "1"; rescue TypeError => e; e.class; end
+        \\s.close
+        \\[t0, t1, t2, neg_err == ArgumentError, str_err == TypeError].inspect
+    );
+    try testing.expectEqualStrings("[nil, 0.5, nil, true, true]", v.cast(RString).slice());
+}
