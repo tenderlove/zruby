@@ -1,3 +1,0 @@
-fails:Socket.tcp_server_sockets without a block returns an Array of Socket objects
-fails:Socket.tcp_server_sockets with a block yields the sockets to the supplied block
-fails:Socket.tcp_server_sockets with a block closes all sockets after the block returns

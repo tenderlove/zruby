@@ -520,8 +520,6 @@ load_error	spec/ruby/library/prime/prime_spec.rb
 load_error	spec/ruby/library/prime/succ_spec.rb
 load_error	spec/ruby/library/ripper/lex_spec.rb
 load_error	spec/ruby/library/ripper/sexp_spec.rb
-timeout	spec/ruby/library/socket/socket/tcp_server_loop_spec.rb
-timeout	spec/ruby/library/socket/socket/udp_server_loop_spec.rb
 timeout	spec/ruby/library/socket/udpsocket/send_spec.rb
 load_error	spec/ruby/library/stringio/append_spec.rb
 load_error	spec/ruby/library/stringio/binmode_spec.rb
@@ -668,8 +666,6 @@ no_finish ()	spec/ruby/library/net-http/http/request_spec.rb
 no_finish ()	spec/ruby/library/net-http/http/send_request_spec.rb
 no_finish ()	spec/ruby/library/net-http/http/trace_spec.rb
 no_finish ()	spec/ruby/library/net-http/http/unlock_spec.rb
-no_finish ()	spec/ruby/library/socket/socket/tcp_server_loop_spec.rb
-no_finish ()	spec/ruby/library/socket/socket/udp_server_loop_spec.rb
 no_finish ()	spec/ruby/library/socket/udpsocket/send_spec.rb
 combined_error	spec/ruby/core/dir/delete_spec.rb
 combined_error	spec/ruby/core/enumerator/product/each_spec.rb
