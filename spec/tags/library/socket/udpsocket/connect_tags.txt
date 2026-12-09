@@ -1,2 +1,0 @@
-fails:UDPSocket#connect using IPv4 can send data after connecting
-fails:UDPSocket#connect using IPv6 can send data after connecting

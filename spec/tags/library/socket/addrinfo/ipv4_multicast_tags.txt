@@ -1,4 +1,0 @@
-fails:Addrinfo#ipv4_multicast? returns true for a multicast address
-fails:Addrinfo#ipv4_multicast? returns false for a regular address
-fails:Addrinfo#ipv4_multicast? returns false for an IPv6 address
-fails:Addrinfo#ipv4_multicast? for a unix socket returns false
