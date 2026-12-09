@@ -305,12 +305,24 @@ const prism_generated_lib = [_][]const u8{
 };
 
 /// Our lib/prism/ffi.rb replaces the gem's, which needs the ffi gem.
+/// Exclude generated files too so stale renders left in `prism/lib` cannot race
+/// with the template-rendered copies installed below.
+const prism_excluded_lib = blk: {
+    var out: [prism_generated_lib.len + 1][]const u8 = undefined;
+    out[0] = "prism/ffi.rb";
+    for (prism_generated_lib, 1..) |name, i| {
+        std.debug.assert(std.mem.startsWith(u8, name, "lib/"));
+        out[i] = name["lib/".len..];
+    }
+    break :blk out;
+};
+
 fn installPrismLib(b: *std.Build) void {
     b.installDirectory(.{
         .source_dir = b.path("prism/lib"),
         .install_dir = .{ .custom = ruby_lib_dir },
         .install_subdir = "",
-        .exclude_extensions = &.{"prism/ffi.rb"},
+        .exclude_extensions = &prism_excluded_lib,
     });
     for (prism_generated_lib) |name| {
         const run = b.addSystemCommand(&.{"ruby"});
