@@ -1,3 +1,0 @@
-fails:Pathname.new returns a new Pathname Object with 1 argument
-fails:Pathname.new raises a TypeError if not passed a String type
-fails:Pathname.new initializes with an object with to_path

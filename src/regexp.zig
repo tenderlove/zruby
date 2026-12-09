@@ -86,6 +86,37 @@ pub fn compile(
     return err[0..@intCast(n)];
 }
 
+var grapheme_utf8_reg: c.OnigRegex = null;
+
+fn graphemeUtf8Regex() c.OnigRegex {
+    if (@atomicLoad(c.OnigRegex, &grapheme_utf8_reg, .acquire)) |reg| return reg;
+    var reg: c.OnigRegex = null;
+    var err: [c.ONIG_MAX_ERROR_MESSAGE_LEN]u8 = undefined;
+    const msg = compile("\\X", utf8_enc, .{}, &reg, &err) catch @panic("grapheme cluster regexp compile failed");
+    if (msg.len != 0) @panic("grapheme cluster regexp compile failed");
+    if (@cmpxchgStrong(c.OnigRegex, &grapheme_utf8_reg, null, reg, .acq_rel, .acquire)) |existing| {
+        c.onig_free(reg);
+        return existing;
+    }
+    return reg;
+}
+
+/// Byte length of the UTF-8 grapheme cluster starting at `bytes[0]`.
+pub fn graphemeClusterLen(bytes: []const u8) usize {
+    if (bytes.len == 0) return 0;
+    // In UAX #29, CRLF is the only ASCII pair that does not break.
+    if (bytes[0] < 0x80 and bytes[0] != '\r' and (bytes.len == 1 or bytes[1] < 0x80)) return 1;
+    const len = c.onig_match(
+        graphemeUtf8Regex(),
+        bytes.ptr,
+        bytes.ptr + bytes.len,
+        bytes.ptr,
+        null,
+        c.ONIG_OPTION_NONE,
+    );
+    return if (len > 0) @intCast(len) else 1;
+}
+
 pub const RRegexp = struct {
     header: ObjectHeader,
     fields: Value = Value.qundef,

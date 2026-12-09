@@ -680,10 +680,29 @@ pub const RString = extern struct {
     }
 
     /// `String#chars`
-    pub fn strChars(rt: *Runtime, recv: Value) Error!Value {
+    pub fn strChars(rt: *Runtime, recv: Value, grapheme: Value) Error!Value {
         const scope = rt.newScope();
         defer scope.release();
         const src = scope.hold(RString, recv);
+
+        if (grapheme.isTruthy() and recv.encodingIndex() == .utf_8) {
+            const bytes = src.ptr().slice();
+            var n: usize = 0;
+            var off: usize = 0;
+            while (off < bytes.len) {
+                off += regexp.graphemeClusterLen(bytes[off..]);
+                n += 1;
+            }
+            const arr = scope.holdRef(try RArray.init(rt, n, rt.cArray));
+            off = 0;
+            for (0..n) |_| {
+                const len = regexp.graphemeClusterLen(src.ptr().slice()[off..]);
+                const piece = try substr(rt, src.get(), off, len);
+                arr.get().cast(RArray).pushPresized(rt.heap, piece);
+                off += len;
+            }
+            return arr.get();
+        }
 
         const w = encoding.chars.Walker.init(recv.encodingIndex(), recv.coderange());
         const n = w.count(src.ptr().slice());
@@ -701,15 +720,17 @@ pub const RString = extern struct {
         return arr.get();
     }
 
-    /// `Primitive.rb_builtin_str_char_at_byte(str, off)` — the character
-    /// starting at byte `off`, or nil once `off` reaches the end. `each_char`
-    /// walks with this so it costs one pass rather than one per character.
-    pub fn builtinStrCharAtByte(rt: *Runtime, recv: Value, offset: Value) Error!Value {
+    /// `Primitive.rb_builtin_str_char_at_byte(str, off, grapheme)` — the
+    /// character (or grapheme cluster) starting at byte `off`, or nil at end.
+    pub fn builtinStrCharAtByte(rt: *Runtime, recv: Value, offset: Value, grapheme: Value) Error!Value {
         const off: usize = @intCast(offset.toInt());
         const bytes = recv.cast(RString).slice();
         if (off >= bytes.len) return Value.qnil;
-        const w = encoding.chars.Walker.init(recv.encodingIndex(), recv.coderange());
-        return substr(rt, recv, off, w.charLen(bytes[off..]));
+        const len = if (grapheme.isTruthy() and recv.encodingIndex() == .utf_8)
+            regexp.graphemeClusterLen(bytes[off..])
+        else
+            encoding.chars.Walker.init(recv.encodingIndex(), recv.coderange()).charLen(bytes[off..]);
+        return substr(rt, recv, off, len);
     }
 
     /// `Primitive.rb_str_affix_p(str, affix, at_end)`, CRuby's `rb_str_start_with`
@@ -2640,6 +2661,34 @@ test "a string keeps its first ivar in its fields word and spills the second" {
     );
     try testing.expectEqualStrings(
         "[:embedded, 1, :spilled, \"hello world\", [1], \"two\", :embedded, true]",
+        out.cast(RString).slice(),
+    );
+}
+
+test "String#grapheme_clusters and each_grapheme_cluster split extended grapheme clusters" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+    const out = try vm.evalString(mem,
+        \\"foo" =~ /(foo)/
+        \\s = "ab\u{1f3f3}\u{fe0f}\u{200d}\u{1f308}\u{1F43E}"
+        \\a = []
+        \\ret = s.each_grapheme_cluster { |c| a << c }
+        \\mut = +"a\r\nb"
+        \\seen = []
+        \\mut.each_grapheme_cluster { |c| seen << c; mut.clear }
+        \\[
+        \\  s.grapheme_clusters == ["a", "b", "\u{1f3f3}\u{fe0f}\u{200d}\u{1f308}", "\u{1F43E}"],
+        \\  a == s.grapheme_clusters,
+        \\  ret.equal?(s),
+        \\  s.each_grapheme_cluster.size,
+        \\  seen,
+        \\  "a\r\nb".b.grapheme_clusters,
+        \\  $1,
+        \\].inspect
+    );
+    try testing.expectEqualStrings(
+        "[true, true, true, 4, [\"a\", \"\\r\\n\", \"b\"], [\"a\", \"\\r\", \"\\n\", \"b\"], \"foo\"]",
         out.cast(RString).slice(),
     );
 }

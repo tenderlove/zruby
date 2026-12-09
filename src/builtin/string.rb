@@ -135,7 +135,7 @@ class String
   #: () ?{ (String) -> void } -> (Array[String] | String)
   def chars &blk
     return each_char(&blk) unless blk.nil?
-    Primitive.rb_str_chars(self)
+    Primitive.rb_str_chars(self, false)
   end
 
   # @frozen
@@ -145,7 +145,29 @@ class String
     off = 0
     n = bytesize
     while off < n
-      c = Primitive.rb_builtin_str_char_at_byte(self, off)
+      c = Primitive.rb_builtin_str_char_at_byte(self, off, false)
+      yield c
+      off = off + c.bytesize
+    end
+    self
+  end
+
+  # @frozen
+  #: () ?{ (String) -> void } -> (Array[String] | String)
+  def grapheme_clusters &blk
+    return each_grapheme_cluster(&blk) unless blk.nil?
+    Primitive.rb_str_chars(self, true)
+  end
+
+  # @frozen
+  #: () ?{ (String) -> void } -> (String | Enumerator)
+  def each_grapheme_cluster
+    return to_enum(:each_grapheme_cluster) { encoding == Encoding::UTF_8 ? Primitive.rb_str_chars(self, true).size : length } unless block_given?
+    snap = frozen? ? self : dup
+    off = 0
+    n = snap.bytesize
+    while off < n
+      c = Primitive.rb_builtin_str_char_at_byte(snap, off, true)
       yield c
       off = off + c.bytesize
     end

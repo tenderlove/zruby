@@ -1,3 +1,0 @@
-fails:Pathname#absolute? returns true for the root directory
-fails:Pathname#absolute? returns true for a dir starting with a slash
-fails:Pathname#absolute? returns false for a dir not starting with a slash

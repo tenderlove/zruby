@@ -1,2 +1,0 @@
-fails:Pathname#sub replaces the pattern with rest
-fails:Pathname#sub returns a new object

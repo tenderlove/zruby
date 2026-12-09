@@ -1,1 +1,0 @@
-fails:Pathname#== returns true when identical paths are used
