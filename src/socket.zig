@@ -398,35 +398,105 @@ fn buildUnixSockaddr(rt: *Runtime, path_val: Value) Error!struct { addr: std.c.s
     return .{ .addr = un, .len = len };
 }
 
-pub fn builtinSocketConstants(rt: *Runtime) Error!Value {
-    const vals = [_]i64{
-        std.c.AF.UNSPEC,
-        std.c.AF.UNIX,
-        std.c.AF.INET,
-        std.c.AF.INET6,
-        std.c.SOCK.STREAM,
-        std.c.SOCK.DGRAM,
-        std.c.SOL.SOCKET,
-        std.c.SO.REUSEADDR,
-        std.c.SO.ERROR,
-        std.c.SO.KEEPALIVE,
-        std.c.IPPROTO.IP,
-        std.c.IPPROTO.TCP,
-        std.c.IPPROTO.UDP,
-        std.c.TCP.NODELAY,
-        std.c.SHUT.RD,
-        std.c.SHUT.WR,
-        std.c.SHUT.RDWR,
-        std.c.MSG.OOB,
-        std.c.MSG.PEEK,
-        std.c.MSG.DONTROUTE,
-        std.c.MSG.DONTWAIT,
-        std.c.SOMAXCONN,
+fn defineStructConsts(rt: *Runtime, mod_h: anytype, comptime prefix: []const u8, comptime T: type) Error!void {
+    if (T == void) return;
+    inline for (@typeInfo(T).@"struct".decl_names) |decl_name| {
+        if (decl_name.len == 0 or decl_name[0] == '_') continue;
+        // Zig's Darwin SOCK.CLOEXEC / SOCK.NONBLOCK are synthetic shims, not OS constants.
+        if (comptime T == std.c.SOCK and builtin.os.tag.isDarwin() and
+            (std.mem.eql(u8, decl_name, "CLOEXEC") or std.mem.eql(u8, decl_name, "NONBLOCK")))
+        {
+            continue;
+        }
+        const val = @field(T, decl_name);
+        const VT = @TypeOf(val);
+        if (VT == comptime_int or @typeInfo(VT) == .int) {
+            if (comptime val >= -(1 << 61) and val <= (1 << 61) - 1) {
+                const id = try rt.intern(prefix ++ decl_name);
+                try rt.constSet(mod_h.get(), id, Value.fromInt(@intCast(val)));
+            }
+        }
+    }
+}
+
+fn defineBitpackConsts(rt: *Runtime, mod_h: anytype, comptime prefix: []const u8, comptime T: type) Error!void {
+    if (T == void) return;
+    const info = @typeInfo(T).@"struct";
+    const Backing = info.backing_integer orelse return;
+    inline for (info.field_names, info.field_types) |field_name, field_type| {
+        if (field_name.len == 0 or field_name[0] == '_' or field_type != bool) continue;
+        var bits: T = @bitCast(@as(Backing, 0));
+        @field(bits, field_name) = true;
+        const val: Backing = @bitCast(bits);
+        const id = try rt.intern(prefix ++ field_name);
+        try rt.constSet(mod_h.get(), id, Value.fromInt(@intCast(val)));
+    }
+}
+
+fn defineEnumConsts(rt: *Runtime, mod_h: anytype, comptime prefix: []const u8, comptime T: type) Error!void {
+    if (T == void) return;
+    const info = @typeInfo(T).@"enum";
+    inline for (info.field_names, info.field_values) |field_name, field_value| {
+        if (field_name.len == 0 or field_name[0] == '_') continue;
+        const id = try rt.intern(prefix ++ field_name);
+        try rt.constSet(mod_h.get(), id, Value.fromInt(@intCast(field_value)));
+    }
+}
+
+pub fn builtinSocketConstants(rt: *Runtime, mod: Value) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const mod_h = scope.holdRef(mod);
+
+    try defineStructConsts(rt, mod_h, "AF_", std.c.AF);
+    try defineStructConsts(rt, mod_h, "PF_", std.c.PF);
+    try defineStructConsts(rt, mod_h, "SOCK_", std.c.SOCK);
+    try defineStructConsts(rt, mod_h, "SOL_", std.c.SOL);
+    try defineStructConsts(rt, mod_h, "SO_", std.c.SO);
+    try defineStructConsts(rt, mod_h, "IPPROTO_", std.c.IPPROTO);
+    try defineStructConsts(rt, mod_h, "IP_", std.c.IP);
+    try defineStructConsts(rt, mod_h, "IPV6_", std.c.IPV6);
+    try defineStructConsts(rt, mod_h, "TCP_", std.c.TCP);
+    if (builtin.os.tag == .linux) {
+        try defineStructConsts(rt, mod_h, "UDP_", std.os.linux.UDP);
+    }
+    try defineStructConsts(rt, mod_h, "SCM_", std.c.SCM);
+    try defineStructConsts(rt, mod_h, "MSG_", std.c.MSG);
+    try defineStructConsts(rt, mod_h, "SHUT_", std.c.SHUT);
+    try defineBitpackConsts(rt, mod_h, "AI_", std.c.AI);
+    try defineBitpackConsts(rt, mod_h, "NI_", std.c.NI);
+    try defineEnumConsts(rt, mod_h, "EAI_", std.c.EAI);
+
+    const extras = [_]struct { []const u8, i64 }{
+        .{ "SOMAXCONN", std.c.SOMAXCONN },
+        .{ "NI_MAXHOST", 1025 },
+        .{ "NI_MAXSERV", 32 },
+        .{ "INADDR_ANY", 0x00000000 },
+        .{ "INADDR_BROADCAST", 0xffffffff },
+        .{ "INADDR_LOOPBACK", 0x7f000001 },
+        .{ "INADDR_NONE", 0xffffffff },
+        .{ "INADDR_UNSPEC_GROUP", 0xe0000000 },
+        .{ "INADDR_ALLHOSTS_GROUP", 0xe0000001 },
+        .{ "INADDR_MAX_LOCAL_GROUP", 0xe00000ff },
     };
-    const ary = try rt.newArray(vals.len);
-    const a = ary.cast(RArray);
-    for (vals) |v| a.pushPresized(rt.heap, Value.fromInt(v));
-    return ary;
+    for (extras) |entry| {
+        const id = try rt.intern(entry[0]);
+        try rt.constSet(mod_h.get(), id, Value.fromInt(entry[1]));
+    }
+    return Value.qnil;
+}
+
+pub fn builtinSocketFamily(rt: *Runtime, recv: Value) Error!Value {
+    const rio = try io.castIO(rt, recv);
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+
+    var storage: std.c.sockaddr.storage = undefined;
+    var len: std.c.socklen_t = @sizeOf(std.c.sockaddr.storage);
+    if (std.c.getsockname(rio.fd, @ptrCast(&storage), &len) < 0) {
+        return Value.fromInt(std.c.AF.UNSPEC);
+    }
+    const sa: *const std.c.sockaddr = @ptrCast(&storage);
+    return Value.fromInt(@intCast(sa.family));
 }
 
 pub fn builtinSocketForFd(rt: *Runtime, cls: Value, fd_val: Value) Error!Value {
@@ -992,37 +1062,37 @@ pub fn builtinSocketSetsockopt(rt: *Runtime, recv: Value, level_val: Value, optn
     const rio = try io.castIO(rt, recv);
     if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
     const level = try cIntArg(rt, level_val);
-    const optname = try cIntArg(rt, optname_val);
+    const optname: u32 = @bitCast(try cIntArg(rt, optname_val));
 
     if (optval.isFixnum() or optval.isTrue() or optval.isFalse()) {
         var v: c_int = if (optval.isTrue()) 1 else if (optval.isFalse()) 0 else try cIntArg(rt, optval);
-        if (std.c.setsockopt(rio.fd, level, @intCast(optname), &v, @sizeOf(c_int)) < 0) {
+        if (std.c.setsockopt(rio.fd, level, optname, &v, @sizeOf(c_int)) < 0) {
             return errno.raise(rt, errno.last(), "setsockopt(2)", null);
         }
         return Value.fromInt(0);
     }
     if (optval.isString()) {
         const s = optval.cast(RString).slice();
-        if (std.c.setsockopt(rio.fd, level, @intCast(optname), s.ptr, @intCast(s.len)) < 0) {
+        if (std.c.setsockopt(rio.fd, level, optname, s.ptr, @intCast(s.len)) < 0) {
             return errno.raise(rt, errno.last(), "setsockopt(2)", null);
         }
         return Value.fromInt(0);
     }
-    return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(optval)});
+    return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(optval)});
 }
 
 pub fn builtinSocketGetsockopt(rt: *Runtime, recv: Value, level_val: Value, optname_val: Value) Error!Value {
     const rio = try io.castIO(rt, recv);
     if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
     const level = try cIntArg(rt, level_val);
-    const optname = try cIntArg(rt, optname_val);
+    const optname: u32 = @bitCast(try cIntArg(rt, optname_val));
 
-    var v: c_int = 0;
-    var len: std.c.socklen_t = @sizeOf(c_int);
-    if (std.c.getsockopt(rio.fd, level, @intCast(optname), &v, &len) < 0) {
+    var buf: [256]u8 = undefined;
+    var len: std.c.socklen_t = buf.len;
+    if (std.c.getsockopt(rio.fd, level, optname, &buf, &len) < 0) {
         return errno.raise(rt, errno.last(), "getsockopt(2)", null);
     }
-    return Value.fromInt(v);
+    return rt.newStringIn(buf[0..@intCast(len)], .ascii_8bit);
 }
 
 pub fn builtinSocketAddr(rt: *Runtime, recv: Value, peer_val: Value, reverse_val: Value) Error!Value {
@@ -1456,4 +1526,39 @@ test "Socket.new and Socket.pair accept Symbol and String domains and types" {
     try testing.expectEqualStrings("[true, true, \"ok\"]", v.cast(RString).slice());
 
     _ = try vm.expectRaises(mem, vm.eTypeError(), "Socket.new(:INET, :STREAM, :TCP)");
+}
+
+test "Socket::Option and BasicSocket#getsockopt/#setsockopt round-trip options" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\s = Socket.new(:INET, :STREAM)
+        \\s.setsockopt(:SOCKET, :REUSEADDR, true)
+        \\reuse = s.getsockopt(:SOCKET, :REUSEADDR)
+        \\s.setsockopt(Socket::Option.linger(true, 5))
+        \\linger = s.getsockopt(:SOCKET, :LINGER)
+        \\type_opt = s.getsockopt(Socket::SOL_SOCKET, Socket::SO_TYPE)
+        \\err_cls = begin
+        \\  s.getsockopt(Socket::SOL_SOCKET, -1)
+        \\rescue SystemCallError => e
+        \\  e.class
+        \\end
+        \\s.close
+        \\[
+        \\  reuse.class == Socket::Option,
+        \\  reuse.bool,
+        \\  linger.linger,
+        \\  linger.inspect,
+        \\  type_opt.int == Socket::SOCK_STREAM,
+        \\  err_cls == Errno::ENOPROTOOPT,
+        \\  Socket::Constants.const_defined?(:SO_LINGER, false),
+        \\  Socket::Constants.const_defined?(:SCM_RIGHTS, false),
+        \\].inspect
+    );
+    try testing.expectEqualStrings(
+        "[true, true, [true, 5], \"#<Socket::Option: INET SOCKET LINGER on 5sec>\", true, true, true, true]",
+        v.cast(RString).slice(),
+    );
 }
