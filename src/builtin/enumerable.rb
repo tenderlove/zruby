@@ -631,6 +631,47 @@ module Enumerable
   def to_set klass = Set, *args, &block
     klass.new(self, *args, &block)
   end
+
+  # @frozen
+  #: () ?{ (untyped) -> untyped } -> Enumerator
+  def chunk &block
+    return to_enum(:chunk) { enum_size } if block.nil?
+    enumerable = self
+    Enumerator.new do |yielder|
+      prev_value = nil
+      prev_elts = nil
+      enumerable.each do |item, argc|
+        Primitive.pack_args
+        v = block.call(item)
+        if v.equal?(:_alone)
+          unless prev_elts.nil?
+            yielder << [prev_value, prev_elts]
+            prev_value = nil
+            prev_elts = nil
+          end
+          yielder << [v, [item]]
+        elsif v.nil? || v.equal?(:_separator)
+          unless prev_elts.nil?
+            yielder << [prev_value, prev_elts]
+            prev_value = nil
+            prev_elts = nil
+          end
+        elsif v.is_a?(Symbol) && v.name.getbyte(0) == 95
+          raise RuntimeError, "symbols beginning with an underscore are reserved"
+        elsif prev_elts.nil?
+          prev_value = v
+          prev_elts = [item]
+        elsif prev_value == v
+          prev_elts << item
+        else
+          yielder << [prev_value, prev_elts]
+          prev_value = v
+          prev_elts = [item]
+        end
+      end
+      yielder << [prev_value, prev_elts] unless prev_elts.nil?
+    end
+  end
 end
 
 class Range

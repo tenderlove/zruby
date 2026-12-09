@@ -128,6 +128,52 @@ class Module
   end
 
   # @frozen
+  #: (untyped) -> bool?
+  def <= other
+    raise TypeError, "compared with non class/module" unless other.is_a?(Module)
+    return true if equal?(other)
+    return true if ancestors.any? { |a| a.equal?(other) }
+    return false if other.ancestors.any? { |a| a.equal?(self) }
+    nil
+  end
+
+  # @frozen
+  #: (untyped) -> bool?
+  def < other
+    return false if equal?(other)
+    self <= other
+  end
+
+  # @frozen
+  #: (untyped) -> bool?
+  def >= other
+    raise TypeError, "compared with non class/module" unless other.is_a?(Module)
+    return true if equal?(other)
+    cmp = self <= other
+    cmp.nil? ? nil : !cmp
+  end
+
+  # @frozen
+  #: (untyped) -> bool?
+  def > other
+    raise TypeError, "compared with non class/module" unless other.is_a?(Module)
+    return false if equal?(other)
+    cmp = self <= other
+    cmp.nil? ? nil : !cmp
+  end
+
+  # @frozen
+  #: (untyped) -> Integer?
+  def <=> other
+    return 0 if equal?(other)
+    return nil unless other.is_a?(Module)
+    cmp = self <= other
+    return -1 if cmp == true
+    return 1 if cmp == false
+    nil
+  end
+
+  # @frozen
   #: (*Module) -> self
   def prepend *mods
     raise ArgumentError, "wrong number of arguments (given 0, expected 1+)" if mods.empty?
