@@ -4628,6 +4628,16 @@ test "defined? on a literal checks its elements, and on $1 checks the match" {
     );
 }
 
+test "defined?(yield) answers whether the method was passed a block" {
+    try expectEvalString(
+        \\[nil, "yield", [nil], ["yield"], nil]
+    ,
+        \\def a = defined?(yield)
+        \\def b = [1].map { defined?(yield) }
+        \\[a, a {}, b, b {}, defined?(yield)].inspect
+    );
+}
+
 test "a regexp literal's named groups assign locals on =~, nil when it fails" {
     try expectEvalString(
         \\[0, "x", nil, nil, "12", "34", "y", "q", ["a", nil]]
