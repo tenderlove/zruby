@@ -24,6 +24,14 @@ pub fn initialize(rt: *Runtime) !void {
     const errno_id = try rt.intern("Errno");
     const info = @typeInfo(E).@"enum";
     inline for (info.field_names, info.field_values) |field, value| {
+        // Darwin's <sys/errno.h> has ENOTSUP = 45 and EOPNOTSUPP = 102; std.c.E maps 45 to OPNOTSUPP.
+        if (comptime builtin.os.tag.isDarwin() and value == 45) {
+            const cls = try rt.defineClassUnder(rt.mErrno, "ENOTSUP", rt.eSystemCallError);
+            try rt.constSet(cls, errno_id, Value.fromInt(45));
+            const op_cls = try rt.defineClassUnder(rt.mErrno, "EOPNOTSUPP", rt.eSystemCallError);
+            try rt.constSet(op_cls, errno_id, Value.fromInt(102));
+            continue;
+        }
         const name = if (value == 0) "NOERROR" else "E" ++ field;
         const cls = try rt.defineClassUnder(rt.mErrno, name, rt.eSystemCallError);
         try rt.constSet(cls, errno_id, Value.fromInt(value));
@@ -39,6 +47,10 @@ pub fn initialize(rt: *Runtime) !void {
 
 /// The `Errno` class for `errnum`, or null for a number the platform doesn't name.
 pub fn classFor(rt: *Runtime, errnum: i64) !?Value {
+    if (comptime builtin.os.tag.isDarwin()) {
+        if (errnum == 45) return rt.mErrno.cast(RClass).constGet(try rt.intern("ENOTSUP"));
+        if (errnum == 102) return rt.mErrno.cast(RClass).constGet(try rt.intern("EOPNOTSUPP"));
+    }
     const e = std.enums.fromInt(E, errnum) orelse return null;
     const tag = std.enums.tagName(E, e) orelse return null;
     var buf: [64]u8 = undefined;

@@ -825,7 +825,7 @@ pub fn raiseIoConstError(rt: *Runtime, name: []const u8, msg: []const u8) Error 
     return rt.raiseException(exc);
 }
 
-fn writeOutbuf(rt: *Runtime, out_h: anytype, slice: []const u8) Error!Value {
+pub fn writeOutbuf(rt: *Runtime, out_h: anytype, slice: []const u8) Error!Value {
     try RString.resize(rt, out_h.get(), slice.len);
     if (slice.len > 0) {
         @memcpy(out_h.get().cast(RString).mutablePtr()[0..slice.len], slice);

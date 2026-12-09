@@ -4,18 +4,18 @@ class SocketError < StandardError
 end
 
 class BasicSocket < IO
-  @do_not_reverse_lookup = true
+  @@do_not_reverse_lookup = true
 
   # @frozen
   #: () -> bool
   def self.do_not_reverse_lookup
-    @do_not_reverse_lookup
+    @@do_not_reverse_lookup
   end
 
   # @frozen
   #: (bool) -> bool
   def self.do_not_reverse_lookup= val
-    @do_not_reverse_lookup = !!val
+    @@do_not_reverse_lookup = !!val
   end
 
   # @frozen
@@ -95,13 +95,13 @@ class BasicSocket < IO
   # @frozen
   #: (Integer, ?Integer) -> String
   def recv maxlen, flags = 0
-    Primitive.rb_socket_recv self, maxlen, flags, false
+    Primitive.rb_socket_recv self, maxlen, flags, 0, nil
   end
 
   # @frozen
-  #: (Integer, ?Integer, ?exception: bool) -> (String | Symbol)
-  def recv_nonblock maxlen, flags = 0, exception: true
-    Primitive.rb_socket_recv_nonblock self, maxlen, flags, false, exception
+  #: (Integer, ?Integer, ?String?, ?exception: bool) -> (String | Symbol | nil)
+  def recv_nonblock maxlen, flags = 0, outbuf = nil, exception: true
+    Primitive.rb_socket_recv_nonblock self, maxlen, flags, 0, outbuf, exception
   end
 
   # @frozen
@@ -203,29 +203,29 @@ end
 
 class IPSocket < BasicSocket
   # @frozen
-  #: (?bool?) -> [String, Integer, String, String]
+  #: (?(bool | Symbol)?) -> [String, Integer, String, String]
   def addr reverse_lookup = nil
-    rev = reverse_lookup.nil? ? !do_not_reverse_lookup : !!reverse_lookup
-    Primitive.rb_socket_addr self, false, rev
+    norev = Socket.__send__(:const_get, :ConstLookup).norevlookup_arg(reverse_lookup, do_not_reverse_lookup)
+    Primitive.rb_socket_addr self, false, !norev
   end
 
   # @frozen
-  #: (?bool?) -> [String, Integer, String, String]
+  #: (?(bool | Symbol)?) -> [String, Integer, String, String]
   def peeraddr reverse_lookup = nil
-    rev = reverse_lookup.nil? ? !do_not_reverse_lookup : !!reverse_lookup
-    Primitive.rb_socket_addr self, true, rev
+    norev = Socket.__send__(:const_get, :ConstLookup).norevlookup_arg(reverse_lookup, do_not_reverse_lookup)
+    Primitive.rb_socket_addr self, true, !norev
   end
 
   # @frozen
   #: (Integer, ?Integer) -> [String, [String, Integer, String, String]]
   def recvfrom maxlen, flags = 0
-    Primitive.rb_socket_recv self, maxlen, flags, true
+    Primitive.rb_socket_recv self, maxlen, flags, 1, nil
   end
 
   # @frozen
-  #: (Integer, ?Integer, ?exception: bool) -> ([String, [String, Integer, String, String]] | Symbol)
-  def recvfrom_nonblock maxlen, flags = 0, exception: true
-    Primitive.rb_socket_recv_nonblock self, maxlen, flags, true, exception
+  #: (Integer, ?Integer, ?String?, ?exception: bool) -> ([String, [String, Integer, String, String]] | Symbol | nil)
+  def recvfrom_nonblock maxlen, flags = 0, outbuf = nil, exception: true
+    Primitive.rb_socket_recv_nonblock self, maxlen, flags, 1, outbuf, exception
   end
 end
 
@@ -268,13 +268,19 @@ class TCPServer < TCPSocket
   # @frozen
   #: () -> TCPSocket
   def accept
-    Primitive.rb_socket_accept self, TCPSocket
+    Primitive.rb_socket_accept self, TCPSocket, 0
   end
 
   # @frozen
   #: (?exception: bool) -> (TCPSocket | Symbol)
   def accept_nonblock exception: true
-    Primitive.rb_socket_accept_nonblock self, TCPSocket, exception
+    Primitive.rb_socket_accept_nonblock self, TCPSocket, 0, exception
+  end
+
+  # @frozen
+  #: () -> Integer
+  def sysaccept
+    Primitive.rb_socket_accept self, TCPSocket, 3
   end
 
   # @frozen
@@ -373,13 +379,19 @@ class UNIXServer < UNIXSocket
   # @frozen
   #: () -> UNIXSocket
   def accept
-    Primitive.rb_socket_accept self, UNIXSocket
+    Primitive.rb_socket_accept self, UNIXSocket, 0
   end
 
   # @frozen
   #: (?exception: bool) -> (UNIXSocket | Symbol)
   def accept_nonblock exception: true
-    Primitive.rb_socket_accept_nonblock self, UNIXSocket, exception
+    Primitive.rb_socket_accept_nonblock self, UNIXSocket, 0, exception
+  end
+
+  # @frozen
+  #: () -> Integer
+  def sysaccept
+    Primitive.rb_socket_accept self, UNIXSocket, 3
   end
 
   # @frozen
@@ -608,8 +620,175 @@ class Socket < BasicSocket
         name ? "SOCK_#{name}" : nil
       end
     end
+
+    # @frozen
+    #: (untyped, bool) -> bool
+    def self.norevlookup_arg revlookup, default_val
+      case revlookup
+      when nil then default_val
+      when true, :hostname then false
+      when false, :numeric then true
+      when Symbol
+        raise ArgumentError, "invalid reverse_lookup flag: #{revlookup.inspect}"
+      else
+        raise TypeError, "wrong argument type #{revlookup.class} (expected Symbol)"
+      end
+    end
+
+    # @frozen
+    #: (untyped) -> (String | Integer | nil)
+    def self.coerce_host host
+      return host if host.nil? || Primitive.rb_builtin_is_fixnum(host) || Primitive.rb_builtin_is_string(host)
+      Primitive.coerce_to(host, :str)
+    end
+
+    # @frozen
+    #: (untyped) -> (String | Integer | nil)
+    def self.coerce_service service
+      return service if service.nil? || Primitive.rb_builtin_is_fixnum(service) || Primitive.rb_builtin_is_string(service)
+      Primitive.coerce_to(service, :str)
+    end
   end
   private_constant :ConstLookup
+
+  class ResolutionError < SocketError
+    # @frozen
+    #: () -> Integer?
+    def error_code
+      @error_code
+    end
+
+    # @frozen
+    #: (?String?, ?Integer?) -> void
+    def initialize message = nil, error_code = nil
+      @error_code = error_code
+      super(message)
+    end
+  end
+
+  class Ifaddr
+    # @frozen
+    #: (String, Integer, Integer, Addrinfo?, Addrinfo?, Addrinfo?, Addrinfo?) -> void
+    def initialize name, ifindex, flags, addr, netmask, broadaddr, dstaddr
+      @name = name
+      @ifindex = ifindex
+      @flags = flags
+      @addr = addr
+      @netmask = netmask
+      @broadaddr = broadaddr
+      @dstaddr = dstaddr
+    end
+    class << self
+      private :new
+    end
+
+    # @frozen
+    #: () -> String
+    def name
+      @name
+    end
+
+    # @frozen
+    #: () -> Integer
+    def ifindex
+      @ifindex
+    end
+
+    # @frozen
+    #: () -> Integer
+    def flags
+      @flags
+    end
+
+    # @frozen
+    #: () -> Addrinfo?
+    def addr
+      @addr
+    end
+
+    # @frozen
+    #: () -> Addrinfo?
+    def netmask
+      @netmask
+    end
+
+    # @frozen
+    #: () -> Addrinfo?
+    def broadaddr
+      @broadaddr
+    end
+
+    # @frozen
+    #: () -> Addrinfo?
+    def dstaddr
+      @dstaddr
+    end
+
+    # @frozen
+    #: () -> String
+    def inspect
+      ret = +"#<#{self.class} #{@name}"
+      if @flags != 0
+        rem = @flags
+        sep = " "
+        %w[
+          UP BROADCAST DEBUG LOOPBACK POINTOPOINT RUNNING NOARP PROMISC
+          NOTRAILERS ALLMULTI SIMPLEX MASTER SLAVE MULTICAST PORTSEL
+          AUTOMEDIA DYNAMIC LOWER_UP DORMANT ECHO
+        ].each do |fname|
+          cname = :"IFF_#{fname}"
+          next unless Socket::Constants.const_defined?(cname, false)
+          bit = Socket::Constants.const_get(cname, false)
+          if (rem & bit) != 0
+            ret << sep << fname
+            rem &= ~bit
+            sep = ","
+          end
+        end
+        ret << sep << sprintf("0x%x", rem) if rem != 0
+      end
+      ret << " " << @addr.inspect_sockaddr if @addr
+      ret << " netmask=" << @netmask.inspect_sockaddr if @netmask
+      ret << " broadcast=" << @broadaddr.inspect_sockaddr if @broadaddr
+      ret << " dstaddr=" << @dstaddr.inspect_sockaddr if @dstaddr
+      ret << ">"
+      ret
+    end
+  end
+
+  class UDPSource
+    # @frozen
+    #: (Addrinfo, Addrinfo) { (String) -> untyped } -> void
+    def initialize remote_address, local_address, &reply_proc
+      @remote_address = remote_address
+      @local_address = local_address
+      @reply_proc = reply_proc
+    end
+
+    # @frozen
+    #: () -> Addrinfo
+    def remote_address
+      @remote_address
+    end
+
+    # @frozen
+    #: () -> Addrinfo
+    def local_address
+      @local_address
+    end
+
+    # @frozen
+    #: (String) -> untyped
+    def reply msg
+      @reply_proc.call(msg)
+    end
+
+    # @frozen
+    #: () -> String
+    def inspect
+      "#<#{self.class}: #{@remote_address.inspect_sockaddr} to #{@local_address.inspect_sockaddr}>"
+    end
+  end
 
   class Option
     INT_SIZE = [0].pack("i").bytesize
@@ -865,9 +1044,10 @@ class Socket < BasicSocket
   end
 
   # @frozen
-  #: ((Integer | String | nil), String?) -> String
+  #: ((Integer | String | nil), (String | Integer | nil)) -> String
   def self.pack_sockaddr_in port, host
-    Primitive.rb_socket_pack_sockaddr_in port, host
+    lookup = Socket.__send__(:const_get, :ConstLookup)
+    Primitive.rb_socket_pack_sockaddr_in lookup.coerce_service(port), lookup.coerce_host(host)
   end
 
   class << self
@@ -875,15 +1055,16 @@ class Socket < BasicSocket
   end
 
   # @frozen
-  #: (String) -> [Integer, String]
+  #: ((String | Addrinfo)) -> [Integer, String]
   def self.unpack_sockaddr_in sockaddr
-    Primitive.rb_socket_unpack_sockaddr_in sockaddr
+    sa = Addrinfo === sockaddr ? sockaddr.to_sockaddr : Primitive.coerce_to(sockaddr, :str)
+    Primitive.rb_socket_unpack_sockaddr_in sa
   end
 
   # @frozen
   #: (String) -> String
   def self.pack_sockaddr_un path
-    Primitive.rb_socket_pack_sockaddr_un path
+    Primitive.rb_socket_pack_sockaddr_un Primitive.coerce_to(path, :str)
   end
 
   class << self
@@ -891,15 +1072,16 @@ class Socket < BasicSocket
   end
 
   # @frozen
-  #: (String) -> String
+  #: ((String | Addrinfo)) -> String
   def self.unpack_sockaddr_un sockaddr
-    Primitive.rb_socket_unpack_sockaddr_un sockaddr
+    sa = Addrinfo === sockaddr ? sockaddr.to_sockaddr : Primitive.coerce_to(sockaddr, :str)
+    Primitive.rb_socket_unpack_sockaddr_un sa
   end
 
   # @frozen
   #: ((String | Addrinfo)) -> Integer
   def bind sockaddr
-    sa = Addrinfo === sockaddr ? sockaddr.to_sockaddr : sockaddr
+    sa = Addrinfo === sockaddr ? sockaddr.to_sockaddr : Primitive.coerce_to(sockaddr, :str)
     Primitive.rb_socket_bind self, sa
   end
 
@@ -910,28 +1092,54 @@ class Socket < BasicSocket
   end
 
   # @frozen
-  #: () -> Socket
+  #: () -> [Socket, Addrinfo]
   def accept
-    Primitive.rb_socket_accept self, Socket
+    sock, sa = Primitive.rb_socket_accept self, Socket, 1
+    [sock, wrap_peer_addrinfo(sa)]
   end
 
   # @frozen
-  #: (?exception: bool) -> (Socket | Symbol)
+  #: (?exception: bool) -> ([Socket, Addrinfo] | Symbol)
   def accept_nonblock exception: true
-    Primitive.rb_socket_accept_nonblock self, Socket, exception
+    res = Primitive.rb_socket_accept_nonblock self, Socket, 1, exception
+    return res if res == :wait_readable
+    [res[0], wrap_peer_addrinfo(res[1])]
+  end
+
+  # @frozen
+  #: () -> [Integer, Addrinfo]
+  def sysaccept
+    fd, sa = Primitive.rb_socket_accept self, Socket, 2
+    [fd, wrap_peer_addrinfo(sa)]
+  end
+
+  # @frozen
+  #: (Integer, ?Integer) -> [String, Addrinfo]?
+  def recvfrom maxlen, flags = 0
+    res = Primitive.rb_socket_recv self, maxlen, flags, 2, nil
+    return nil if res.nil?
+    [res[0], wrap_peer_addrinfo(res[1])]
+  end
+
+  # @frozen
+  #: (Integer, ?Integer, ?String?, ?exception: bool) -> ([String, Addrinfo] | Symbol | nil)
+  def recvfrom_nonblock maxlen, flags = 0, outbuf = nil, exception: true
+    res = Primitive.rb_socket_recv_nonblock self, maxlen, flags, 2, outbuf, exception
+    return res if res.nil? || res == :wait_readable
+    [res[0], wrap_peer_addrinfo(res[1])]
   end
 
   # @frozen
   #: ((String | Addrinfo)) -> Integer
   def connect sockaddr
-    sa = Addrinfo === sockaddr ? sockaddr.to_sockaddr : sockaddr
+    sa = Addrinfo === sockaddr ? sockaddr.to_sockaddr : Primitive.coerce_to(sockaddr, :str)
     Primitive.rb_socket_connect self, sa
   end
 
   # @frozen
   #: ((String | Addrinfo), ?exception: bool) -> (Integer | Symbol)
   def connect_nonblock sockaddr, exception: true
-    sa = Addrinfo === sockaddr ? sockaddr.to_sockaddr : sockaddr
+    sa = Addrinfo === sockaddr ? sockaddr.to_sockaddr : Primitive.coerce_to(sockaddr, :str)
     Primitive.rb_socket_connect_nonblock self, sa, exception
   end
 
@@ -951,22 +1159,218 @@ class Socket < BasicSocket
   end
 
   # @frozen
-  #: (String | nil, String | Integer) -> Array[Socket]
-  def self.tcp_server_sockets host, port
-    ais = Addrinfo.getaddrinfo(host, port, nil, SOCK_STREAM, 0, nil)
-    sockets = []
-    begin
-      ais.each do |ai|
-        s = new(ai.afamily, ai.socktype, ai.protocol)
-        sockets << s
-        s.setsockopt(SOL_SOCKET, SO_REUSEADDR, 1)
-        s.bind(ai.to_sockaddr)
-        s.listen(SOMAXCONN)
+  #: (untyped, untyped, ?untyped, ?untyped, ?untyped, ?untyped, ?untyped) -> Array[Array[untyped]]
+  def self.getaddrinfo host, service, family = nil, socktype = nil, protocol = nil, flags = nil, reverse_lookup = nil
+    lookup = Socket.__send__(:const_get, :ConstLookup)
+    h = lookup.coerce_host(host)
+    s = lookup.coerce_service(service)
+    fam = family.nil? ? nil : lookup.family_arg(family)
+    stype = socktype.nil? ? nil : lookup.socktype_arg(socktype)
+    proto = protocol.nil? ? nil : Primitive.coerce_to(protocol, :int)
+    fl = flags.nil? ? nil : Primitive.coerce_to(flags, :int)
+    norev = lookup.norevlookup_arg(reverse_lookup, BasicSocket.do_not_reverse_lookup)
+
+    entries = Primitive.rb_socket_getaddrinfo(self, h, s, fam, stype, proto, fl, false)
+    entries.map do |entry|
+      af, st, pr, sa, canonname = entry
+      ip, port_s = Primitive.rb_socket_getnameinfo(sa, Socket::NI_NUMERICHOST | Socket::NI_NUMERICSERV)
+      hostname = if canonname
+        canonname
+      elsif norev
+        ip
+      else
+        begin
+          Primitive.rb_socket_getnameinfo(sa, Socket::NI_NUMERICSERV)[0]
+        rescue SocketError
+          ip
+        end
       end
-    rescue Exception
-      sockets.each(&:close)
-      raise
+      af_name = lookup.afamily_name(af) || "AF_UNKNOWN"
+      [af_name, port_s.to_i, hostname, ip, af, st, pr]
     end
+  end
+
+  # @frozen
+  #: (untyped, ?Integer?) -> [String, String]
+  def self.getnameinfo sockaddr, flags = 0
+    fl = flags.nil? ? 0 : Primitive.coerce_to(flags, :int)
+    if Addrinfo === sockaddr
+      return Primitive.rb_socket_getnameinfo(sockaddr.to_sockaddr, fl)
+    elsif Primitive.rb_builtin_is_string(sockaddr) || Primitive.rb_respond_to(sockaddr, :to_str)
+      sa = Primitive.coerce_to(sockaddr, :str)
+      return Primitive.rb_socket_getnameinfo(sa, fl)
+    elsif Array === sockaddr || Primitive.rb_respond_to(sockaddr, :to_ary)
+      ary = Array === sockaddr ? sockaddr : sockaddr.to_ary
+      if ary.length == 3
+        af = ary[0]
+        port = ary[1]
+        host = ary[2]
+        ai_flags = 0
+      elsif ary.length >= 4
+        af = ary[0]
+        port = ary[1]
+        if ary[3].nil?
+          host = ary[2]
+          ai_flags = 0
+        else
+          host = ary[3]
+          ai_flags = Socket::AI_NUMERICHOST
+        end
+      else
+        raise ArgumentError, "array size should be 3 or 4, #{ary.length} given"
+      end
+      lookup = Socket.__send__(:const_get, :ConstLookup)
+      fam = af.nil? ? Socket::PF_UNSPEC : lookup.family_arg(af)
+      stype = (fl & Socket::NI_DGRAM) != 0 ? Socket::SOCK_DGRAM : Socket::SOCK_STREAM
+      entries = Primitive.rb_socket_getaddrinfo(self, lookup.coerce_host(host), lookup.coerce_service(port), fam, stype, 0, ai_flags, false)
+      first = Primitive.rb_socket_getnameinfo(entries[0][3], fl)
+      i = 1
+      while i < entries.length
+        other = Primitive.rb_socket_getnameinfo(entries[i][3], fl)
+        if other[0] != first[0] || other[1] != first[1]
+          raise SocketError, "sockaddr resolved to multiple nodename"
+        end
+        i += 1
+      end
+      first
+    else
+      raise TypeError, "expecting String or Array"
+    end
+  end
+
+  # @frozen
+  #: (untyped, ?untyped) -> Integer
+  def self.getservbyname service, proto = "tcp"
+    s = Primitive.coerce_to(service, :str)
+    p = proto.nil? ? nil : Primitive.coerce_to(proto, :str)
+    Primitive.rb_socket_getservbyname s, p
+  end
+
+  # @frozen
+  #: (untyped, ?untyped) -> String
+  def self.getservbyport port, proto = "tcp"
+    pt = Primitive.coerce_to(port, :int)
+    p = proto.nil? ? nil : Primitive.coerce_to(proto, :str)
+    Primitive.rb_socket_getservbyport pt, p
+  end
+
+  # @frozen
+  #: () -> Array[Socket::Ifaddr]
+  def self.getifaddrs
+    Primitive.rb_socket_getifaddrs.map do |entry|
+      name, ifindex, flags, addr_sa, netmask_sa, broadaddr_sa, dstaddr_sa = entry
+      addr = addr_sa ? wrap_ifaddr_sa(addr_sa) : nil
+      netmask = netmask_sa ? wrap_ifaddr_sa(netmask_sa) : nil
+      broadaddr = broadaddr_sa ? wrap_ifaddr_sa(broadaddr_sa) : nil
+      dstaddr = dstaddr_sa ? wrap_ifaddr_sa(dstaddr_sa) : nil
+      Ifaddr.__send__(:new, name, ifindex, flags, addr, netmask, broadaddr, dstaddr)
+    end
+  end
+
+  # @frozen
+  #: () -> Array[Addrinfo]
+  def self.ip_address_list
+    list = []
+    getifaddrs.each do |ifa|
+      a = ifa.addr
+      list << a if a && a.ip?
+    end
+    list
+  end
+
+  @@tcp_fast_fallback = true
+
+  # @frozen
+  #: () -> bool
+  def self.tcp_fast_fallback
+    @@tcp_fast_fallback
+  end
+
+  # @frozen
+  #: (bool) -> bool
+  def self.tcp_fast_fallback= val
+    @@tcp_fast_fallback = !!val
+  end
+
+  # @frozen
+  #: (untyped, untyped, ?untyped, ?untyped, ?connect_timeout: Numeric?, ?resolv_timeout: Numeric?, ?open_timeout: Numeric?, ?fast_fallback: bool) ?{ (Socket) -> untyped } -> untyped
+  def self.tcp host, port, local_host = nil, local_port = nil, connect_timeout: nil, resolv_timeout: nil, open_timeout: nil, fast_fallback: tcp_fast_fallback
+    if open_timeout && (connect_timeout || resolv_timeout)
+      raise ArgumentError, "Cannot specify open_timeout along with connect_timeout or resolv_timeout"
+    end
+
+    last_error = nil
+    ret = nil
+    local_addr_list = nil
+    if !local_host.nil? || !local_port.nil?
+      local_addr_list = Addrinfo.getaddrinfo(local_host, local_port, nil, :STREAM, nil, timeout: open_timeout || resolv_timeout)
+    end
+
+    starts_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    Addrinfo.foreach(host, port, nil, :STREAM, timeout: open_timeout || resolv_timeout) do |ai|
+      if local_addr_list
+        local_addr = local_addr_list.find { |local_ai| local_ai.afamily == ai.afamily }
+        next unless local_addr
+      else
+        local_addr = nil
+      end
+      begin
+        timeout = if open_timeout
+          t = open_timeout - (Process.clock_gettime(Process::CLOCK_MONOTONIC) - starts_at)
+          t < 0 ? 0 : t
+        else
+          connect_timeout
+        end
+        sock = local_addr ? ai.connect_from(local_addr, timeout: timeout) : ai.connect(timeout: timeout)
+      rescue SystemCallError => e
+        last_error = e
+        next
+      end
+      ret = sock
+      break
+    end
+
+    unless ret
+      raise last_error if last_error
+      raise SocketError, "no appropriate local address"
+    end
+
+    if block_given?
+      begin
+        yield ret
+      ensure
+        ret.close unless ret.closed?
+      end
+    else
+      ret
+    end
+  end
+
+  # @frozen
+  #: (?String?, (String | Integer)) ?{ (Array[Socket]) -> untyped } -> untyped
+  def self.tcp_server_sockets host = nil, port
+    if port == 0
+      sockets = tcp_server_sockets_port0(host)
+    else
+      last_error = nil
+      sockets = []
+      begin
+        Addrinfo.foreach(host, port, nil, :STREAM, nil, Socket::AI_PASSIVE) do |ai|
+          begin
+            s = ai.listen
+          rescue SystemCallError => e
+            last_error = e
+            next
+          end
+          sockets << s
+        end
+        raise last_error if sockets.empty?
+      rescue Exception
+        sockets.each(&:close)
+        raise
+      end
+    end
+
     if block_given?
       begin
         yield sockets
@@ -976,6 +1380,234 @@ class Socket < BasicSocket
     else
       sockets
     end
+  end
+
+  # @frozen
+  #: (*(Socket | Array[Socket])) { (Socket, Addrinfo) -> untyped } -> void
+  def self.accept_loop *sockets
+    sockets.flatten!(1)
+    raise ArgumentError, "no sockets" if sockets.empty?
+    loop do
+      readable, _, _ = IO.select(sockets)
+      readable.each do |r|
+        res = r.accept_nonblock(exception: false)
+        next if res == :wait_readable
+        yield res[0], res[1]
+      end
+    end
+  end
+
+  # @frozen
+  #: (?String?, (String | Integer)) { (Socket, Addrinfo) -> untyped } -> void
+  def self.tcp_server_loop host = nil, port, &b
+    tcp_server_sockets(host, port) do |sockets|
+      accept_loop(sockets, &b)
+    end
+  end
+
+  # @frozen
+  #: (?String?, (String | Integer)) ?{ (Array[Socket]) -> untyped } -> untyped
+  def self.udp_server_sockets host = nil, port
+    last_error = nil
+    sockets = []
+    local_addrs = Socket.ip_address_list
+
+    ip_list = []
+    Addrinfo.foreach(host, port, nil, :DGRAM, nil, Socket::AI_PASSIVE) do |ai|
+      if ai.ipv4? && ai.ip_address == "0.0.0.0"
+        local_addrs.each do |a|
+          next unless a.ipv4?
+          ip_list << Addrinfo.new(a.to_sockaddr, :INET, :DGRAM, 0)
+        end
+      elsif ai.ipv6? && ai.ip_address == "::"
+        local_addrs.each do |a|
+          next unless a.ipv6?
+          ip_list << Addrinfo.new(a.to_sockaddr, :INET6, :DGRAM, 0)
+        end
+      else
+        ip_list << ai
+      end
+    end
+    ip_list.uniq!(&:to_sockaddr)
+
+    if port == 0
+      sockets = ip_sockets_port0(ip_list, false)
+    else
+      ip_list.each do |ip|
+        ai = Addrinfo.udp(ip.ip_address, port)
+        begin
+          s = ai.bind
+        rescue SystemCallError => e
+          last_error = e
+          next
+        end
+        sockets << s
+      end
+      raise last_error if sockets.empty?
+    end
+
+    if block_given?
+      begin
+        yield sockets
+      ensure
+        sockets.each(&:close)
+      end
+    else
+      sockets
+    end
+  end
+
+  # @frozen
+  #: (Array[Socket]) { (String, Socket::UDPSource) -> untyped } -> void
+  def self.udp_server_recv sockets
+    sockets.each do |r|
+      res = r.recvfrom_nonblock(65536, 0, exception: false)
+      next if res == :wait_readable || res.nil?
+      msg, sender_addrinfo = res
+      ai = r.local_address
+      yield msg, UDPSource.new(sender_addrinfo, ai) { |reply_msg|
+        r.send(reply_msg, 0, sender_addrinfo)
+      }
+    end
+  end
+
+  # @frozen
+  #: (Array[Socket]) { (String, Socket::UDPSource) -> untyped } -> void
+  def self.udp_server_loop_on sockets, &b
+    loop do
+      readable, _, _ = IO.select(sockets)
+      udp_server_recv(readable, &b)
+    end
+  end
+
+  # @frozen
+  #: (?String?, (String | Integer)) { (String, Socket::UDPSource) -> untyped } -> void
+  def self.udp_server_loop host = nil, port, &b
+    udp_server_sockets(host, port) do |sockets|
+      udp_server_loop_on(sockets, &b)
+    end
+  end
+
+  # @frozen
+  #: (String) ?{ (Socket) -> untyped } -> untyped
+  def self.unix path
+    sock = Addrinfo.unix(path).connect
+    if block_given?
+      begin
+        yield sock
+      ensure
+        sock.close unless sock.closed?
+      end
+    else
+      sock
+    end
+  end
+
+  # @frozen
+  #: (String) ?{ (Socket) -> untyped } -> untyped
+  def self.unix_server_socket path
+    unless unix_socket_abstract_name?(path)
+      begin
+        st = File.lstat(path)
+      rescue Errno::ENOENT
+      end
+      if st && st.socket? && st.owned?
+        File.unlink(path)
+      end
+    end
+    s = Addrinfo.unix(path).listen
+    if block_given?
+      begin
+        yield s
+      ensure
+        s.close unless s.closed?
+        File.unlink(path) unless unix_socket_abstract_name?(path)
+      end
+    else
+      s
+    end
+  end
+
+  # @frozen
+  #: (String) { (Socket, Addrinfo) -> untyped } -> void
+  def self.unix_server_loop path, &b
+    unix_server_socket(path) do |serv|
+      accept_loop(serv, &b)
+    end
+  end
+
+  class << self
+    private
+
+    # @frozen
+    #: (String) -> Addrinfo
+    def wrap_ifaddr_sa sa
+      af = Primitive.rb_socket_sockaddr_info(sa)[0]
+      Addrinfo.new(sa, af, 0, 0)
+    end
+
+    # @frozen
+    #: (Array[Addrinfo], bool) -> Array[Socket]
+    def ip_sockets_port0 ai_list, reuseaddr
+      sockets = []
+      begin
+        sockets.clear
+        port = nil
+        ai_list.each do |ai|
+          begin
+            s = Socket.new(ai.pfamily, ai.socktype, ai.protocol)
+          rescue SystemCallError
+            next
+          end
+          sockets << s
+          s.ipv6only! if ai.ipv6?
+          s.setsockopt(:SOCKET, :REUSEADDR, 1) if reuseaddr
+          unless port
+            s.bind(ai)
+            port = s.local_address.ip_port
+          else
+            s.bind(ai.family_addrinfo(ai.ip_address, port))
+          end
+        end
+      rescue Errno::EADDRINUSE
+        sockets.each(&:close)
+        retry
+      rescue Exception
+        sockets.each(&:close)
+        raise
+      end
+      sockets
+    end
+
+    # @frozen
+    #: (String?) -> Array[Socket]
+    def tcp_server_sockets_port0 host
+      ai_list = Addrinfo.getaddrinfo(host, 0, nil, :STREAM, nil, Socket::AI_PASSIVE)
+      sockets = ip_sockets_port0(ai_list, true)
+      begin
+        sockets.each { |s| s.listen(Socket::SOMAXCONN) }
+      rescue Exception
+        sockets.each(&:close)
+        raise
+      end
+      sockets
+    end
+
+    # @frozen
+    #: (String) -> bool
+    def unix_socket_abstract_name? path
+      RUBY_PLATFORM.include?("linux") && (path.empty? || path.start_with?("\0"))
+    end
+  end
+
+  private
+
+  # @frozen
+  #: (String) -> Addrinfo
+  def wrap_peer_addrinfo sa
+    af = Primitive.rb_socket_sockaddr_info(sa)[0]
+    socktype = getsockopt(Socket::SOL_SOCKET, Socket::SO_TYPE).int
+    Addrinfo.new(sa, af, socktype, 0)
   end
 end
 
@@ -1021,14 +1653,16 @@ class Addrinfo
   #: (untyped, untyped, ?untyped, ?untyped, ?untyped, ?untyped, ?timeout: Numeric?) -> Array[Addrinfo]
   def self.getaddrinfo nodename, service, family = nil, socktype = nil, protocol = nil, flags = nil, timeout: nil
     lookup = Socket.__send__(:const_get, :ConstLookup)
+    node = lookup.coerce_host(nodename)
+    serv = lookup.coerce_service(service)
     fam = family.nil? ? nil : lookup.family_arg(family)
     stype = socktype.nil? ? nil : lookup.socktype_arg(socktype)
     proto = protocol.nil? ? nil : Primitive.coerce_to(protocol, :int)
     fl = flags.nil? ? nil : Primitive.coerce_to(flags, :int)
 
-    entries = Primitive.rb_socket_getaddrinfo(self, nodename, service, fam, stype, proto, fl, false)
+    entries = Primitive.rb_socket_getaddrinfo(self, node, serv, fam, stype, proto, fl, false)
     first_sa = entries.empty? ? nil : entries[0][3]
-    iname = make_inspectname(nodename, service, first_sa)
+    iname = make_inspectname(node, serv, first_sa)
     entries.map do |entry|
       from_parts(entry[3], entry[0], entry[1], entry[2], entry[4], iname)
     end
@@ -1043,27 +1677,35 @@ class Addrinfo
   # @frozen
   #: (untyped) -> Addrinfo
   def self.ip host
-    entries = Primitive.rb_socket_getaddrinfo(self, host, nil, Socket::PF_UNSPEC, 0, 0, 0, false)
+    lookup = Socket.__send__(:const_get, :ConstLookup)
+    h = lookup.coerce_host(host)
+    entries = Primitive.rb_socket_getaddrinfo(self, h, nil, Socket::PF_UNSPEC, 0, 0, 0, false)
     entry = entries[0]
-    iname = make_inspectname(host, nil, entry[3])
+    iname = make_inspectname(h, nil, entry[3])
     from_parts(entry[3], entry[0], 0, 0, entry[4], iname)
   end
 
   # @frozen
   #: (untyped, untyped) -> Addrinfo
   def self.tcp host, port
-    entries = Primitive.rb_socket_getaddrinfo(self, host, port, Socket::PF_UNSPEC, Socket::SOCK_STREAM, Socket::IPPROTO_TCP, 0, false)
+    lookup = Socket.__send__(:const_get, :ConstLookup)
+    h = lookup.coerce_host(host)
+    p = lookup.coerce_service(port)
+    entries = Primitive.rb_socket_getaddrinfo(self, h, p, Socket::PF_UNSPEC, Socket::SOCK_STREAM, Socket::IPPROTO_TCP, 0, false)
     entry = entries[0]
-    iname = make_inspectname(host, port, entry[3])
+    iname = make_inspectname(h, p, entry[3])
     from_parts(entry[3], entry[0], entry[1], entry[2], entry[4], iname)
   end
 
   # @frozen
   #: (untyped, untyped) -> Addrinfo
   def self.udp host, port
-    entries = Primitive.rb_socket_getaddrinfo(self, host, port, Socket::PF_UNSPEC, Socket::SOCK_DGRAM, Socket::IPPROTO_UDP, 0, false)
+    lookup = Socket.__send__(:const_get, :ConstLookup)
+    h = lookup.coerce_host(host)
+    p = lookup.coerce_service(port)
+    entries = Primitive.rb_socket_getaddrinfo(self, h, p, Socket::PF_UNSPEC, Socket::SOCK_DGRAM, Socket::IPPROTO_UDP, 0, false)
     entry = entries[0]
-    iname = make_inspectname(host, port, entry[3])
+    iname = make_inspectname(h, p, entry[3])
     from_parts(entry[3], entry[0], entry[1], entry[2], entry[4], iname)
   end
 
