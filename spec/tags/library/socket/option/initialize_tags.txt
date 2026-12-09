@@ -1,9 +1,0 @@
-fails:Socket::Option#initialize using Integers returns a Socket::Option
-fails:Socket::Option#initialize using Symbols returns a Socket::Option
-fails:Socket::Option#initialize using Symbols raises when using an invalid address family
-fails:Socket::Option#initialize using Symbols raises when using an invalid level
-fails:Socket::Option#initialize using Symbols raises when using an invalid option name
-fails:Socket::Option#initialize using Strings returns a Socket::Option
-fails:Socket::Option#initialize using Strings raises when using an invalid address family
-fails:Socket::Option#initialize using Strings raises when using an invalid level
-fails:Socket::Option#initialize using Strings raises when using an invalid option name

@@ -520,7 +520,6 @@ load_error	spec/ruby/library/prime/prime_spec.rb
 load_error	spec/ruby/library/prime/succ_spec.rb
 load_error	spec/ruby/library/ripper/lex_spec.rb
 load_error	spec/ruby/library/ripper/sexp_spec.rb
-crash	spec/ruby/library/socket/basicsocket/getsockopt_spec.rb
 timeout	spec/ruby/library/socket/socket/tcp_server_loop_spec.rb
 timeout	spec/ruby/library/socket/socket/udp_server_loop_spec.rb
 timeout	spec/ruby/library/socket/udpsocket/send_spec.rb
