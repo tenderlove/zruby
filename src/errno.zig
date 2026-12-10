@@ -48,14 +48,21 @@ pub fn initialize(rt: *Runtime) !void {
 /// The `Errno` class for `errnum`, or null for a number the platform doesn't name.
 pub fn classFor(rt: *Runtime, errnum: i64) !?Value {
     if (comptime builtin.os.tag.isDarwin()) {
-        if (errnum == 45) return rt.mErrno.cast(RClass).constGet(try rt.intern("ENOTSUP"));
-        if (errnum == 102) return rt.mErrno.cast(RClass).constGet(try rt.intern("EOPNOTSUPP"));
+        if (errnum == 45) {
+            const id = try rt.intern("ENOTSUP");
+            return rt.mErrno.cast(RClass).constGet(id);
+        }
+        if (errnum == 102) {
+            const id = try rt.intern("EOPNOTSUPP");
+            return rt.mErrno.cast(RClass).constGet(id);
+        }
     }
     const e = std.enums.fromInt(E, errnum) orelse return null;
     const tag = std.enums.tagName(E, e) orelse return null;
     var buf: [64]u8 = undefined;
     const name = if (e == .SUCCESS) "NOERROR" else std.fmt.bufPrint(&buf, "E{s}", .{tag}) catch return null;
-    return rt.mErrno.cast(RClass).constGet(try rt.intern(name));
+    const id = try rt.intern(name);
+    return rt.mErrno.cast(RClass).constGet(id);
 }
 
 pub fn builtinErrnoClass(rt: *Runtime, errnum: Value) Error!Value {

@@ -1629,18 +1629,7 @@ class Socket < BasicSocket
   #: ((String | Addrinfo)) -> Integer
   def connect sockaddr
     sa = Addrinfo === sockaddr ? sockaddr.to_sockaddr : Primitive.coerce_to(sockaddr, :str)
-    t = timeout
-    return Primitive.rb_socket_connect(self, sa) if t.nil?
-    loop do
-      res = Primitive.rb_socket_connect_nonblock(self, sa, false)
-      return 0 if res == 0
-      if res == :wait_writable
-        raise IO::TimeoutError, "Connect timed out!" unless wait_writable(t)
-        err = getsockopt(Socket::SOL_SOCKET, Socket::SO_ERROR).int
-        raise SystemCallError.new("connect(2)", err) unless err == 0
-        return 0
-      end
-    end
+    Primitive.rb_socket_connect(self, sa)
   end
 
   # @frozen
@@ -2857,11 +2846,11 @@ class Addrinfo
           break if res == 0
           if res == :wait_writable
             unless sock.wait_writable(timeout)
-              raise Errno::ETIMEDOUT, "user specified timeout for #{ip_address}:#{ip_port}"
+              raise Errno::ETIMEDOUT, "user specified timeout for #{inspect_sockaddr}"
             end
             err = sock.getsockopt(Socket::SOL_SOCKET, Socket::SO_ERROR).int
             unless err == 0
-              raise SystemCallError.new("connect(2) for #{ip_address}:#{ip_port}", err)
+              raise SystemCallError.new("connect(2) for #{inspect_sockaddr}", err)
             end
             break
           end
@@ -2919,38 +2908,5 @@ class Addrinfo
     af, _, data, expected_len = Primitive.rb_socket_sockaddr_info(@sockaddr)
     return nil unless af == Socket::AF_INET6 && @sockaddr.bytesize == expected_len && data && data.bytesize == 16
     data
-  end
-end
-
-if RUBY_PLATFORM.include?("linux") && Socket.const_defined?(:MSG_DONTWAIT)
-  class BasicSocket < IO
-    # @frozen
-    #: (Integer, ?String?, ?exception: bool) -> (String | Symbol | nil)
-    def read_nonblock maxlen, outbuf = nil, exception: true
-      len = Primitive.coerce_to(maxlen, :int)
-      raise ArgumentError, "negative length #{len} given" if len < 0
-      if len == 0
-        if outbuf
-          outbuf = Primitive.coerce_to(outbuf, :str)
-          outbuf.clear
-          return outbuf
-        end
-        return "".b
-      end
-      buf = outbuf.nil? ? nil : Primitive.coerce_to(outbuf, :str)
-      res = Primitive.rb_socket_recv_nonblock self, len, Socket::MSG_DONTWAIT, 0, buf, exception
-      if res.nil?
-        return nil unless exception
-        raise EOFError, "end of file reached"
-      end
-      res
-    end
-
-    # @frozen
-    #: (untyped, ?exception: bool) -> (Integer | Symbol)
-    def write_nonblock buf, exception: true
-      s = Primitive.rb_builtin_is_string(buf) ? buf : buf.to_s
-      Primitive.rb_socket_sendmsg self, s, Socket::MSG_DONTWAIT, nil, nil, false, exception
-    end
   end
 end
