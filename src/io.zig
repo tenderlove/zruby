@@ -2617,6 +2617,17 @@ pub fn builtinIoForFd(rt: *Runtime, klass: Value, fd_or_io: Value, mode_arg: Val
     return io_v;
 }
 
+/// A stdio redirect source that is itself 0-2 (but not `target`) is replaced by
+/// a close-on-exec copy above 2, recorded in `copy` for the caller to close.
+fn copyStdioSource(fd: ?i32, target: i32, copy: *i32) ?i32 {
+    const src = fd orelse return null;
+    if (src > 2 or src == target) return src;
+    const dup = std.c.fcntl(src, std.c.F.DUPFD_CLOEXEC, @as(c_int, 3));
+    if (dup < 0) return src;
+    copy.* = dup;
+    return dup;
+}
+
 pub fn builtinIoPopen(
     rt: *Runtime,
     klass: Value,
@@ -2733,7 +2744,7 @@ pub fn builtinIoPopen(
         err_slot = slots[2];
     }
     const err_to_out = err_slot == Value.qtrue;
-    const err_fd: ?i32 = if (err_slot.isFixnum()) @intCast(err_slot.toInt()) else null;
+    var err_fd: ?i32 = if (err_slot.isFixnum()) @intCast(err_slot.toInt()) else null;
     // Our pipes are nonblocking, which most children don't expect on stdio.
     for ([_]?i32{ in_fd, out_fd, err_fd }) |maybe_fd| {
         const fd = maybe_fd orelse continue;
@@ -2743,6 +2754,15 @@ pub fn builtinIoPopen(
         const nonblock: c_int = @bitCast(std.c.O{ .NONBLOCK = true });
         if (fl & nonblock != 0) _ = std.c.fcntl(fd, std.c.F.SETFL, fl & ~nonblock);
     }
+    // Stdio sources are copied above 2 first, so crossed redirects like
+    // `in: :out, out: :in` don't read a descriptor an earlier dup2 replaced.
+    var src_copies: [3]i32 = .{ -1, -1, -1 };
+    defer for (src_copies) |c| {
+        if (c >= 0) _ = std.c.close(c);
+    };
+    in_fd = copyStdioSource(in_fd, 0, &src_copies[0]);
+    out_fd = copyStdioSource(out_fd, 1, &src_copies[1]);
+    err_fd = copyStdioSource(err_fd, 2, &src_copies[2]);
     const in_io: std.process.SpawnOptions.StdIo = if (writable) .{ .file = child_file } else if (in_fd) |fd| .{ .file = .{ .handle = fd, .flags = .{ .nonblocking = false } } } else .inherit;
     const out_io: std.process.SpawnOptions.StdIo = if (readable) .{ .file = child_file } else if (out_fd) |fd| .{ .file = .{ .handle = fd, .flags = .{ .nonblocking = false } } } else .inherit;
     const err_io: std.process.SpawnOptions.StdIo = if (err_fd) |efd|
@@ -2759,6 +2779,17 @@ pub fn builtinIoPopen(
             const rc = std.c.chdir(@ptrCast(&pathbuf));
             if (rc < 0) return errno.raise(rt, std.c.errno(rc), "chdir", dir);
         }
+        // If the exec fails we return to Ruby, so put our own stdio back.
+        const redirected = [3]bool{ in_fd != null, out_fd != null, err_to_out or err_fd != null };
+        var saved: [3]i32 = .{ -1, -1, -1 };
+        for (redirected, 0..) |r, i| {
+            if (r) saved[i] = std.c.fcntl(@intCast(i), std.c.F.DUPFD_CLOEXEC, @as(c_int, 3));
+        }
+        errdefer for (saved, 0..) |fd, i| {
+            if (fd < 0) continue;
+            _ = std.c.dup2(fd, @intCast(i));
+            _ = std.c.close(fd);
+        };
         if (in_fd) |fd| _ = std.c.dup2(fd, 0);
         if (out_fd) |fd| _ = std.c.dup2(fd, 1);
         if (err_to_out) _ = std.c.dup2(1, 2);

@@ -8,8 +8,6 @@ fails:Process.spawn joins the specified process group if pgroup: pgid
 fails:Process.spawn raises an ArgumentError if given a negative :pgroup option
 fails:Process.spawn raises a TypeError if given a symbol as :pgroup option
 fails:Process.spawn sets the umask if given the :umask option
-fails:Process.spawn redirects to the wrapped IO using wrapped_io.to_io if out: wrapped_io
-fails:Process.spawn redirects both STDERR and STDOUT at the time to the given name
 fails:Process.spawn closes STDERR in the child if :err => :close
 fails:Process.spawn redirects non-default file descriptor to itself
 fails:Process.spawn raises an ArgumentError if passed env or options but no command arguments
