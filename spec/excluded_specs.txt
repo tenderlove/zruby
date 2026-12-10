@@ -483,17 +483,6 @@ load_error	spec/ruby/library/observer/count_observers_spec.rb
 load_error	spec/ruby/library/observer/delete_observer_spec.rb
 load_error	spec/ruby/library/observer/delete_observers_spec.rb
 load_error	spec/ruby/library/observer/notify_observers_spec.rb
-load_error	spec/ruby/library/open3/capture2_spec.rb
-load_error	spec/ruby/library/open3/capture2e_spec.rb
-load_error	spec/ruby/library/open3/capture3_spec.rb
-load_error	spec/ruby/library/open3/pipeline_r_spec.rb
-load_error	spec/ruby/library/open3/pipeline_rw_spec.rb
-load_error	spec/ruby/library/open3/pipeline_spec.rb
-load_error	spec/ruby/library/open3/pipeline_start_spec.rb
-load_error	spec/ruby/library/open3/pipeline_w_spec.rb
-load_error	spec/ruby/library/open3/popen2_spec.rb
-load_error	spec/ruby/library/open3/popen2e_spec.rb
-load_error	spec/ruby/library/open3/popen3_spec.rb
 load_error	spec/ruby/library/openstruct/delete_field_spec.rb
 load_error	spec/ruby/library/openstruct/element_reference_spec.rb
 load_error	spec/ruby/library/openstruct/element_set_spec.rb

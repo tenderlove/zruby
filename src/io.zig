@@ -2536,6 +2536,9 @@ pub fn builtinIoPipe(rt: *Runtime) Error!Value {
         _ = std.c.close(fds[1]);
         return rt.raiseWith(rt.eIOError, "could not set O_NONBLOCK on pipe");
     };
+    // Like CRuby, children only get the ends they're explicitly handed.
+    _ = std.c.fcntl(fds[0], std.c.F.SETFD, @as(c_int, std.posix.FD_CLOEXEC));
+    _ = std.c.fcntl(fds[1], std.c.F.SETFD, @as(c_int, std.posix.FD_CLOEXEC));
 
     const ary = try rt.newArray(2);
     const a = ary.cast(RArray);
@@ -2622,7 +2625,7 @@ pub fn builtinIoPopen(
     env_arg: Value,
     mode_arg: Value,
     chdir_arg: Value,
-    err_to_out_arg: Value,
+    redirect_arg: Value,
     unsetenv_arg: Value,
 ) Error!Value {
     // A nil mode runs the child on our stdio with no pipe and returns its pid;
@@ -2716,8 +2719,38 @@ pub fn builtinIoPopen(
     defer if (chdir_copy) |c| rt.mem.free(c);
     const cwd_opt: std.process.Child.Cwd = if (chdir_copy) |dir| .{ .path = dir } else .inherit;
     const child_file: std.Io.File = .{ .handle = child_fd, .flags = .{ .nonblocking = false } };
-    const err_to_out = err_to_out_arg == Value.qtrue;
-    const err_fd: ?i32 = if (err_to_out_arg.isFixnum()) @intCast(err_to_out_arg.toInt()) else null;
+    // `redirect_arg` is either the stderr redirect alone (true for the child's
+    // stdout, or an fd), or an `[in, out, err]` array of fds or nils, where err
+    // may also be true.
+    var in_fd: ?i32 = null;
+    var out_fd: ?i32 = null;
+    var err_slot = redirect_arg;
+    if (redirect_arg.isArray()) {
+        const slots = redirect_arg.cast(RArray).slice();
+        if (slots.len != 3) return rt.raiseWith(rt.eArgumentError, "bad redirect list");
+        if (slots[0].isFixnum()) in_fd = @intCast(slots[0].toInt());
+        if (slots[1].isFixnum()) out_fd = @intCast(slots[1].toInt());
+        err_slot = slots[2];
+    }
+    const err_to_out = err_slot == Value.qtrue;
+    const err_fd: ?i32 = if (err_slot.isFixnum()) @intCast(err_slot.toInt()) else null;
+    // Our pipes are nonblocking, which most children don't expect on stdio.
+    for ([_]?i32{ in_fd, out_fd, err_fd }) |maybe_fd| {
+        const fd = maybe_fd orelse continue;
+        if (fd <= 2) continue;
+        const fl = std.c.fcntl(fd, std.c.F.GETFL);
+        if (fl < 0) return errno.raise(rt, std.c.errno(fl), null, null);
+        const nonblock: c_int = @bitCast(std.c.O{ .NONBLOCK = true });
+        if (fl & nonblock != 0) _ = std.c.fcntl(fd, std.c.F.SETFL, fl & ~nonblock);
+    }
+    const in_io: std.process.SpawnOptions.StdIo = if (writable) .{ .file = child_file } else if (in_fd) |fd| .{ .file = .{ .handle = fd, .flags = .{ .nonblocking = false } } } else .inherit;
+    const out_io: std.process.SpawnOptions.StdIo = if (readable) .{ .file = child_file } else if (out_fd) |fd| .{ .file = .{ .handle = fd, .flags = .{ .nonblocking = false } } } else .inherit;
+    const err_io: std.process.SpawnOptions.StdIo = if (err_fd) |efd|
+        .{ .file = .{ .handle = efd, .flags = .{ .nonblocking = false } } }
+    else if (err_to_out)
+        .{ .file = if (readable) child_file else if (out_fd) |fd| .{ .handle = fd, .flags = .{ .nonblocking = false } } else std.Io.File.stdout() }
+    else
+        .inherit;
 
     if (is_exec) {
         if (chdir_copy) |dir| {
@@ -2726,6 +2759,8 @@ pub fn builtinIoPopen(
             const rc = std.c.chdir(@ptrCast(&pathbuf));
             if (rc < 0) return errno.raise(rt, std.c.errno(rc), "chdir", dir);
         }
+        if (in_fd) |fd| _ = std.c.dup2(fd, 0);
+        if (out_fd) |fd| _ = std.c.dup2(fd, 1);
         if (err_to_out) _ = std.c.dup2(1, 2);
         if (err_fd) |efd| _ = std.c.dup2(efd, 2);
         rt.lockEnv();
@@ -2781,9 +2816,9 @@ pub fn builtinIoPopen(
                 .argv = argv,
                 .cwd = cwd_opt,
                 .environ_map = if (has_custom_env) &env_map else &rt.shared.environ_map,
-                .stdin = if (writable) .{ .file = child_file } else .inherit,
-                .stdout = if (readable) .{ .file = child_file } else .inherit,
-                .stderr = if (err_fd) |efd| .{ .file = .{ .handle = efd, .flags = .{ .nonblocking = false } } } else if (err_to_out) .{ .file = if (readable) child_file else std.Io.File.stdout() } else .inherit,
+                .stdin = in_io,
+                .stdout = out_io,
+                .stderr = err_io,
             }) catch |err| switch (err) {
                 error.InvalidExe => if (!exe_h.get().isString()) blk: {
                     const sh_argv = try rt.mem.alloc([]const u8, argv.len + 1);
@@ -2795,9 +2830,9 @@ pub fn builtinIoPopen(
                         .argv = sh_argv,
                         .cwd = cwd_opt,
                         .environ_map = if (has_custom_env) &env_map else &rt.shared.environ_map,
-                        .stdin = if (writable) .{ .file = child_file } else .inherit,
-                        .stdout = if (readable) .{ .file = child_file } else .inherit,
-                        .stderr = if (err_fd) |efd| .{ .file = .{ .handle = efd, .flags = .{ .nonblocking = false } } } else if (err_to_out) .{ .file = if (readable) child_file else std.Io.File.stdout() } else .inherit,
+                        .stdin = in_io,
+                        .stdout = out_io,
+                        .stderr = err_io,
                     }) catch |sh_err| return switch (sh_err) {
                         error.FileNotFound => errno.raise(rt, .NOENT, null, argv[0]),
                         error.AccessDenied => errno.raise(rt, .ACCES, null, argv[0]),
