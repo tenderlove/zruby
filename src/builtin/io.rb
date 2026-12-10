@@ -28,6 +28,9 @@ class IO
     include WaitWritable
   end
 
+  class TimeoutError < IOError
+  end
+
   # @frozen
   #: (Integer, ?(String | Integer | nil), **untyped) -> self
   def initialize fd, mode = (mode_omitted = true; nil), **opts
@@ -793,6 +796,19 @@ class IO
   end
 
   # @frozen
+  #: () -> Numeric?
+  def timeout
+    @timeout
+  end
+
+  # @frozen
+  #: (Numeric?) -> Numeric?
+  def timeout= duration
+    Primitive.rb_builtin_io_set_timeout(self, duration)
+    @timeout = duration
+  end
+
+  # @frozen
   #: () -> bool
   def autoclose?
     Primitive.rb_builtin_io_autoclose_p(self)
@@ -1022,6 +1038,7 @@ class IO
     copy = Primitive.rb_builtin_io_dup self
     copy.sync = sync
     copy.instance_variable_set(:@path, @path) if @path
+    copy.instance_variable_set(:@timeout, @timeout) if @timeout
     copy
   end
 

@@ -1,3 +1,0 @@
-fails:Addrinfo#ipv6_linklocal? returns true for a link-local address
-fails:Addrinfo#ipv6_linklocal? returns false for a regular address
-fails:Addrinfo#ipv6_linklocal? returns false for an IPv4 address

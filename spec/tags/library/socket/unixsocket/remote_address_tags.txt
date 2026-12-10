@@ -1,6 +1,0 @@
-fails:UNIXSocket#remote_address returns an Addrinfo
-fails:UNIXSocket#remote_address the returned Addrinfo uses AF_UNIX as the address family
-fails:UNIXSocket#remote_address the returned Addrinfo uses PF_UNIX as the protocol family
-fails:UNIXSocket#remote_address the returned Addrinfo uses SOCK_STREAM as the socket type
-fails:UNIXSocket#remote_address the returned Addrinfo uses the correct socket path
-fails:UNIXSocket#remote_address the returned Addrinfo uses 0 as the protocol

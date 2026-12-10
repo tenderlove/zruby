@@ -1,6 +1,0 @@
-fails:Socket.ip_address_list returns an Array
-fails:Socket.ip_address_list the returned Array is not empty
-fails:Socket.ip_address_list the returned Array contains Addrinfo objects
-fails:Socket.ip_address_list each returned Addrinfo has a non-empty IP address
-fails:Socket.ip_address_list each returned Addrinfo has an address family
-fails:Socket.ip_address_list each returned Addrinfo uses 0 as the port number

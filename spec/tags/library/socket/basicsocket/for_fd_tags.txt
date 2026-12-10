@@ -1,1 +1,0 @@
-fails:BasicSocket.for_fd sets the socket into binary mode

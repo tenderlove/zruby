@@ -1,3 +1,0 @@
-fails:Socket.unix when no block is given returns a Socket
-fails:Socket.unix when a block is given yields a Socket
-fails:Socket.unix when a block is given closes the Socket when the block returns

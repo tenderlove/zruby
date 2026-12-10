@@ -1,6 +1,0 @@
-fails:Addrinfo#connect using IPv4 returns a Socket when no block is given
-fails:Addrinfo#connect using IPv4 yields a Socket when a block is given
-fails:Addrinfo#connect using IPv4 accepts a Hash of options
-fails:Addrinfo#connect using IPv6 returns a Socket when no block is given
-fails:Addrinfo#connect using IPv6 yields a Socket when a block is given
-fails:Addrinfo#connect using IPv6 accepts a Hash of options

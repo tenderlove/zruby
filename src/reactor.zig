@@ -113,6 +113,7 @@ pub const Reactor = struct {
         if (!existing) {
             if (!try self.backend.arm(fd, wants, ts, mem)) return false;
         }
+        errdefer if (!existing) self.backend.disarmFd(fd, wants, ts);
         try self.addWaiter(mem, fd, wants, ts);
 
         ts.waiting_fd = fd;
@@ -158,7 +159,11 @@ pub const Reactor = struct {
     fn rollbackWatches(self: *Reactor, mem: std.mem.Allocator, ts: *ThreadState, watches: []const Watch) void {
         for (watches) |w| {
             if (self.removeWaiter(mem, w.fd, w.wants, ts)) |other| {
-                _ = self.backend.arm(w.fd, w.wants, other, mem) catch false;
+                const ok = self.backend.arm(w.fd, w.wants, other, mem) catch false;
+                if (!ok) {
+                    self.backend.disarmFd(w.fd, w.wants, ts);
+                    self.wakeKey(mem, w.fd, w.wants);
+                }
             } else {
                 self.backend.disarmFd(w.fd, w.wants, ts);
             }
@@ -206,7 +211,10 @@ pub const Reactor = struct {
             for (list.items) |w| {
                 if (self.removeWaiter(mem, w.fd, w.wants, ts)) |other| {
                     const ok = self.backend.arm(w.fd, w.wants, other, mem) catch false;
-                    if (!ok) self.backend.disarmFd(w.fd, w.wants, ts);
+                    if (!ok) {
+                        self.backend.disarmFd(w.fd, w.wants, ts);
+                        self.wakeKey(mem, w.fd, w.wants);
+                    }
                 } else {
                     self.backend.disarmFd(w.fd, w.wants, ts);
                 }

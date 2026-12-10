@@ -1,3 +1,0 @@
-fails:Socket#initialize sets the do_not_reverse_lookup option
-fails:Socket#initialize sets basic IO accessors
-fails:Socket#initialize sets the socket to binary mode

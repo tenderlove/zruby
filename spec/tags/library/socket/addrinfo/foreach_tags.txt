@@ -1,1 +1,0 @@
-fails:Addrinfo.foreach yields Addrinfo instances to the supplied block
