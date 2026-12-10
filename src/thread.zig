@@ -2146,6 +2146,11 @@ test "Process.waitpid(-1) runs on blocking pool without stalling other green thr
     defer vm.deinit(mem);
 
     const out = try vm.evalString(mem,
+        \\# Drain any unreaped children left by earlier tests in this process
+        \\# (e.g. Zig's processSpawnPosix on Linux does not reap a failed exec child).
+        \\loop do
+        \\  break unless (Process.waitpid(-1, Process::WNOHANG) rescue nil)
+        \\end
         \\r, w = IO.pipe
         \\pid = Process.fork do
         \\  w.close
