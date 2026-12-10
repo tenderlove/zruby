@@ -86,6 +86,7 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_io_console_flush", io_console.builtinFlush, .top),
     Builtin.of("rb_io_console_ttyname", io_console.builtinTtyname, .initMany(&.{ .string, .nil })),
     Builtin.of("rb_builtin_io_set_nonblock", io.builtinIoSetNonblock, .top),
+    Builtin.of("rb_builtin_io_set_timeout", io.builtinIoSetTimeout, .top),
     Builtin.of("rb_builtin_io_autoclose_p", io.builtinIoAutocloseP, .initMany(&.{ .true_, .false_ })),
     Builtin.of("rb_builtin_io_set_autoclose", io.builtinIoSetAutoclose, .top),
     Builtin.of("rb_builtin_io_eof_p", io.builtinIoEofP, .initMany(&.{ .true_, .false_ })),
