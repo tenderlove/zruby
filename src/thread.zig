@@ -2167,3 +2167,65 @@ test "Process.waitpid(-1) runs on blocking pool without stalling other green thr
     );
     try testing.expectEqualStrings("[true, true]", out.cast(RString).slice());
 }
+
+test "Process.fork from a non-main thread exits cleanly and resets remote_waits" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\t1 = Thread.new do
+        \\  pid = Process.fork
+        \\  if pid.nil?
+        \\    :child_done
+        \\  else
+        \\    _, st = Process.waitpid2(pid)
+        \\    [st.exitstatus, st.termsig]
+        \\  end
+        \\end
+        \\t2 = Thread.new do
+        \\  pid = Process.fork
+        \\  if pid.nil?
+        \\    exit 42
+        \\  else
+        \\    _, st = Process.waitpid2(pid)
+        \\    [st.exitstatus, st.termsig]
+        \\  end
+        \\end
+        \\port = Ractor::Port.new
+        \\waiter = Thread.new { port.receive rescue nil }
+        \\Thread.pass
+        \\pid = Process.fork
+        \\if pid.nil?
+        \\  dead = begin
+        \\    Thread::Queue.new.pop
+        \\    false
+        \\  rescue Exception => e
+        \\    e.message.include?("Deadlock")
+        \\  end
+        \\  exit!(dead ? 0 : 1)
+        \\else
+        \\  _, st = Process.waitpid2(pid)
+        \\  port.close
+        \\  waiter.join
+        \\  [t1.value, t2.value, st.exitstatus].inspect
+        \\end
+    );
+    try testing.expectEqualStrings("[[0, nil], [42, nil], 0]", out.cast(RString).slice());
+}
+
+test "Thread#join with a huge finite timeout does not falsely trigger deadlock" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\q = Thread::Queue.new
+        \\t = Thread.new { q.pop; :done }
+        \\u = Thread.new { sleep 0.02; q.push(1) }
+        \\joined = (t.join(1 << 60) == t)
+        \\u.join
+        \\[joined, t.value].inspect
+    );
+    try testing.expectEqualStrings("[true, :done]", out.cast(RString).slice());
+}
