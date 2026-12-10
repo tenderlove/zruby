@@ -183,6 +183,21 @@ module Process
   def self.waitpid2 pid = -1, flags = 0
     wait2 pid, flags
   end
+
+  # @frozen
+  #: (Integer) -> Thread
+  def self.detach pid
+    pid = Primitive.coerce_to(pid, :long)
+    thread = Thread.new do
+      pair = Primitive.rb_process_waitpid(pid, 0)
+      Process::Status.new(pair[0], pair[1]) if pair
+    rescue Errno::ECHILD
+      nil
+    end
+    thread[:pid] = pid
+    thread.define_singleton_method(:pid) { pid }
+    thread
+  end
 end
 
 module Kernel

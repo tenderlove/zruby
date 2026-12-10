@@ -1477,39 +1477,57 @@ module Kernel
 
     unsetenv = false
     chdir = nil
-    err_to_out = false
-    opts.each do |k, v|
-      case k
-      when :unsetenv_others then unsetenv = v == true
-      when :chdir then chdir = File.path(v)
-      when :err
-        raise ArgumentError, "wrong exec redirect action" unless v == :out || v == [:child, :out]
-        err_to_out = true
-      when :close_others, :pgroup, :umask
-      else raise ArgumentError, "wrong exec option symbol: #{k}"
-      end
-    end
-
-    env_pairs = nil
-    if env
-      env_pairs = []
-      env.each do |k, v|
-        env_pairs << Primitive.coerce_to(k, :str)
-        env_pairs << (v.nil? ? nil : Primitive.coerce_to(v, :str))
-      end
-    end
-
-    $stdout.flush
-    $stderr.flush
-    if mode == :exec
-      Primitive.rb_builtin_io_popen(IO, argv, exe, env_pairs, false, chdir, err_to_out, unsetenv)
-    end
+    redirects = [nil, nil, nil]
+    opened = []
     begin
-      pid = Primitive.rb_builtin_io_popen(IO, argv, exe, env_pairs, nil, chdir, err_to_out, unsetenv)
-    rescue SystemCallError
-      raise if exception
-      $? = Process::Status.new(-1, 127 << 8)
-      return nil
+      opts.each do |k, v|
+        case k
+        when :unsetenv_others then unsetenv = v == true
+        when :chdir then chdir = File.path(v)
+        when :close_others, :pgroup, :umask
+        when :in, :out, :err, Integer, IO, Array
+          __spawn_redirect(k, v, redirects, opened)
+        else raise ArgumentError, "wrong exec option symbol: #{k}"
+        end
+      end
+      # `[:child, fd]` names the child's fd after its own redirection.
+      redirects.map!.with_index do |r, i|
+        next r unless r.is_a?(Array)
+        target = r[1]
+        raise ArgumentError, "wrong exec redirect action" if target == i
+        resolved = redirects[target]
+        raise ArgumentError, "wrong exec redirect action" if resolved.is_a?(Array)
+        resolved.nil? ? target : resolved
+      end
+      redirects = false if redirects == [nil, nil, nil]
+
+      env_pairs = nil
+      if env
+        env_pairs = []
+        env.each do |k, v|
+          k = Primitive.coerce_to(k, :str)
+          raise ArgumentError, "environment name contains a equal : #{k}" if k.include?("=")
+          raise ArgumentError, "string contains null byte" if k.include?("\0")
+          v = Primitive.coerce_to(v, :str) unless v.nil?
+          raise ArgumentError, "string contains null byte" if v&.include?("\0")
+          env_pairs << k << v
+        end
+      end
+
+      $stdout.flush
+      $stderr.flush
+      if mode == :exec
+        Primitive.rb_builtin_io_popen(IO, argv, exe, env_pairs, false, chdir, redirects, unsetenv)
+      end
+      begin
+        pid = Primitive.rb_builtin_io_popen(IO, argv, exe, env_pairs, nil, chdir, redirects, unsetenv)
+      rescue SystemCallError
+        raise if exception
+        $? = Process::Status.new(-1, 127 << 8)
+        return nil
+      end
+    ensure
+      opened.each { |f| f.close unless f.closed? }
     end
     return pid if mode == :spawn
     Process.waitpid(pid)
@@ -1519,6 +1537,71 @@ module Kernel
       raise RuntimeError, "Command failed with SIG#{Signal.signame($?.termsig)} (signal #{$?.termsig}): #{name}"
     end
     false
+  end
+
+  # Records one `spawn` redirect option into `redirects` (indexed by the
+  # child's fd) as a parent fd, or `[:child, fd]` for one of the child's own.
+  def __spawn_redirect key, val, redirects, opened
+    keys = key.is_a?(Array) ? key : [key]
+    raise ArgumentError, "wrong exec redirect symbol: #{key.inspect}" if keys.empty?
+    targets = keys.map do |t|
+      fd = __spawn_redirect_fd(t)
+      raise ArgumentError, "wrong exec redirect symbol: #{t.inspect}" if fd.nil?
+      fd
+    end
+    # Only stdio redirects are supported; our other fds are close-on-exec,
+    # so closing them in the child already happens.
+    if val != :close && (high = targets.find { |fd| fd > 2 })
+      raise NotImplementedError, "spawn redirect of fd #{high} is not supported"
+    end
+    targets = targets.select { |fd| fd <= 2 }
+    return if targets.empty?
+    # Opened once, so `[:out, :err] => path` shares one file offset. Like
+    # CRuby, a path is opened for writing only if no target is stdin.
+    src = __spawn_redirect_source(targets.include?(0) ? 0 : targets[0], val, opened)
+    targets.each { |fd| redirects[fd] = src }
+  end
+
+  def __spawn_redirect_fd v
+    case v
+    when :in then 0
+    when :out then 1
+    when :err then 2
+    when Integer
+      raise ArgumentError, "wrong exec redirect: #{v}" unless v >= 0 && v <= 0x7fff_ffff
+      v
+    when IO then v.fileno
+    else
+      io = IO.try_convert(v) if Primitive.rb_respond_to(v, :to_io)
+      io&.fileno
+    end
+  end
+
+  def __spawn_redirect_source fd, val, opened
+    if val.is_a?(Array) && val[0] == :child
+      raise ArgumentError, "wrong exec redirect action" unless val.size == 2
+      child = __spawn_redirect_fd(val[1])
+      raise ArgumentError, "wrong exec redirect action" if child.nil? || child > 2
+      return [:child, child]
+    end
+    raise NotImplementedError, "spawn redirect to :close is not supported" if val == :close
+    src = __spawn_redirect_fd(val)
+    return src unless src.nil?
+    if val.is_a?(Array)
+      path, mode, perm = val
+      mode ||= "r"
+      perm ||= 0o644
+    else
+      path = val
+      mode = fd == 0 ? "r" : "w"
+      perm = 0o644
+    end
+    unless path.is_a?(String) || Primitive.rb_respond_to(path, :to_path) || Primitive.rb_respond_to(path, :to_str)
+      raise ArgumentError, "wrong exec redirect action"
+    end
+    f = File.open(File.path(path), mode, perm)
+    opened << f
+    f.fileno
   end
 
   # @frozen
@@ -1551,7 +1634,7 @@ module Kernel
   end
 
   module_function :open, :system, :exec, :spawn
-  private :__run_command
+  private :__run_command, :__spawn_redirect, :__spawn_redirect_fd, :__spawn_redirect_source
 end
 
 STDERR.sync = true
