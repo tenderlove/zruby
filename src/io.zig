@@ -11,6 +11,7 @@ const Error = runtime.Error;
 const Value = @import("value.zig").Value;
 const RString = @import("string.zig").RString;
 const RArray = @import("array.zig").RArray;
+const RBignum = @import("bignum.zig").RBignum;
 const errno = @import("errno.zig");
 const Job = @import("blocking.zig").Job;
 const Scheduler = @import("scheduler.zig").Scheduler;
@@ -252,6 +253,12 @@ pub fn builtinIoEofP(rt: *Runtime, recv: Value) Error!Value {
             .INTR => try rt.checkInterruptsBlocking(),
             .AGAIN => try parkIo(rt, rio, .read, "IO wait failed"),
             .NOTSOCK => {
+                if (isBlockingFd(rio.fd)) {
+                    const rn = (try readFdBlocking(rt, io_h, &b)) orelse continue;
+                    if (rn == 0) return Value.qtrue;
+                    try pushPushbackByte(rt, io_h, b[0]);
+                    return Value.qfalse;
+                }
                 const rn = readOnce(rio.fd, &b) catch
                     return rt.raiseWith(rt.eIOError, "IO read failed");
                 if (rn) |bytes_read| {
@@ -370,7 +377,7 @@ pub fn builtinIoWrite(rt: *Runtime, recv: Value, str: Value) Error!Value {
             const chunk_len = @min(bytes.len - off, scratch.len);
             @memcpy(scratch[0..chunk_len], bytes[off..][0..chunk_len]);
             const n = if (!rio.regular)
-                try writeFdBlocking(rt, rio.fd, scratch[0..chunk_len])
+                (try writeFdBlocking(rt, io_h, scratch[0..chunk_len])) orelse continue
             else if (rio.append)
                 try writeBlocking(rt, rio.fd, scratch[0..chunk_len])
             else blk: {
@@ -563,7 +570,7 @@ pub fn builtinIoCopyStream(rt: *Runtime, _: Value, src_val: Value, dst_val: Valu
             src_off += @intCast(n);
             if (explicit_off == null) src_h.ptr().offset += @intCast(n);
         } else if (isBlockingFd(src.fd)) {
-            n = try readFdBlocking(rt, src.fd, buf[0..want]);
+            n = (try readFdBlocking(rt, src_h, buf[0..want])) orelse continue;
             if (n == 0) break;
         } else {
             while (true) {
@@ -596,7 +603,7 @@ pub fn builtinIoCopyStream(rt: *Runtime, _: Value, src_val: Value, dst_val: Valu
                 };
                 written += w;
             } else if (isBlockingFd(dst.fd)) {
-                written += try writeFdBlocking(rt, dst.fd, buf[written..n]);
+                written += (try writeFdBlocking(rt, dst_h, buf[written..n])) orelse continue;
             } else {
                 const wrote = writeOnce(dst.fd, buf[written..n]) catch
                     return rt.raiseWith(rt.eIOError, "IO write failed");
@@ -705,7 +712,7 @@ pub fn builtinIoRead(rt: *Runtime, recv: Value, len_arg: Value, outbuf_arg: Valu
         }
         if (isBlockingFd(rio.fd)) {
             waited = true;
-            const n = try readFdBlocking(rt, rio.fd, buf[len..cap]);
+            const n = (try readFdBlocking(rt, io_h, buf[len..cap])) orelse continue;
             if (n == 0) break;
             len += n;
             continue;
@@ -800,7 +807,9 @@ pub fn builtinIoGets(rt: *Runtime, recv: Value, sep_val: Value, limit_val: Value
             io_h.ptr().offset += @intCast(n);
             break :blk n;
         } else if (fd_blocking) blk: {
-            break :blk try readFdBlocking(rt, rio.fd, &byte);
+            const r = try readFdBlocking(rt, io_h, &byte);
+            if (r == null) fd_blocking = false;
+            break :blk r;
         } else readOnce(rio.fd, &byte) catch
             return errno.raise(rt, errno.last(), "read(2)", null);
         if (got) |n| {
@@ -825,10 +834,10 @@ pub fn builtinIoGets(rt: *Runtime, recv: Value, sep_val: Value, limit_val: Value
             }
         } else {
             try rt.checkThreadInterrupt(true);
-            try parkIo(rt, rio, .read, "IO read failed");
+            try parkIo(rt, io_h.ptr(), .read, "IO read failed");
             try rt.checkInterruptsBlocking();
             // Another thread may have run `nonblock=` while this one was parked.
-            fd_blocking = isBlockingFd(io_h.ptr().fd);
+            fd_blocking = !io_h.ptr().regular and isBlockingFd(io_h.ptr().fd);
         }
     }
     if (buf.items.len == 0) return Value.qnil;
@@ -842,9 +851,11 @@ pub fn raiseIoConstError(rt: *Runtime, name: []const u8, msg: []const u8) Error 
     const scope = rt.newScope();
     defer scope.release();
     const RClass = @import("class.zig").RClass;
-    const cls = scope.holdRef(rt.cIO.cast(RClass).constGet(try rt.intern(name)) orelse rt.eIOError);
-    const s = try rt.newString(msg);
-    const exc = try rt.funcall(cls.get(), try rt.intern("new"), &.{s});
+    const name_id = try rt.intern(name);
+    const cls = scope.holdRef(rt.cIO.cast(RClass).constGet(name_id) orelse rt.eIOError);
+    const s = scope.holdRef(try rt.newString(msg));
+    const new_id = try rt.intern("new");
+    const exc = try rt.funcall(cls.get(), new_id, &.{s.get()});
     return rt.raiseException(exc);
 }
 
@@ -929,15 +940,19 @@ pub fn builtinIoReadNonblock(rt: *Runtime, recv: Value, len_arg: Value, outbuf_a
             return rt.newStringIn(slice, .ascii_8bit);
         }
         if (blocking and (cur_io.regular or isBlockingFd(cur_io.fd))) {
-            const got = if (cur_io.regular)
+            const got: usize = if (cur_io.regular)
                 try preadBlocking(rt, cur_io.fd, buf, cur_io.offset)
             else
-                try readFdBlocking(rt, cur_io.fd, buf);
+                (readFdBlocking(rt, io_h, buf) catch |err| {
+                    if (out_h) |oh| try RString.setLen(rt, oh.get(), 0);
+                    return err;
+                }) orelse continue;
             if (got == 0) {
                 if (out_h) |oh| try RString.setLen(rt, oh.get(), 0);
                 if (!raise_exc) return Value.qnil;
                 const RClass = @import("class.zig").RClass;
-                const eof_cls = rt.cObject.cast(RClass).constGet(try rt.intern("EOFError")) orelse rt.eIOError;
+                const eof_id = try rt.intern("EOFError");
+                const eof_cls = rt.cObject.cast(RClass).constGet(eof_id) orelse rt.eIOError;
                 return rt.raiseWith(eof_cls, "end of file reached");
             }
             if (io_h.ptr().regular) io_h.ptr().offset += @intCast(got);
@@ -948,14 +963,23 @@ pub fn builtinIoReadNonblock(rt: *Runtime, recv: Value, len_arg: Value, outbuf_a
         if (cur_io.regular and !cur_io.append) {
             _ = std.c.lseek(cur_io.fd, cur_io.offset, std.c.SEEK.SET);
         }
-        if (!blocking and !cur_io.regular) setNonblock(cur_io.fd) catch {};
-        const n = std.c.read(cur_io.fd, buf.ptr, maxlen);
+        const n: isize = blk: {
+            if (comptime builtin.os.tag == .linux) {
+                if (!blocking and !cur_io.regular) {
+                    const rn = std.c.recvfrom(cur_io.fd, buf.ptr, maxlen, std.c.MSG.DONTWAIT, null, null);
+                    if (rn >= 0 or errno.last() != .NOTSOCK) break :blk rn;
+                }
+            }
+            if (!blocking and !cur_io.regular) setNonblock(cur_io.fd) catch {};
+            break :blk std.c.read(cur_io.fd, buf.ptr, maxlen);
+        };
         if (n >= 0) {
             if (n == 0) {
                 if (out_h) |oh| try RString.setLen(rt, oh.get(), 0);
                 if (!raise_exc) return Value.qnil;
                 const RClass = @import("class.zig").RClass;
-                const eof_cls = rt.cObject.cast(RClass).constGet(try rt.intern("EOFError")) orelse rt.eIOError;
+                const eof_id = try rt.intern("EOFError");
+                const eof_cls = rt.cObject.cast(RClass).constGet(eof_id) orelse rt.eIOError;
                 return rt.raiseWith(eof_cls, "end of file reached");
             }
             if (io_h.ptr().regular) {
@@ -1054,7 +1078,7 @@ pub fn builtinIoWriteNonblock(rt: *Runtime, recv: Value, str: Value, exception_a
         const bytes = str_h.ptr().slice();
         if (blocking and (cur_io.regular or isBlockingFd(cur_io.fd))) {
             const wrote = if (!cur_io.regular)
-                try writeFdBlocking(rt, cur_io.fd, bytes)
+                (try writeFdBlocking(rt, io_h, bytes)) orelse continue
             else if (cur_io.append)
                 try writeBlocking(rt, cur_io.fd, bytes)
             else blk: {
@@ -1067,8 +1091,16 @@ pub fn builtinIoWriteNonblock(rt: *Runtime, recv: Value, str: Value, exception_a
         if (cur_io.regular and !cur_io.append) {
             _ = std.c.lseek(cur_io.fd, cur_io.offset, std.c.SEEK.SET);
         }
-        if (!blocking and !cur_io.regular) setNonblock(cur_io.fd) catch {};
-        const n = std.c.write(cur_io.fd, bytes.ptr, bytes.len);
+        const n: isize = blk: {
+            if (comptime builtin.os.tag == .linux) {
+                if (!blocking and !cur_io.regular) {
+                    const wn = std.c.sendto(cur_io.fd, bytes.ptr, bytes.len, std.c.MSG.DONTWAIT, null, 0);
+                    if (wn >= 0 or errno.last() != .NOTSOCK) break :blk wn;
+                }
+            }
+            if (!blocking and !cur_io.regular) setNonblock(cur_io.fd) catch {};
+            break :blk std.c.write(cur_io.fd, bytes.ptr, bytes.len);
+        };
         if (n >= 0) {
             if (io_h.ptr().regular and !io_h.ptr().append) {
                 io_h.ptr().offset += @intCast(n);
@@ -1157,27 +1189,58 @@ pub fn builtinIoPwrite(rt: *Runtime, recv: Value, str_arg: Value, offset_arg: Va
     return Value.fromInt(@intCast(wrote));
 }
 
-fn parseTimeoutNs(rt: *Runtime, timeout: Value) Error!?u64 {
+fn parseFloatTimeoutNs(rt: *Runtime, f: f64, allow_inf: bool) Error!?u64 {
+    if (std.math.isNan(f)) return rt.raiseWith(rt.eRangeError, "NaN out of Time range");
+    if (f < 0) return rt.raiseWith(rt.eArgumentError, "time interval must not be negative");
+    if (std.math.isInf(f)) {
+        if (allow_inf) return null;
+        return rt.raiseWith(rt.eRangeError, "Inf out of Time range");
+    }
+    const max_sec: f64 = @floatFromInt(std.math.maxInt(i64));
+    if (f >= max_sec) return rt.raiseWith(rt.eRangeError, "out of Time range");
+    const ns_f = f * @as(f64, @floatFromInt(std.time.ns_per_s));
+    const max_u64_f: f64 = @floatFromInt(std.math.maxInt(u64));
+    if (ns_f >= max_u64_f) return std.math.maxInt(u64);
+    return @intFromFloat(ns_f);
+}
+
+fn parseTimeoutNs(rt: *Runtime, timeout: Value, allow_inf: bool) Error!?u64 {
     if (timeout.isNil()) return null;
     if (timeout.isFixnum()) {
         const n = timeout.toInt();
         if (n < 0) return rt.raiseWith(rt.eArgumentError, "time interval must not be negative");
         return @as(u64, @intCast(n)) *| std.time.ns_per_s;
     }
-    if (timeout.isFloat()) {
-        const f = timeout.floatValue();
-        if (std.math.isNan(f)) return rt.raiseWith(rt.eRangeError, "NaN out of Time range");
-        if (f < 0) return rt.raiseWith(rt.eArgumentError, "time interval must not be negative");
-        if (std.math.isInf(f)) return null;
-        return @intFromFloat(f * @as(f64, @floatFromInt(std.time.ns_per_s)));
+    if (timeout.isBignum()) {
+        const big = timeout.cast(RBignum);
+        const ds = big.digits();
+        if (ds.len == 1 and ds[0] <= @as(u64, std.math.maxInt(i64))) {
+            if (big.isNegative()) return rt.raiseWith(rt.eArgumentError, "time interval must not be negative");
+            return ds[0] *| std.time.ns_per_s;
+        }
+        if (big.isNegative() and ds.len == 1 and ds[0] == (@as(u64, 1) << 63)) {
+            return rt.raiseWith(rt.eArgumentError, "time interval must not be negative");
+        }
+        return rt.raiseWith(rt.eRangeError, "bignum too big to convert into 'long'");
     }
-    return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Time", .{rt.nameOfClassOf(timeout)});
+    if (timeout.isFloat()) {
+        return parseFloatTimeoutNs(rt, timeout.floatValue(), allow_inf);
+    }
+    if (timeout.isHeapObject() and rt.realClassOf(timeout) == rt.cRational) {
+        const fv = try rt.callRuby(timeout, "to_f", &.{});
+        if (fv.isFloat()) return parseFloatTimeoutNs(rt, fv.floatValue(), false);
+    }
+    return rt.raisef(rt.eTypeError, "can't convert {s} into time interval", .{rt.nameOfClassOf(timeout)});
 }
 
 pub fn builtinIoSetTimeout(rt: *Runtime, recv: Value, duration: Value) Error!Value {
-    const ns = try parseTimeoutNs(rt, duration);
-    (try castIO(rt, recv)).timeout_ns = ns;
-    return duration;
+    const scope = rt.newScope();
+    defer scope.release();
+    const recv_h = scope.holdRef(recv);
+    const dur_h = scope.holdRef(duration);
+    const ns = try parseTimeoutNs(rt, dur_h.get(), false);
+    (try castIO(rt, recv_h.get())).timeout_ns = ns;
+    return dur_h.get();
 }
 
 /// Parks until `rio.fd` is ready for `wants`, raising `IO::TimeoutError` past the IO's timeout.
@@ -1194,21 +1257,49 @@ pub fn parkSocket(rt: *Runtime, rio: *const RIO, wants: Wants, comptime fail_msg
 }
 
 fn parkWithTimeout(rt: *Runtime, rio: *const RIO, wants: Wants, comptime fail_msg: []const u8, timeout_msg: []const u8) Error!void {
+    if (rio.timeout_ns) |ns| {
+        if (ns == 0) return raiseIoConstError(rt, "TimeoutError", timeout_msg);
+    }
     const deadline: ?u64 = if (rio.timeout_ns) |ns| Scheduler.monotonicNs() +| ns else null;
     const ready = rt.scheduler.parkOnFdTimeout(rio.fd, wants, rio.fifo, deadline) catch
         return rt.raiseWith(rt.eIOError, fail_msg);
     if (!ready) return raiseIoConstError(rt, "TimeoutError", timeout_msg);
 }
 
+/// When a blocking fd has `IO#timeout` set, wait for readiness before dispatching
+/// to the worker pool so the timeout is still enforced.
+pub fn waitBeforeBlocking(rt: *Runtime, rio: *const RIO, wants: Wants, comptime fail_msg: []const u8, comptime socket: bool) Error!void {
+    const ns = rio.timeout_ns orelse return;
+    var pfd = [_]std.posix.pollfd{.{
+        .fd = rio.fd,
+        .events = if (wants == .read) std.posix.POLL.IN else std.posix.POLL.OUT,
+        .revents = 0,
+    }};
+    const ready_now = std.posix.poll(&pfd, 0) catch 0;
+    if (ready_now > 0) return;
+    if (ns == 0) {
+        return raiseIoConstError(rt, "TimeoutError", if (socket) switch (wants) {
+            .read => "Timed out waiting for IO to become readable!",
+            .write => "Timed out waiting for IO to become writable!",
+        } else "Blocking operation timed out!");
+    }
+    try rt.checkThreadInterrupt(true);
+    if (socket) {
+        try parkSocket(rt, rio, wants, fail_msg);
+    } else {
+        try parkIo(rt, rio, wants, fail_msg);
+    }
+    try rt.checkInterruptsBlocking();
+}
+
 pub fn builtinIoWait(rt: *Runtime, recv: Value, wants_write: Value, timeout_val: Value) Error!Value {
     _ = try castIO(rt, recv);
-    const wants: Wants = if (wants_write.isTruthy()) .write else .read;
-    const timeout_ns = try parseTimeoutNs(rt, timeout_val);
-    const deadline: ?u64 = if (timeout_ns) |ns| Scheduler.monotonicNs() +| ns else null;
-
     const scope = rt.newScope();
     defer scope.release();
     const io_h = scope.hold(RIO, recv);
+    const wants: Wants = if (wants_write.isTruthy()) .write else .read;
+    const timeout_ns = try parseTimeoutNs(rt, timeout_val, false);
+    const deadline: ?u64 = if (timeout_ns) |ns| Scheduler.monotonicNs() +| ns else null;
 
     const rio = io_h.ptr();
     if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
@@ -1284,15 +1375,18 @@ fn addSelectPollFd(pfds: []std.posix.pollfd, count: *usize, fd: i32, events: i16
 }
 
 pub fn builtinIoSelect(rt: *Runtime, reads_arg: Value, writes_arg: Value, excepts_arg: Value, timeout_val: Value) Error!Value {
-    const timeout_ns = try parseTimeoutNs(rt, timeout_val);
-    const deadline: ?u64 = if (timeout_ns) |ns| Scheduler.monotonicNs() +| ns else null;
-
     const scope = rt.newScope();
     defer scope.release();
+    const reads_h = scope.holdRef(reads_arg);
+    const writes_h = scope.holdRef(writes_arg);
+    const excepts_h = scope.holdRef(excepts_arg);
 
-    const reads_l = try resolveIoList(rt, reads_arg, scope);
-    const writes_l = try resolveIoList(rt, writes_arg, scope);
-    const excepts_l = try resolveIoList(rt, excepts_arg, scope);
+    const timeout_ns = try parseTimeoutNs(rt, timeout_val, true);
+    const deadline: ?u64 = if (timeout_ns) |ns| Scheduler.monotonicNs() +| ns else null;
+
+    const reads_l = try resolveIoList(rt, reads_h.get(), scope);
+    const writes_l = try resolveIoList(rt, writes_h.get(), scope);
+    const excepts_l = try resolveIoList(rt, excepts_h.get(), scope);
 
     const r_len: usize = if (reads_l) |l| l.ios.ptr().slice().len else 0;
     const w_len: usize = if (writes_l) |l| l.ios.ptr().slice().len else 0;
@@ -1475,7 +1569,7 @@ pub fn builtinIoFlush(rt: *Runtime, recv: Value) Error!Value {
         if (off >= bytes.len) break;
         if (rio.regular or isBlockingFd(rio.fd)) {
             const n = if (!rio.regular)
-                try writeFdBlocking(rt, rio.fd, bytes[off..])
+                (try writeFdBlocking(rt, io_h, bytes[off..])) orelse continue
             else if (rio.append)
                 try writeBlocking(rt, rio.fd, bytes[off..])
             else blk: {
@@ -1862,7 +1956,7 @@ fn readOneByte(rt: *Runtime, io_h: anytype) Error!?u8 {
             io_h.ptr().offset += @intCast(n);
             break :blk n;
         } else if (isBlockingFd(rio.fd)) blk: {
-            break :blk try readFdBlocking(rt, rio.fd, &byte);
+            break :blk try readFdBlocking(rt, io_h, &byte);
         } else readOnce(rio.fd, &byte) catch
             return errno.raise(rt, errno.last(), "read(2)", null);
         if (got) |n| {
@@ -1870,7 +1964,7 @@ fn readOneByte(rt: *Runtime, io_h: anytype) Error!?u8 {
             return byte[0];
         } else {
             try rt.checkThreadInterrupt(true);
-            try parkIo(rt, rio, .read, "IO read failed");
+            try parkIo(rt, io_h.ptr(), .read, "IO read failed");
             try rt.checkInterruptsBlocking();
         }
     }
@@ -1961,7 +2055,6 @@ pub fn builtinIoGetc(rt: *Runtime, recv: Value) Error!Value {
 
 fn copyIoState(dst: *RIO, src: *const RIO) void {
     dst.fifo = src.fifo;
-    dst.timeout_ns = src.timeout_ns;
     dst.regular = src.regular;
     dst.append = src.append;
     dst.offset = src.offset;
@@ -1986,6 +2079,7 @@ pub fn builtinIoDup(rt: *Runtime, recv: Value) Error!Value {
     const orig_h = scope.hold(RIO, recv);
     const dup_v = try RIO.init(rt, rt.classOf(recv), new_fd, true);
     copyIoState(dup_v.cast(RIO), orig_h.ptr());
+    dup_v.cast(RIO).timeout_ns = orig_h.ptr().timeout_ns;
     return dup_v;
 }
 
@@ -2437,33 +2531,41 @@ const ReadFdJob = struct {
     }
 };
 
-fn readFdBlocking(rt: *Runtime, fd: i32, buf: []u8) Error!usize {
+fn readFdBlocking(rt: *Runtime, io_h: anytype, buf: []u8) Error!?usize {
+    try waitBeforeBlocking(rt, io_h.ptr(), .read, "IO read failed", false);
     while (true) {
-        var job: ReadFdJob = .{ .fd = fd, .buf = buf };
+        const rio = io_h.ptr();
+        if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+        var job: ReadFdJob = .{ .fd = rio.fd, .buf = buf };
         try rt.checkThreadInterrupt(true);
         rt.scheduler.runBlocking(&job.job);
         if (job.err == .INTR) {
             try rt.checkInterruptsBlocking();
             continue;
         }
+        if (job.err == .AGAIN) return null;
         if (job.err != .SUCCESS) return errno.raise(rt, job.err, "read(2)", null);
         return job.n;
     }
 }
 
-fn writeFdBlocking(rt: *Runtime, fd: i32, buf: []const u8) Error!usize {
+fn writeFdBlocking(rt: *Runtime, io_h: anytype, buf: []const u8) Error!?usize {
     const staged = try rt.mem.dupe(u8, buf);
     defer rt.mem.free(staged);
+    try waitBeforeBlocking(rt, io_h.ptr(), .write, "IO write failed", false);
     while (true) {
-        var job: PwriteJob = .{ .fd = fd, .buf = staged, .offset = 0, .append = true };
+        const rio = io_h.ptr();
+        if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+        var job: PwriteJob = .{ .fd = rio.fd, .buf = staged, .offset = 0, .append = true };
         try rt.checkThreadInterrupt(true);
         rt.scheduler.runBlocking(&job.job);
         if (job.err == .INTR) {
             try rt.checkInterruptsBlocking();
             continue;
         }
+        if (job.err == .AGAIN) return null;
         if (job.err != .SUCCESS) {
-            if (job.err == .PIPE and fd == 1) {
+            if (job.err == .PIPE and rio.fd == 1) {
                 return rt.raiseException(try rt.callRuby(rt.eSignalException, "new", &.{Value.fromInt(@intCast(@backingInt(std.c.SIG.PIPE)))}));
             }
             return errno.raise(rt, job.err, "write(2)", null);
@@ -4622,18 +4724,37 @@ test "IO#timeout raises IO::TimeoutError from blocking reads and carries over to
 
     const out = try vm.evalString(mem,
         \\r, w = IO.pipe
-        \\errs = [Float::NAN, Float::INFINITY, -1].map { |v| begin; r.timeout = v; rescue => e; e.class; end }
+        \\errs = [Float::NAN, Float::INFINITY, -Float::INFINITY, -1, 1e30, 1 << 100, -(1 << 100), -(1r/2), "1"].map do |v|
+        \\  begin; r.timeout = v; rescue => e; e.class; end
+        \\end
+        \\wait_inf = begin; w.wait_writable(Float::INFINITY); rescue => e; e.class; end
+        \\wait_rat = w.wait_writable(1r/50) == w
+        \\sel_inf = IO.select([], [w], [], Float::INFINITY) == [[], [w], []]
         \\r.timeout = 1r/50
         \\reads = [-> { r.read(1) }, -> { r.gets }, -> { r.getc }, -> { r.dup.read(1) }].map do |blk|
         \\  begin; blk.call; rescue IO::TimeoutError => e; e.message; end
         \\end
         \\copy = r.dup.timeout
+        \\r2, w2 = IO.pipe
+        \\r.reopen(r2)
+        \\reopen_timeout = [r.timeout, (begin; r.read(1); rescue => e; e.class; end)]
+        \\r.nonblock = false
+        \\nb_false = [
+        \\  (begin; r.read(1); rescue => e; e.class; end),
+        \\  (begin; r.gets; rescue => e; e.class; end),
+        \\  (begin; r.eof?; rescue => e; e.class; end),
+        \\]
         \\r.timeout = nil
-        \\w << "ok\n"
-        \\[errs, reads.uniq, copy, r.gets].inspect
+        \\eof_t = Thread.new { r.eof? }
+        \\Thread.pass
+        \\w2 << "ok\n"
+        \\eof_false = eof_t.value
+        \\line = r.gets
+        \\[r, w, r2, w2].each(&:close)
+        \\[errs, wait_inf, wait_rat, sel_inf, reads.uniq, copy, reopen_timeout, nb_false.uniq, eof_false, line].inspect
     );
     try testing.expectEqualStrings(
-        "[[RangeError, RangeError, ArgumentError], [\"Blocking operation timed out!\"], (1/50), \"ok\\n\"]",
+        "[[RangeError, RangeError, ArgumentError, ArgumentError, RangeError, RangeError, RangeError, ArgumentError, TypeError], RangeError, true, true, [\"Blocking operation timed out!\"], (1/50), [(1/50), IO::TimeoutError], [IO::TimeoutError], false, \"ok\\n\"]",
         out.cast(RString).slice(),
     );
 }
