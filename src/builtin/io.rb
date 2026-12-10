@@ -804,14 +804,11 @@ class IO
   # @frozen
   #: (Numeric?) -> Numeric?
   def timeout= duration
-    if duration.nil?
-      @timeout = nil
-      return nil
-    end
-    unless Integer === duration || Float === duration || Rational === duration
+    unless duration.nil? || Integer === duration || Float === duration || Rational === duration
       raise TypeError, "can't convert #{duration.class} into time interval"
     end
-    raise ArgumentError, "time interval must not be negative" if duration < 0
+    raise RangeError, "Inf out of Time range" if duration == Float::INFINITY
+    Primitive.rb_builtin_io_set_timeout(self, Rational === duration ? duration.to_f : duration)
     @timeout = duration
   end
 
@@ -1045,6 +1042,7 @@ class IO
     copy = Primitive.rb_builtin_io_dup self
     copy.sync = sync
     copy.instance_variable_set(:@path, @path) if @path
+    copy.instance_variable_set(:@timeout, @timeout) if @timeout
     copy
   end
 

@@ -484,7 +484,11 @@ pub fn builtinSocketSockaddrInfo(rt: *Runtime, sa_val: Value) Error!Value {
             const path_off = @offsetOf(std.c.sockaddr.un, "path");
             if (bytes.len >= path_off) {
                 const max_len = @min(bytes.len - path_off, un.path.len);
-                const path = std.mem.sliceTo(un.path[0..max_len], 0);
+                // Linux abstract names start with NUL and are length-delimited.
+                const path = if (max_len > 0 and un.path[0] == 0)
+                    std.mem.trimEnd(u8, un.path[0..max_len], "\x00")
+                else
+                    std.mem.sliceTo(un.path[0..max_len], 0);
                 data_h.set(try rt.newString(path));
             }
         },
@@ -692,8 +696,7 @@ fn connectFd(
             .INPROGRESS, .ALREADY => {
                 started = true;
                 try rt.checkThreadInterrupt(true);
-                rt.scheduler.parkOnFd(rio.fd, .write, false) catch
-                    return rt.raiseWith(rt.eIOError, "socket connect failed");
+                try io.parkSocket(rt, rio, .write, "socket connect failed");
                 try rt.checkInterruptsBlocking();
 
                 const rio2 = io_h.ptr();
@@ -722,11 +725,18 @@ fn buildUnixSockaddr(rt: *Runtime, path_val: Value) Error!struct { addr: std.c.s
         .family = std.c.AF.UNIX,
         .path = @splat(0),
     };
-    if (path.len >= un.path.len) {
+    const abstract = builtin.os.tag == .linux and path.len > 0 and path[0] == 0;
+    if (path.len > un.path.len or (path.len == un.path.len and !abstract)) {
         return rt.raisef(rt.eArgumentError, "too long unix socket path ({d} bytes given but {d} bytes max)", .{ path.len, un.path.len });
     }
     @memcpy(un.path[0..path.len], path);
-    const len: std.c.socklen_t = @sizeOf(std.c.sockaddr.un);
+    // Linux autobinds an empty path, and abstract names are length-delimited (unix(7)).
+    const len: std.c.socklen_t = if (builtin.os.tag == .linux and path.len == 0)
+        @sizeOf(std.c.sa_family_t)
+    else if (abstract)
+        @intCast(@offsetOf(std.c.sockaddr.un, "path") + path.len)
+    else
+        @sizeOf(std.c.sockaddr.un);
     if (@hasField(std.c.sockaddr.un, "len")) {
         un.len = @intCast(len);
     }
@@ -746,6 +756,12 @@ fn defineStructConsts(rt: *Runtime, mod_h: anytype, comptime prefix: []const u8,
         }
         if (comptime (T == std.c.AF or T == std.c.PF) and builtin.os.tag.isDarwin() and
             std.mem.eql(u8, decl_name, "SYS_CONTROL"))
+        {
+            continue;
+        }
+        // Not defined by CRuby, and glibc's getaddrinfo accepts them where Addrinfo specs expect SocketError.
+        if (comptime T == std.c.IPPROTO and
+            (std.mem.eql(u8, decl_name, "SCTP") or std.mem.eql(u8, decl_name, "UDPLITE")))
         {
             continue;
         }
@@ -802,6 +818,22 @@ pub fn builtinSocketConstants(rt: *Runtime, mod: Value) Error!Value {
         try defineStructConsts(rt, mod_h, "UDP_", std.os.linux.UDP);
     }
     try defineStructConsts(rt, mod_h, "SCM_", std.c.SCM);
+    if (builtin.os.tag == .linux) {
+        // std only names these with an _OLD suffix; glibc's SO_TIMESTAMP* and SCM_TIMESTAMP* are the _OLD values.
+        const SO = std.os.linux.SO;
+        const timestamps = [_]struct { []const u8, i64 }{
+            .{ "SO_TIMESTAMP", SO.TIMESTAMP_OLD },
+            .{ "SO_TIMESTAMPNS", SO.TIMESTAMPNS_OLD },
+            .{ "SO_TIMESTAMPING", SO.TIMESTAMPING_OLD },
+            .{ "SCM_TIMESTAMP", SO.TIMESTAMP_OLD },
+            .{ "SCM_TIMESTAMPNS", SO.TIMESTAMPNS_OLD },
+            .{ "SCM_TIMESTAMPING", SO.TIMESTAMPING_OLD },
+        };
+        for (timestamps) |entry| {
+            const id = try rt.intern(entry[0]);
+            try rt.constSet(mod_h.get(), id, Value.fromInt(entry[1]));
+        }
+    }
     try defineStructConsts(rt, mod_h, "MSG_", std.c.MSG);
     try defineStructConsts(rt, mod_h, "SHUT_", std.c.SHUT);
     try defineBitpackConsts(rt, mod_h, "AI_", std.c.AI);
@@ -1079,8 +1111,7 @@ pub fn builtinSocketAccept(rt: *Runtime, recv: Value, client_cls: Value, mode_va
         switch (e) {
             .AGAIN => {
                 try rt.checkThreadInterrupt(true);
-                rt.scheduler.parkOnFd(rio.fd, .read, false) catch
-                    return rt.raiseWith(rt.eIOError, "accept failed");
+                try io.parkSocket(rt, rio, .read, "accept failed");
                 try rt.checkInterruptsBlocking();
             },
             .INTR => try rt.checkInterruptsBlocking(),
@@ -1376,8 +1407,7 @@ pub fn builtinSocketRecv(rt: *Runtime, recv: Value, maxlen_val: Value, flags_val
         switch (e) {
             .AGAIN => {
                 try rt.checkThreadInterrupt(true);
-                rt.scheduler.parkOnFd(rio.fd, .read, false) catch
-                    return rt.raiseWith(rt.eIOError, "recv failed");
+                try io.parkSocket(rt, rio, .read, "recv failed");
                 try rt.checkInterruptsBlocking();
             },
             .INTR => try rt.checkInterruptsBlocking(),
@@ -1434,8 +1464,7 @@ pub fn builtinSocketSend(rt: *Runtime, recv: Value, mesg_val: Value, flags_val: 
         switch (e) {
             .AGAIN => {
                 try rt.checkThreadInterrupt(true);
-                rt.scheduler.parkOnFd(rio.fd, .write, false) catch
-                    return rt.raiseWith(rt.eIOError, "send failed");
+                try io.parkSocket(rt, rio, .write, "send failed");
                 try rt.checkInterruptsBlocking();
             },
             .INTR => try rt.checkInterruptsBlocking(),
@@ -1494,8 +1523,7 @@ pub fn builtinSocketUdpSend(
         switch (e) {
             .AGAIN => {
                 try rt.checkThreadInterrupt(true);
-                rt.scheduler.parkOnFd(rio.fd, .write, false) catch
-                    return rt.raiseWith(rt.eIOError, "sendto failed");
+                try io.parkSocket(rt, rio, .write, "sendto failed");
                 try rt.checkInterruptsBlocking();
             },
             .INTR => try rt.checkInterruptsBlocking(),
@@ -2185,8 +2213,7 @@ pub fn builtinSocketSendmsg(
             .AGAIN => {
                 if (blocking) {
                     try rt.checkThreadInterrupt(true);
-                    rt.scheduler.parkOnFd(cur_io.fd, .write, false) catch
-                        return rt.raiseWith(rt.eIOError, "IO wait failed");
+                    try io.parkSocket(rt, cur_io, .write, "IO wait failed");
                     try rt.checkInterruptsBlocking();
                 } else {
                     if (!raise_exc) return Value.fromSymbolId(try rt.intern("wait_writable"));
@@ -2285,8 +2312,7 @@ pub fn builtinSocketRecvmsg(
                 .AGAIN => {
                     if (blocking) {
                         try rt.checkThreadInterrupt(true);
-                        rt.scheduler.parkOnFd(cur_io.fd, .read, false) catch
-                            return rt.raiseWith(rt.eIOError, "IO wait failed");
+                        try io.parkSocket(rt, cur_io, .read, "IO wait failed");
                         try rt.checkInterruptsBlocking();
                         continue;
                     } else {
@@ -2825,6 +2851,42 @@ test "IO#timeout= with Socket#connect and Socket#ioctl with unsigned request cod
         \\[t0, t1, t2, neg_err == ArgumentError, str_err == TypeError].inspect
     );
     try testing.expectEqualStrings("[nil, 0.5, nil, true, true]", v.cast(RString).slice());
+}
+
+test "IO#timeout raises IO::TimeoutError from socket waits" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\a, b = UNIXSocket.pair
+        \\a.timeout = 0.02
+        \\recv = begin; a.recv(1); rescue IO::TimeoutError => e; e.message; end
+        \\srv = TCPServer.new("127.0.0.1", 0)
+        \\srv.timeout = 0.02
+        \\accept = begin; srv.accept; rescue IO::TimeoutError => e; e.message; end
+        \\[a, b, srv].each(&:close)
+        \\[recv, accept].uniq.inspect
+    );
+    try testing.expectEqualStrings("[\"Timed out waiting for IO to become readable!\"]", v.cast(RString).slice());
+}
+
+test "Linux abstract unix socket names keep their leading NUL" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\name = "\0zruby-abstract-#{Process.pid}"
+        \\srv = UNIXServer.new(name)
+        \\cli = UNIXSocket.new(name)
+        \\out = [Addrinfo.unix(name).unix_path == name, srv.local_address.unix_path == name, cli.remote_address.unix_path == name]
+        \\cli.close
+        \\srv.close
+        \\out.inspect
+    );
+    try testing.expectEqualStrings("[true, true, true]", v.cast(RString).slice());
 }
 
 test "nonblock = false on sockets and pipes does not stall other green threads" {

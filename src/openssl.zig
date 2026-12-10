@@ -729,7 +729,8 @@ const RubyIoAdapter = struct {
                         self.ruby_err = e;
                         return error.ReadFailed;
                     };
-                    rt.scheduler.parkOnFd(rio.fd, .read, rio.fifo) catch {
+                    io_mod.parkIo(rt, rio, .read, "IO read failed") catch |e| {
+                        self.ruby_err = e;
                         return error.ReadFailed;
                     };
                     rt.checkInterruptsBlocking() catch |e| {
@@ -783,7 +784,8 @@ const RubyIoAdapter = struct {
                             self.ruby_err = e;
                             return error.WriteFailed;
                         };
-                        rt.scheduler.parkOnFd(rio.fd, .write, rio.fifo) catch {
+                        io_mod.parkIo(rt, rio, .write, "IO write failed") catch |e| {
+                            self.ruby_err = e;
                             return error.WriteFailed;
                         };
                         rt.checkInterruptsBlocking() catch |e| {
