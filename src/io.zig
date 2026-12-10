@@ -4730,8 +4730,12 @@ test "fsync, ioctl, and fcntl F_SETLKW run through the blocking pool" {
     const path = try scratch.lit("lock_fsync.txt");
     defer mem.free(path);
 
-    const wrlck: std.c.Flock = .{ .type = std.c.F.WRLCK, .whence = std.c.SEEK.SET, .start = 0, .len = 0, .pid = 0 };
-    const unlck: std.c.Flock = .{ .type = std.c.F.UNLCK, .whence = std.c.SEEK.SET, .start = 0, .len = 0, .pid = 0 };
+    var wrlck = std.mem.zeroes(std.c.Flock);
+    wrlck.type = std.c.F.WRLCK;
+    wrlck.whence = std.c.SEEK.SET;
+    var unlck = std.mem.zeroes(std.c.Flock);
+    unlck.type = std.c.F.UNLCK;
+    unlck.whence = std.c.SEEK.SET;
     const wrlck_bytes = std.mem.asBytes(&wrlck);
     const unlck_bytes = std.mem.asBytes(&unlck);
 
