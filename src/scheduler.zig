@@ -290,8 +290,6 @@ pub const Scheduler = struct {
         self.remote_keys.clearRetainingCapacity();
     }
 
-    const forever = std.math.maxInt(u64);
-
     pub fn monotonicNs() u64 {
         var ts: std.c.timespec = undefined;
         _ = std.c.clock_gettime(.MONOTONIC, &ts);
@@ -303,20 +301,15 @@ pub const Scheduler = struct {
     /// plain `Kernel#sleep` stays `.sleeping` so a signal can still wake it.
     pub fn sleepUntil(self: *Scheduler, deadline: ?u64, deadly: bool) void {
         const me = self.current;
-        if (deadly) {
-            me.setStatus(.blocked);
-            if (deadline) |d| self.armDeadline(me, d);
-        } else {
-            me.setStatus(.sleeping);
-            self.armDeadline(me, deadline orelse forever);
-        }
+        me.setStatus(if (deadly) .blocked else .sleeping);
+        if (deadline) |d| self.armDeadline(me, d);
         self.yieldToSched();
     }
 
     fn armDeadline(self: *Scheduler, t: *ThreadState, deadline: u64) void {
         std.debug.assert(t.wake_at == 0);
-        if (deadline == forever) return;
-        t.wake_at = deadline;
+        // `wake_at == 0` means "not armed"; clamp a 0 deadline to 1ns (still past on any monotonic clock).
+        t.wake_at = @max(deadline, 1);
         self.timers.push(self.main.rt.mem, t) catch @panic("green threads: out of memory for timer");
     }
 
@@ -339,7 +332,7 @@ pub const Scheduler = struct {
 
     /// `Thread#wakeup`: get `t` out of `sleep`
     pub fn wakeup(self: *Scheduler, t: *ThreadState) void {
-        if (t.status == .sleeping or t.status == .blocked) self.unpark(t);
+        if ((t.status == .sleeping or t.status == .blocked) and !t.uninterruptible) self.unpark(t);
     }
 
     fn clearDeadline(self: *Scheduler, t: *ThreadState) void {
@@ -602,6 +595,37 @@ pub const Scheduler = struct {
         }
         // A thread that ends holding Mutexes lets them go, so their waiters can run.
         _ = rt.callRuby(ts.rthread, "release_mutexes", &.{}) catch {};
+        // A non-main thread that called `Process.fork` became the child's main thread.
+        // Its block returning ends the child process rather than reaping `sched.main`.
+        if (ts == sched.main) {
+            const RException = @import("exception.zig").RException;
+            var status: u8 = 0;
+            const escaped = ts.rthread.cast(RThread).escaped;
+            if (escaped) |e| {
+                if (e == error.RubyException) {
+                    const exc = ts.rthread.cast(RThread).exception;
+                    rt.ec().errinfo = exc;
+                    const err = rt.unwrapFatal(exc);
+                    if (RException.systemExitStatus(rt, err)) |st| {
+                        status = st;
+                    } else {
+                        status = 1;
+                    }
+                } else {
+                    status = 1;
+                }
+            }
+            const ChildExit = struct {
+                fn report(r: *Runtime, raised: Value, data: Value) Error!Value {
+                    const st_ptr: *u8 = @ptrFromInt(data.raw());
+                    const err = r.unwrapFatal(raised);
+                    st_ptr.* = RException.systemExitStatus(r, err) orelse 1;
+                    return Value.qnil;
+                }
+            };
+            _ = rt.runEndProcs(ChildExit.report, Value.fromRaw(@intFromPtr(&status)));
+            std.process.exit(status);
+        }
         ts.rthread.cast(RThread).done = true;
         ts.setStatus(.finished);
         sched.wake(ts);
@@ -786,15 +810,24 @@ pub const Scheduler = struct {
         self.run_tail = null;
         self.len = 1;
         self.sleeping_count = 0;
+        self.preempted = false;
+        self.remote_waits = 0;
+        self.remote_keys.clearRetainingCapacity();
+        self.remote_posted.store(false, .monotonic);
+        self.remote_mutex = .init;
         self.timers.clearRetainingCapacity();
         self.wait_queues.clearRetainingCapacity();
 
         current.waiting_on = null;
+        current.join_prev = null;
+        current.join_next = null;
+        current.join_head = null;
         current.waiting_key = 0;
         current.wait_prev = null;
         current.wait_next = null;
         current.waiting_fd = -1;
         current.waiting_pid = 0;
+        current.blocking_job = null;
         current.interruptible = false;
         current.uninterruptible = false;
 

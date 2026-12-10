@@ -279,6 +279,20 @@ pub const Blocking = struct {
             std.heap.c_allocator.destroy(w);
         }
         self.started = 0;
+        var q = self.head;
+        self.head = null;
+        self.tail = null;
+        self.queued = 0;
+        while (q) |j| {
+            q = j.next;
+            if (j.destroy) |d| d(j);
+        }
+        var done = self.done.swap(null, .acquire);
+        while (done) |j| {
+            done = j.next;
+            if (j.destroy) |d| d(j);
+        }
+        self.pending = 0;
     }
 
     /// The workers didn't survive the fork, and one may have held the lock.

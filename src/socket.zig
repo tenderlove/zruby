@@ -731,7 +731,10 @@ fn connectFd(
                 if (so_err != 0) {
                     return errno.raise(rt, @enumFromInt(so_err), "connect(2)", null);
                 }
-                return;
+                // Re-call connect(2): on Linux this transitions SS_CONNECTING -> SS_CONNECTED
+                // (returning 0), on BSD it returns EISCONN (accepted because `started` is true),
+                // and if a trap woke `parkSocket` early it returns EALREADY and waits again.
+                continue;
             },
             else => return errno.raise(rt, e, "connect(2)", null),
         }
