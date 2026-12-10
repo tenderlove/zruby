@@ -1556,8 +1556,9 @@ module Kernel
     end
     targets = targets.select { |fd| fd <= 2 }
     return if targets.empty?
-    # Opened once, so `[:out, :err] => path` shares one file offset.
-    src = __spawn_redirect_source(targets[0], val, opened)
+    # Opened once, so `[:out, :err] => path` shares one file offset. Like
+    # CRuby, a path is opened for writing only if no target is stdin.
+    src = __spawn_redirect_source(targets.include?(0) ? 0 : targets[0], val, opened)
     targets.each { |fd| redirects[fd] = src }
   end
 
