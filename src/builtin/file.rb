@@ -119,7 +119,9 @@ class File < IO
     #: (untyped) -> String
     def path_of(obj)
       obj = obj.to_path if Primitive.rb_respond_to(obj, :to_path)
-      Primitive.coerce_to(obj, :str)
+      path = Primitive.coerce_to(obj, :str)
+      raise ArgumentError, "path name contains null byte" if path.include?("\0")
+      path
     end
   end
 
@@ -133,7 +135,19 @@ class File < IO
   #: (untyped, ?untyped) -> String
   def self.expand_path(path, *rest)
     base = rest[0].nil? ? nil : path_of(rest[0])
-    Primitive.rb_file_expand_path(path_of(path), base)
+    Primitive.rb_file_expand_path(path_of(path), base, true)
+  end
+
+  # @frozen
+  #: (untyped, ?untyped) -> String
+  def self.absolute_path path, dir = nil
+    Primitive.rb_file_expand_path(path_of(path), dir.nil? ? nil : absolute_path(dir), false)
+  end
+
+  # @frozen
+  #: (untyped) -> bool
+  def self.absolute_path? path
+    path_of(path).start_with?("/")
   end
 
   # @frozen
@@ -190,6 +204,14 @@ class File < IO
   def self.zero? file
     return false unless exist?(file)
     size(file) == 0
+  end
+
+  # @frozen
+  #: (untyped) -> Integer?
+  def self.size? file
+    return nil unless exist?(file)
+    n = size(file)
+    n == 0 ? nil : n
   end
 
   # @frozen
@@ -335,6 +357,15 @@ class File < IO
     mode = Primitive.rb_file_stat_mode(path_of(file), false)
     return false if mode.nil?
     (mode & Stat::S_IFMT) == Stat::S_IFLNK
+  end
+
+  # @frozen
+  #: (untyped) -> bool
+  def self.socket? file
+    file = path_of(file) unless file.is_a?(IO)
+    mode = Primitive.rb_file_stat_mode(file, true)
+    return false if mode.nil?
+    (mode & Stat::S_IFMT) == Stat::S_IFSOCK
   end
 
   # @frozen

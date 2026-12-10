@@ -845,7 +845,7 @@ pub const RObject = struct {
     }
 
     fn objHash(_: *Runtime, recv: Value) Error!Value {
-        const h = if (recv.isHeapObject()) identityHash(recv) else mix64(recv.raw());
+        const h = if (recv.isHeapObject()) identityHash(recv) else immediateHash(recv.raw());
         return hashToFixnum(h);
     }
 
@@ -1509,6 +1509,7 @@ const SipHash13 = std.crypto.auth.siphash.SipHash64(1, 3);
 
 var hash_salt: [SipHash13.key_length]u8 = @splat(0);
 var salt_seeded = false;
+var immediate_salt: u64 = 0;
 
 /// `Init_RandomSeedCore`'s job. Idempotent, so several `Runtime`s in one process share
 /// the first one's salt.
@@ -1532,6 +1533,12 @@ pub fn seedHashSalt() void {
     } else {
         @compileError("no OS entropy source for this target");
     }
+    immediate_salt = std.mem.readInt(u64, hash_salt[0..8], .little);
+}
+
+/// The `hash` of an immediate or Float word, salted per process like `memHash`.
+pub fn immediateHash(word: u64) u64 {
+    return mix64(word ^ immediate_salt);
 }
 
 pub fn memHash(bytes: []const u8) u64 {

@@ -162,7 +162,8 @@ pub fn builtinFileBasename(rt: *Runtime, path_arg: Value, suffix_arg: Value) Err
     return try rt.newString(buf[0..base.len]);
 }
 
-pub fn builtinFileExpandPath(rt: *Runtime, path_arg: Value, dir_arg: Value) Error!Value {
+/// `expand_home` false is `File.absolute_path`, which leaves `~` alone.
+pub fn builtinFileExpandPath(rt: *Runtime, path_arg: Value, dir_arg: Value, expand_home: Value) Error!Value {
     if (!path_arg.isString()) {
         return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(path_arg)});
     }
@@ -176,7 +177,7 @@ pub fn builtinFileExpandPath(rt: *Runtime, path_arg: Value, dir_arg: Value) Erro
 
     // `~` / `~/...` expand to the current user's home. `~user` isn't supported.
     var homebuf: [std.fs.max_path_bytes]u8 = undefined;
-    if (path.len >= 1 and path[0] == '~' and (path.len == 1 or path[1] == '/')) {
+    if (expand_home.isTruthy() and path.len >= 1 and path[0] == '~' and (path.len == 1 or path[1] == '/')) {
         const home = std.mem.span(std.c.getenv("HOME") orelse
             return rt.raiseWith(rt.eArgumentError, "couldn't find HOME environment -- expanding `~'"));
         const rest = path[1..];

@@ -2290,6 +2290,7 @@ fn setNonblockUnlessRegular(fd: i32) enum { regular, fifo, other } {
 pub fn cPath(rt: *Runtime, v: Value, buf: *[std.fs.max_path_bytes]u8) Error![]const u8 {
     if (!v.isString()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(v)});
     const path = v.cast(RString).slice();
+    if (std.mem.indexOfScalar(u8, path, 0) != null) return rt.raiseWith(rt.eArgumentError, "path name contains null byte");
     if (path.len >= buf.len) return rt.raiseWith(rt.eArgumentError, "path too long");
     @memcpy(buf[0..path.len], path);
     buf[path.len] = 0;

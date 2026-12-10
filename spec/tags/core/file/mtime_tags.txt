@@ -1,5 +1,2 @@
-fails:File.mtime returns the modification Time of the file
-fails:File.mtime raises an Errno::ENOENT exception if the file is not found
 fails:File.mtime accepts a path in a non-UTF-8, ASCII-compatible encoding containing non-ASCII characters
-fails:File#mtime returns the modification Time of the file
 fails:File.mtime returns the modification Time of the file with microseconds

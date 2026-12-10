@@ -1,6 +1,2 @@
-fails:File.birthtime returns the birth time for the named file as a Time object
-fails:File.birthtime accepts an object that has a #to_path method
-fails:File.birthtime raises an Errno::ENOENT exception if the file is not found
 fails:File.birthtime accepts a path in a non-UTF-8, ASCII-compatible encoding containing non-ASCII characters
-fails:File#birthtime returns the birth time for self
 fails:File.birthtime raises NotImplementedError for a filesystem that does not support birthtime

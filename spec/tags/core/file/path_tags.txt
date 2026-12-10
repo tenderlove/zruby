@@ -1,6 +1,3 @@
-fails:File.path returns path for Pathname argument
-fails:File.path raises ArgumentError for string argument contains NUL character
-fails:File.path raises ArgumentError when #to_path result contains NUL character
 fails:File.path raises Encoding::CompatibilityError for ASCII-incompatible string argument
 fails:File.path raises Encoding::CompatibilityError when #to_path result is ASCII-incompatible
 incompatible(utf8-only):File.path preserves the encoding of the path

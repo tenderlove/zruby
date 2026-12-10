@@ -46,6 +46,16 @@ class BasicSocket < IO
       sock
     end
 
+    # A Linux abstract-namespace name starts with a NUL, so it skips the path checks.
+    # @frozen
+    #: (untyped) -> String
+    def unix_path path
+      if Primitive.rb_builtin_is_string(path) && (path.empty? || path.getbyte(0) == 0) && RUBY_PLATFORM.include?("linux")
+        return path
+      end
+      File.path(path)
+    end
+
     # @frozen
     #: (untyped) -> Integer
     def coerce_domain domain
@@ -530,7 +540,7 @@ class UNIXSocket < BasicSocket
   #: (untyped) -> UNIXSocket
   def self.new path
     warn "warning: #{self}::new() does not take block; use #{self}::open() instead" if block_given?
-    init_socket(Primitive.rb_socket_unix_connect(self, Primitive.coerce_to(path, :str)))
+    init_socket(Primitive.rb_socket_unix_connect(self, unix_path(path)))
   end
 
   # @frozen
@@ -630,7 +640,7 @@ class UNIXServer < UNIXSocket
   #: (untyped) -> UNIXServer
   def self.new path
     warn "warning: #{self}::new() does not take block; use #{self}::open() instead" if block_given?
-    init_socket(Primitive.rb_socket_unix_server(self, Primitive.coerce_to(path, :str)))
+    init_socket(Primitive.rb_socket_unix_server(self, unix_path(path)))
   end
 
   # @frozen
