@@ -1375,8 +1375,15 @@ module Kernel
     end
     return nil unless category.nil? || ::Warning[category]
 
-    str = ""
-    msgs.each do |msg|
+    str = if uplevel.nil?
+      ""
+    else
+      level = Primitive.coerce_to(uplevel, :long)
+      raise ArgumentError, "negative level (#{level})" if level < 0
+      loc = caller_locations(level + 1, 1)&.first
+      loc&.path ? "#{loc.path}:#{loc.lineno}: warning: " : "warning: "
+    end
+    msgs.flatten.each do |msg|
       s = if Primitive.rb_builtin_is_string(msg) then msg else msg.to_s end
       str += s
       str += "\n" unless Primitive.rb_builtin_str_ends_with_nl(s)

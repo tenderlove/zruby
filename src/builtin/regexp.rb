@@ -14,6 +14,17 @@ class Regexp
   end
 
   # @frozen
+  #: (Regexp | String, ?untyped, ?timeout: Numeric?) -> bool
+  def self.linear_time? re, options = nil, timeout: nil
+    if re.is_a?(Regexp)
+      warn "flags ignored", uplevel: 1 unless options.nil?
+    else
+      re = Primitive.rb_reg_new(re, options, nil, Regexp)
+    end
+    Primitive.rb_reg_linear_time_p(re)
+  end
+
+  # @frozen
   #: () -> Float?
   def self.timeout
     Primitive.rb_reg_timeout(nil)

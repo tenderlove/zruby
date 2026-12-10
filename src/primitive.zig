@@ -243,6 +243,7 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_reg_rindex", @import("regexp.zig").RRegexp.builtinRegRindex, .initMany(&.{ .fixnum, .nil })),
     Builtin.of("rb_reg_byterindex", @import("regexp.zig").RRegexp.builtinRegByterindex, .initMany(&.{ .fixnum, .nil })),
     Builtin.of("rb_reg_new", regexp.builtinRegNew, .top),
+    Builtin.of("rb_reg_linear_time_p", regexp.builtinRegLinearTimeP, .initMany(&.{ .true_, .false_ })).leaf(),
     Builtin.of("rb_reg_timeout", regexp.builtinRegTimeout, .top).leaf(),
     Builtin.of("rb_reg_set_timeout", regexp.builtinRegSetTimeout, .initOne(.nil)).leaf(),
     Builtin.of("rb_reg_start_with_p", regexp.RRegexp.builtinRegStartWithP, .initMany(&.{ .true_, .false_ })),

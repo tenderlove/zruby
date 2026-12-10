@@ -141,6 +141,8 @@ fn nextDirective(rt: *Runtime, mode: []const u8, tmpl: []const u8, i: *usize) Er
         n = std.math.add(usize, n, tmpl[i.*] - '0') catch return rt.raiseWith(rt.eRangeError, "pack length too big");
         any = true;
     }
+    // Counts are signed longs, so anything past `maxInt(isize)` is out of range too.
+    if (n > std.math.maxInt(isize)) return rt.raiseWith(rt.eRangeError, "pack length too big");
     return .{ .code = code, .count = .{ .fixed = if (any) n else @intFromBool(pack or code != '@') }, .kind = kind };
 }
 

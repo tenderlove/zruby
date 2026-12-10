@@ -1,10 +1,2 @@
-fails:Regexp.linear_time? returns true if matching can be done in linear time
-fails:Regexp.linear_time? returns true if matching can be done in linear time for a binary Regexp
-fails:Regexp.linear_time? return false if matching can't be done in linear time
-fails:Regexp.linear_time? accepts flags for string argument
-fails:Regexp.linear_time? warns about flags being ignored for regexp arguments
-fails:Regexp.linear_time? returns true for positive lookahead
-fails:Regexp.linear_time? returns true for positive lookbehind
-fails:Regexp.linear_time? returns true for negative lookbehind
-fails:Regexp.linear_time? returns true for non-recursive subexpression call
-fails:Regexp.linear_time? returns true for positive lookahead with capture group
+incompatible(onigmo-match-cache):Regexp.linear_time? returns true for non-recursive subexpression call
+incompatible(onigmo-match-cache):Regexp.linear_time? returns true for positive lookahead with capture group

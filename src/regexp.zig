@@ -1328,6 +1328,11 @@ fn reOptions(rt: *Runtime, recv: Value) Error!Value {
     return Value.fromInt(o);
 }
 
+/// `Primitive.rb_reg_linear_time_p(re)`: whether the match cache keeps `re` linear.
+pub fn builtinRegLinearTimeP(rt: *Runtime, re: Value) Error!Value {
+    return Value.fromBool(c.onig_check_linear_time((try castRegexp(rt, re)).ptr) != 0);
+}
+
 /// `Primitive.rb_reg_timeout(re)`: `re`'s timeout in seconds, or
 /// `Regexp.timeout`'s when `re` is nil. Nil when there is none.
 pub fn builtinRegTimeout(rt: *Runtime, re: Value) Error!Value {
