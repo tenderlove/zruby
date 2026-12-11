@@ -2739,9 +2739,57 @@ pub fn builtinFileRealpath(rt: *Runtime, path_arg: Value, dir_arg: Value) Error!
     pathbuf[len] = 0;
 
     var real: [std.fs.max_path_bytes]u8 = undefined;
-    const resolved = std.c.realpath(@ptrCast(&pathbuf), &real) orelse
-        return errno.raise(rt, errno.last(), "rb_check_realpath_internal", pathbuf[0..len]);
-    return rt.newString(std.mem.span(resolved));
+    if (std.c.realpath(@ptrCast(&pathbuf), &real)) |resolved| return rt.newString(std.mem.span(resolved));
+    const err = errno.last();
+    // glibc refuses `file/..` with ENOTDIR, and can say ENOENT for a path that exists
+    // (`/dev/fd/5`), so those are walked one component at a time instead.
+    var st: Stat = undefined;
+    if (err != .NOTDIR and !(err == .NOENT and statOf(.{ .path = @ptrCast(&pathbuf) }, &st) == .SUCCESS))
+        return errno.raise(rt, err, "rb_check_realpath_internal", pathbuf[0..len]);
+
+    var real_len: usize = 0;
+    if (pathbuf[0] != '/') {
+        const dir = cwd(&real) orelse return errno.raise(rt, errno.last(), "rb_dir_getwd_ospath", null);
+        real_len = if (dir.len == 1) 0 else dir.len;
+    }
+    var links: u8 = 0;
+    const walk_err = realpathWalk(&real, &real_len, pathbuf[0..len], &links);
+    if (walk_err != .SUCCESS) return errno.raise(rt, walk_err, "rb_check_realpath_internal", real[0..real_len]);
+    return rt.newString(if (real_len == 0) "/" else real[0..real_len]);
+}
+
+/// Resolves `rest` onto `out[0..len.*]`, an absolute path without a trailing slash
+/// (empty for the root). `..` drops the last component without checking that it is a
+/// directory. std has no physical path walk, only the lexical `std.fs.path.resolve`.
+fn realpathWalk(out: *[std.fs.max_path_bytes]u8, len: *usize, rest: []const u8, links: *u8) std.c.E {
+    var it = std.mem.tokenizeScalar(u8, rest, '/');
+    while (it.next()) |name| {
+        if (std.mem.eql(u8, name, ".")) continue;
+        if (std.mem.eql(u8, name, "..")) {
+            len.* = std.mem.lastIndexOfScalar(u8, out[0..len.*], '/') orelse 0;
+            continue;
+        }
+        const parent = len.*;
+        if (parent + 1 + name.len >= out.len) return .NAMETOOLONG;
+        out[parent] = '/';
+        @memcpy(out[parent + 1 ..][0..name.len], name);
+        len.* = parent + 1 + name.len;
+        out[len.*] = 0;
+
+        var st: Stat = undefined;
+        const e = statOf(.{ .lpath = @ptrCast(out) }, &st);
+        if (e != .SUCCESS) return e;
+        if (!std.posix.S.ISLNK(st.mode)) continue;
+
+        links.* += 1;
+        if (links.* > 40) return .LOOP;
+        var target_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const target = readLink(@ptrCast(out), &target_buf) orelse return errno.last();
+        len.* = if (target.len > 0 and target[0] == '/') 0 else parent;
+        const sub = realpathWalk(out, len, target, links);
+        if (sub != .SUCCESS) return sub;
+    }
+    return .SUCCESS;
 }
 
 pub fn cwd(buf: *[std.fs.max_path_bytes]u8) ?[]const u8 {
@@ -3430,6 +3478,21 @@ pub fn builtinFileLink(rt: *Runtime, old_arg: Value, new_arg: Value, symbolic: V
         if (rc != 0) return errno.raise(rt, std.c.errno(rc), "rb_file_s_link", old_path);
     }
     return Value.fromInt(0);
+}
+
+/// The link's target, or null with errno set.
+fn readLink(path: [*:0]const u8, buf: *[std.fs.max_path_bytes]u8) ?[]const u8 {
+    const n = std.c.readlink(path, buf, buf.len);
+    if (n < 0) return null;
+    return buf[0..@intCast(n)];
+}
+
+pub fn builtinFileReadlink(rt: *Runtime, path_arg: Value) Error!Value {
+    var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try cPath(rt, path_arg, &pathbuf);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const target = readLink(@ptrCast(&pathbuf), &buf) orelse return errno.raise(rt, errno.last(), "rb_readlink", path);
+    return rt.newString(target);
 }
 
 /// Not in Zig's std.
@@ -4346,6 +4409,38 @@ test "Dir.pwd answers the process's current directory" {
         \\out << (Dir.pwd.frozen? ? 1 : 0)
         \\out
     ));
+}
+
+test "realpathWalk steps out of a file with .. and follows symlinks" {
+    const mem = testing.allocator;
+    var scratch = try Scratch.init(mem);
+    defer scratch.deinit();
+    try scratch.write("f", "x");
+    try scratch.makeDir("d");
+    try scratch.symlink("d", "dlink");
+    try scratch.symlink("/nonexistent", "abs");
+    try scratch.symlink("loop", "loop");
+
+    const Case = struct { rest: []const u8, want: ?[]const u8, err: std.c.E = .SUCCESS };
+    const cases = [_]Case{
+        .{ .rest = "f/..", .want = "" },
+        .{ .rest = "f/../d/./", .want = "/d" },
+        .{ .rest = "dlink/../f", .want = "/f" },
+        .{ .rest = "dlink", .want = "/d" },
+        .{ .rest = "abs", .want = null, .err = .NOENT },
+        .{ .rest = "loop", .want = null, .err = .LOOP },
+    };
+    const root_z = try mem.dupeSentinel(u8, scratch.root, 0);
+    defer mem.free(root_z);
+    for (cases) |c| {
+        var out: [std.fs.max_path_bytes]u8 = undefined;
+        // The scratch root may itself sit behind a symlink (`/tmp` on macOS).
+        const root_len = std.mem.span(std.c.realpath(root_z, &out).?).len;
+        var len = root_len;
+        var links: u8 = 0;
+        try testing.expectEqual(c.err, realpathWalk(&out, &len, c.rest, &links));
+        if (c.want) |w| try testing.expectEqualStrings(w, out[root_len..len]);
+    }
 }
 
 test "File.realpath resolves symlinks and `..` through the file system" {

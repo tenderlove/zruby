@@ -177,6 +177,7 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_file_stat", io.builtinFileStat, .top),
     Builtin.of("rb_file_stat_mode", io.builtinFileStatMode, .top),
     Builtin.of("rb_file_realpath", io.builtinFileRealpath, .initOne(.string)),
+    Builtin.of("rb_file_readlink", io.builtinFileReadlink, .initOne(.string)),
     Builtin.of("rb_file_oflags", io.builtinFileOflags, .initOne(.array)),
     Builtin.of("rb_fcntl_constants", io.builtinFcntlConstants, .initOne(.array)),
     Builtin.of("rb_builtin_io_fcntl", io.builtinIoFcntl, .initOne(.fixnum)),

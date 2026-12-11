@@ -154,9 +154,9 @@ class File < IO
   end
 
   # @frozen
-  #: (String, ?String) -> String
-  def self.realpath(path, basedir = nil)
-    Primitive.rb_file_realpath(path, basedir)
+  #: (untyped, ?untyped) -> String
+  def self.realpath path, basedir = nil
+    Primitive.rb_file_realpath(path_of(path), basedir.nil? ? nil : path_of(basedir))
   end
 
   # @frozen
@@ -352,6 +352,12 @@ class File < IO
     mode = Primitive.rb_file_stat_mode(file, true)
     return false if mode.nil?
     (mode & Stat::S_IFMT) == Stat::S_IFDIR
+  end
+
+  # @frozen
+  #: (untyped) -> String
+  def self.readlink link
+    Primitive.rb_file_readlink(path_of(link))
   end
 
   # @frozen
