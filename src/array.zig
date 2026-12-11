@@ -1856,6 +1856,19 @@ test "Array#reverse, reverse!, reverse_each and Enumerable#min_by/max_by, with a
     , out.cast(RString).slice());
 }
 
+test "Array#eql? takes an element identical to its counterpart as equal, even NaN" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // CRuby's rb_eql checks identity before calling eql?, and NaN is not eql? to itself.
+    const out = try vm.evalString(mem,
+        \\x = Float::NAN
+        \\[[x].eql?([x]), [[x]].eql?([[x]]), { x => [x] }.eql?({ x => [x] }), [x].eql?([0.0 / 0.0]), [x] == [x]].inspect
+    );
+    try testing.expectEqualStrings("[true, true, true, false, true]", out.cast(RString).slice());
+}
+
 test "an array keeps its first ivar in its fields word and spills the second" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);

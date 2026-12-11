@@ -300,7 +300,9 @@ class Struct
     begin
       i = 0
       until i >= Primitive.rb_struct_size(self)
-        return false unless Primitive.rb_struct_aref(self, i) == Primitive.rb_struct_aref(other, i)
+        a = Primitive.rb_struct_aref(self, i)
+        b = Primitive.rb_struct_aref(other, i)
+        return false unless a.equal?(b) || a == b
         i = i.saturating_succ
       end
       true
@@ -318,7 +320,9 @@ class Struct
     begin
       i = 0
       until i >= Primitive.rb_struct_size(self)
-        return false unless Primitive.rb_struct_aref(self, i).eql?(Primitive.rb_struct_aref(other, i))
+        a = Primitive.rb_struct_aref(self, i)
+        b = Primitive.rb_struct_aref(other, i)
+        return false unless a.equal?(b) || a.eql?(b)
         i = i.saturating_succ
       end
       true

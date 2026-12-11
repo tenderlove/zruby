@@ -576,7 +576,9 @@ class Array
     begin
       i = 0
       until i >= length
-        return false unless self[i].eql?(other[i])
+        a = self[i]
+        b = other[i]
+        return false unless a.equal?(b) || a.eql?(b)
         i = i.saturating_succ
       end
       true
