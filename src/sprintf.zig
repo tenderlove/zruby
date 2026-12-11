@@ -123,11 +123,17 @@ fn nextArg(rt: *Runtime, args: []const Value, argi: *usize) Error!Value {
     return args[argi.*];
 }
 
+/// An integer directive's argument, through `Integer()` as in CRuby, which also
+/// truncates a Float or Rational and parses a String.
 fn nextInteger(rt: *Runtime, args: []const Value, argi: *usize) Error!Value {
     const v = try nextArg(rt, args, argi);
     if (v.isInteger()) return v;
-    if (v.isFloat()) return bignum.fromF64(rt, v.floatValue());
-    return rt.raisef(rt.eTypeError, "can't convert {s} into Integer", .{rt.nameOfClassOf(v)});
+    if (v.isFloat()) {
+        const d = v.floatValue();
+        if (std.math.isNan(d) or std.math.isInf(d)) return rt.dispatch(try rt.intern("Integer"), rt.mKernel, &.{v});
+        return bignum.fromF64(rt, d);
+    }
+    return rt.dispatch(try rt.intern("Integer"), rt.mKernel, &.{v});
 }
 
 // ---- conversions ----
@@ -265,12 +271,12 @@ fn buildSpec(buf: []u8, conv: u8, flags: Flags, width: ?usize, prec: ?usize) [*:
     return @ptrCast(buf.ptr);
 }
 
-/// A `%f` argument as a double. CRuby converts through `Float()`, which takes any
-/// numeric; only the two immediate kinds reach here so far.
+/// A `%f` argument as a double, through `Float()` as in CRuby, which takes any
+/// numeric and parses a String.
 fn floatArg(rt: *Runtime, v: Value) Error!f64 {
     if (v.isFloat()) return v.floatValue();
     if (v.isFixnum()) return @floatFromInt(v.toInt());
-    return rt.raisef(rt.eTypeError, "can't convert {s} into Float", .{rt.nameOfClassOf(v)});
+    return (try rt.dispatch(try rt.intern("Float"), rt.mKernel, &.{v})).floatValue();
 }
 
 fn appendStr(rt: *Runtime, out: *Out, v: Value, flags: Flags, width: ?usize, prec: ?usize) Error!void {
