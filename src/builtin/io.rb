@@ -6,6 +6,9 @@ end
 class IO
   include Enumerable
 
+  READABLE = 1
+  PRIORITY = 2
+  WRITABLE = 4
   SEEK_SET = 0
   SEEK_CUR = 1
   SEEK_END = 2
@@ -62,7 +65,7 @@ class IO
   end
 
   # @frozen
-  #: (?(Integer | Float | nil)) -> IO?
+  #: (?(Integer | Float | nil)) -> (IO | bool | nil)
   def wait_readable timeout = nil
     Primitive.rb_builtin_io_wait(self, false, timeout)
   end
@@ -72,6 +75,70 @@ class IO
   def wait_writable timeout = nil
     Primitive.rb_builtin_io_wait(self, true, timeout)
   end
+
+  # @frozen
+  #: (?(Integer | Float | nil)) -> (IO | bool | nil)
+  def wait_priority timeout = nil
+    return true if __read_pending?
+    ready = IO.select(nil, nil, [self], timeout)
+    return nil if ready.nil?
+    ready[2].empty? ? false : self
+  end
+
+  WAIT_MODES = {
+    r: READABLE, read: READABLE, readable: READABLE,
+    w: WRITABLE, write: WRITABLE, writable: WRITABLE,
+    rw: READABLE | WRITABLE, read_write: READABLE | WRITABLE, readable_writable: READABLE | WRITABLE,
+  }.freeze
+  private_constant :WAIT_MODES
+
+  # `wait(events, timeout)` returns the ready events. The older forms, with mode
+  # symbols or only a timeout, return the IO.
+  # @frozen
+  #: (*untyped) -> (IO | Integer | bool | nil)
+  def wait *args
+    if args.size == 2 && !args[0].is_a?(Symbol) && !args[1].is_a?(Symbol)
+      events = Primitive.coerce_to(args[0], :int)
+      raise ArgumentError, "Events must be positive integer!" if events <= 0
+      timeout = args[1]
+      return_io = false
+    else
+      events = 0
+      timeout = nil
+      timed = false
+      args.each do |arg|
+        if arg.is_a?(Symbol)
+          events |= WAIT_MODES.fetch(arg) { raise ArgumentError, "unsupported mode: #{arg}" }
+        elsif timed
+          raise ArgumentError, "timeout given more than once"
+        else
+          timeout = arg
+          timed = true
+        end
+      end
+      events = READABLE if events == 0
+      return_io = true
+    end
+    return(return_io ? true : READABLE) if events & READABLE != 0 && __read_pending?
+    ready = IO.select(
+      events & READABLE == 0 ? nil : [self],
+      events & WRITABLE == 0 ? nil : [self],
+      events & PRIORITY == 0 ? nil : [self],
+      timeout,
+    )
+    return nil if ready.nil?
+    mask = (ready[0].empty? ? 0 : READABLE) | (ready[1].empty? ? 0 : WRITABLE) | (ready[2].empty? ? 0 : PRIORITY)
+    return false if mask & events == 0
+    return_io ? self : mask
+  end
+
+  # The wait primitive returns true, rather than the IO, only for buffered input.
+  # @frozen
+  #: () -> bool
+  def __read_pending?
+    true.equal?(Primitive.rb_builtin_io_wait(self, false, 0))
+  end
+  private :__read_pending?
 
   def self.__copy_stream_ruby src, dst, copy_length, src_offset
     raise ArgumentError, "negative length #{copy_length} given" if copy_length && copy_length < 0
@@ -1375,8 +1442,15 @@ module Kernel
     end
     return nil unless category.nil? || ::Warning[category]
 
-    str = ""
-    msgs.each do |msg|
+    str = if uplevel.nil?
+      ""
+    else
+      level = Primitive.coerce_to(uplevel, :long)
+      raise ArgumentError, "negative level (#{level})" if level < 0
+      loc = caller_locations(level + 1, 1)&.first
+      loc&.path ? "#{loc.path}:#{loc.lineno}: warning: " : "warning: "
+    end
+    msgs.flatten.each do |msg|
       s = if Primitive.rb_builtin_is_string(msg) then msg else msg.to_s end
       str += s
       str += "\n" unless Primitive.rb_builtin_str_ends_with_nl(s)

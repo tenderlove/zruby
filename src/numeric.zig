@@ -168,7 +168,7 @@ pub const RNumeric = struct {
     /// immediate.
     fn intHash(_: *Runtime, recv: Value) Error!Value {
         if (recv.isBignum()) return object.hashToFixnum(bignum.hash(recv));
-        return object.hashToFixnum(object.mix64(recv.raw()));
+        return object.hashToFixnum(object.immediateHash(recv.raw()));
     }
 
     fn intAnd(rt: *Runtime, recv: Value, a: Value) Error!Value {
@@ -583,7 +583,7 @@ pub const RNumeric = struct {
     /// hash as one, since `0.0.eql?(-0.0)`.
     pub fn floatHash(d: f64) Value {
         const bits: u64 = @bitCast(if (d == 0) 0.0 else d);
-        return object.hashToFixnum(object.mix64(bits));
+        return object.hashToFixnum(object.immediateHash(bits));
     }
 
     fn floatEql(_: *Runtime, recv: Value, a: Value) Error!Value {

@@ -187,7 +187,7 @@ pub const ObjectKeyOps = struct {
         // A Float by its value, flonum or boxed alike, as `Float#hash` does...
         if (key.isFloat()) return hashBits(RNumeric.floatHash(key.floatValue()));
         // `rb_any_hash`: an immediate hashes by its word...
-        if (!key.isHeapObject()) return hashBits(object.hashToFixnum(object.mix64(key.raw())));
+        if (!key.isHeapObject()) return hashBits(object.hashToFixnum(object.immediateHash(key.raw())));
         // ...and a string by its bytes. On the layout, not the class, which is CRuby's
         // check: a `String` subclass overriding `hash` is ignored here. `eql` below
         // does look at the class, so an overridden `eql?` is not — CRuby's asymmetry.

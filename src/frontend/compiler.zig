@@ -5261,42 +5261,14 @@ pub const Compiler = struct {
         // `/u` names an encoding outright and pins the regexp to it.
         if (flags & c.PM_REGULAR_EXPRESSION_FLAGS_UTF_8 != 0) return .{ .utf_8, true };
         // `/n` reads as ASCII-8BIT but is only pinned if the pattern itself pins it.
-        if (flags & c.PM_REGULAR_EXPRESSION_FLAGS_ASCII_8BIT != 0) return .{ .ascii_8bit, pinsEncoding(src) };
+        if (flags & c.PM_REGULAR_EXPRESSION_FLAGS_ASCII_8BIT != 0) return .{ .ascii_8bit, regexp.pinsEncoding(src) };
         if (flags & c.PM_REGULAR_EXPRESSION_FLAGS_FORCED_BINARY_ENCODING != 0) return .{ .ascii_8bit, true };
         if (flags & c.PM_REGULAR_EXPRESSION_FLAGS_FORCED_UTF8_ENCODING != 0) return .{ .utf_8, true };
         // Whatever the flags say, a pattern that names a character above ASCII
         // has settled its own encoding.
-        if (pinsEncoding(src)) return .{ prism.encOf(cc.parser), true };
+        if (regexp.pinsEncoding(src)) return .{ prism.encOf(cc.parser), true };
         if (flags & c.PM_REGULAR_EXPRESSION_FLAGS_FORCED_US_ASCII_ENCODING != 0) return .{ .utf_8, false };
         return .{ prism.encOf(cc.parser), false };
-    }
-
-    /// Whether the pattern names anything outside ASCII: a raw byte, an escape
-    /// that decodes above 0x7f, or `\p{...}`, which reads the source encoding's
-    /// property tables. Escapes are walked so that `\\p` — a literal backslash
-    /// then a `p` — does not count.
-    fn pinsEncoding(src: []const u8) bool {
-        var i: usize = 0;
-        while (i < src.len) : (i += 1) {
-            if (src[i] >= 0x80) return true;
-            if (src[i] != '\\' or i + 1 == src.len) continue;
-            i += 1;
-            switch (src[i]) {
-                'p', 'P', 'u' => return true,
-                'x' => {
-                    // `\xHH`: only the high half of the range pins.
-                    if (i + 1 == src.len) continue;
-                    const hi = std.fmt.charToDigit(src[i + 1], 16) catch continue;
-                    if (hi >= 8) return true;
-                },
-                '2'...'7' => {
-                    // Octal `\200` and up. `\0`/`\1` are NUL and a backreference.
-                    if (i + 2 < src.len and std.ascii.isDigit(src[i + 1]) and std.ascii.isDigit(src[i + 2])) return true;
-                },
-                else => {},
-            }
-        }
-        return false;
     }
 
     const legacy_regexp_flags = c.PM_REGULAR_EXPRESSION_FLAGS_EUC_JP | c.PM_REGULAR_EXPRESSION_FLAGS_WINDOWS_31J;

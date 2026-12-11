@@ -1,9 +1,5 @@
-fails:File.dirname returns all the components of filename except the last one
-fails:File.dirname returns all the components of filename except the last one (edge cases on all platforms)
 fails:File.dirname rejects strings encoded with non ASCII-compatible encodings
 fails:File.dirname ignores repeated leading / (edge cases on non-windows)
-fails:File.dirname returns all the components of filename except the last one (edge cases on non-windows)
-fails:File.dirname accepts an object that has a #to_path method
 fails:File.dirname preserves the encoding of the path
 fails:File.dirname when level is passed returns all the components of filename except the last parts by the level
 fails:File.dirname when level is passed returns the same String if the level is 0

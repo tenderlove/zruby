@@ -10,6 +10,7 @@ module RubyVM
       thread thread.rb fiber fiber.rb fiber.so monitor monitor.rb monitor.so
       socket socket.rb socket.so fcntl fcntl.rb fcntl.so
       io/nonblock io/nonblock.rb io/nonblock.so
+      io/wait io/wait.rb io/wait.so
       set set.rb enumerator enumerator.so rational rational.so complex complex.so
       ruby2_keywords ruby2_keywords.rb
     ]).freeze
@@ -105,6 +106,8 @@ module Kernel
   #: (String) -> bool
   def require feature
     return Primitive.send(Ractor, :__on_main, :require, File.path(feature).dup) unless Ractor.main?
+    # Core defines everything in the stdlib's monitor.rb, which Ruby preloads.
+    return false if feature == "monitor" || feature == "monitor.rb"
     path = RubyVM::FeatureLoader.find_feature_or_file(feature)
     if path.nil?
       return false if RubyVM::FeatureLoader::PROVIDED.include?(feature)

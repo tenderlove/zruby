@@ -1,2 +1,2 @@
-fails:Dir.foreach accepts an encoding keyword for the encoding of the entries
+incompatible(utf8-only):Dir.foreach accepts an encoding keyword for the encoding of the entries
 incompatible(utf8-only):Dir.foreach accepts a path in a non-UTF-8, ASCII-compatible encoding containing non-ASCII characters

@@ -52,6 +52,9 @@ pub const Reactor = struct {
     slots: std.ArrayList(FdSlot) = .empty,
     /// Multi-fd watches per thread for `IO.select` (`waiting_fd == -2`).
     multi_watches: std.AutoHashMapUnmanaged(*ThreadState, std.ArrayList(Watch)) = .empty,
+    /// Threads parked on each child's exit. Only `first` has the backend's watch:
+    /// kqueue has one knote per pid, so a second `armExit` would take it over.
+    exits: std.AutoHashMapUnmanaged(std.c.pid_t, PerKey) = .empty,
 
     wake_r: i32 = -1,
     wake_w: std.atomic.Value(i32) = .init(-1),
@@ -175,11 +178,7 @@ pub const Reactor = struct {
     pub fn cancel(self: *Reactor, mem: std.mem.Allocator, ts: *ThreadState) void {
         std.debug.assert(ts.interruptible);
         if (ts.waiting_pid > 0) {
-            self.backend.disarmExit(ts.waiting_pid, ts);
-            ts.waiting_pid = 0;
-            ts.waiting_fd = -1;
-            ts.interruptible = false;
-            self.parked -= 1;
+            self.cancelExit(mem, ts);
             return;
         }
         if (ts.waiting_fd == -2) {
@@ -296,11 +295,61 @@ pub const Reactor = struct {
     /// Returns false when there is nothing to wait for
     pub fn registerExit(self: *Reactor, mem: std.mem.Allocator, pid: std.c.pid_t, ts: *ThreadState) !bool {
         try self.backend.open(mem);
-        if (!try self.backend.armExit(pid, ts)) return false;
+        if (self.exits.getPtr(pid)) |pk| {
+            try pk.rest.append(mem, ts);
+        } else {
+            try self.exits.ensureUnusedCapacity(mem, 1);
+            if (!try self.backend.armExit(pid, ts)) return false;
+            self.exits.putAssumeCapacity(pid, .{ .first = ts });
+        }
         ts.waiting_pid = pid;
         ts.interruptible = true;
         self.parked += 1;
         return true;
+    }
+
+    fn cancelExit(self: *Reactor, mem: std.mem.Allocator, ts: *ThreadState) void {
+        const pid = ts.waiting_pid;
+        if (self.exits.getPtr(pid)) |pk| {
+            if (pk.first == ts) {
+                self.backend.disarmExit(pid, ts);
+                if (pk.rest.pop()) |next| {
+                    pk.first = next;
+                    // The child may have exited since, taking the event with the old
+                    // watch; then the others probe again rather than park on nothing.
+                    const ok = self.backend.armExit(pid, next) catch false;
+                    if (!ok) self.wakeExit(mem, pid);
+                } else {
+                    pk.rest.deinit(mem);
+                    _ = self.exits.remove(pid);
+                }
+            } else {
+                for (pk.rest.items, 0..) |w, i| if (w == ts) {
+                    _ = pk.rest.swapRemove(i);
+                    break;
+                };
+            }
+        }
+        ts.waiting_pid = 0;
+        ts.waiting_fd = -1;
+        ts.interruptible = false;
+        self.parked -= 1;
+    }
+
+    /// Make every thread parked on `pid`'s exit runnable.
+    fn wakeExit(self: *Reactor, mem: std.mem.Allocator, pid: std.c.pid_t) void {
+        var kv = self.exits.fetchRemove(pid) orelse return;
+        defer kv.value.rest.deinit(mem);
+        wakeExitWaiter(self, kv.value.first);
+        for (kv.value.rest.items) |w| wakeExitWaiter(self, w);
+    }
+
+    fn wakeExitWaiter(self: *Reactor, w: *ThreadState) void {
+        w.waiting_pid = 0;
+        w.waiting_fd = -1;
+        w.interruptible = false;
+        self.parked -= 1;
+        w.setStatus(.runnable);
     }
 
     /// Collect ready fds and mark their threads runnable, returning how many woke.
@@ -322,11 +371,7 @@ pub const Reactor = struct {
 
         for (ready[0..n]) |ts| {
             if (ts.waiting_pid > 0) {
-                ts.waiting_pid = 0;
-                ts.waiting_fd = -1;
-                ts.interruptible = false;
-                self.parked -= 1;
-                ts.setStatus(.runnable);
+                self.wakeExit(mem, ts.waiting_pid);
             } else if (ts.interruptible) {
                 if (ts.waiting_fd == -2) {
                     self.cancelAllFor(mem, ts);
@@ -353,6 +398,11 @@ pub const Reactor = struct {
         while (mit.next()) |list| list.deinit(mem);
         self.multi_watches.deinit(mem);
         self.multi_watches = .empty;
+
+        var eit = self.exits.valueIterator();
+        while (eit.next()) |pk| pk.rest.deinit(mem);
+        self.exits.deinit(mem);
+        self.exits = .empty;
     }
 
     pub fn deinit(self: *Reactor, mem: std.mem.Allocator) void {

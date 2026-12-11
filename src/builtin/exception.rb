@@ -42,6 +42,41 @@ class Exception
     copy
   end
 
+  # The first line of `message` gets the class name; under `highlight:` each line
+  # is bold and the class name underlined.
+  #: (?highlight: bool?, **untyped) -> String
+  def detailed_message highlight: nil, **_opts
+    unless nil.equal?(highlight) || true.equal?(highlight) || false.equal?(highlight)
+      ::Kernel.raise ArgumentError, "expected true or false as highlight: #{highlight.inspect}"
+    end
+    msg = Primitive.send(self, :message)
+    msg = Primitive.rb_respond_to(msg, :to_str) ? Primitive.coerce_to(msg, :str) : nil unless Primitive.rb_builtin_is_string(msg)
+    msg = "" if msg.nil?
+    klass = self.class
+    if klass.equal?(RuntimeError) && msg.empty?
+      return highlight ? "\e[1;4munhandled exception\e[m" : "unhandled exception"
+    end
+    name = klass.to_s
+    return highlight ? "\e[1;4m#{name}\e[m" : name.dup if msg.empty?
+
+    nl = msg.index("\n")
+    str = +""
+    str << "\e[1m" if highlight
+    str << (nl ? msg[0, nl] : msg)
+    unless name.start_with?("#")
+      str << (highlight ? " (\e[1;4m#{name}\e[m\e[1m)\e[m" : " (#{name})")
+    end
+    rest = nl ? msg[(nl + 1)..] : ""
+    return str if rest.empty?
+    str << "\n"
+    if highlight
+      rest.scan(/\n+|[^\n]+/) { |part| str << (part.start_with?("\n") ? part : "\e[1m#{part}\e[m") }
+    else
+      str << rest
+    end
+    str
+  end
+
   # @frozen
   #: () -> String
   def inspect

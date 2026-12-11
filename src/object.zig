@@ -845,7 +845,7 @@ pub const RObject = struct {
     }
 
     fn objHash(_: *Runtime, recv: Value) Error!Value {
-        const h = if (recv.isHeapObject()) identityHash(recv) else mix64(recv.raw());
+        const h = if (recv.isHeapObject()) identityHash(recv) else immediateHash(recv.raw());
         return hashToFixnum(h);
     }
 
@@ -1532,6 +1532,12 @@ pub fn seedHashSalt() void {
     } else {
         @compileError("no OS entropy source for this target");
     }
+}
+
+/// The `hash` of an immediate or Float word, keyed per process like `memHash`.
+/// A salted `mix64` would not do: it inverts, so one known `hash` gives the salt away.
+pub fn immediateHash(word: u64) u64 {
+    return memHash(std.mem.asBytes(&word));
 }
 
 pub fn memHash(bytes: []const u8) u64 {

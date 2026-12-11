@@ -1303,6 +1303,8 @@ pub fn builtinIoWait(rt: *Runtime, recv: Value, wants_write: Value, timeout_val:
 
     const rio = io_h.ptr();
     if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    // Buffered input is ready now. True, not the IO, so `IO#wait` can tell.
+    if (wants == .read and pushbackLen(rio) > 0) return Value.qtrue;
 
     if (timeout_ns == 0) {
         var pfd = [_]std.posix.pollfd{.{
@@ -1374,6 +1376,10 @@ fn addSelectPollFd(pfds: []std.posix.pollfd, count: *usize, fd: i32, events: i16
     return idx;
 }
 
+fn readReady(io: Value, pfd: std.posix.pollfd, r_mask: i16) bool {
+    return pfd.revents & r_mask != 0 or pushbackLen(io.cast(RIO)) > 0;
+}
+
 pub fn builtinIoSelect(rt: *Runtime, reads_arg: Value, writes_arg: Value, excepts_arg: Value, timeout_val: Value) Error!Value {
     const scope = rt.newScope();
     defer scope.release();
@@ -1413,10 +1419,13 @@ pub fn builtinIoSelect(rt: *Runtime, reads_arg: Value, writes_arg: Value, except
         var pfd_count: usize = 0;
         var map_idx: usize = 0;
         var w_idx: usize = 0;
+        // Buffered input is readable now, so select doesn't wait.
+        var pending: usize = 0;
         if (reads_l) |rl| {
             for (rl.ios.ptr().slice()) |v| {
                 const fd = v.cast(RIO).fd;
                 if (fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+                if (pushbackLen(v.cast(RIO)) > 0) pending += 1;
                 pfd_map[map_idx] = addSelectPollFd(pfds, &pfd_count, fd, std.posix.POLL.IN);
                 watches[w_idx] = .{ .fd = fd, .wants = .read };
                 map_idx += 1;
@@ -1443,42 +1452,35 @@ pub fn builtinIoSelect(rt: *Runtime, reads_arg: Value, writes_arg: Value, except
         }
 
         const ready_count = std.posix.poll(pfds[0..pfd_count], 0) catch return rt.raiseWith(rt.eIOError, "poll failed");
-        if (ready_count > 0) {
+        if (ready_count > 0 or pending > 0) ready: {
             var r_ready: usize = 0;
             var w_ready: usize = 0;
             var e_ready: usize = 0;
             const r_mask = std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR;
             const w_mask = std.posix.POLL.OUT | std.posix.POLL.ERR;
-            for (pfd_map[0..r_len]) |pi| if (pfds[pi].revents & r_mask != 0) {
-                r_ready += 1;
-            };
+            if (reads_l) |rl| {
+                for (rl.ios.ptr().slice(), 0..) |v, i| if (readReady(v, pfds[pfd_map[i]], r_mask)) {
+                    r_ready += 1;
+                };
+            }
             for (pfd_map[r_len..][0..w_len]) |pi| if (pfds[pi].revents & w_mask != 0) {
                 w_ready += 1;
             };
             for (pfd_map[r_len + w_len ..][0..e_len]) |*pi| {
                 const p = &pfds[pi.*];
                 if (p.revents & std.posix.POLL.PRI != 0) {
-                    if (p.events & std.posix.POLL.IN != 0) {
-                        // On Darwin poll(2), POLLIN and POLLPRI share EVFILT_READ so normal readable
-                        // pipe data sets POLLPRI; verify with select(2) exceptfds.
-                        if (comptime builtin.os.tag.isDarwin()) {
-                            if (p.fd >= 0 and p.fd < 1024) {
-                                const FdSet = extern struct { bits: [32]u32 = @splat(0) };
-                                const c_select = struct {
-                                    extern "c" fn select(nfds: c_int, r: ?*FdSet, w: ?*FdSet, e: ?*FdSet, tv: ?*std.c.timeval) c_int;
-                                }.select;
-                                var eset: FdSet = .{};
-                                eset.bits[@intCast(@divTrunc(p.fd, 32))] |= @as(u32, 1) << @intCast(@mod(p.fd, 32));
-                                var tv: std.c.timeval = .{ .sec = 0, .usec = 0 };
-                                if (c_select(p.fd + 1, null, null, &eset, &tv) <= 0) {
-                                    p.revents &= ~@as(i16, std.posix.POLL.PRI);
-                                    continue;
-                                }
-                            }
-                        } else {
-                            var ep = [_]std.posix.pollfd{.{ .fd = p.fd, .events = std.posix.POLL.PRI, .revents = 0 }};
-                            _ = std.posix.poll(&ep, 0) catch 0;
-                            if (ep[0].revents & std.posix.POLL.PRI == 0) {
+                    // On Darwin poll(2), POLLIN and POLLPRI share EVFILT_READ so normal readable
+                    // pipe data sets POLLPRI; verify with select(2) exceptfds.
+                    if (comptime builtin.os.tag.isDarwin()) {
+                        if (p.fd >= 0 and p.fd < 1024) {
+                            const FdSet = extern struct { bits: [32]u32 = @splat(0) };
+                            const c_select = struct {
+                                extern "c" fn select(nfds: c_int, r: ?*FdSet, w: ?*FdSet, e: ?*FdSet, tv: ?*std.c.timeval) c_int;
+                            }.select;
+                            var eset: FdSet = .{};
+                            eset.bits[@intCast(@divTrunc(p.fd, 32))] |= @as(u32, 1) << @intCast(@mod(p.fd, 32));
+                            var tv: std.c.timeval = .{ .sec = 0, .usec = 0 };
+                            if (c_select(p.fd + 1, null, null, &eset, &tv) <= 0) {
                                 p.revents &= ~@as(i16, std.posix.POLL.PRI);
                                 continue;
                             }
@@ -1488,14 +1490,17 @@ pub fn builtinIoSelect(rt: *Runtime, reads_arg: Value, writes_arg: Value, except
                 }
             }
 
+            // Only a spurious POLLPRI: keep waiting.
+            if (r_ready + w_ready + e_ready == 0) break :ready;
             const r_out = scope.holdRef(try rt.newArray(r_ready));
             const w_out = scope.holdRef(try rt.newArray(w_ready));
             const e_out = scope.holdRef(try rt.newArray(e_ready));
 
             if (reads_l) |rl| {
                 const ra = r_out.get().cast(RArray);
+                const ios = rl.ios.ptr().slice();
                 for (rl.orig.ptr().slice(), 0..) |v, i| {
-                    if (pfds[pfd_map[i]].revents & r_mask != 0) ra.pushPresized(rt.heap, v);
+                    if (readReady(ios[i], pfds[pfd_map[i]], r_mask)) ra.pushPresized(rt.heap, v);
                 }
             }
             if (writes_l) |wl| {
@@ -2290,6 +2295,7 @@ fn setNonblockUnlessRegular(fd: i32) enum { regular, fifo, other } {
 pub fn cPath(rt: *Runtime, v: Value, buf: *[std.fs.max_path_bytes]u8) Error![]const u8 {
     if (!v.isString()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(v)});
     const path = v.cast(RString).slice();
+    if (std.mem.indexOfScalar(u8, path, 0) != null) return rt.raiseWith(rt.eArgumentError, "path name contains null byte");
     if (path.len >= buf.len) return rt.raiseWith(rt.eArgumentError, "path too long");
     @memcpy(buf[0..path.len], path);
     buf[path.len] = 0;
@@ -2733,9 +2739,57 @@ pub fn builtinFileRealpath(rt: *Runtime, path_arg: Value, dir_arg: Value) Error!
     pathbuf[len] = 0;
 
     var real: [std.fs.max_path_bytes]u8 = undefined;
-    const resolved = std.c.realpath(@ptrCast(&pathbuf), &real) orelse
-        return errno.raise(rt, errno.last(), "rb_check_realpath_internal", pathbuf[0..len]);
-    return rt.newString(std.mem.span(resolved));
+    if (std.c.realpath(@ptrCast(&pathbuf), &real)) |resolved| return rt.newString(std.mem.span(resolved));
+    const err = errno.last();
+    // glibc refuses `file/..` with ENOTDIR, and can say ENOENT for a path that exists
+    // (`/dev/fd/5`), so those are walked one component at a time instead.
+    var st: Stat = undefined;
+    if (err != .NOTDIR and !(err == .NOENT and statOf(.{ .path = @ptrCast(&pathbuf) }, &st) == .SUCCESS))
+        return errno.raise(rt, err, "rb_check_realpath_internal", pathbuf[0..len]);
+
+    var real_len: usize = 0;
+    if (pathbuf[0] != '/') {
+        const dir = cwd(&real) orelse return errno.raise(rt, errno.last(), "rb_dir_getwd_ospath", null);
+        real_len = if (dir.len == 1) 0 else dir.len;
+    }
+    var links: u8 = 0;
+    const walk_err = realpathWalk(&real, &real_len, pathbuf[0..len], &links);
+    if (walk_err != .SUCCESS) return errno.raise(rt, walk_err, "rb_check_realpath_internal", real[0..real_len]);
+    return rt.newString(if (real_len == 0) "/" else real[0..real_len]);
+}
+
+/// Resolves `rest` onto `out[0..len.*]`, an absolute path without a trailing slash
+/// (empty for the root). `..` drops the last component without checking that it is a
+/// directory. std has no physical path walk, only the lexical `std.fs.path.resolve`.
+fn realpathWalk(out: *[std.fs.max_path_bytes]u8, len: *usize, rest: []const u8, links: *u8) std.c.E {
+    var it = std.mem.tokenizeScalar(u8, rest, '/');
+    while (it.next()) |name| {
+        if (std.mem.eql(u8, name, ".")) continue;
+        if (std.mem.eql(u8, name, "..")) {
+            len.* = std.mem.lastIndexOfScalar(u8, out[0..len.*], '/') orelse 0;
+            continue;
+        }
+        const parent = len.*;
+        if (parent + 1 + name.len >= out.len) return .NAMETOOLONG;
+        out[parent] = '/';
+        @memcpy(out[parent + 1 ..][0..name.len], name);
+        len.* = parent + 1 + name.len;
+        out[len.*] = 0;
+
+        var st: Stat = undefined;
+        const e = statOf(.{ .lpath = @ptrCast(out) }, &st);
+        if (e != .SUCCESS) return e;
+        if (!std.posix.S.ISLNK(st.mode)) continue;
+
+        links.* += 1;
+        if (links.* > 40) return .LOOP;
+        var target_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const target = readLink(@ptrCast(out), &target_buf) orelse return errno.last();
+        len.* = if (target.len > 0 and target[0] == '/') 0 else parent;
+        const sub = realpathWalk(out, len, target, links);
+        if (sub != .SUCCESS) return sub;
+    }
+    return .SUCCESS;
 }
 
 pub fn cwd(buf: *[std.fs.max_path_bytes]u8) ?[]const u8 {
@@ -3424,6 +3478,21 @@ pub fn builtinFileLink(rt: *Runtime, old_arg: Value, new_arg: Value, symbolic: V
         if (rc != 0) return errno.raise(rt, std.c.errno(rc), "rb_file_s_link", old_path);
     }
     return Value.fromInt(0);
+}
+
+/// The link's target, or null with errno set.
+fn readLink(path: [*:0]const u8, buf: *[std.fs.max_path_bytes]u8) ?[]const u8 {
+    const n = std.c.readlink(path, buf, buf.len);
+    if (n < 0) return null;
+    return buf[0..@intCast(n)];
+}
+
+pub fn builtinFileReadlink(rt: *Runtime, path_arg: Value) Error!Value {
+    var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try cPath(rt, path_arg, &pathbuf);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const target = readLink(@ptrCast(&pathbuf), &buf) orelse return errno.raise(rt, errno.last(), "rb_readlink", path);
+    return rt.newString(target);
 }
 
 /// Not in Zig's std.
@@ -4342,6 +4411,38 @@ test "Dir.pwd answers the process's current directory" {
     ));
 }
 
+test "realpathWalk steps out of a file with .. and follows symlinks" {
+    const mem = testing.allocator;
+    var scratch = try Scratch.init(mem);
+    defer scratch.deinit();
+    try scratch.write("f", "x");
+    try scratch.makeDir("d");
+    try scratch.symlink("d", "dlink");
+    try scratch.symlink("/nonexistent", "abs");
+    try scratch.symlink("loop", "loop");
+
+    const Case = struct { rest: []const u8, want: ?[]const u8, err: std.c.E = .SUCCESS };
+    const cases = [_]Case{
+        .{ .rest = "f/..", .want = "" },
+        .{ .rest = "f/../d/./", .want = "/d" },
+        .{ .rest = "dlink/../f", .want = "/f" },
+        .{ .rest = "dlink", .want = "/d" },
+        .{ .rest = "abs", .want = null, .err = .NOENT },
+        .{ .rest = "loop", .want = null, .err = .LOOP },
+    };
+    const root_z = try mem.dupeSentinel(u8, scratch.root, 0);
+    defer mem.free(root_z);
+    for (cases) |c| {
+        var out: [std.fs.max_path_bytes]u8 = undefined;
+        // The scratch root may itself sit behind a symlink (`/tmp` on macOS).
+        const root_len = std.mem.span(std.c.realpath(root_z, &out).?).len;
+        var len = root_len;
+        var links: u8 = 0;
+        try testing.expectEqual(c.err, realpathWalk(&out, &len, c.rest, &links));
+        if (c.want) |w| try testing.expectEqualStrings(w, out[root_len..len]);
+    }
+}
+
 test "File.realpath resolves symlinks and `..` through the file system" {
     const mem = testing.allocator;
     var scratch = try Scratch.init(mem);
@@ -4437,28 +4538,33 @@ test "backticks hand the child what ENV holds" {
     try testing.expectEqualStrings("from-env\n", (try vm.evalString(mem, "`echo $ZRUBY_BACKTICK_TEST`")).cast(RString).slice());
 }
 
-test "other threads keep running while backticks wait on the child" {
+test "other threads keep running while a popen close waits on the child" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // The child closes its stdout and keeps running, so the read sees EOF at once and
-    // the wait for the exit is what takes the time. The main thread counts how many
-    // commands of its own it gets through meanwhile: a parked wait leaves it the whole
-    // 0.3s, a `waitpid` that blocked the OS thread would freeze it after a couple.
-    const n = try vm.evalString(mem,
-        \\$done = false
-        \\t = Thread.new { `exec >&-; sleep 0.3`; $done = true }
-        \\Thread.pass
+    // `close` has to wait for the exit. A parked wait leaves the main thread passing
+    // for the rest of the second; a `waitpid` that blocked the OS thread would hold it
+    // from the first pass until the child exits. Backticks close their pipe the same way.
+    const v = try vm.evalString(mem,
+        \\t = Thread.new do
+        \\  io = IO.popen("exec >&-; sleep 1")
+        \\  io.read
+        \\  $reaping = true
+        \\  io.close
+        \\  $done = true
+        \\  $?.success?
+        \\end
+        \\Thread.pass until $reaping
         \\n = 0
         \\until $done
-        \\  `true`
+        \\  Thread.pass
         \\  n += 1
         \\end
-        \\t.join
-        \\n
+        \\[n >= 3, t.value, `echo hi`].inspect
     );
-    try testing.expect(n.toInt() >= 10);
+    try testing.expectEqualStrings("[true, true, \"hi\\n\"]", v.cast(RString).slice());
 }
 
 test "File.file? and File.directory? take a path, anything with to_path, or an open IO" {
@@ -4967,4 +5073,42 @@ test "fsync, ioctl, and fcntl F_SETLKW run through the blocking pool" {
 
     const out = try vm.evalString(mem, src);
     try testing.expectEqualStrings("[[0, 0, 4], true, 0]", out.cast(RString).slice());
+}
+
+test "IO.select returns an IO with buffered input without waiting" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\r, w = IO.pipe
+        \\w << "a\nb\n"
+        \\r.gets
+        \\out = [IO.select([r], [w], nil, 0).map(&:size)]
+        \\r.gets
+        \\out << IO.select([r], nil, nil, 0)
+        \\r.ungetc("x")
+        \\out << IO.select([r, r], nil, nil).map(&:size)
+        \\out.inspect
+    );
+    try testing.expectEqualStrings("[[1, 1, 0], nil, [2, 0, 0]]", v.cast(RString).slice());
+}
+
+test "IO#wait returns the ready events, or the IO in its older forms" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\r, w = IO.pipe
+        \\out = [r.wait(IO::READABLE, 0), r.wait(0), w.wait(IO::READABLE | IO::WRITABLE, 0), w.wait(:w).equal?(w)]
+        \\w << "x"
+        \\out += [r.wait(IO::READABLE | IO::PRIORITY, 0), r.wait(:read, 0).equal?(r), r.wait_priority(0), IO.select(nil, nil, [r], 0)]
+        \\r.read(1)
+        \\r.ungetc("z")
+        \\out += [r.wait_readable(0), r.wait(IO::READABLE | IO::WRITABLE, 0)]
+        \\out << (r.wait(:x) rescue $!.message)
+        \\out.inspect
+    );
+    try testing.expectEqualStrings("[nil, nil, 4, true, 1, true, nil, nil, true, 1, \"unsupported mode: x\"]", v.cast(RString).slice());
 }

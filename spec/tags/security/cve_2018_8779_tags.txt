@@ -1,2 +1,0 @@
-fails:CVE-2018-8779 is resisted by UNIXServer.open by raising an exception when there is a NUL byte
-fails:CVE-2018-8779 is resisted by UNIXSocket.open by raising an exception when there is a NUL byte

@@ -12,6 +12,7 @@ class File
   #: (String, untyped, ?Integer) -> bool
   def self.fnmatch pattern, path, flags = 0
     pattern = Primitive.coerce_to(pattern, :str)
+    raise ArgumentError, "string contains null byte" if pattern.include?("\0")
     path = File.path(path)
     flags = Primitive.coerce_to(flags, :int)
     return Primitive.rb_file_fnmatch(pattern, path, flags) if flags & FNM_EXTGLOB == 0
@@ -43,8 +44,7 @@ class Dir
   # @frozen
   #: (String) -> Integer
   def self.rmdir dirname
-    path = dirname.respond_to?(:to_path) ? dirname.to_path : dirname
-    Primitive.rb_dir_rmdir(Primitive.coerce_to(path, :str))
+    Primitive.rb_dir_rmdir(File.path(dirname))
   end
 
   class << self
@@ -67,8 +67,7 @@ class Dir
     if path.nil?
       path = ENV["HOME"] || raise(ArgumentError, "HOME/LOGDIR not set")
     else
-      path = path.respond_to?(:to_path) ? path.to_path : path
-      path = Primitive.coerce_to(path, :str)
+      path = File.path(path)
     end
     if block_given?
       prev = pwd
@@ -118,9 +117,8 @@ class Dir
   # @frozen
   #: (String, ?encoding: Encoding | String | nil) -> void
   def initialize dirname, encoding: nil
-    path = dirname.respond_to?(:to_path) ? dirname.to_path : dirname
-    @path = Primitive.coerce_to(path, :str).dup
-    @entries = Dir.entries(@path)
+    @path = File.path(dirname).dup
+    @entries = Dir.entries(@path, encoding: encoding)
     @pos = 0
     @closed = false
   end
@@ -230,15 +228,26 @@ class Dir
   end
 
   # @frozen
-  #: (untyped) -> Array[String]
-  def self.entries dirname
-    Primitive.rb_dir_entries(File.path(dirname), false)
+  #: (untyped, ?encoding: Encoding | String | nil) -> Array[String]
+  def self.entries dirname, encoding: nil
+    names = Primitive.rb_dir_entries(File.path(dirname), false)
+    return names if encoding.nil?
+    # Strings are only UTF-8 or binary, so any other encoding leaves the names UTF-8.
+    Encoding.find(encoding) == Encoding::BINARY ? names.map(&:b) : names
   end
 
   # @frozen
-  #: (untyped) -> Array[String]
-  def self.children dirname
-    entries(dirname).reject { |name| name == "." || name == ".." }
+  #: (untyped, ?encoding: Encoding | String | nil) -> Array[String]
+  def self.children dirname, encoding: nil
+    entries(dirname, encoding: encoding).reject { |name| name == "." || name == ".." }
+  end
+
+  # @frozen
+  #: (untyped, ?encoding: Encoding | String | nil) { (String) -> void } -> nil
+  def self.each_child dirname, encoding: nil
+    return to_enum(:each_child, dirname, encoding: encoding) unless block_given?
+    children(dirname, encoding: encoding).each { |name| yield name }
+    nil
   end
 
   # @frozen
@@ -252,13 +261,18 @@ class Dir
   #: (untyped, ?Integer, ?base: untyped, ?sort: bool) ?{ (String) -> void } -> Array[String]?
   def self.glob pattern, flags = 0, base: nil, sort: true
     flags = Primitive.coerce_to(flags, :int)
-    patterns = Primitive.rb_builtin_is_array(pattern) ? pattern : [pattern]
+    if Primitive.rb_builtin_is_array(pattern)
+      patterns = pattern
+    else
+      pattern = Primitive.coerce_to(pattern, :str) unless Primitive.rb_respond_to(pattern, :to_path)
+      raise ArgumentError, "nul-separated glob pattern is deprecated" if Primitive.rb_builtin_is_string(pattern) && pattern.include?("\0")
+      patterns = [pattern]
+    end
     base = File.path(base) unless base.nil?
     base = nil if base && base.empty?
     out = []
     patterns.each do |pat|
       pat = File.path(pat)
-      raise ArgumentError, "nul-separated glob pattern is deprecated" if pat.include?("\0")
       brace_expand(pat, flags, []).each { |one| glob_pattern one, flags, base, out }
     end
     return out unless block_given?
@@ -269,7 +283,7 @@ class Dir
   # @frozen
   #: (*untyped, ?base: untyped, ?sort: bool) -> Array[String]
   def self.[] *patterns, base: nil, sort: true
-    glob patterns, 0, base: base, sort: sort
+    glob patterns.size == 1 ? patterns[0] : patterns, 0, base: base, sort: sort
   end
 
   class << self
