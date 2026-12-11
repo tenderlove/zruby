@@ -576,7 +576,9 @@ class Array
     begin
       i = 0
       until i >= length
-        return false unless self[i].eql?(other[i])
+        a = self[i]
+        b = other[i]
+        return false unless a.equal?(b) || a.eql?(b)
         i = i.saturating_succ
       end
       true
@@ -1903,29 +1905,44 @@ class Array
   # @frozen
   #: (?untyped) ?{ (untyped) -> untyped } -> untyped
   public def sum init = 0
-    memo = init
-    comp = 0.0
+    # CRuby's ary_sum: Integers and Rationals add exactly; from the first Float
+    # on, numbers add with Kahan-Babuska compensation, which keeps a small term
+    # that a large one cancelling out would otherwise take with it; anything
+    # else drops back to plain +.
+    v = init
+    float = v.is_a?(Float)
+    f = float ? v : 0.0
+    c = 0.0
     has_block = block_given?
     i = 0
     while i < length
-      v = has_block ? yield(self[i]) : self[i]
-      if memo.is_a?(Float) && (v.is_a?(Float) || v.is_a?(Integer))
-        y = v - comp
-        t = memo + y
-        comp = t.finite? ? (t - memo) - y : 0.0
-        memo = t
-      elsif memo.is_a?(Integer) && v.is_a?(Float)
-        f = memo.to_f
-        y = v - comp
-        t = f + y
-        comp = t.finite? ? (t - f) - y : 0.0
-        memo = t
+      e = has_block ? yield(self[i]) : self[i]
+      if !float && e.is_a?(Float) && (v.is_a?(Integer) || v.is_a?(Rational))
+        float = true
+        f = v.to_f
+      end
+      if !float
+        v = v + e
+      elsif e.is_a?(Float) || e.is_a?(Integer) || e.is_a?(Rational)
+        x = e.to_f
+        if f.nan?
+        elsif x.nan?
+          f = x
+        elsif x.infinite?
+          f = f.infinite? && (x > 0) != (f > 0) ? Float::NAN : x
+        elsif !f.infinite?
+          t = f + x
+          c += f.abs >= x.abs ? (f - t) + x : (x - t) + f
+          f = t
+        end
       else
-        memo = memo + v
+        # As CRuby does, the compensation so far is dropped here.
+        float = false
+        v = f + e
       end
       i = i.saturating_succ
     end
-    memo
+    float ? f + c : v
   end
 
   # @frozen

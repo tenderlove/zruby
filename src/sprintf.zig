@@ -6,6 +6,7 @@ const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const Error = runtime.Error;
 const RString = @import("string.zig").RString;
+const encoding = @import("encoding.zig");
 const RMethod = @import("method.zig").RMethod;
 const bignum = @import("bignum.zig");
 const RBignum = bignum.RBignum;
@@ -82,6 +83,7 @@ pub fn format(rt: *Runtime, fmt: []const u8, args: []const Value) Error!Value {
             },
             'c' => try appendChar(rt, &out, try nextArg(rt, args, &argi)),
             'f', 'e', 'E', 'g', 'G' => try appendFloat(rt, &out, try nextArg(rt, args, &argi), conv, flags, width, prec),
+            'a', 'A' => try appendHexFloat(rt, &out, try nextArg(rt, args, &argi), conv == 'A', flags, width, prec),
             else => return rt.raisef(rt.eArgumentError, "malformed format string - %%{c}", .{conv}),
         }
     }
@@ -123,11 +125,17 @@ fn nextArg(rt: *Runtime, args: []const Value, argi: *usize) Error!Value {
     return args[argi.*];
 }
 
+/// An integer directive's argument, through `Integer()` as in CRuby, which also
+/// truncates a Float or Rational and parses a String.
 fn nextInteger(rt: *Runtime, args: []const Value, argi: *usize) Error!Value {
     const v = try nextArg(rt, args, argi);
     if (v.isInteger()) return v;
-    if (v.isFloat()) return bignum.fromF64(rt, v.floatValue());
-    return rt.raisef(rt.eTypeError, "can't convert {s} into Integer", .{rt.nameOfClassOf(v)});
+    if (v.isFloat()) {
+        const d = v.floatValue();
+        if (std.math.isNan(d) or std.math.isInf(d)) return rt.dispatch(try rt.intern("Integer"), rt.mKernel, &.{v});
+        return bignum.fromF64(rt, d);
+    }
+    return rt.dispatch(try rt.intern("Integer"), rt.mKernel, &.{v});
 }
 
 // ---- conversions ----
@@ -156,6 +164,9 @@ fn appendInt(
         break :blk .{ n < 0, digbuf[0..std.fmt.printInt(&digbuf, mag, base, case, .{})] };
     };
     const is_zero = digits.len == 1 and digits[0] == '0';
+    if (neg and base != 10 and !flags.plus and !flags.space) {
+        return appendComplement(rt, out, digits, base, case, flags, width, prec);
+    }
 
     const sign: []const u8 = if (neg) "-" else if (flags.plus) "+" else if (flags.space) " " else "";
     const prefix: []const u8 = if (flags.hash and !is_zero) switch (base) {
@@ -203,6 +214,54 @@ fn appendInt(
 /// value in arbitrary-precision decimal — a dtoa, which is the one piece of the C
 /// stack worth borrowing rather than rewriting. The integer and string directives
 /// above stay in Zig, where nothing is lost.
+/// A negative `%x`, `%o` or `%b` without a sign, given its magnitude's digits:
+/// `..` and its two's complement, the shortest digits that start with the top
+/// digit (`..f01` for -255), as CRuby prints it. Width and precision count the
+/// dots, and padding repeats the top digit.
+fn appendComplement(rt: *Runtime, out: *Out, mag: []const u8, base: u8, case: std.fmt.Case, flags: Flags, width: ?usize, prec: ?usize) Error!void {
+    // k digits hold base^k - mag with the top digit leading once base^(k-1) >= mag.
+    const power = mag[0] == '1' and std.mem.allEqual(u8, mag[1..], '0');
+    const k = if (power) mag.len else mag.len + 1;
+    const digits = try rt.mem.alloc(u8, k);
+    defer rt.mem.free(digits);
+    // base^k - mag is (base^k - 1 - mag) + 1: complement every digit, then add one.
+    for (digits, 0..) |*d, i| {
+        const m = if (i < k - mag.len) 0 else std.fmt.charToDigit(mag[i - (k - mag.len)], base) catch unreachable;
+        d.* = base - 1 - m;
+    }
+    var i = k;
+    while (i > 0) {
+        i -= 1;
+        if (digits[i] < base - 1) {
+            digits[i] += 1;
+            break;
+        }
+        digits[i] = 0;
+    }
+    for (digits) |*d| d.* = std.fmt.digitToChar(d.*, case);
+    const top = std.fmt.digitToChar(base - 1, case);
+
+    const prefix: []const u8 = if (flags.hash) switch (base) {
+        16 => if (case == .upper) "0X" else "0x",
+        2 => if (case == .upper) "0B" else "0b",
+        else => "",
+    } else "";
+    const fill = if (prec) |p|
+        (p -| 2) -| k
+    else if (flags.zero and !flags.minus)
+        ((width orelse 0) -| (prefix.len + 2)) -| k
+    else
+        0;
+    const spaces = (width orelse 0) -| (prefix.len + 2 + fill + k);
+
+    if (!flags.minus) try out.appendNTimes(rt.mem, ' ', spaces);
+    try out.appendSlice(rt.mem, prefix);
+    try out.appendSlice(rt.mem, "..");
+    try out.appendNTimes(rt.mem, top, fill);
+    try out.appendSlice(rt.mem, digits);
+    if (flags.minus) try out.appendNTimes(rt.mem, ' ', spaces);
+}
+
 fn appendFloat(
     rt: *Runtime,
     out: *Out,
@@ -213,6 +272,20 @@ fn appendFloat(
     prec: ?usize,
 ) Error!void {
     const d = try floatArg(rt, v);
+
+    if (!std.math.isFinite(d)) {
+        // C spells these inf and nan, uppercased by %E and %G, and pads them
+        // with zeros; CRuby prints Inf and NaN, padded with spaces, and never
+        // signs a NaN negative.
+        const nan = std.math.isNan(d);
+        const sign: []const u8 = if (!nan and d < 0) "-" else if (flags.plus) "+" else if (flags.space) " " else "";
+        const pad = (width orelse 0) -| (sign.len + 3);
+        if (!flags.minus) try out.appendNTimes(rt.mem, ' ', pad);
+        try out.appendSlice(rt.mem, sign);
+        try out.appendSlice(rt.mem, if (nan) "NaN" else "Inf");
+        if (flags.minus) try out.appendNTimes(rt.mem, ' ', pad);
+        return;
+    }
 
     var spec: [40]u8 = undefined;
     const fmt = buildSpec(&spec, conv, flags, width, prec);
@@ -231,6 +304,95 @@ fn appendFloat(
     defer rt.mem.free(heap);
     _ = snprintf(heap.ptr, heap.len, fmt, d);
     try out.appendSlice(rt.mem, heap[0..len]);
+}
+
+/// `%a`, written out here rather than by `snprintf`: CRuby formats it with its
+/// own BSD printf, which normalizes subnormals (`0x1p-1074`) and carries a
+/// rounded-up leading digit into the exponent (`%.0a` of 1.5 is `0x1p+1`),
+/// where glibc does neither.
+fn appendHexFloat(rt: *Runtime, out: *Out, v: Value, upper: bool, flags: Flags, width: ?usize, prec: ?usize) Error!void {
+    const d = try floatArg(rt, v);
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    const sign: []const u8 = if (std.math.signbit(d) and !std.math.isNan(d)) "-" else if (flags.plus) "+" else if (flags.space) " " else "";
+
+    if (!std.math.isFinite(d)) {
+        w.writeAll(if (std.math.isNan(d)) "NaN" else "Inf") catch unreachable;
+        return padded(rt, out, sign, "", w.buffered(), flags.minus, false, width);
+    }
+
+    // The value as lead.frac * 2**exp with lead 1, or 0 for zero; frac is 52 bits.
+    const bits: u64 = @bitCast(d);
+    const biased: i32 = @intCast((bits >> 52) & 0x7ff);
+    var frac: u64 = bits & ((1 << 52) - 1);
+    var lead: u64 = 1;
+    var exp: i32 = biased - 1023;
+    if (biased == 0) {
+        if (frac == 0) {
+            lead = 0;
+            exp = 0;
+        } else {
+            // Subnormal: shift the leading one up into the lead digit.
+            const shift: u6 = @intCast(@clz(frac) - 11);
+            frac = (frac << shift) & ((1 << 52) - 1);
+            exp = -1022 - @as(i32, shift);
+        }
+    }
+
+    var ndigits: usize = 13;
+    if (prec) |p| if (p < 13) {
+        // Round off the dropped hex digits, half to even, carrying into lead.
+        const drop: u6 = @intCast((13 - p) * 4);
+        const rest = frac & ((@as(u64, 1) << drop) - 1);
+        const half = @as(u64, 1) << (drop - 1);
+        frac >>= drop;
+        const odd = (if (p == 0) lead else frac) & 1 == 1;
+        if (rest > half or (rest == half and odd)) {
+            frac += 1;
+            if (frac >> @intCast(p * 4) != 0) {
+                frac = 0;
+                exp += 1;
+            }
+        }
+        ndigits = p;
+    };
+
+    var digits_buf: [13]u8 = undefined;
+    const digits = digits_buf[0..ndigits];
+    for (digits, 0..) |*ch, i| ch.* = "0123456789abcdef"[@intCast((frac >> @intCast((ndigits - 1 - i) * 4)) & 0xf)];
+    var shown = digits.len;
+    if (prec == null) while (shown > 0 and digits[shown - 1] == '0') : (shown -= 1) {};
+
+    w.print("{d}", .{lead}) catch unreachable;
+    if (shown > 0 or (prec orelse 0) > 0 or flags.hash) w.writeByte('.') catch unreachable;
+    w.writeAll(digits[0..shown]) catch unreachable;
+    var tail: [16]u8 = undefined;
+    const exp_text = std.fmt.bufPrint(&tail, "p{c}{d}", .{ @as(u8, if (exp < 0) '-' else '+'), @abs(exp) }) catch unreachable;
+
+    // Precision past the 13 digits a double has is zeros.
+    const extra = if (prec) |p| p -| 13 else 0;
+    const body = try rt.mem.alloc(u8, w.buffered().len + extra + exp_text.len);
+    defer rt.mem.free(body);
+    @memcpy(body[0..w.buffered().len], w.buffered());
+    @memset(body[w.buffered().len..][0..extra], '0');
+    @memcpy(body[w.buffered().len + extra ..], exp_text);
+    if (upper) for (body) |*ch| {
+        ch.* = std.ascii.toUpper(ch.*);
+    };
+    try padded(rt, out, sign, if (upper) "0X" else "0x", body, flags.minus, flags.zero, width);
+}
+
+/// `sign ++ prefix ++ body` padded to `width`: spaces on the left, or on the
+/// right with `-`, or zeros between the prefix and the body with `0`.
+fn padded(rt: *Runtime, out: *Out, sign: []const u8, prefix: []const u8, body: []const u8, minus: bool, zero: bool, width: ?usize) Error!void {
+    const len = sign.len + prefix.len + body.len;
+    const fill = (width orelse 0) -| len;
+    if (!minus and !zero) try out.appendNTimes(rt.mem, ' ', fill);
+    try out.appendSlice(rt.mem, sign);
+    try out.appendSlice(rt.mem, prefix);
+    if (!minus and zero) try out.appendNTimes(rt.mem, '0', fill);
+    try out.appendSlice(rt.mem, body);
+    if (minus) try out.appendNTimes(rt.mem, ' ', fill);
 }
 
 extern "c" fn snprintf(noalias buf: ?[*]u8, size: usize, noalias fmt: [*:0]const u8, ...) c_int;
@@ -265,21 +427,21 @@ fn buildSpec(buf: []u8, conv: u8, flags: Flags, width: ?usize, prec: ?usize) [*:
     return @ptrCast(buf.ptr);
 }
 
-/// A `%f` argument as a double. CRuby converts through `Float()`, which takes any
-/// numeric; only the two immediate kinds reach here so far.
+/// A `%f` argument as a double, through `Float()` as in CRuby, which takes any
+/// numeric and parses a String.
 fn floatArg(rt: *Runtime, v: Value) Error!f64 {
     if (v.isFloat()) return v.floatValue();
     if (v.isFixnum()) return @floatFromInt(v.toInt());
-    return rt.raisef(rt.eTypeError, "can't convert {s} into Float", .{rt.nameOfClassOf(v)});
+    return (try rt.dispatch(try rt.intern("Float"), rt.mKernel, &.{v})).floatValue();
 }
 
 fn appendStr(rt: *Runtime, out: *Out, v: Value, flags: Flags, width: ?usize, prec: ?usize) Error!void {
-    var scratch: [32]u8 = undefined;
-    var full = try stringBytes(rt, v, &scratch);
-    if (prec) |p| {
-        if (full.len > p) full = full[0..p]; // precision truncates a %s
-    }
-    const pad = if (width) |w| (if (w > full.len) w - full.len else 0) else 0;
+    // Nothing below allocates on the heap, so the bytes stay put while they're copied.
+    const text = try stringBytes(rt, v);
+    var full = text.bytes;
+    // Width and precision count characters, so a cut never splits one.
+    if (prec) |p| full = full[0..text.chars.offsetOf(full, p)];
+    const pad = if (width) |w| w -| text.chars.count(full) else 0;
     if (flags.minus) {
         try out.appendSlice(rt.mem, full);
         try out.appendNTimes(rt.mem, ' ', pad);
@@ -289,21 +451,30 @@ fn appendStr(rt: *Runtime, out: *Out, v: Value, flags: Flags, width: ?usize, pre
     }
 }
 
-/// The `%s` text of a value. Strings and symbols are taken directly; the simple
-/// immediates get their obvious form. Anything else would need a `to_s` dispatch,
-/// which is not wired through here yet.
-fn stringBytes(rt: *Runtime, v: Value, scratch: []u8) Error![]const u8 {
-    if (v.isString()) return v.cast(RString).slice();
-    if (v.isSymbol()) return rt.shared.symbols.nameOf(v.toSymbolId());
-    if (v.isFixnum()) return std.fmt.bufPrint(scratch, "{d}", .{v.toInt()}) catch unreachable;
-    if (v.isFloat()) return std.fmt.bufPrint(scratch, "{d}", .{v.floatValue()}) catch unreachable;
-    return switch (v) {
-        .qnil => "",
-        .qtrue => "true",
-        .qfalse => "false",
-        else => error.NotImplemented,
-    };
+/// The `%s` text of a value: strings and symbols directly, anything else through
+/// `to_s`, falling back to `Kernel#to_s` when that answers a non-String, as
+/// CRuby's `rb_obj_as_string` does.
+fn stringBytes(rt: *Runtime, v: Value) Error!Text {
+    if (v.isString()) return .of(v);
+    if (v.isSymbol()) return .{ .bytes = rt.shared.symbols.nameOf(v.toSymbolId()), .chars = .init(.utf_8, .unknown) };
+    const scope = rt.newScope();
+    defer scope.release();
+    // `to_s` can collect, and the fallback needs the receiver after it.
+    const held = scope.holdRef(v);
+    const s = try rt.dispatch(try rt.intern("to_s"), held.get(), &.{});
+    if (s.isString()) return .of(s);
+    return .of(try RString.anyToS(rt, held.get()));
 }
+
+/// A String's bytes, and how to walk them a character at a time.
+const Text = struct {
+    bytes: []const u8,
+    chars: encoding.chars.Walker,
+
+    fn of(s: Value) Text {
+        return .{ .bytes = s.cast(RString).slice(), .chars = .init(s.encodingIndex(), s.coderange()) };
+    }
+};
 
 fn appendChar(rt: *Runtime, out: *Out, v: Value) Error!void {
     if (v.isString()) {
@@ -330,6 +501,22 @@ fn expectFmt(vm: *Process, mem: std.mem.Allocator, expected: []const u8, code: [
     try testing.expectEqualStrings(expected, v.cast(RString).slice());
 }
 
+test "sprintf: %s width and precision count characters, not bytes" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // An invalid byte counts as one character, as in CRuby.
+    try expectFmt(vm, mem, "ok",
+        \\bad = "\xff".dup.force_encoding("UTF-8")
+        \\got = [format("%5s|", "é"), format("%-5s|", "é"), format("%.2s", "éa"), format("%3.1s|", "日本"),
+        \\       format("%4s|", "\u{1f600}"), format("%.1s|", bad + "a"), format("%3s|", bad), format("%.0s|", "é"),
+        \\       format("%6.3s|", "aéb日c")]
+        \\want = ["    é|", "é    |", "éa", "  日|", "   \u{1f600}|", "\xff|", "  \xff|", "|", "   aéb|"]
+        \\got == want ? "ok" : got.inspect
+    );
+}
+
 test "sprintf: integer, hex, flags, width, precision" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
@@ -351,6 +538,21 @@ test "sprintf: integer, hex, flags, width, precision" {
     try expectFmt(vm, mem, "-7", "sprintf('%d', -7)");
 }
 
+test "sprintf: a negative %x, %o or %b is two's complement unless a sign is asked for" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Every expectation here was taken from CRuby.
+    try expectFmt(vm, mem,
+        \\["..f01", "-ff", "-ff", "0x..f01", "     ..f", "..ffffff", "..ffff", "..f     |", "..70", "..1011", "0b..1011", "..fc00000000000000000", "..F01", "..f", "..f00", "..7", "..1", "..10", "..70", "..f01", "     ..f", "0x..ffff01", "..f0", "..f1", "..fef", "..76000000000000000000000", "..f0000000000000000"]
+    ,
+        \\[[-255, "%x"], [-255, "%+x"], [-255, "% x"], [-255, "%#x"], [-1, "%8x"], [-1, "%08x"], [-1, "%.6x"], [-1, "%-8x|"], [-8, "%o"], [-5, "%b"],
+        \\ [-5, "%#b"], [-2**70, "%x"], [-255, "%X"], [-1, "%x"], [-256, "%x"], [-1, "%o"], [-1, "%b"], [-2, "%b"], [-8, "%#o"], [-255, "%.3x"],
+        \\ [-1, "%08.3x"], [-255, "%#010x"], [-16, "%x"], [-15, "%x"], [-17, "%x"], [-2**64, "%o"], [-2**64, "%x"]].map { |n, f| format(f, n) }.inspect
+    );
+}
+
 test "sprintf: strings, literals, and multiple arguments" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
@@ -363,6 +565,21 @@ test "sprintf: strings, literals, and multiple arguments" {
     try expectFmt(vm, mem, "ff", "'%x' % 255");
     // A missing argument is an ArgumentError.
     _ = try vm.expectRaises(mem, vm.eArgumentError(), "sprintf('%d %d', 1)");
+}
+
+test "sprintf: %s takes any object through to_s" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try expectFmt(vm, mem,
+        \\["1.0", "1.0e+20", "1180591620717411303424", "[1, \"a\"]", "{a: 1}", "custom", "3/2", "sym", "", "nil", "NaN"]
+    ,
+        \\o = Object.new
+        \\def o.to_s = "custom"
+        \\[format("%s", 1.0), format("%s", 1e20), format("%s", 2**70), format("%s", [1, "a"]), format("%s", {a: 1}), format("%s", o),
+        \\ format("%s", 3r/2), format("%s", :sym), format("%s", nil), format("%p", nil), format("%s", Float::NAN)].inspect
+    );
 }
 
 test "sprintf: float conversions" {
@@ -399,6 +616,22 @@ test "sprintf: float conversions" {
     try expectFmt(vm, mem, "1.23E-05", "sprintf('%G', 0.0000123)");
 }
 
+test "sprintf: infinity and NaN print as Inf and NaN, padded with spaces" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Every expectation here was taken from CRuby; C would print inf and nan.
+    try expectFmt(vm, mem,
+        \\["Inf", "-Inf", "NaN", "  Inf", "+Inf", "      -Inf", "Inf   |", " NaN", "Inf", "NaN", "+NaN", "Inf", "     NaN", "+Inf   |"]
+    ,
+        \\i = Float::INFINITY
+        \\n = Float::NAN
+        \\[["%f", i], ["%e", -i], ["%g", n], ["%5.1f", i], ["%+f", i], ["%010f", -i], ["%-6f|", i], ["% f", n], ["%E", i], ["%G", -n],
+        \\ ["%+e", n], ["%#g", i], ["%08.3e", n], ["%-+7f|", i]].map { |f, x| format(f, x) }.inspect
+    );
+}
+
 test "sprintf: float digits come from the exact binary value" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
@@ -415,13 +648,34 @@ test "sprintf: float digits come from the exact binary value" {
     try expectFmt(vm, mem, "1.00", "sprintf('%.2f', 1.005)");
 }
 
+test "sprintf: %a prints the exact binary value in hex, as CRuby's BSD printf does" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Subnormals normalized, precision rounding half to even and carrying into
+    // the exponent, and the padding zeros after the 0x.
+    try expectFmt(vm, mem,
+        \\["0x1p+0", "-0x1.8p+0", "0x1p-1074", "0x1p-1023", "0x1.fffffffffffffp+1023", "0x1.999999999999ap-4", "-0x0p+0", "0X1.8P+1", "0x1.000p+1024", "0x1.p-3", "0x1p+1", "0x1.0p+1", "0x1.0p+0", "0x1.2p+0", "0x1.0000000000000p-1074", "0x1.00000000000000000000p+0", "+0x1p+0", " 0x1p+0", "      0x1p+0|", "0x1p+0      |", "-0x000001p+0", "Inf", "-Inf", "NaN", "0x1p+0"]
+    ,
+        \\[format("%a", 1.0), format("%a", -1.5), format("%a", 5e-324), format("%a", 1.1125369292536007e-308), format("%a", Float::MAX),
+        \\ format("%a", 0.1), format("%a", -0.0), format("%A", 3.0), format("%.3a", Float::MAX), format("%#.0a", 0.1), format("%.0a", 1.5),
+        \\ format("%.1a", 1.96875), format("%.1a", 1.03125), format("%.1a", 1.09375), format("%.13a", 5e-324), format("%.20a", 1.0),
+        \\ format("%+a", 1.0), format("% a", 1.0), format("%12a|", 1.0), format("%-12a|", 1.0), format("%012a", -1.0),
+        \\ format("%a", Float::INFINITY), format("%a", -Float::INFINITY), format("%a", Float::NAN), format("%a", 1)].inspect
+    );
+}
+
 test "sprintf: a float directive refuses a non-numeric argument" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
-    const ex = try vm.expectRaises(mem, vm.eTypeError(), "sprintf('%f', 'x')");
-    try testing.expectEqualStrings("can't convert String into Float", ex.getMessage().?.slice());
+    // As Float() refuses them, in CRuby's words.
+    const ex = try vm.expectRaises(mem, vm.eArgumentError(), "sprintf('%f', 'x')");
+    try testing.expectEqualStrings("invalid value for Float(): \"x\"", ex.getMessage().?.slice());
+    const nil_ex = try vm.expectRaises(mem, vm.eTypeError(), "sprintf('%f', nil)");
+    try testing.expectEqualStrings("can't convert nil into Float", nil_ex.getMessage().?.slice());
 }
 
 test "sprintf: String#% spreads an Array across the directives" {
@@ -437,4 +691,20 @@ test "sprintf: String#% spreads an Array across the directives" {
     // a String stays a String.
     try expectFmt(vm, mem, "plain", "'%s' % 'plain'");
     try expectFmt(vm, mem, "99.50%", "'%.2f%%' % 99.5");
+}
+
+test "sprintf: arguments convert through Float() and Integer(), as in CRuby" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Every expectation here was taken from CRuby.
+    try expectFmt(vm, mem,
+        \\["1180591620717411303424.000000", "1.180592e+21", "1.500000", "1.5", "31", "1", "100000000000000000000", "ff", "1000", "-3", "TypeError", "ArgumentError", "FloatDomainError"]
+    ,
+        \\ok = [["%f", 2**70], ["%e", 2**70], ["%f", "1.5"], ["%.1f", 3r/2], ["%d", "0x1f"], ["%d", 3r/2], ["%d", 1e20], ["%x", "255"],
+        \\      ["%d", "1_000"], ["%d", -3.7]].map { |f, x| format(f, x) }
+        \\bad = [nil, "x", Float::NAN].map { |x| begin; format("%d", x); rescue => e; e.class.name; end }
+        \\(ok + bad).inspect
+    );
 }

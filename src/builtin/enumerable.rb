@@ -288,13 +288,40 @@ module Enumerable
   # @frozen
   #: (?untyped) ?{ (untyped) -> untyped } -> untyped
   def sum init = 0
-    memo = init
-    if block_given?
-      each { |item, argc| Primitive.pack_args; memo = memo + yield(item) }
-    else
-      each { |item, argc| Primitive.pack_args; memo = memo + item }
+    # CRuby's enum_sum, the same as Array#sum: exact for Integers and
+    # Rationals, Kahan-Babuska compensated from the first Float on.
+    v = init
+    float = v.is_a?(Float)
+    f = float ? v : 0.0
+    c = 0.0
+    has_block = block_given?
+    each do |item, argc|
+      Primitive.pack_args
+      e = has_block ? yield(item) : item
+      if !float && e.is_a?(Float) && (v.is_a?(Integer) || v.is_a?(Rational))
+        float = true
+        f = v.to_f
+      end
+      if !float
+        v = v + e
+      elsif e.is_a?(Float) || e.is_a?(Integer) || e.is_a?(Rational)
+        x = e.to_f
+        if f.nan?
+        elsif x.nan?
+          f = x
+        elsif x.infinite?
+          f = f.infinite? && (x > 0) != (f > 0) ? Float::NAN : x
+        elsif !f.infinite?
+          t = f + x
+          c += f.abs >= x.abs ? (f - t) + x : (x - t) + f
+          f = t
+        end
+      else
+        float = false
+        v = f + e
+      end
     end
-    memo
+    float ? f + c : v
   end
 
   # @frozen
