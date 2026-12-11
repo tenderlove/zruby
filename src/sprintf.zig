@@ -365,6 +365,21 @@ test "sprintf: strings, literals, and multiple arguments" {
     _ = try vm.expectRaises(mem, vm.eArgumentError(), "sprintf('%d %d', 1)");
 }
 
+test "sprintf: %s takes any object through to_s" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try expectFmt(vm, mem,
+        \\["1.0", "1.0e+20", "1180591620717411303424", "[1, \"a\"]", "{a: 1}", "custom", "3/2", "sym", "", "nil", "NaN"]
+    ,
+        \\o = Object.new
+        \\def o.to_s = "custom"
+        \\[format("%s", 1.0), format("%s", 1e20), format("%s", 2**70), format("%s", [1, "a"]), format("%s", {a: 1}), format("%s", o),
+        \\ format("%s", 3r/2), format("%s", :sym), format("%s", nil), format("%p", nil), format("%s", Float::NAN)].inspect
+    );
+}
+
 test "sprintf: float conversions" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
