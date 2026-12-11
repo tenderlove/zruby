@@ -1,0 +1,51 @@
+name: Test
+
+on:
+  push:
+
+jobs:
+  test:
+    name: test (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ReleaseSafe
+            flags: -Doptimize=ReleaseSafe
+            btest: true
+            spec: true
+          - name: Debug
+            flags: -Doptimize=Debug
+          - name: gc-stress
+            flags: -Doptimize=ReleaseSafe -Dgc-stress
+          - name: mmtk
+            flags: -Doptimize=ReleaseSafe -Dgc=mmtk
+            rust: true
+            btest: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.18.0-dev.1452+1261d08ff
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+      - if: matrix.rust
+        uses: dtolnay/rust-toolchain@stable
+      - if: matrix.rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: mmtk-zruby
+          cache-workspace-crates: "true"
+      - if: matrix.rust
+        run: cargo build --release --manifest-path mmtk-zruby/Cargo.toml
+      - run: zig version
+      - run: zig build test ${{ matrix.flags }}
+      - if: matrix.btest
+        run: zig build btest ${{ matrix.flags }}
+      - if: matrix.spec
+        run: zig build spec-ci ${{ matrix.flags }}
