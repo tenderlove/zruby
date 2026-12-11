@@ -329,6 +329,22 @@ fn expectFmt(vm: *Process, mem: std.mem.Allocator, expected: []const u8, code: [
     try testing.expectEqualStrings(expected, v.cast(RString).slice());
 }
 
+test "sprintf: %s width and precision count characters, not bytes" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // An invalid byte counts as one character, as in CRuby.
+    try expectFmt(vm, mem, "ok",
+        \\bad = "\xff".dup.force_encoding("UTF-8")
+        \\got = [format("%5s|", "é"), format("%-5s|", "é"), format("%.2s", "éa"), format("%3.1s|", "日本"),
+        \\       format("%4s|", "\u{1f600}"), format("%.1s|", bad + "a"), format("%3s|", bad), format("%.0s|", "é"),
+        \\       format("%6.3s|", "aéb日c")]
+        \\want = ["    é|", "é    |", "éa", "  日|", "   \u{1f600}|", "\xff|", "  \xff|", "|", "   aéb|"]
+        \\got == want ? "ok" : got.inspect
+    );
+}
+
 test "sprintf: integer, hex, flags, width, precision" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
