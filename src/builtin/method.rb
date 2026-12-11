@@ -30,6 +30,12 @@ end
 class Proc
   # @frozen
   #: () -> self
+  def to_proc
+    self
+  end
+
+  # @frozen
+  #: () -> self
   def dup
     d = Primitive.rb_proc_dup self
     Primitive.rb_obj_init_copy d, self
@@ -67,33 +73,6 @@ class UnboundMethod
   #: () -> String
   def inspect
     to_s
-  end
-end
-
-class Proc
-  # @frozen
-  #: () -> self
-  def dup
-    d = Primitive.rb_proc_dup self
-    Primitive.rb_obj_init_copy d, self
-    Primitive.send d, :initialize_dup, self
-    d
-  end
-
-  # @frozen
-  #: (?freeze: bool?) -> self
-  def clone freeze: nil
-    raise ArgumentError, "unexpected value for freeze: #{freeze.class}" unless freeze.nil? || freeze == true || freeze == false
-    d = Primitive.rb_proc_dup self
-    Primitive.rb_obj_init_copy d, self
-    Primitive.rb_obj_clone_singleton_class d, self
-    if freeze.nil?
-      Primitive.send d, :initialize_clone, self
-    else
-      Primitive.send d, :initialize_clone, self, freeze: freeze
-    end
-    d.freeze if freeze == true || (freeze.nil? && frozen?)
-    d
   end
 end
 

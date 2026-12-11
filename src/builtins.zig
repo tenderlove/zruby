@@ -4504,6 +4504,16 @@ test "Method#call and Method#to_proc pass keywords and a block on to the method"
     );
 }
 
+test "Proc#to_proc returns the receiver" {
+    try expectEvalString(
+        \\[true, true, [2]]
+    ,
+        \\pr = proc { |x| x + 1 }
+        \\l = lambda { |x| x }
+        \\[pr.to_proc.equal?(pr), l.to_proc.equal?(l), [1].map(&pr)].inspect
+    );
+}
+
 test "a Symbol's proc reports one required parameter and a rest, both unnamed" {
     try expectEvalString(
         \\[[[:req], [:rest]], -2, true]

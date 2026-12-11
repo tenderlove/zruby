@@ -599,6 +599,15 @@ pub const ObjectHeader = extern struct {
         const count: u32 = shapes.at(obj.ptr().shape().id).fieldCount();
         const table = scope.hold(IdTable, try IdTable.init(rt, std.math.ceilPowerOfTwoAssert(u32, @max(8, (count + 1) * 2))));
 
+        // Other Ractors read a class's ivars, so none may be partway through a read
+        // while its storage changes. Only the owner writes them, so `count` holds.
+        const shared = switch (obj.ptr().bits.layout) {
+            .class, .module, .iclass => true,
+            else => false,
+        };
+        if (shared) rt.heap.stopWorld();
+        defer if (shared) rt.heap.restartWorld();
+
         // Nothing allocates from here on.
         const h = obj.ptr();
         const word = h.shape();
@@ -1162,14 +1171,10 @@ pub const RObject = struct {
             return if (err == error.RubyException) rt.raiseFatal() else err;
         }
         if (obj.get().isFrozen()) return rt.raiseFrozen(obj.get());
+        if (obj.get().isClass() or obj.get().isModule()) try rt.checkIvarOwner(obj.get(), id);
         if (!obj.get().ivarDefined(rt, id)) {
             return rt.raisef(rt.eNameError, "instance variable {s} not defined", .{rt.shared.symbols.nameOf(id)});
         }
-        // A class's own ivars are read by slot, so it can't go complex.
-        if (obj.get().isClass() or obj.get().isModule()) {
-            return rt.raisef(rt.eNotImplementedError, "remove_instance_variable on a class or module is not supported yet", .{});
-        }
-
         const val = scope.holdRef(obj.get().readIvarInternal(rt, id));
         if (!obj.get().header().shape().complex) try obj.get().header().goComplex(rt);
         _ = obj.get().header().complexTable().remove(rt.heap, id);
@@ -1248,11 +1253,17 @@ pub const RObject = struct {
         var it = rt.shared.shapes.fields(word.id);
         while (it.next()) |f| names[f.slot] = f.name;
 
+        // Read every slot before `push` allocates: parked there, this could see
+        // another Ractor's class switch to a table.
+        var live: [256]SymbolId = undefined;
+        var n: usize = 0;
+        const fields = obj.get().header().fieldsBase();
         for (0..count) |i| {
-            if (!Value.isInstanceVarName(rt, names[i])) continue;
-            if (obj.get().header().fieldsBase()[i] == Value.qundef) continue;
-            try out.ptr().push(rt, Value.fromSymbolId(names[i]));
+            if (!Value.isInstanceVarName(rt, names[i]) or fields[i] == Value.qundef) continue;
+            live[n] = names[i];
+            n += 1;
         }
+        for (live[0..n]) |name| try out.ptr().push(rt, Value.fromSymbolId(name));
         return out.get();
     }
 
@@ -2556,6 +2567,35 @@ test "remove_instance_variable returns the value and makes the object complex" {
     );
     try testing.expectEqualStrings(
         "[1, [nil, 2, false, [:@b], true], [3, [:@b], true], [[:@b], [:@b]], 1, [], 1]",
+        v.cast(RString).slice(),
+    );
+}
+
+test "remove_instance_variable on a class or module keeps its other ivars and class variables" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\class Klass
+        \\  @a = 1
+        \\  @b = 2
+        \\  @@c = 3
+        \\  def self.b = @b
+        \\  def self.c = @@c
+        \\  def c = @@c
+        \\end
+        \\module Mod; @m = 1; @n = 2; end
+        \\class Sub < Klass; end
+        \\removed = [Klass.remove_instance_variable(:@a), Mod.remove_instance_variable(:@m)]
+        \\Klass.class_variable_set(:@@d, 4)
+        \\Klass.instance_variable_set(:@e, 5)
+        \\[removed, Klass.instance_variables.sort, Klass.b, Klass.c, Klass.new.c, Sub.new.c, Sub.class_variable_get(:@@d),
+        \\ Klass.class_variable_defined?(:@@c), Klass.instance_variable_get(:@e), RubyVM::Shape.of(Klass).complex?,
+        \\ Mod.instance_variables].inspect
+    );
+    try testing.expectEqualStrings(
+        "[[1, 1], [:@b, :@e], 2, 3, 3, 3, 4, true, 5, true, [:@n]]",
         v.cast(RString).slice(),
     );
 }

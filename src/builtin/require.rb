@@ -5,6 +5,15 @@ module RubyVM
   module FeatureLoader
     LOADING = {}
 
+    # Features built into the binary, so requiring them is a no-op.
+    PROVIDED = Set.new(%w[
+      thread thread.rb fiber fiber.rb fiber.so monitor monitor.rb monitor.so
+      socket socket.rb socket.so fcntl fcntl.rb fcntl.so
+      io/nonblock io/nonblock.rb io/nonblock.so
+      set set.rb enumerator enumerator.so rational rational.so complex complex.so
+      ruby2_keywords ruby2_keywords.rb
+    ]).freeze
+
     # @frozen
     #: (String) -> String?
     def self.find_feature_or_file feature
@@ -98,7 +107,7 @@ module Kernel
     return Primitive.send(Ractor, :__on_main, :require, File.path(feature).dup) unless Ractor.main?
     path = RubyVM::FeatureLoader.find_feature_or_file(feature)
     if path.nil?
-      return false if feature == "thread" || feature == "thread.rb" || feature == "monitor.so" || feature == "monitor" || feature == "monitor.rb" || feature == "socket" || feature == "socket.rb" || feature == "socket.so" || feature == "fcntl" || feature == "fcntl.rb" || feature == "fcntl.so" || feature == "io/nonblock" || feature == "io/nonblock.rb" || feature == "io/nonblock.so" || feature == "fiber" || feature == "fiber.rb" || feature == "fiber.so"
+      return false if RubyVM::FeatureLoader::PROVIDED.include?(feature)
       raise Primitive.rb_new_load_error("cannot load such file -- #{feature}", feature)
     end
 
