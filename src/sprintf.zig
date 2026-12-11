@@ -415,6 +415,24 @@ test "sprintf: float digits come from the exact binary value" {
     try expectFmt(vm, mem, "1.00", "sprintf('%.2f', 1.005)");
 }
 
+test "sprintf: %a prints the exact binary value in hex, as CRuby's BSD printf does" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Subnormals normalized, precision rounding half to even and carrying into
+    // the exponent, and the padding zeros after the 0x.
+    try expectFmt(vm, mem,
+        \\["0x1p+0", "-0x1.8p+0", "0x1p-1074", "0x1p-1023", "0x1.fffffffffffffp+1023", "0x1.999999999999ap-4", "-0x0p+0", "0X1.8P+1", "0x1.000p+1024", "0x1.p-3", "0x1p+1", "0x1.0p+1", "0x1.0p+0", "0x1.2p+0", "0x1.0000000000000p-1074", "0x1.00000000000000000000p+0", "+0x1p+0", " 0x1p+0", "      0x1p+0|", "0x1p+0      |", "-0x000001p+0", "Inf", "-Inf", "NaN", "0x1p+0"]
+    ,
+        \\[format("%a", 1.0), format("%a", -1.5), format("%a", 5e-324), format("%a", 1.1125369292536007e-308), format("%a", Float::MAX),
+        \\ format("%a", 0.1), format("%a", -0.0), format("%A", 3.0), format("%.3a", Float::MAX), format("%#.0a", 0.1), format("%.0a", 1.5),
+        \\ format("%.1a", 1.96875), format("%.1a", 1.03125), format("%.1a", 1.09375), format("%.13a", 5e-324), format("%.20a", 1.0),
+        \\ format("%+a", 1.0), format("% a", 1.0), format("%12a|", 1.0), format("%-12a|", 1.0), format("%012a", -1.0),
+        \\ format("%a", Float::INFINITY), format("%a", -Float::INFINITY), format("%a", Float::NAN), format("%a", 1)].inspect
+    );
+}
+
 test "sprintf: a float directive refuses a non-numeric argument" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
