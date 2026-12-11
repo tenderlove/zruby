@@ -1509,7 +1509,6 @@ const SipHash13 = std.crypto.auth.siphash.SipHash64(1, 3);
 
 var hash_salt: [SipHash13.key_length]u8 = @splat(0);
 var salt_seeded = false;
-var immediate_salt: u64 = 0;
 
 /// `Init_RandomSeedCore`'s job. Idempotent, so several `Runtime`s in one process share
 /// the first one's salt.
@@ -1533,12 +1532,12 @@ pub fn seedHashSalt() void {
     } else {
         @compileError("no OS entropy source for this target");
     }
-    immediate_salt = std.mem.readInt(u64, hash_salt[0..8], .little);
 }
 
-/// The `hash` of an immediate or Float word, salted per process like `memHash`.
+/// The `hash` of an immediate or Float word, keyed per process like `memHash`.
+/// A salted `mix64` would not do: it inverts, so one known `hash` gives the salt away.
 pub fn immediateHash(word: u64) u64 {
-    return mix64(word ^ immediate_salt);
+    return memHash(std.mem.asBytes(&word));
 }
 
 pub fn memHash(bytes: []const u8) u64 {

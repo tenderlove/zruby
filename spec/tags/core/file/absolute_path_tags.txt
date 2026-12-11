@@ -1,1 +1,1 @@
-fails:File.absolute_path preserves the encoding of the path
+incompatible(utf8-only):File.absolute_path preserves the encoding of the path

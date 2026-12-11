@@ -118,7 +118,7 @@ class Dir
   #: (String, ?encoding: Encoding | String | nil) -> void
   def initialize dirname, encoding: nil
     @path = File.path(dirname).dup
-    @entries = Dir.entries(@path)
+    @entries = Dir.entries(@path, encoding: encoding)
     @pos = 0
     @closed = false
   end
@@ -228,22 +228,25 @@ class Dir
   end
 
   # @frozen
-  #: (untyped) -> Array[String]
-  def self.entries dirname
-    Primitive.rb_dir_entries(File.path(dirname), false)
+  #: (untyped, ?encoding: Encoding | String | nil) -> Array[String]
+  def self.entries dirname, encoding: nil
+    names = Primitive.rb_dir_entries(File.path(dirname), false)
+    return names if encoding.nil?
+    # Strings are only UTF-8 or binary, so any other encoding leaves the names UTF-8.
+    Encoding.find(encoding) == Encoding::BINARY ? names.map(&:b) : names
   end
 
   # @frozen
-  #: (untyped) -> Array[String]
-  def self.children dirname
-    entries(dirname).reject { |name| name == "." || name == ".." }
+  #: (untyped, ?encoding: Encoding | String | nil) -> Array[String]
+  def self.children dirname, encoding: nil
+    entries(dirname, encoding: encoding).reject { |name| name == "." || name == ".." }
   end
 
   # @frozen
   #: (untyped, ?encoding: Encoding | String | nil) { (String) -> void } -> nil
   def self.each_child dirname, encoding: nil
     return to_enum(:each_child, dirname, encoding: encoding) unless block_given?
-    children(dirname).each { |name| yield name }
+    children(dirname, encoding: encoding).each { |name| yield name }
     nil
   end
 

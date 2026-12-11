@@ -1303,6 +1303,8 @@ pub fn builtinIoWait(rt: *Runtime, recv: Value, wants_write: Value, timeout_val:
 
     const rio = io_h.ptr();
     if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    // Buffered input is ready now. True, not the IO, so `IO#wait` can tell.
+    if (wants == .read and pushbackLen(rio) > 0) return Value.qtrue;
 
     if (timeout_ns == 0) {
         var pfd = [_]std.posix.pollfd{.{
@@ -1443,7 +1445,7 @@ pub fn builtinIoSelect(rt: *Runtime, reads_arg: Value, writes_arg: Value, except
         }
 
         const ready_count = std.posix.poll(pfds[0..pfd_count], 0) catch return rt.raiseWith(rt.eIOError, "poll failed");
-        if (ready_count > 0) {
+        if (ready_count > 0) ready: {
             var r_ready: usize = 0;
             var w_ready: usize = 0;
             var e_ready: usize = 0;
@@ -1458,27 +1460,18 @@ pub fn builtinIoSelect(rt: *Runtime, reads_arg: Value, writes_arg: Value, except
             for (pfd_map[r_len + w_len ..][0..e_len]) |*pi| {
                 const p = &pfds[pi.*];
                 if (p.revents & std.posix.POLL.PRI != 0) {
-                    if (p.events & std.posix.POLL.IN != 0) {
-                        // On Darwin poll(2), POLLIN and POLLPRI share EVFILT_READ so normal readable
-                        // pipe data sets POLLPRI; verify with select(2) exceptfds.
-                        if (comptime builtin.os.tag.isDarwin()) {
-                            if (p.fd >= 0 and p.fd < 1024) {
-                                const FdSet = extern struct { bits: [32]u32 = @splat(0) };
-                                const c_select = struct {
-                                    extern "c" fn select(nfds: c_int, r: ?*FdSet, w: ?*FdSet, e: ?*FdSet, tv: ?*std.c.timeval) c_int;
-                                }.select;
-                                var eset: FdSet = .{};
-                                eset.bits[@intCast(@divTrunc(p.fd, 32))] |= @as(u32, 1) << @intCast(@mod(p.fd, 32));
-                                var tv: std.c.timeval = .{ .sec = 0, .usec = 0 };
-                                if (c_select(p.fd + 1, null, null, &eset, &tv) <= 0) {
-                                    p.revents &= ~@as(i16, std.posix.POLL.PRI);
-                                    continue;
-                                }
-                            }
-                        } else {
-                            var ep = [_]std.posix.pollfd{.{ .fd = p.fd, .events = std.posix.POLL.PRI, .revents = 0 }};
-                            _ = std.posix.poll(&ep, 0) catch 0;
-                            if (ep[0].revents & std.posix.POLL.PRI == 0) {
+                    // On Darwin poll(2), POLLIN and POLLPRI share EVFILT_READ so normal readable
+                    // pipe data sets POLLPRI; verify with select(2) exceptfds.
+                    if (comptime builtin.os.tag.isDarwin()) {
+                        if (p.fd >= 0 and p.fd < 1024) {
+                            const FdSet = extern struct { bits: [32]u32 = @splat(0) };
+                            const c_select = struct {
+                                extern "c" fn select(nfds: c_int, r: ?*FdSet, w: ?*FdSet, e: ?*FdSet, tv: ?*std.c.timeval) c_int;
+                            }.select;
+                            var eset: FdSet = .{};
+                            eset.bits[@intCast(@divTrunc(p.fd, 32))] |= @as(u32, 1) << @intCast(@mod(p.fd, 32));
+                            var tv: std.c.timeval = .{ .sec = 0, .usec = 0 };
+                            if (c_select(p.fd + 1, null, null, &eset, &tv) <= 0) {
                                 p.revents &= ~@as(i16, std.posix.POLL.PRI);
                                 continue;
                             }
@@ -1488,6 +1481,8 @@ pub fn builtinIoSelect(rt: *Runtime, reads_arg: Value, writes_arg: Value, except
                 }
             }
 
+            // Only a spurious POLLPRI: keep waiting.
+            if (r_ready + w_ready + e_ready == 0) break :ready;
             const r_out = scope.holdRef(try rt.newArray(r_ready));
             const w_out = scope.holdRef(try rt.newArray(w_ready));
             const e_out = scope.holdRef(try rt.newArray(e_ready));
@@ -4968,4 +4963,23 @@ test "fsync, ioctl, and fcntl F_SETLKW run through the blocking pool" {
 
     const out = try vm.evalString(mem, src);
     try testing.expectEqualStrings("[[0, 0, 4], true, 0]", out.cast(RString).slice());
+}
+
+test "IO#wait returns the ready events, or the IO in its older forms" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\r, w = IO.pipe
+        \\out = [r.wait(IO::READABLE, 0), r.wait(0), w.wait(IO::READABLE | IO::WRITABLE, 0), w.wait(:w).equal?(w)]
+        \\w << "x"
+        \\out += [r.wait(IO::READABLE | IO::PRIORITY, 0), r.wait(:read, 0).equal?(r), r.wait_priority(0), IO.select(nil, nil, [r], 0)]
+        \\r.read(1)
+        \\r.ungetc("z")
+        \\out += [r.wait_readable(0), r.wait(IO::READABLE | IO::WRITABLE, 0)]
+        \\out << (r.wait(:x) rescue $!.message)
+        \\out.inspect
+    );
+    try testing.expectEqualStrings("[nil, nil, 4, true, 1, true, nil, nil, true, 1, \"unsupported mode: x\"]", v.cast(RString).slice());
 }

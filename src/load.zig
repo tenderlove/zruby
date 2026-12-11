@@ -9,6 +9,7 @@ const Compiler = @import("frontend/compiler.zig").Compiler;
 const RISeq = @import("iseq.zig").RISeq;
 const RArray = @import("array.zig").RArray;
 const io = @import("io.zig");
+const encoding = @import("encoding.zig");
 
 /// `Primitive.rb_load_file(path)`
 pub fn builtinLoadFile(rt: *Runtime, path_arg: Value) Error!Value {
@@ -168,9 +169,14 @@ pub fn builtinFileExpandPath(rt: *Runtime, path_arg: Value, dir_arg: Value, expa
         return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(path_arg)});
     }
 
-    // Copy the path out before any allocation below can move the heap.
-    var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
+    // A relative path joins `dir`, so the two encodings have to agree.
     const path_in = path_arg.cast(RString).slice();
+    const relative = path_in.len == 0 or path_in[0] != '/';
+    const enc = if (relative and dir_arg.isString()) try encoding.check(rt, dir_arg, path_arg) else path_arg.encodingIndex();
+
+    // Copy the path out before any allocation below can move the heap. `check`
+    // only allocates to raise, so `path_in` is still good.
+    var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
     if (path_in.len >= pathbuf.len) return rt.raiseWith(rt.eArgumentError, "path too long");
     @memcpy(pathbuf[0..path_in.len], path_in);
     var path: []const u8 = pathbuf[0..path_in.len];
@@ -208,7 +214,7 @@ pub fn builtinFileExpandPath(rt: *Runtime, path_arg: Value, dir_arg: Value, expa
     var fba = std.heap.FixedBufferAllocator.init(&resbuf);
     const abs = std.fs.path.resolve(fba.allocator(), &.{ base, path }) catch
         return rt.raiseWith(rt.eArgumentError, "path too long");
-    return try rt.newString(abs);
+    return try rt.newStringIn(abs, enc);
 }
 
 /// `Primitive.rb_find_feature(feature, exact)` — canonical absolute path, or nil.
@@ -1063,4 +1069,16 @@ test "required and loaded files label their top level as <top (required)>" {
     try testing.expectEqualStrings(
         \\[[true, [["<top (required)>", "<top (required)>"], ["Kernel#require", "require"]], "block in <top (required)>"], [true, [["<top (required)>", "<top (required)>"], ["Kernel#load", "load"]], "block in <top (required)>"]]
     , out.cast(RString).slice());
+}
+
+test "File.expand_path keeps the encoding of the path, or of dir for a relative one" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\bad = begin; File.expand_path("\u00e9".b, "/\u00e9"); rescue Encoding::CompatibilityError => e; e.message; end
+        \\[File.absolute_path("a".b), File.expand_path("a", "/x".b), File.expand_path("a".b, "/x"), File.expand_path("/a".b, "/x")].map(&:encoding).push(bad).inspect
+    );
+    try testing.expectEqualStrings("[#<Encoding:BINARY (ASCII-8BIT)>, #<Encoding:BINARY (ASCII-8BIT)>, #<Encoding:UTF-8>, #<Encoding:BINARY (ASCII-8BIT)>, \"incompatible character encodings: UTF-8 and BINARY (ASCII-8BIT)\"]", v.cast(RString).slice());
 }

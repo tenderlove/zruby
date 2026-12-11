@@ -473,3 +473,20 @@ test "Dir.entries and Dir.children read a directory, raising for one that isn't 
         \\[Dir.entries(sub), Dir.children(sub), missing, Dir.exist?(sub), Dir.exist?(File.join(base, "a.c"))].inspect
     );
 }
+
+test "Dir entry methods return names in the requested encoding" {
+    const mem = testing.allocator;
+    var scratch = try globTree(mem);
+    defer scratch.deinit();
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try expectGlob(vm, mem, scratch,
+        \\[[#<Encoding:BINARY (ASCII-8BIT)>], [#<Encoding:BINARY (ASCII-8BIT)>], [#<Encoding:BINARY (ASCII-8BIT)>], [#<Encoding:UTF-8>], TypeError]
+    ,
+        \\sub = File.join(base, "sub")
+        \\bad = begin; Dir.children(sub, encoding: 1); rescue TypeError => e; e.class; end
+        \\[Dir.children(sub, encoding: "binary"), Dir.each_child(sub, encoding: Encoding::BINARY).to_a,
+        \\ Dir.new(sub, encoding: Encoding::BINARY).children, Dir.entries(sub, encoding: "utf-8")].map { |a| a.map(&:encoding).uniq }.push(bad).inspect
+    );
+}

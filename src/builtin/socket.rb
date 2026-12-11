@@ -47,11 +47,13 @@ class BasicSocket < IO
     end
 
     # A Linux abstract-namespace name starts with a NUL, so it skips the path checks.
+    # Copied first, so a String subclass can't answer `empty?` or `getbyte` itself.
     # @frozen
     #: (untyped) -> String
     def unix_path path
-      if Primitive.rb_builtin_is_string(path) && (path.empty? || path.getbyte(0) == 0) && RUBY_PLATFORM.include?("linux")
-        return path
+      if Primitive.rb_builtin_is_string(path) && RUBY_PLATFORM.include?("linux")
+        str = String.new(path)
+        return str if str.empty? || str.getbyte(0) == 0
       end
       File.path(path)
     end

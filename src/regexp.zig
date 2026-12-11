@@ -70,14 +70,21 @@ pub fn compile(
     const mem = std.heap.c_allocator;
     var rewritten: std.ArrayList(u8) = .empty;
     defer rewritten.deinit(mem);
-    const src = if (std.mem.indexOf(u8, pattern, "\\u") == null) pattern else blk: {
-        unescapeUnicode(mem, pattern, &rewritten) catch |e| {
+    const src = if (!needsPreprocess(pattern)) pattern else blk: {
+        preprocess(mem, pattern, options.extended, &rewritten) catch |e| {
             const msg: []const u8 = switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.InvalidEscape => "invalid Unicode escape",
                 error.InvalidList => "invalid Unicode list",
                 error.InvalidRange => "invalid Unicode range",
                 error.TooShort => "too short escape sequence",
+                error.TooShortMeta => "too short meta escape",
+                error.TooShortControl => "too short control escape",
+                error.DuplicateMeta => "duplicate meta escape",
+                error.DuplicateControl => "duplicate control escape",
+                error.InvalidHex => "invalid hex escape",
+                error.InvalidCode => "invalid escape code",
+                error.UnexpectedEscape => "unexpected escape sequence",
             };
             @memcpy(err[0..msg.len], msg);
             return err[0..msg.len];
@@ -137,6 +144,7 @@ pub fn pinsEncoding(src: []const u8) bool {
                 const hi = std.fmt.charToDigit(src[i + 1], 16) catch continue;
                 if (hi >= 8) return true;
             },
+            'M' => if (i + 1 < src.len and src[i + 1] == '-') return true,
             '2'...'7' => {
                 // Octal `\200` and up. `\0`/`\1` are NUL and a backreference.
                 if (i + 2 < src.len and std.ascii.isDigit(src[i + 1]) and std.ascii.isDigit(src[i + 2])) return true;
@@ -147,45 +155,210 @@ pub fn pinsEncoding(src: []const u8) bool {
     return false;
 }
 
-/// Onigmo is built with `RUBY` defined, which turns off its own `\u` parsing, so
-/// `\uHHHH` and `\u{H ...}` are rewritten here: ASCII as `\xHH`, so it stays a
-/// literal, and everything else as UTF-8 bytes.
-fn unescapeUnicode(mem: std.mem.Allocator, pattern: []const u8, out: *std.ArrayList(u8)) error{ OutOfMemory, InvalidEscape, InvalidList, InvalidRange, TooShort }!void {
+fn needsPreprocess(pattern: []const u8) bool {
+    var i: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, pattern, i, '\\')) |at| {
+        if (at + 1 == pattern.len) return false;
+        switch (pattern[at + 1]) {
+            'u', 'M', 'C', 'c' => return true,
+            else => i = at + 2,
+        }
+    }
+    return false;
+}
+
+const PreprocessError = error{
+    OutOfMemory,
+    InvalidEscape,
+    InvalidList,
+    InvalidRange,
+    TooShort,
+    TooShortMeta,
+    TooShortControl,
+    DuplicateMeta,
+    DuplicateControl,
+    InvalidHex,
+    InvalidCode,
+    UnexpectedEscape,
+};
+
+/// Rewrites the escapes Onigmo reads differently from Ruby. Onigmo is built with
+/// `RUBY` defined, which turns off its own `\u` parsing, so `\uHHHH` and
+/// `\u{H ...}` become `\xHH` for ASCII, so it stays a literal, and UTF-8 bytes
+/// otherwise. `\M-`, `\C-` and `\c` name a byte, where Onigmo would read a code
+/// point, so they become `\xHH`. Comments are copied untouched, so an escape
+/// in one is never checked.
+fn preprocess(mem: std.mem.Allocator, pattern: []const u8, extended_option: bool, out: *std.ArrayList(u8)) PreprocessError!void {
+    // Extended mode outside each open group, restored at its `)`.
+    var outer: std.ArrayList(bool) = .empty;
+    defer outer.deinit(mem);
+    var extended = extended_option;
+    var class_depth: usize = 0;
     var i: usize = 0;
     while (i < pattern.len) {
-        if (pattern[i] != '\\' or i + 1 == pattern.len or pattern[i + 1] != 'u') {
-            // Any other escape goes through whole, so `\\u` stays a backslash and a `u`.
-            const n: usize = if (pattern[i] == '\\' and i + 1 < pattern.len) 2 else 1;
-            try out.appendSlice(mem, pattern[i..][0..n]);
-            i += n;
-            continue;
+        var end = i + 1;
+        switch (pattern[i]) {
+            '\\' => {
+                if (i + 1 == pattern.len) return error.TooShort;
+                switch (pattern[i + 1]) {
+                    'u' => {
+                        i = try unescapeUnicode(mem, pattern, i + 2, out);
+                        continue;
+                    },
+                    'M', 'C', 'c' => {
+                        var j = i;
+                        const byte = try readEscapedByte(pattern, &j);
+                        var buf: [4]u8 = undefined;
+                        try out.appendSlice(mem, std.fmt.bufPrint(&buf, "\\x{X:0>2}", .{byte}) catch unreachable);
+                        i = j;
+                        continue;
+                    },
+                    // Whole, so `\\u` stays a backslash and a `u`.
+                    else => end = i + 2,
+                }
+            },
+            '[' => class_depth += 1,
+            ']' => class_depth -|= 1,
+            '#' => if (extended and class_depth == 0) {
+                end = if (std.mem.indexOfScalarPos(u8, pattern, i, '\n')) |nl| nl + 1 else pattern.len;
+            },
+            ')' => if (class_depth == 0) {
+                if (outer.pop()) |e| extended = e;
+            },
+            '(' => if (class_depth == 0) {
+                if (std.mem.startsWith(u8, pattern[i + 1 ..], "?#")) {
+                    // `(?#...)`, where `\` escapes the next byte.
+                    end = i + 3;
+                    while (end < pattern.len and pattern[end] != ')') end += if (pattern[end] == '\\') 2 else 1;
+                    end = @min(end + 1, pattern.len);
+                } else if (std.mem.startsWith(u8, pattern[i + 1 ..], "?")) {
+                    // `(?imx-imx)` changes the rest of the group, `(?imx-imx:...)` only its own.
+                    var j = i + 2;
+                    var invert = false;
+                    var local: ?bool = null;
+                    const kind: enum { rest, group, other } = while (j < pattern.len) : (j += 1) switch (pattern[j]) {
+                        'x' => local = !invert,
+                        '-' => invert = true,
+                        'i', 'm', 'a', 'd', 'u' => {},
+                        ')' => break .rest,
+                        ':' => break .group,
+                        else => break .other,
+                    } else .other;
+                    switch (kind) {
+                        .rest => {
+                            if (local) |l| extended = l;
+                            end = j + 1;
+                        },
+                        .group => {
+                            try outer.append(mem, extended);
+                            if (local) |l| extended = l;
+                            end = j + 1;
+                        },
+                        .other => try outer.append(mem, extended),
+                    }
+                } else try outer.append(mem, extended);
+            },
+            else => {},
         }
-        i += 2;
-        if (i == pattern.len) return error.TooShort;
-        if (pattern[i] != '{') {
-            if (i + 4 > pattern.len) return error.InvalidEscape;
-            for (pattern[i..][0..4]) |d| if (!std.ascii.isHex(d)) return error.InvalidEscape;
-            try appendCodepoint(mem, out, std.fmt.parseInt(u32, pattern[i..][0..4], 16) catch unreachable);
-            i += 4;
-            continue;
-        }
-        i += 1;
-        var any = false;
-        while (true) {
-            while (i < pattern.len and std.ascii.isWhitespace(pattern[i])) i += 1;
-            const start = i;
-            while (i < pattern.len and std.ascii.isHex(pattern[i])) i += 1;
-            if (i == start) break;
-            if (i - start > 6) return error.InvalidRange;
-            try appendCodepoint(mem, out, std.fmt.parseInt(u32, pattern[start..i], 16) catch unreachable);
-            any = true;
-        }
-        if (!any or i == pattern.len or pattern[i] != '}') return error.InvalidList;
-        i += 1;
+        try out.appendSlice(mem, pattern[i..end]);
+        i = end;
     }
 }
 
-fn appendCodepoint(mem: std.mem.Allocator, out: *std.ArrayList(u8), cp: u32) error{ OutOfMemory, InvalidRange }!void {
+/// `\uHHHH` or `\u{H ...}` starting at `i`, just past the `u`. Returns the index after it.
+fn unescapeUnicode(mem: std.mem.Allocator, pattern: []const u8, start_at: usize, out: *std.ArrayList(u8)) PreprocessError!usize {
+    var i = start_at;
+    if (i == pattern.len) return error.TooShort;
+    if (pattern[i] != '{') {
+        if (i + 4 > pattern.len) return error.InvalidEscape;
+        for (pattern[i..][0..4]) |d| if (!std.ascii.isHex(d)) return error.InvalidEscape;
+        try appendCodepoint(mem, out, std.fmt.parseInt(u32, pattern[i..][0..4], 16) catch unreachable);
+        return i + 4;
+    }
+    i += 1;
+    var any = false;
+    while (true) {
+        while (i < pattern.len and std.ascii.isWhitespace(pattern[i])) i += 1;
+        const start = i;
+        while (i < pattern.len and std.ascii.isHex(pattern[i])) i += 1;
+        if (i == start) break;
+        if (i - start > 6) return error.InvalidRange;
+        try appendCodepoint(mem, out, std.fmt.parseInt(u32, pattern[start..i], 16) catch unreachable);
+        any = true;
+    }
+    if (!any or i == pattern.len or pattern[i] != '}') return error.InvalidList;
+    return i + 1;
+}
+
+/// One escape naming a byte, with any `\M-`, `\C-` or `\c` prefixes, starting at
+/// the backslash at `p.*`. Leaves `p.*` past it.
+fn readEscapedByte(pattern: []const u8, p: *usize) PreprocessError!u8 {
+    var i = p.* + 1;
+    var meta = false;
+    var ctrl = false;
+    const code: u32 = while (true) {
+        if (i == pattern.len) return error.TooShort;
+        const ch = pattern[i];
+        i += 1;
+        switch (ch) {
+            '\\' => break '\\',
+            'n' => break '\n',
+            't' => break '\t',
+            'r' => break '\r',
+            'f' => break 0x0c,
+            'v' => break 0x0b,
+            'a' => break 0x07,
+            'e' => break 0x1b,
+            '0'...'7' => {
+                const start = i - 1;
+                while (i < pattern.len and i - start < 3 and pattern[i] >= '0' and pattern[i] <= '7') i += 1;
+                break std.fmt.parseInt(u32, pattern[start..i], 8) catch unreachable;
+            },
+            'x' => {
+                const start = i;
+                while (i < pattern.len and i - start < 2 and std.ascii.isHex(pattern[i])) i += 1;
+                if (i == start) return error.InvalidHex;
+                break std.fmt.parseInt(u32, pattern[start..i], 16) catch unreachable;
+            },
+            'M' => {
+                if (meta) return error.DuplicateMeta;
+                meta = true;
+                if (i + 1 >= pattern.len or pattern[i] != '-' or pattern[i + 1] >= 0x80) return error.TooShortMeta;
+                i += 1;
+                if (pattern[i] == '\\') {
+                    i += 1;
+                    continue;
+                }
+                i += 1;
+                break pattern[i - 1];
+            },
+            'C', 'c' => {
+                if (ch == 'C') {
+                    if (i == pattern.len or pattern[i] != '-') return error.TooShortControl;
+                    i += 1;
+                }
+                if (ctrl) return error.DuplicateControl;
+                ctrl = true;
+                if (i == pattern.len or pattern[i] >= 0x80) return error.TooShortControl;
+                if (pattern[i] == '\\') {
+                    i += 1;
+                    continue;
+                }
+                i += 1;
+                break pattern[i - 1];
+            },
+            else => return error.UnexpectedEscape,
+        }
+    };
+    if (code > 0xff) return error.InvalidCode;
+    var byte: u8 = @intCast(code);
+    if (ctrl) byte &= 0x1f;
+    if (meta) byte |= 0x80;
+    p.* = i;
+    return byte;
+}
+
+fn appendCodepoint(mem: std.mem.Allocator, out: *std.ArrayList(u8), cp: u32) PreprocessError!void {
     if (cp < 0x80) {
         var buf: [4]u8 = undefined;
         try out.appendSlice(mem, std.fmt.bufPrint(&buf, "\\x{X:0>2}", .{cp}) catch unreachable);
@@ -2387,4 +2560,36 @@ test "\\u escapes in a pattern match the code point, not a literal u" {
         \\].inspect
     );
     try testing.expectEqualStrings("[\"nyan.\", nil, 0, nil, 0, 0, 16, 0, \"invalid Unicode range: /\\\\u{110000}/\"]", v.cast(RString).slice());
+}
+
+test "comments are not checked for \\u escapes" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\[
+        \\  Regexp.new("a # \\u{110000}\n b", Regexp::EXTENDED) =~ "ab",
+        \\  Regexp.new("(?x: a # \\u{110000}\n)b") =~ "ab",
+        \\  Regexp.new("a(?# \\u{110000} \\) )b") =~ "ab",
+        \\  (Regexp.new("(?x: a ) # \\u{110000}\n") rescue $!.class),
+        \\  (Regexp.new("[#\\u{110000}]", Regexp::EXTENDED) rescue $!.class),
+        \\].inspect
+    );
+    try testing.expectEqualStrings("[0, 0, 0, RegexpError, RegexpError]", v.cast(RString).slice());
+}
+
+test "\\M- and \\C- escapes name a byte" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\[
+        \\  /\M-a/n =~ "\xE1".b, /\C-\M-a/n =~ "\x81".b, /\c\M-a/n =~ "\x81".b, /\C-a/ =~ "\x01",
+        \\  (Regexp.new("\\M-a") rescue $!.class),
+        \\  (Regexp.new("\\M-\\M-a") rescue $!.message),
+        \\].inspect
+    );
+    try testing.expectEqualStrings("[0, 0, 0, 0, RegexpError, \"duplicate meta escape: /\\\\M-\\\\M-a/\"]", v.cast(RString).slice());
 }
