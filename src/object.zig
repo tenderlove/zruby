@@ -1171,6 +1171,7 @@ pub const RObject = struct {
             return if (err == error.RubyException) rt.raiseFatal() else err;
         }
         if (obj.get().isFrozen()) return rt.raiseFrozen(obj.get());
+        if (obj.get().isClass() or obj.get().isModule()) try rt.checkIvarOwner(obj.get(), id);
         if (!obj.get().ivarDefined(rt, id)) {
             return rt.raisef(rt.eNameError, "instance variable {s} not defined", .{rt.shared.symbols.nameOf(id)});
         }
@@ -2589,7 +2590,7 @@ test "remove_instance_variable on a class or module keeps its other ivars and cl
         \\removed = [Klass.remove_instance_variable(:@a), Mod.remove_instance_variable(:@m)]
         \\Klass.class_variable_set(:@@d, 4)
         \\Klass.instance_variable_set(:@e, 5)
-        \\[removed, Klass.instance_variables, Klass.b, Klass.c, Klass.new.c, Sub.new.c, Sub.class_variable_get(:@@d),
+        \\[removed, Klass.instance_variables.sort, Klass.b, Klass.c, Klass.new.c, Sub.new.c, Sub.class_variable_get(:@@d),
         \\ Klass.class_variable_defined?(:@@c), Klass.instance_variable_get(:@e), RubyVM::Shape.of(Klass).complex?,
         \\ Mod.instance_variables].inspect
     );

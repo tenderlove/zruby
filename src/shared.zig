@@ -338,6 +338,7 @@ test "only the Ractor that made a class sets its ivars and class variables, or c
     const got = try evalAs(mem, proc.runtime(), rt2,
         \\sub = Class.new(Greeter) { @s = :s; class_variable_set(:@@v, 1); include Comparable }
         \\[(Greeter.instance_variable_set(:@a, 1) rescue $!.message), (Greeter.class_variable_set(:@@v, 1) rescue $!.message),
+        \\ (Greeter.remove_instance_variable(:@g) rescue $!.message),
         \\ (Greeter.include(Enumerable) rescue $!.message), (Greeter.prepend(Enumerable) rescue $!.message),
         \\ (Greeter.send(:private, :hi) rescue $!.message), (Greeter.dup rescue $!.message),
         \\ Greeter.instance_variable_get(:@g), sub.instance_variable_get(:@s), sub.class_variable_get(:@@v),
@@ -347,6 +348,7 @@ test "only the Ractor that made a class sets its ivars and class variables, or c
     try testing.expectEqualStrings(
         "[\"can not set instance variables of classes/modules created by another Ractor (@a from Greeter)\", " ++
             "\"can not set class variable @@v of Greeter, which was created by another Ractor\", " ++
+            "\"can not set instance variables of classes/modules created by another Ractor (@g from Greeter)\", " ++
             "\"can not modify Greeter because it is created by another Ractor\", " ++
             "\"can not modify Greeter because it is created by another Ractor\", " ++
             "\"can not modify Greeter because it is created by another Ractor\", " ++
