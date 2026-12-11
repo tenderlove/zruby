@@ -46,6 +46,8 @@ pub fn primitiveParse(rt: *Runtime, source: Value, error_class: Value, nesting_c
     // Open containers, innermost last. A key on top is waiting for its value;
     // containers are only ever Hashes and Arrays.
     const stack = scope.hold(RArray, try RArray.init(rt, 8, rt.cArray));
+    // A container just closed, held while freezing it allocates.
+    const done = scope.holdRef(Value.qnil);
     var depth: i64 = 0;
 
     while (true) {
@@ -75,9 +77,9 @@ pub fn primitiveParse(rt: *Runtime, source: Value, error_class: Value, nesting_c
             },
             .object_end, .array_end => blk: {
                 depth -= 1;
-                const done = stack.ptr().pop();
-                if (flags & parse_freeze != 0) try object.freeze(rt, done);
-                break :blk done;
+                done.set(stack.ptr().pop());
+                if (flags & parse_freeze != 0) try object.freeze(rt, done.get());
+                break :blk done.get();
             },
             .true => Value.qtrue,
             .false => Value.qfalse,
@@ -122,12 +124,16 @@ fn add(rt: *Runtime, stack: *const RArray, value: Value, allow_duplicate: bool, 
         // A key: park it on the stack until its value arrives.
         return stack.push(rt, value);
     }
-    const key = stack.pop();
-    const hash = try stack.get(-1);
-    const before = hash.cast(RHash).size();
-    _ = try RHash.hashAset(rt, hash, key, value);
-    if (!allow_duplicate and hash.cast(RHash).size() == before) {
-        const name = if (key.isSymbol()) rt.id2name(key.toSymbolId()) else key.cast(RString).slice();
+    // Held: storing a String key copies it, which can move both.
+    const scope = rt.newScope();
+    defer scope.release();
+    const key = scope.holdRef(stack.pop());
+    const hash = scope.hold(RHash, try stack.get(-1));
+    const before = hash.ptr().size();
+    _ = try RHash.hashAset(rt, hash.get(), key.get(), value);
+    if (!allow_duplicate and hash.ptr().size() == before) {
+        const k = key.get();
+        const name = if (k.isSymbol()) rt.id2name(k.toSymbolId()) else k.cast(RString).slice();
         return rt.raisef(err_class.get(), "duplicate key \"{s}\"", .{name});
     }
 }
