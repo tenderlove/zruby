@@ -1376,6 +1376,10 @@ fn addSelectPollFd(pfds: []std.posix.pollfd, count: *usize, fd: i32, events: i16
     return idx;
 }
 
+fn readReady(io: Value, pfd: std.posix.pollfd, r_mask: i16) bool {
+    return pfd.revents & r_mask != 0 or pushbackLen(io.cast(RIO)) > 0;
+}
+
 pub fn builtinIoSelect(rt: *Runtime, reads_arg: Value, writes_arg: Value, excepts_arg: Value, timeout_val: Value) Error!Value {
     const scope = rt.newScope();
     defer scope.release();
@@ -1415,10 +1419,13 @@ pub fn builtinIoSelect(rt: *Runtime, reads_arg: Value, writes_arg: Value, except
         var pfd_count: usize = 0;
         var map_idx: usize = 0;
         var w_idx: usize = 0;
+        // Buffered input is readable now, so select doesn't wait.
+        var pending: usize = 0;
         if (reads_l) |rl| {
             for (rl.ios.ptr().slice()) |v| {
                 const fd = v.cast(RIO).fd;
                 if (fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+                if (pushbackLen(v.cast(RIO)) > 0) pending += 1;
                 pfd_map[map_idx] = addSelectPollFd(pfds, &pfd_count, fd, std.posix.POLL.IN);
                 watches[w_idx] = .{ .fd = fd, .wants = .read };
                 map_idx += 1;
@@ -1445,15 +1452,17 @@ pub fn builtinIoSelect(rt: *Runtime, reads_arg: Value, writes_arg: Value, except
         }
 
         const ready_count = std.posix.poll(pfds[0..pfd_count], 0) catch return rt.raiseWith(rt.eIOError, "poll failed");
-        if (ready_count > 0) ready: {
+        if (ready_count > 0 or pending > 0) ready: {
             var r_ready: usize = 0;
             var w_ready: usize = 0;
             var e_ready: usize = 0;
             const r_mask = std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR;
             const w_mask = std.posix.POLL.OUT | std.posix.POLL.ERR;
-            for (pfd_map[0..r_len]) |pi| if (pfds[pi].revents & r_mask != 0) {
-                r_ready += 1;
-            };
+            if (reads_l) |rl| {
+                for (rl.ios.ptr().slice(), 0..) |v, i| if (readReady(v, pfds[pfd_map[i]], r_mask)) {
+                    r_ready += 1;
+                };
+            }
             for (pfd_map[r_len..][0..w_len]) |pi| if (pfds[pi].revents & w_mask != 0) {
                 w_ready += 1;
             };
@@ -1489,8 +1498,9 @@ pub fn builtinIoSelect(rt: *Runtime, reads_arg: Value, writes_arg: Value, except
 
             if (reads_l) |rl| {
                 const ra = r_out.get().cast(RArray);
+                const ios = rl.ios.ptr().slice();
                 for (rl.orig.ptr().slice(), 0..) |v, i| {
-                    if (pfds[pfd_map[i]].revents & r_mask != 0) ra.pushPresized(rt.heap, v);
+                    if (readReady(ios[i], pfds[pfd_map[i]], r_mask)) ra.pushPresized(rt.heap, v);
                 }
             }
             if (writes_l) |wl| {
@@ -4963,6 +4973,25 @@ test "fsync, ioctl, and fcntl F_SETLKW run through the blocking pool" {
 
     const out = try vm.evalString(mem, src);
     try testing.expectEqualStrings("[[0, 0, 4], true, 0]", out.cast(RString).slice());
+}
+
+test "IO.select returns an IO with buffered input without waiting" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\r, w = IO.pipe
+        \\w << "a\nb\n"
+        \\r.gets
+        \\out = [IO.select([r], [w], nil, 0).map(&:size)]
+        \\r.gets
+        \\out << IO.select([r], nil, nil, 0)
+        \\r.ungetc("x")
+        \\out << IO.select([r, r], nil, nil).map(&:size)
+        \\out.inspect
+    );
+    try testing.expectEqualStrings("[[1, 1, 0], nil, [2, 0, 0]]", v.cast(RString).slice());
 }
 
 test "IO#wait returns the ready events, or the IO in its older forms" {
