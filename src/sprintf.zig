@@ -6,6 +6,7 @@ const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const Error = runtime.Error;
 const RString = @import("string.zig").RString;
+const encoding = @import("encoding.zig");
 const RMethod = @import("method.zig").RMethod;
 const bignum = @import("bignum.zig");
 const RBignum = bignum.RBignum;
@@ -275,11 +276,11 @@ fn floatArg(rt: *Runtime, v: Value) Error!f64 {
 
 fn appendStr(rt: *Runtime, out: *Out, v: Value, flags: Flags, width: ?usize, prec: ?usize) Error!void {
     // Nothing below allocates on the heap, so the bytes stay put while they're copied.
-    var full = try stringBytes(rt, v);
-    if (prec) |p| {
-        if (full.len > p) full = full[0..p]; // precision truncates a %s
-    }
-    const pad = if (width) |w| (if (w > full.len) w - full.len else 0) else 0;
+    const text = try stringBytes(rt, v);
+    var full = text.bytes;
+    // Width and precision count characters, so a cut never splits one.
+    if (prec) |p| full = full[0..text.chars.offsetOf(full, p)];
+    const pad = if (width) |w| w -| text.chars.count(full) else 0;
     if (flags.minus) {
         try out.appendSlice(rt.mem, full);
         try out.appendNTimes(rt.mem, ' ', pad);
@@ -292,17 +293,27 @@ fn appendStr(rt: *Runtime, out: *Out, v: Value, flags: Flags, width: ?usize, pre
 /// The `%s` text of a value: strings and symbols directly, anything else through
 /// `to_s`, falling back to `Kernel#to_s` when that answers a non-String, as
 /// CRuby's `rb_obj_as_string` does.
-fn stringBytes(rt: *Runtime, v: Value) Error![]const u8 {
-    if (v.isString()) return v.cast(RString).slice();
-    if (v.isSymbol()) return rt.shared.symbols.nameOf(v.toSymbolId());
+fn stringBytes(rt: *Runtime, v: Value) Error!Text {
+    if (v.isString()) return .of(v);
+    if (v.isSymbol()) return .{ .bytes = rt.shared.symbols.nameOf(v.toSymbolId()), .chars = .init(.utf_8, .unknown) };
     const scope = rt.newScope();
     defer scope.release();
     // `to_s` can collect, and the fallback needs the receiver after it.
     const held = scope.holdRef(v);
     const s = try rt.dispatch(try rt.intern("to_s"), held.get(), &.{});
-    if (s.isString()) return s.cast(RString).slice();
-    return (try RString.anyToS(rt, held.get())).cast(RString).slice();
+    if (s.isString()) return .of(s);
+    return .of(try RString.anyToS(rt, held.get()));
 }
+
+/// A String's bytes, and how to walk them a character at a time.
+const Text = struct {
+    bytes: []const u8,
+    chars: encoding.chars.Walker,
+
+    fn of(s: Value) Text {
+        return .{ .bytes = s.cast(RString).slice(), .chars = .init(s.encodingIndex(), s.coderange()) };
+    }
+};
 
 fn appendChar(rt: *Runtime, out: *Out, v: Value) Error!void {
     if (v.isString()) {
