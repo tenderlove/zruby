@@ -8,10 +8,6 @@ fails:Regexp.new given a String raises an Argument error if the second argument 
 fails:Regexp.new given a String with escaped characters raises a Regexp error if there is a trailing backslash
 fails:Regexp.new given a String with escaped characters accepts a backspace followed by a non-special character
 fails:Regexp.new given a String with escaped characters raises a RegexpError if \x is not followed by any hexadecimal digits
-fails:Regexp.new given a String with escaped characters raises a RegexpError if less than four digits are given for \uHHHH
-fails:Regexp.new given a String with escaped characters raises a RegexpError if the \u{} escape is empty
-fails:Regexp.new given a String with escaped characters raises a RegexpError if the \u{} escape contains non hexadecimal digits
-fails:Regexp.new given a String with escaped characters raises a RegexpError if more than six hexadecimal digits are given
 fails:Regexp.new given a String with escaped characters returns a Regexp with US-ASCII encoding if only 7-bit ASCII characters are present regardless of the input String's encoding
 fails:Regexp.new given a String with escaped characters returns a Regexp with source String having US-ASCII encoding if only 7-bit ASCII characters are present regardless of the input String's encoding
 fails:Regexp.new given a String with escaped characters returns a Regexp with US-ASCII encoding if UTF-8 escape sequences using only 7-bit ASCII are present

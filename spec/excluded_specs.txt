@@ -614,7 +614,6 @@ load_error	spec/ruby/library/yaml/parse_spec.rb
 load_error	spec/ruby/library/yaml/to_yaml_spec.rb
 load_error	spec/ruby/library/yaml/unsafe_load_spec.rb
 load_error	spec/ruby/security/cve_2013_4164_spec.rb
-load_error	spec/ruby/security/cve_2019_8323_spec.rb
 no_finish ()	spec/ruby/core/comparable/equal_value_spec.rb
 no_finish ()	spec/ruby/core/complex/equal_value_spec.rb
 no_finish ()	spec/ruby/core/kernel/exit_spec.rb

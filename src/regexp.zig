@@ -67,12 +67,30 @@ pub fn compile(
     err: *[c.ONIG_MAX_ERROR_MESSAGE_LEN]u8,
 ) ![]const u8 {
     init();
+    const mem = std.heap.c_allocator;
+    var rewritten: std.ArrayList(u8) = .empty;
+    defer rewritten.deinit(mem);
+    const src = if (std.mem.indexOf(u8, pattern, "\\u") == null) pattern else blk: {
+        unescapeUnicode(mem, pattern, &rewritten) catch |e| {
+            const msg: []const u8 = switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidEscape => "invalid Unicode escape",
+                error.InvalidList => "invalid Unicode list",
+                error.InvalidRange => "invalid Unicode range",
+                error.TooShort => "too short escape sequence",
+            };
+            @memcpy(err[0..msg.len], msg);
+            return err[0..msg.len];
+        };
+        break :blk rewritten.items;
+    };
+
     var reg: c.OnigRegex = undefined;
     var einfo: c.OnigErrorInfo = undefined;
     const r = c.onig_new(
         &reg,
-        pattern.ptr,
-        pattern.ptr + pattern.len,
+        src.ptr,
+        src.ptr + src.len,
         options.toOnig(),
         @constCast(enc),
         &c.OnigSyntaxRuby,
@@ -84,6 +102,99 @@ pub fn compile(
     }
     const n = c.onig_error_code_to_str(err, r, &einfo);
     return err[0..@intCast(n)];
+}
+
+/// Whether the pattern names anything outside ASCII: a raw byte, an escape
+/// that decodes above 0x7f, or `\p{...}`, which reads the source encoding's
+/// property tables. Escapes are walked so that `\\p` — a literal backslash
+/// then a `p` — does not count.
+pub fn pinsEncoding(src: []const u8) bool {
+    var i: usize = 0;
+    while (i < src.len) : (i += 1) {
+        if (src[i] >= 0x80) return true;
+        if (src[i] != '\\' or i + 1 == src.len) continue;
+        i += 1;
+        switch (src[i]) {
+            'p', 'P' => return true,
+            'u' => {
+                // `\uHHHH` or `\u{H ...}`: only a code point past ASCII pins.
+                var j = i + 1;
+                const list = j < src.len and src[j] == '{';
+                if (list) j += 1;
+                while (j < src.len) {
+                    while (list and j < src.len and std.ascii.isWhitespace(src[j])) j += 1;
+                    const start = j;
+                    while (j < src.len and std.ascii.isHex(src[j]) and (list or j - start < 4)) j += 1;
+                    if (j == start) break;
+                    const cp = std.fmt.parseInt(u32, src[start..j], 16) catch return true;
+                    if (cp >= 0x80) return true;
+                    if (!list) break;
+                }
+            },
+            'x' => {
+                // `\xHH`: only the high half of the range pins.
+                if (i + 1 == src.len) continue;
+                const hi = std.fmt.charToDigit(src[i + 1], 16) catch continue;
+                if (hi >= 8) return true;
+            },
+            '2'...'7' => {
+                // Octal `\200` and up. `\0`/`\1` are NUL and a backreference.
+                if (i + 2 < src.len and std.ascii.isDigit(src[i + 1]) and std.ascii.isDigit(src[i + 2])) return true;
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
+/// Onigmo is built with `RUBY` defined, which turns off its own `\u` parsing, so
+/// `\uHHHH` and `\u{H ...}` are rewritten here: ASCII as `\xHH`, so it stays a
+/// literal, and everything else as UTF-8 bytes.
+fn unescapeUnicode(mem: std.mem.Allocator, pattern: []const u8, out: *std.ArrayList(u8)) error{ OutOfMemory, InvalidEscape, InvalidList, InvalidRange, TooShort }!void {
+    var i: usize = 0;
+    while (i < pattern.len) {
+        if (pattern[i] != '\\' or i + 1 == pattern.len or pattern[i + 1] != 'u') {
+            // Any other escape goes through whole, so `\\u` stays a backslash and a `u`.
+            const n: usize = if (pattern[i] == '\\' and i + 1 < pattern.len) 2 else 1;
+            try out.appendSlice(mem, pattern[i..][0..n]);
+            i += n;
+            continue;
+        }
+        i += 2;
+        if (i == pattern.len) return error.TooShort;
+        if (pattern[i] != '{') {
+            if (i + 4 > pattern.len) return error.InvalidEscape;
+            for (pattern[i..][0..4]) |d| if (!std.ascii.isHex(d)) return error.InvalidEscape;
+            try appendCodepoint(mem, out, std.fmt.parseInt(u32, pattern[i..][0..4], 16) catch unreachable);
+            i += 4;
+            continue;
+        }
+        i += 1;
+        var any = false;
+        while (true) {
+            while (i < pattern.len and std.ascii.isWhitespace(pattern[i])) i += 1;
+            const start = i;
+            while (i < pattern.len and std.ascii.isHex(pattern[i])) i += 1;
+            if (i == start) break;
+            if (i - start > 6) return error.InvalidRange;
+            try appendCodepoint(mem, out, std.fmt.parseInt(u32, pattern[start..i], 16) catch unreachable);
+            any = true;
+        }
+        if (!any or i == pattern.len or pattern[i] != '}') return error.InvalidList;
+        i += 1;
+    }
+}
+
+fn appendCodepoint(mem: std.mem.Allocator, out: *std.ArrayList(u8), cp: u32) error{ OutOfMemory, InvalidRange }!void {
+    if (cp < 0x80) {
+        var buf: [4]u8 = undefined;
+        try out.appendSlice(mem, std.fmt.bufPrint(&buf, "\\x{X:0>2}", .{cp}) catch unreachable);
+        return;
+    }
+    if (cp > 0x10ffff or (cp >= 0xd800 and cp <= 0xdfff)) return error.InvalidRange;
+    var buf: [4]u8 = undefined;
+    const n = std.unicode.utf8Encode(@intCast(cp), &buf) catch unreachable;
+    try out.appendSlice(mem, buf[0..n]);
 }
 
 var grapheme_utf8_reg: c.OnigRegex = null;
@@ -145,7 +256,7 @@ pub const RRegexp = struct {
         const idx = src.encodingIndex();
         const enc = encodingFor(idx);
         var effective_opts = opts;
-        if (src.coderange() != .seven_bit and !effective_opts.encoding_none) {
+        if (!effective_opts.encoding_none and (src.coderange() != .seven_bit or pinsEncoding(src.cast(RString).slice()))) {
             effective_opts.fixed_encoding = true;
         }
 
@@ -2258,3 +2369,22 @@ test "Regexp#match_at? returns end byte offset without touching backref" {
     try testing.expectEqualStrings("[4, nil, 4, nil, nil, 4, 0, nil, nil, \"keep\"]", v.cast(RString).slice());
 }
 
+
+test "\\u escapes in a pattern match the code point, not a literal u" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\[
+        \\  "nyan\u0085".gsub(/[\u0080-\u009f]/, "."),
+        \\  "u0085" =~ /\u0085/,
+        \\  "*" =~ /\u002a/, "a" =~ /\u002a/,
+        \\  "ab" =~ /\u{61 62}/,
+        \\  "\\u" =~ /\\u/,
+        \\  Regexp.new("\\u0085").options, Regexp.new("\\u0041").options,
+        \\  (Regexp.new("\\u{110000}") rescue $!.message),
+        \\].inspect
+    );
+    try testing.expectEqualStrings("[\"nyan.\", nil, 0, nil, 0, 0, 16, 0, \"invalid Unicode range: /\\\\u{110000}/\"]", v.cast(RString).slice());
+}
