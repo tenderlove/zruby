@@ -7,36 +7,31 @@ on:
 
 jobs:
   test:
-    name: test (${{ matrix.name }})
-    runs-on: ${{ matrix.os || 'ubuntu-latest' }}
+    name: test (${{ matrix.os == 'macos-latest' && 'macOS ' || '' }}${{ matrix.build }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: ReleaseSafe
-            flags: -Doptimize=ReleaseSafe
-            btest: true
-            spec: true
-          - name: Debug
-            flags: -Doptimize=Debug
-          - name: gc-stress
-            flags: -Doptimize=ReleaseSafe -Dgc-stress
-          - name: mmtk
-            flags: -Doptimize=ReleaseSafe -Dgc=mmtk
-            rust: true
-            btest: true
-          - name: macOS ReleaseSafe
-            os: macos-latest
-            flags: -Doptimize=ReleaseSafe
-            btest: true
-            spec: true
-          - name: macOS mmtk
-            os: macos-latest
-            flags: -Doptimize=ReleaseSafe -Dgc=mmtk
-            rust: true
-            btest: true
+        os: [ubuntu-latest, macos-latest]
+        build: [ReleaseSafe, Debug, gc-stress, mmtk]
+        exclude:
+          - os: macos-latest
+            build: Debug
+          - os: macos-latest
+            build: gc-stress
+          # Gitea CI runs Linux for branches pushed to this repo, so only forks need it here
+          - os: ${{ github.event.pull_request.head.repo.full_name == github.repository && 'ubuntu-latest' || 'none' }}
     steps:
+      # Per-build settings live here because a matrix include would re-add excluded builds
+      - name: Configure ${{ matrix.build }}
+        run: |
+          case "${{ matrix.build }}" in
+            ReleaseSafe) echo "FLAGS=-Doptimize=ReleaseSafe"; echo "BTEST=true"; echo "SPEC=true" ;;
+            Debug)       echo "FLAGS=-Doptimize=Debug" ;;
+            gc-stress)   echo "FLAGS=-Doptimize=ReleaseSafe -Dgc-stress" ;;
+            mmtk)        echo "FLAGS=-Doptimize=ReleaseSafe -Dgc=mmtk"; echo "RUST=true"; echo "BTEST=true" ;;
+          esac >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         with:
           submodules: recursive
@@ -46,18 +41,18 @@ jobs:
       - uses: ruby/setup-ruby@v1
         with:
           ruby-version: "3.4"
-      - if: matrix.rust
+      - if: env.RUST == 'true'
         uses: dtolnay/rust-toolchain@stable
-      - if: matrix.rust
+      - if: env.RUST == 'true'
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: mmtk-zruby
           cache-workspace-crates: "true"
-      - if: matrix.rust
+      - if: env.RUST == 'true'
         run: cargo build --release --manifest-path mmtk-zruby/Cargo.toml
       - run: zig version
-      - run: zig build test ${{ matrix.flags }}
-      - if: matrix.btest
-        run: zig build btest ${{ matrix.flags }}
-      - if: matrix.spec
-        run: zig build spec-ci ${{ matrix.flags }}
+      - run: zig build test $FLAGS
+      - if: env.BTEST == 'true'
+        run: zig build btest $FLAGS
+      - if: env.SPEC == 'true'
+        run: zig build spec-ci $FLAGS
