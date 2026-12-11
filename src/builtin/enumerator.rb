@@ -216,6 +216,10 @@ class Enumerator
       s = @step.nil? ? 1 : @step
       ::Kernel.raise ArgumentError, "step can't be 0" if s == 0
       ::Kernel.raise TypeError, "can't iterate from NilClass" if b.nil?
+      if b.is_a?(Float) || e.is_a?(Float) || s.is_a?(Float)
+        float_each(b.to_f, e.nil? ? (s < 0 ? -Float::INFINITY : Float::INFINITY) : e.to_f, s.to_f, &block)
+        return self
+      end
       i = b
       if s > 0
         while e.nil? || (@exclude_end ? i < e : i <= e)
@@ -270,6 +274,7 @@ class Enumerator
       return Float::INFINITY if s == 0
       return (s > 0 ? b <= e : b >= e) ? 1 : 0 if s.infinite?
       n = (e - b) / s
+      return Float::INFINITY if n == Float::INFINITY
       err = (b.abs + e.abs + (e - b).abs) / s.abs * Float::EPSILON
       err = 0.5 if err > 0.5
       if excl
@@ -286,6 +291,25 @@ class Enumerator
         n = (n + err).floor
       end
       n + 1
+    end
+
+    # CRuby's ruby_float_step: each element computed as b + i * s, so rounding
+    # error never accumulates, and clamped to e.
+    # @frozen
+    #: (Float, Float, Float) { (Float) -> untyped } -> void
+    def float_each b, e, s
+      n = float_step_size(b, e, s, @exclude_end)
+      if s.infinite?
+        yield b if n > 0
+        return
+      end
+      i = 0
+      while i < n
+        d = i * s + b
+        d = e if s >= 0 ? e < d : d < e
+        yield d
+        i += 1
+      end
     end
   end
 
