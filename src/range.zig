@@ -141,6 +141,22 @@ const testing = std.testing;
 const Process = @import("process.zig").Process;
 const RString = @import("string.zig").RString;
 
+test "a Float Range#step yields begin + i * step, never a sum that drifts past the end" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Every expectation here was taken from CRuby.
+    const out = try vm.evalString(mem,
+        \\[(0.0..1.0).step(0.1).to_a, (0.0...1.0).step(0.1).to_a, (1.0..2.0).step(0.1).to_a.last, (0.0..0.3).step(0.1).to_a,
+        \\ (1.0..0.0).step(-0.25).to_a, (0..1).step(0.25).to_a, (1.0...1.5).step(1.0).to_a, (1..2.5).step(0.5).to_a,
+        \\ (1.0..).step(0.5).first(3), (0.1..0.5).step(0.1).map { _1 }].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[[0.0, 0.1, 0.2, 0.30000000000000004, 0.4, 0.5, 0.6000000000000001, 0.7000000000000001, 0.8, 0.9, 1.0], [0.0, 0.1, 0.2, 0.30000000000000004, 0.4, 0.5, 0.6000000000000001, 0.7000000000000001, 0.8, 0.9], 2.0, [0.0, 0.1, 0.2, 0.3], [1.0, 0.75, 0.5, 0.25, 0.0], [0.0, 0.25, 0.5, 0.75, 1.0], [1.0], [1.0, 1.5, 2.0, 2.5], [1.0, 1.5, 2.0], [0.1, 0.2, 0.30000000000000004, 0.4, 0.5]]
+    , out.cast(RString).slice());
+}
+
 test "Range#include? is cover? when an end is numeric, and === is cover? always" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
