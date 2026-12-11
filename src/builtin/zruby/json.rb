@@ -398,7 +398,7 @@ module ZRuby
       #: (String, untyped, Integer) -> void
       def __fallback buf, obj, depth
         unless Primitive.rb_respond_to(obj, :to_json)
-          __string(buf, obj.to_s)
+          __string(buf, Primitive.send(obj, :to_s))
           return
         end
         saved = @depth
@@ -492,7 +492,9 @@ module ZRuby
             mixed_checked = true
             JSON.__check_mixed_keys(hash) unless @allow_duplicate_key
           end
-          __string(buf, __key(key))
+          key_str = __key(key)
+          # A `to_s` that returns a String subclass gets that object's own `to_json`.
+          key_str.instance_of?(String) ? __string(buf, key_str) : __write(buf, key_str, inner, true)
 
           buf << @space_before << ":" << @space
           __write(buf, value, inner, true)
@@ -509,7 +511,7 @@ module ZRuby
         return key if key.instance_of?(String)
         return key.name if key.is_a?(Symbol)
         if key.is_a?(String)
-          str = key.to_s
+          str = Primitive.send(key, :to_s)
         elsif @strict
           if @as_json
             cast = @as_json.call(key, true)
@@ -520,7 +522,7 @@ module ZRuby
           end
           raise GeneratorError.new("#{key.class} not allowed as object key in JSON", key)
         else
-          str = key.to_s
+          str = Primitive.send(key, :to_s)
         end
         unless str.is_a?(String)
           raise TypeError, "can't convert #{key.class} to String (#{key.class}#to_s gives #{str.class})"
