@@ -869,6 +869,16 @@ test "Rational rounding and conversions" {
     );
 }
 
+test "Rational#to_f rounds to the nearest Float, subnormals and overflow included" {
+    try expectInspect(
+        \\[Rational(1, 2**1074), Rational(-3, 2**1075), Rational(1, 2**1076), Rational(3, 2**1076), Rational(2**1100 + 1, 2**76),
+        \\ Rational(1, 3 * 2**1000), Rational(2**1024 - 2**970, 1), Rational(10**400 + 1, 10**400), Rational(1, 10**320),
+        \\ 5e-324.to_r, 2.2250738585072014e-308.to_r, Rational(2**60 + 1, 2**1100)].map(&:to_f).inspect
+    ,
+        \\[5.0e-324, -1.0e-323, 0.0, 5.0e-324, Infinity, 3.110878728344063e-302, Infinity, 1.0, 1.0e-320, 5.0e-324, 2.2250738585072014e-308, 8.487983164e-314]
+    );
+}
+
 test "Complex arithmetic" {
     // Exact parts divide with `quo` and come back canonical: `(1/1)` is `1`.
     try expectInspect(
