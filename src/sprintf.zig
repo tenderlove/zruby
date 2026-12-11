@@ -299,7 +299,10 @@ fn appendHexFloat(rt: *Runtime, out: *Out, v: Value, upper: bool, flags: Flags, 
 
     // Precision past the 13 digits a double has is zeros.
     const extra = if (prec) |p| p -| 13 else 0;
-    const body = try rt.mem.alloc(u8, w.buffered().len + extra + exp_text.len);
+    const partial_len, const overflow1 = @addWithOverflow(w.buffered().len, extra);
+    const body_len, const overflow2 = @addWithOverflow(partial_len, exp_text.len);
+    if (overflow1 != 0 or overflow2 != 0) return rt.raiseWith(rt.eArgumentError, "format precision is too large");
+    const body = try rt.mem.alloc(u8, body_len);
     defer rt.mem.free(body);
     @memcpy(body[0..w.buffered().len], w.buffered());
     @memset(body[w.buffered().len..][0..extra], '0');
