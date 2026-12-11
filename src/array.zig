@@ -943,6 +943,26 @@ test "Enumerable answers from `each` alone, on a class that defines nothing else
     try expectInts(&.{ 4, 4, 3, 3, 2, 2, 1, 1 }, try v.get(11));
 }
 
+test "Array#sum and Enumerable#sum compensate Float rounding as CRuby's Kahan-Babuska does" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Every expectation here was taken from CRuby. Integers and Rationals add
+    // exactly until the first Float, and a large term cancelling out does not
+    // take a small one with it.
+    const out = try vm.evalString(mem,
+        \\xs = [[1e100, 1.0, -1e100], [0.1, 0.2, 0.3], [3, 0.1, 0.2, 0.3], [1r/3, 0.1, 1e100, -1e100], [1e100, 1.0, -1e100, 1r], [0.1, 2**70, 0.2],
+        \\      [Float::INFINITY, 1.0], [1.0, Float::INFINITY, 1e100], [1, 2r, 3], [1e16, 1.0, -1e16], [1.0, 1e100, 1.0, -1e100]]
+        \\[xs.map(&:sum), xs.map { _1.each.sum }, [[0.1, 0.2, 0.3].sum(0.0), [Float::INFINITY, -Float::INFINITY].sum.nan?,
+        \\ [Float::NAN, Float::INFINITY].each.sum.nan?, [1e100, 1.0, -1e100].sum { _1 * 2 }, [1e100, 1.0, -1e100].each.sum { _1 * 2 },
+        \\ ([0.5, "a"].sum rescue $!.class), ["a", "b"].each.sum("")]].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[[1.0, 0.6, 3.6, 0.43333333333333335, 2.0, 1.1805916207174113e+21, Infinity, Infinity, (6/1), 1.0, 2.0], [1.0, 0.6, 3.6, 0.43333333333333335, 2.0, 1.1805916207174113e+21, Infinity, Infinity, (6/1), 1.0, 2.0], [0.6, true, true, 2.0, 2.0, TypeError, "ab"]]
+    , out.cast(RString).slice());
+}
+
 test "Array reaches the Enumerable methods it does not specialize" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
