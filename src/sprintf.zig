@@ -351,6 +351,21 @@ test "sprintf: integer, hex, flags, width, precision" {
     try expectFmt(vm, mem, "-7", "sprintf('%d', -7)");
 }
 
+test "sprintf: a negative %x, %o or %b is two's complement unless a sign is asked for" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Every expectation here was taken from CRuby.
+    try expectFmt(vm, mem,
+        \\["..f01", "-ff", "-ff", "0x..f01", "     ..f", "..ffffff", "..ffff", "..f     |", "..70", "..1011", "0b..1011", "..fc00000000000000000", "..F01", "..f", "..f00", "..7", "..1", "..10", "..70", "..f01", "     ..f", "0x..ffff01", "..f0", "..f1", "..fef", "..76000000000000000000000", "..f0000000000000000"]
+    ,
+        \\[[-255, "%x"], [-255, "%+x"], [-255, "% x"], [-255, "%#x"], [-1, "%8x"], [-1, "%08x"], [-1, "%.6x"], [-1, "%-8x|"], [-8, "%o"], [-5, "%b"],
+        \\ [-5, "%#b"], [-2**70, "%x"], [-255, "%X"], [-1, "%x"], [-256, "%x"], [-1, "%o"], [-1, "%b"], [-2, "%b"], [-8, "%#o"], [-255, "%.3x"],
+        \\ [-1, "%08.3x"], [-255, "%#010x"], [-16, "%x"], [-15, "%x"], [-17, "%x"], [-2**64, "%o"], [-2**64, "%x"]].map { |n, f| format(f, n) }.inspect
+    );
+}
+
 test "sprintf: strings, literals, and multiple arguments" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
