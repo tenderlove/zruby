@@ -6,9 +6,11 @@ on:
   pull_request:
 
 jobs:
-  test:
+  linux:
+    # Gitea CI runs Linux for branches pushed to this repo, so only forks need it here
+    if: github.event.pull_request.head.repo.full_name != github.repository
     name: test (${{ matrix.name }})
-    runs-on: ${{ matrix.os || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -26,17 +28,7 @@ jobs:
             flags: -Doptimize=ReleaseSafe -Dgc=mmtk
             rust: true
             btest: true
-          - name: macOS ReleaseSafe
-            os: macos-latest
-            flags: -Doptimize=ReleaseSafe
-            btest: true
-            spec: true
-          - name: macOS mmtk
-            os: macos-latest
-            flags: -Doptimize=ReleaseSafe -Dgc=mmtk
-            rust: true
-            btest: true
-    steps:
+    steps: &steps
       - uses: actions/checkout@v4
         with:
           submodules: recursive
@@ -61,3 +53,21 @@ jobs:
         run: zig build btest ${{ matrix.flags }}
       - if: matrix.spec
         run: zig build spec-ci ${{ matrix.flags }}
+
+  macos:
+    name: test (${{ matrix.name }})
+    runs-on: macos-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS ReleaseSafe
+            flags: -Doptimize=ReleaseSafe
+            btest: true
+            spec: true
+          - name: macOS mmtk
+            flags: -Doptimize=ReleaseSafe -Dgc=mmtk
+            rust: true
+            btest: true
+    steps: *steps

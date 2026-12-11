@@ -25,15 +25,17 @@ jobs:
             rust: true
             btest: true
     env:
-      GH_STATUS_TOKEN: ${{ secrets.GH_STATUS_TOKEN }}
       GH_STATUS_URL: https://api.github.com/repos/tenderlove/zruby/statuses/${{ github.sha }}
       GH_STATUS_CONTEXT: gitea / test (${{ matrix.name }})
       GH_STATUS_TARGET: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
+      # The token is scoped to the status steps so the code under test can't read it
       - name: Report pending to GitHub
-        if: env.GH_STATUS_TOKEN != ''
         continue-on-error: true
+        env:
+          GH_STATUS_TOKEN: ${{ secrets.GH_STATUS_TOKEN }}
         run: |
+          [ -n "$GH_STATUS_TOKEN" ] || exit 0
           curl -fsS -X POST "$GH_STATUS_URL" \
             -H "Authorization: Bearer $GH_STATUS_TOKEN" \
             -H "Accept: application/vnd.github+json" \
@@ -63,9 +65,12 @@ jobs:
       - if: matrix.spec
         run: zig build spec-ci ${{ matrix.flags }}
       - name: Report result to GitHub
-        if: always() && env.GH_STATUS_TOKEN != ''
+        if: always()
         continue-on-error: true
+        env:
+          GH_STATUS_TOKEN: ${{ secrets.GH_STATUS_TOKEN }}
         run: |
+          [ -n "$GH_STATUS_TOKEN" ] || exit 0
           state=${{ job.status }}
           case "$state" in success|failure) ;; *) state=error ;; esac
           curl -fsS -X POST "$GH_STATUS_URL" \
