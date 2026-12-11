@@ -82,6 +82,7 @@ pub fn format(rt: *Runtime, fmt: []const u8, args: []const Value) Error!Value {
             },
             'c' => try appendChar(rt, &out, try nextArg(rt, args, &argi)),
             'f', 'e', 'E', 'g', 'G' => try appendFloat(rt, &out, try nextArg(rt, args, &argi), conv, flags, width, prec),
+            'a', 'A' => try appendHexFloat(rt, &out, try nextArg(rt, args, &argi), conv == 'A', flags, width, prec),
             else => return rt.raisef(rt.eArgumentError, "malformed format string - %%{c}", .{conv}),
         }
     }
@@ -231,6 +232,95 @@ fn appendFloat(
     defer rt.mem.free(heap);
     _ = snprintf(heap.ptr, heap.len, fmt, d);
     try out.appendSlice(rt.mem, heap[0..len]);
+}
+
+/// `%a`, written out here rather than by `snprintf`: CRuby formats it with its
+/// own BSD printf, which normalizes subnormals (`0x1p-1074`) and carries a
+/// rounded-up leading digit into the exponent (`%.0a` of 1.5 is `0x1p+1`),
+/// where glibc does neither.
+fn appendHexFloat(rt: *Runtime, out: *Out, v: Value, upper: bool, flags: Flags, width: ?usize, prec: ?usize) Error!void {
+    const d = try floatArg(rt, v);
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    const sign: []const u8 = if (std.math.signbit(d) and !std.math.isNan(d)) "-" else if (flags.plus) "+" else if (flags.space) " " else "";
+
+    if (!std.math.isFinite(d)) {
+        w.writeAll(if (std.math.isNan(d)) "NaN" else "Inf") catch unreachable;
+        return padded(rt, out, sign, "", w.buffered(), flags.minus, false, width);
+    }
+
+    // The value as lead.frac * 2**exp with lead 1, or 0 for zero; frac is 52 bits.
+    const bits: u64 = @bitCast(d);
+    const biased: i32 = @intCast((bits >> 52) & 0x7ff);
+    var frac: u64 = bits & ((1 << 52) - 1);
+    var lead: u64 = 1;
+    var exp: i32 = biased - 1023;
+    if (biased == 0) {
+        if (frac == 0) {
+            lead = 0;
+            exp = 0;
+        } else {
+            // Subnormal: shift the leading one up into the lead digit.
+            const shift: u6 = @intCast(@clz(frac) - 11);
+            frac = (frac << shift) & ((1 << 52) - 1);
+            exp = -1022 - @as(i32, shift);
+        }
+    }
+
+    var ndigits: usize = 13;
+    if (prec) |p| if (p < 13) {
+        // Round off the dropped hex digits, half to even, carrying into lead.
+        const drop: u6 = @intCast((13 - p) * 4);
+        const rest = frac & ((@as(u64, 1) << drop) - 1);
+        const half = @as(u64, 1) << (drop - 1);
+        frac >>= drop;
+        const odd = (if (p == 0) lead else frac) & 1 == 1;
+        if (rest > half or (rest == half and odd)) {
+            frac += 1;
+            if (frac >> @intCast(p * 4) != 0) {
+                frac = 0;
+                exp += 1;
+            }
+        }
+        ndigits = p;
+    };
+
+    var digits_buf: [13]u8 = undefined;
+    const digits = digits_buf[0..ndigits];
+    for (digits, 0..) |*ch, i| ch.* = "0123456789abcdef"[@intCast((frac >> @intCast((ndigits - 1 - i) * 4)) & 0xf)];
+    var shown = digits.len;
+    if (prec == null) while (shown > 0 and digits[shown - 1] == '0') : (shown -= 1) {};
+
+    w.print("{d}", .{lead}) catch unreachable;
+    if (shown > 0 or (prec orelse 0) > 0 or flags.hash) w.writeByte('.') catch unreachable;
+    w.writeAll(digits[0..shown]) catch unreachable;
+    var tail: [16]u8 = undefined;
+    const exp_text = std.fmt.bufPrint(&tail, "p{c}{d}", .{ @as(u8, if (exp < 0) '-' else '+'), @abs(exp) }) catch unreachable;
+
+    // Precision past the 13 digits a double has is zeros.
+    const extra = if (prec) |p| p -| 13 else 0;
+    const body = try rt.mem.alloc(u8, w.buffered().len + extra + exp_text.len);
+    defer rt.mem.free(body);
+    @memcpy(body[0..w.buffered().len], w.buffered());
+    @memset(body[w.buffered().len..][0..extra], '0');
+    @memcpy(body[w.buffered().len + extra ..], exp_text);
+    if (upper) for (body) |*ch| {
+        ch.* = std.ascii.toUpper(ch.*);
+    };
+    try padded(rt, out, sign, if (upper) "0X" else "0x", body, flags.minus, flags.zero, width);
+}
+
+/// `sign ++ prefix ++ body` padded to `width`: spaces on the left, or on the
+/// right with `-`, or zeros between the prefix and the body with `0`.
+fn padded(rt: *Runtime, out: *Out, sign: []const u8, prefix: []const u8, body: []const u8, minus: bool, zero: bool, width: ?usize) Error!void {
+    const len = sign.len + prefix.len + body.len;
+    const fill = (width orelse 0) -| len;
+    if (!minus and !zero) try out.appendNTimes(rt.mem, ' ', fill);
+    try out.appendSlice(rt.mem, sign);
+    try out.appendSlice(rt.mem, prefix);
+    if (!minus and zero) try out.appendNTimes(rt.mem, '0', fill);
+    try out.appendSlice(rt.mem, body);
+    if (minus) try out.appendNTimes(rt.mem, ' ', fill);
 }
 
 extern "c" fn snprintf(noalias buf: ?[*]u8, size: usize, noalias fmt: [*:0]const u8, ...) c_int;
