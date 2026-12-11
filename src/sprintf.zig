@@ -399,6 +399,22 @@ test "sprintf: float conversions" {
     try expectFmt(vm, mem, "1.23E-05", "sprintf('%G', 0.0000123)");
 }
 
+test "sprintf: infinity and NaN print as Inf and NaN, padded with spaces" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Every expectation here was taken from CRuby; C would print inf and nan.
+    try expectFmt(vm, mem,
+        \\["Inf", "-Inf", "NaN", "  Inf", "+Inf", "      -Inf", "Inf   |", " NaN", "Inf", "NaN", "+NaN", "Inf", "     NaN", "+Inf   |"]
+    ,
+        \\i = Float::INFINITY
+        \\n = Float::NAN
+        \\[["%f", i], ["%e", -i], ["%g", n], ["%5.1f", i], ["%+f", i], ["%010f", -i], ["%-6f|", i], ["% f", n], ["%E", i], ["%G", -n],
+        \\ ["%+e", n], ["%#g", i], ["%08.3e", n], ["%-+7f|", i]].map { |f, x| format(f, x) }.inspect
+    );
+}
+
 test "sprintf: float digits come from the exact binary value" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
