@@ -1,6 +1,9 @@
 class File < IO
   module Constants
     RDONLY, WRONLY, RDWR, APPEND, CREAT, EXCL, NONBLOCK, TRUNC = Primitive.rb_file_oflags
+    # Windows-only flags, 0 everywhere else.
+    BINARY = 0
+    SHARE_DELETE = 0
   end
 
   # @frozen

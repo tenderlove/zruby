@@ -8,6 +8,5 @@ fails:File::Constants::LOCK_EX is defined
 fails:File::Constants::LOCK_NB is defined
 fails:File::Constants::LOCK_SH is defined
 fails:File::Constants::LOCK_UN is defined
-fails:File::Constants::SHARE_DELETE is defined
 fails:File::Constants::NOCTTY is defined
 fails:File::Constants::SYNC is defined
