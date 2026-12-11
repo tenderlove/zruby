@@ -156,6 +156,9 @@ fn appendInt(
         break :blk .{ n < 0, digbuf[0..std.fmt.printInt(&digbuf, mag, base, case, .{})] };
     };
     const is_zero = digits.len == 1 and digits[0] == '0';
+    if (neg and base != 10 and !flags.plus and !flags.space) {
+        return appendComplement(rt, out, digits, base, case, flags, width, prec);
+    }
 
     const sign: []const u8 = if (neg) "-" else if (flags.plus) "+" else if (flags.space) " " else "";
     const prefix: []const u8 = if (flags.hash and !is_zero) switch (base) {
@@ -203,6 +206,54 @@ fn appendInt(
 /// value in arbitrary-precision decimal — a dtoa, which is the one piece of the C
 /// stack worth borrowing rather than rewriting. The integer and string directives
 /// above stay in Zig, where nothing is lost.
+/// A negative `%x`, `%o` or `%b` without a sign, given its magnitude's digits:
+/// `..` and its two's complement, the shortest digits that start with the top
+/// digit (`..f01` for -255), as CRuby prints it. Width and precision count the
+/// dots, and padding repeats the top digit.
+fn appendComplement(rt: *Runtime, out: *Out, mag: []const u8, base: u8, case: std.fmt.Case, flags: Flags, width: ?usize, prec: ?usize) Error!void {
+    // k digits hold base^k - mag with the top digit leading once base^(k-1) >= mag.
+    const power = mag[0] == '1' and std.mem.allEqual(u8, mag[1..], '0');
+    const k = if (power) mag.len else mag.len + 1;
+    const digits = try rt.mem.alloc(u8, k);
+    defer rt.mem.free(digits);
+    // base^k - mag is (base^k - 1 - mag) + 1: complement every digit, then add one.
+    for (digits, 0..) |*d, i| {
+        const m = if (i < k - mag.len) 0 else std.fmt.charToDigit(mag[i - (k - mag.len)], base) catch unreachable;
+        d.* = base - 1 - m;
+    }
+    var i = k;
+    while (i > 0) {
+        i -= 1;
+        if (digits[i] < base - 1) {
+            digits[i] += 1;
+            break;
+        }
+        digits[i] = 0;
+    }
+    for (digits) |*d| d.* = std.fmt.digitToChar(d.*, case);
+    const top = std.fmt.digitToChar(base - 1, case);
+
+    const prefix: []const u8 = if (flags.hash) switch (base) {
+        16 => if (case == .upper) "0X" else "0x",
+        2 => if (case == .upper) "0B" else "0b",
+        else => "",
+    } else "";
+    const fill = if (prec) |p|
+        (p -| 2) -| k
+    else if (flags.zero and !flags.minus)
+        ((width orelse 0) -| (prefix.len + 2)) -| k
+    else
+        0;
+    const spaces = (width orelse 0) -| (prefix.len + 2 + fill + k);
+
+    if (!flags.minus) try out.appendNTimes(rt.mem, ' ', spaces);
+    try out.appendSlice(rt.mem, prefix);
+    try out.appendSlice(rt.mem, "..");
+    try out.appendNTimes(rt.mem, top, fill);
+    try out.appendSlice(rt.mem, digits);
+    if (flags.minus) try out.appendNTimes(rt.mem, ' ', spaces);
+}
+
 fn appendFloat(
     rt: *Runtime,
     out: *Out,
