@@ -236,3 +236,18 @@ test "Range#inspect drops a nil bound unless both are, and to_s uses each bound'
         try testing.expectEqualStrings(case[1], out.cast(RString).slice());
     }
 }
+
+test "Range#step counts its elements, as CRuby's arith_seq_size does" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Every expectation here was taken from CRuby, Float steps included, where
+    // the count allows for rounding error in (end - begin) / step.
+    const out = try vm.evalString(mem,
+        \\[(1..10).step(3), (1...10).step(3), (1...10).step(9), (1..10).step(9), (10..1).step(2), (10..1).step(-3), (10...1).step(-3),
+        \\ (10...1).step(-9), (1..1).step(5), (1...1).step(5), (1..).step(2), (1.0..2.0).step(0.5), (1.0...2.0).step(0.5), (0.0..1.0).step(0.1),
+        \\ (0.0...1.0).step(0.1), (1r..2r).step(1/3r), (1..2.5).step(0.5), (0..1).step(0.1)].map(&:size).inspect
+    );
+    try testing.expectEqualStrings("[4, 3, 1, 2, 0, 4, 3, 1, 1, 0, Infinity, 3, 2, 11, 10, 4, 4, 11]", out.cast(RString).slice());
+}
