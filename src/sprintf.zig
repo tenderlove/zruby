@@ -274,8 +274,8 @@ fn floatArg(rt: *Runtime, v: Value) Error!f64 {
 }
 
 fn appendStr(rt: *Runtime, out: *Out, v: Value, flags: Flags, width: ?usize, prec: ?usize) Error!void {
-    var scratch: [32]u8 = undefined;
-    var full = try stringBytes(rt, v, &scratch);
+    // Nothing below allocates on the heap, so the bytes stay put while they're copied.
+    var full = try stringBytes(rt, v);
     if (prec) |p| {
         if (full.len > p) full = full[0..p]; // precision truncates a %s
     }
@@ -289,20 +289,19 @@ fn appendStr(rt: *Runtime, out: *Out, v: Value, flags: Flags, width: ?usize, pre
     }
 }
 
-/// The `%s` text of a value. Strings and symbols are taken directly; the simple
-/// immediates get their obvious form. Anything else would need a `to_s` dispatch,
-/// which is not wired through here yet.
-fn stringBytes(rt: *Runtime, v: Value, scratch: []u8) Error![]const u8 {
+/// The `%s` text of a value: strings and symbols directly, anything else through
+/// `to_s`, falling back to `Kernel#to_s` when that answers a non-String, as
+/// CRuby's `rb_obj_as_string` does.
+fn stringBytes(rt: *Runtime, v: Value) Error![]const u8 {
     if (v.isString()) return v.cast(RString).slice();
     if (v.isSymbol()) return rt.shared.symbols.nameOf(v.toSymbolId());
-    if (v.isFixnum()) return std.fmt.bufPrint(scratch, "{d}", .{v.toInt()}) catch unreachable;
-    if (v.isFloat()) return std.fmt.bufPrint(scratch, "{d}", .{v.floatValue()}) catch unreachable;
-    return switch (v) {
-        .qnil => "",
-        .qtrue => "true",
-        .qfalse => "false",
-        else => error.NotImplemented,
-    };
+    const scope = rt.newScope();
+    defer scope.release();
+    // `to_s` can collect, and the fallback needs the receiver after it.
+    const held = scope.holdRef(v);
+    const s = try rt.dispatch(try rt.intern("to_s"), held.get(), &.{});
+    if (s.isString()) return s.cast(RString).slice();
+    return (try RString.anyToS(rt, held.get())).cast(RString).slice();
 }
 
 fn appendChar(rt: *Runtime, out: *Out, v: Value) Error!void {
