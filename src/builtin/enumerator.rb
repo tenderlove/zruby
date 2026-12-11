@@ -237,6 +237,56 @@ class Enumerator
       op = @exclude_end ? "..." : ".."
       "((#{@begin.inspect}#{op}#{@end.inspect}).step(#{@step.inspect}))"
     end
+
+    # CRuby's arith_seq_size.
+    # @frozen
+    #: () -> (Integer | Float)
+    def size
+      b = @begin
+      e = @end
+      s = @step.nil? ? 1 : @step
+      return Float::INFINITY if e.nil?
+      if b.is_a?(Float) || e.is_a?(Float) || s.is_a?(Float)
+        return float_step_size(b.to_f, e.to_f, s.to_f, @exclude_end)
+      end
+      if s > 0
+        return 0 if b > e
+        n = (e - b).div(s)
+      else
+        return 0 if b < e
+        n = (b - e).div(-s)
+      end
+      n -= 1 if @exclude_end && b + n * s == e
+      n + 1
+    end
+
+    private
+
+    # CRuby's ruby_float_step_size: how many of b, b + s, b + 2s, ... reach e,
+    # allowing for the rounding error in (e - b) / s.
+    # @frozen
+    #: (Float, Float, Float, bool) -> (Integer | Float)
+    def float_step_size b, e, s, excl
+      return Float::INFINITY if s == 0
+      return (s > 0 ? b <= e : b >= e) ? 1 : 0 if s.infinite?
+      n = (e - b) / s
+      err = (b.abs + e.abs + (e - b).abs) / s.abs * Float::EPSILON
+      err = 0.5 if err > 0.5
+      if excl
+        return 0 if n <= 0
+        n = n < 1 ? 0 : (n - err).floor
+        d = (n + 1) * s + b
+        if b < e
+          n += 1 if d < e
+        elsif b > e
+          n += 1 if d > e
+        end
+      else
+        return 0 if n < 0
+        n = (n + err).floor
+      end
+      n + 1
+    end
   end
 
   private
