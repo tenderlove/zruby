@@ -394,13 +394,12 @@ pub const Value = enum(u64) {
         while (cur.isHeapObject()) {
             const actual = cur.resolveIClass();
             if (actual.isHeapObject()) {
-                const h = actual.header();
-                if (rt.shared.shapes.indexOf(h.shape().id, name)) |idx| {
+                if (actual.ivarDefined(rt, name)) {
                     if (front == null) {
                         front = actual;
                     }
                     target = actual;
-                    found_val = @atomicLoad(Value, &h.fieldsBase()[idx], .monotonic);
+                    found_val = actual.readIvarInternal(rt, name);
                 }
             }
             if (is_first) {
@@ -450,8 +449,7 @@ pub const Value = enum(u64) {
         while (cur.isHeapObject()) {
             const actual = cur.resolveIClass();
             if (actual.isHeapObject()) {
-                const h = actual.header();
-                if (rt.shared.shapes.indexOf(h.shape().id, name) != null) {
+                if (actual.ivarDefined(rt, name)) {
                     if (front == null) {
                         front = actual;
                     }
@@ -496,8 +494,7 @@ pub const Value = enum(u64) {
         while (cur.isHeapObject()) {
             const actual = cur.resolveIClass();
             if (actual.isHeapObject()) {
-                const h = actual.header();
-                if (rt.shared.shapes.indexOf(h.shape().id, name) != null) {
+                if (actual.ivarDefined(rt, name)) {
                     return true;
                 }
             }
@@ -575,13 +572,12 @@ pub const Value = enum(u64) {
         var advance_to: ?ShapeId = null;
         var reached_cap = false;
         const index = found.slot orelse blk: {
-            // A class's own ivars and cvars are read by slot, so it never goes complex.
+            // A class's variations aren't counted against its own class.
             const is_class = self.isClass() or self.isModule() or self.isIClass();
             const cls = rt.realClassOf(obj.get());
             const count = if (!is_class and cls.isHeapObject()) &cls.cast(RClass).variation_count else null;
             const allow = if (count) |c| @atomicLoad(u8, c, .monotonic) < shape.max_variations else true;
             const next = try rt.shared.shapes.transitionCapped(rt.mem, obj.ptr().shape().id, name, found.decl, allow) orelse {
-                if (is_class) return error.NotImplemented;
                 try obj.ptr().goComplex(rt);
                 return obj.ptr().complexSet(rt, name, held.get());
             };

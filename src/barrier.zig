@@ -18,6 +18,8 @@ pub const Barrier = struct {
     cond: Io.Condition = .init,
     running: u32 = 0,
     stopped: bool = false,
+    /// Whether the stop in progress is a collection's.
+    for_gc: bool = false,
 
     pub fn park(self: *Barrier, rt: *Runtime, where: Parked) void {
         std.debug.assert(where != .running);
@@ -52,28 +54,44 @@ pub const Barrier = struct {
         self.unpark(rt);
     }
 
-    /// Returns once every other Ractor is parked. `rt` must be running.
+    /// Returns once every other Ractor is parked, first waiting out any stop
+    /// another Ractor holds. `rt` must be running.
     pub fn stop(self: *Barrier, rt: *Runtime) void {
         self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
-        std.debug.assert(!self.stopped);
-        self.stopLocked(rt);
+        self.waitOutStop(rt);
+        self.stopLocked(rt, false);
     }
 
     /// For MMTk's `block_for_gc`, which every Ractor that wanted the collection
     /// reaches: the first stops the world and returns true; the rest find it
-    /// stopping and return false without waiting.
+    /// collecting and return false without waiting. A stop that isn't a
+    /// collection is waited out first.
     pub fn stopForGc(self: *Barrier, rt: *Runtime) bool {
         self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
-        if (self.stopped) return false;
-        self.stopLocked(rt);
+        if (self.stopped and self.for_gc) return false;
+        self.waitOutStop(rt);
+        self.stopLocked(rt, true);
         return true;
     }
 
-    fn stopLocked(self: *Barrier, rt: *Runtime) void {
+    /// Parked, under `mutex`, until a stop another Ractor holds is over.
+    fn waitOutStop(self: *Barrier, rt: *Runtime) void {
+        if (!self.stopped) return;
+        std.debug.assert(rt.parked == .running);
+        rt.parked = .{ .fiber = @frameAddress() };
+        self.running -= 1;
+        self.cond.broadcast(rt.io);
+        while (self.stopped) self.cond.waitUncancelable(rt.io, &self.mutex);
+        rt.parked = .running;
+        self.running += 1;
+    }
+
+    fn stopLocked(self: *Barrier, rt: *Runtime, for_gc: bool) void {
         std.debug.assert(rt.parked == .running);
         self.stopped = true;
+        self.for_gc = for_gc;
         for (rt.shared.ractors.items) |r| {
             if (r != rt) r.requestSafepoint();
         }
@@ -85,6 +103,7 @@ pub const Barrier = struct {
         defer self.mutex.unlock(rt.io);
         std.debug.assert(self.stopped);
         self.stopped = false;
+        self.for_gc = false;
         for (rt.shared.ractors.items) |r| r.clearSafepoint();
         self.cond.broadcast(rt.io);
     }
