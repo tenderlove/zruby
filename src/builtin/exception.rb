@@ -46,7 +46,7 @@ class Exception
   # is bold and the class name underlined.
   #: (?highlight: bool?, **untyped) -> String
   def detailed_message highlight: nil, **_opts
-    unless highlight.nil? || highlight == true || highlight == false
+    unless nil.equal?(highlight) || true.equal?(highlight) || false.equal?(highlight)
       ::Kernel.raise ArgumentError, "expected true or false as highlight: #{highlight.inspect}"
     end
     msg = Primitive.send(self, :message)

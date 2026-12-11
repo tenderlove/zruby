@@ -147,6 +147,7 @@ module ZRuby
           when :as_json then @as_json = State.__as_json(value)
           when :sort_keys then @sort_keys = State.__sort_keys(value)
           when :buffer_initial_length then self.buffer_initial_length = value
+          when :rfc8785 then raise NotImplementedError, "rfc8785 canonicalization is not supported" if value
           else unknown << key
           end
         end
@@ -190,7 +191,7 @@ module ZRuby
       #: (untyped) -> Integer
       def max_nesting= value
         raise FrozenError, "can't modify frozen #{self.class}: #{inspect}" if frozen?
-        @max_nesting = value ? Primitive.coerce_to(value, :int) : 0
+        @max_nesting = value ? Primitive.coerce_to(value, :long) : 0
       end
 
       #: (untyped) -> Integer
@@ -353,11 +354,11 @@ module ZRuby
       def __write buf, obj, depth, fallback
         as_json_called = false
         while true
-          if obj.nil?
+          if nil.equal?(obj)
             buf << "null"
-          elsif obj == true
+          elsif true.equal?(obj)
             buf << "true"
-          elsif obj == false
+          elsif false.equal?(obj)
             buf << "false"
           elsif obj.is_a?(Integer)
             buf << obj.to_s
@@ -373,12 +374,13 @@ module ZRuby
             __float(buf, obj)
           elsif obj.is_a?(Symbol)
             @strict ? __string(buf, obj.name) : __fallback(buf, obj, depth)
-          elsif obj.is_a?(String)
-            (fallback && !obj.instance_of?(String)) ? __fallback(buf, obj, depth) : __string(buf, obj)
-          elsif obj.is_a?(Hash)
-            (fallback && !obj.instance_of?(Hash)) ? __fallback(buf, obj, depth) : __object(buf, obj, depth)
-          elsif obj.is_a?(Array)
-            (fallback && !obj.instance_of?(Array)) ? __fallback(buf, obj, depth) : __array(buf, obj, depth)
+          # Subclasses fall through, to `to_json` or the strict check.
+          elsif obj.is_a?(String) && !(fallback && !obj.instance_of?(String))
+            __string(buf, obj)
+          elsif obj.is_a?(Hash) && !(fallback && !obj.instance_of?(Hash))
+            __object(buf, obj, depth)
+          elsif obj.is_a?(Array) && !(fallback && !obj.instance_of?(Array))
+            __array(buf, obj, depth)
           elsif obj.is_a?(Fragment)
             buf << obj.json
           elsif @strict
@@ -488,7 +490,8 @@ module ZRuby
 
           kind = if key.is_a?(String) then :string elsif key.is_a?(Symbol) then :symbol end
           first_kind ||= kind || :other
-          if kind && kind != first_kind && !mixed_checked
+          # Any key that isn't a String or Symbol can collide with one once converted.
+          if (kind ? kind != first_kind : !@strict) && !mixed_checked
             mixed_checked = true
             JSON.__check_mixed_keys(hash) unless @allow_duplicate_key
           end
@@ -576,13 +579,12 @@ module ZRuby
       class Config
         #: (?untyped) -> void
         def initialize opts = nil
-          @opts = (opts || {}).dup.freeze
-          JSON.__parse("null", @opts)
+          @config = JSON.__parse_config(opts || {}).freeze
         end
 
         #: (untyped) -> untyped
         def parse source
-          JSON.__parse(source, @opts)
+          JSON.__parse(source, @config)
         end
       end
 
@@ -631,34 +633,28 @@ module ZRuby
       end
     end
 
-    #: (untyped, untyped) -> untyped
-    def self.__on_load value, on_load
-      case value
-      when Array then value = value.map { |v| __on_load(v, on_load) }
-      when Hash
-        out = {}
-        value.each { |k, v| out[__on_load(k, on_load)] = __on_load(v, on_load) }
-        value = out
-      end
-      on_load.call(value)
-    end
-
-    #: (untyped, untyped) -> untyped
-    def self.__object_class value, object_class, array_class
+    # Rebuilds a parsed tree with `object_class`/`array_class`, then hands each value,
+    # innermost first, to `on_load`.
+    #: (untyped, untyped, untyped, bool, untyped) -> untyped
+    def self.__load value, object_class, array_class, freeze, on_load
       case value
       when Array
-        items = value.map { |v| __object_class(v, object_class, array_class) }
-        return items unless array_class
-        out = array_class.new
-        items.each { |v| out << v }
-        out
+        items = value.map { |v| __load(v, object_class, array_class, freeze, on_load) }
+        if array_class
+          value = array_class.new
+          items.each { |v| value << v }
+        else
+          value = freeze ? items.freeze : items
+        end
       when Hash
         out = object_class ? object_class.new : {}
-        value.each { |k, v| out[k] = __object_class(v, object_class, array_class) }
-        out
-      else
-        value
+        value.each do |k, v|
+          out[__load(k, object_class, array_class, freeze, on_load)] = __load(v, object_class, array_class, freeze, on_load)
+        end
+        out.freeze if freeze && !object_class
+        value = out
       end
+      on_load ? on_load.call(value) : value
     end
 
     PARSER_OPTIONS = %i[
@@ -667,8 +663,9 @@ module ZRuby
       object_class array_class create_additions create_id
     ].freeze
 
-    #: (untyped, untyped) -> untyped
-    def self.__parse source, opts
+    # Parse options checked once: `[flags, max_nesting, object_class, array_class, on_load]`.
+    #: (untyped) -> Array[untyped]
+    def self.__parse_config opts
       unknown = opts.keys.reject { |k| PARSER_OPTIONS.include?(k) }
       unless unknown.empty?
         raise ArgumentError, "unknown keyword#{unknown.size == 1 ? "" : "s"}: #{unknown.map(&:inspect).join(", ")}"
@@ -678,17 +675,19 @@ module ZRuby
         on_load = on_load.respond_to?(:to_proc) ? on_load.to_proc : nil
         raise TypeError, "on_load must be a Proc" unless on_load.is_a?(Proc)
       end
-      source = JSON.__coerce_str(source)
-      source = source.dup.force_encoding(Encoding::UTF_8) if source.encoding == Encoding::BINARY
       nesting = opts[:max_nesting]
       nesting = 100 if nesting.nil? && !opts.key?(:max_nesting)
-      object_class = opts[:object_class]
-      array_class = opts[:array_class]
-      flags = (opts[:symbolize_names] ? 1 : 0) |
-        (opts[:freeze] && !object_class && !array_class ? 2 : 0) |
-        (opts[:allow_duplicate_key] ? 4 : 0)
+      flags = (opts[:symbolize_names] ? 1 : 0) | (opts[:freeze] ? 2 : 0) | (opts[:allow_duplicate_key] ? 4 : 0)
+      [flags, nesting ? Primitive.coerce_to(nesting, :long) : 0, opts[:object_class], opts[:array_class], on_load]
+    end
+
+    #: (untyped, Array[untyped]) -> untyped
+    def self.__parse source, config
+      flags, nesting, object_class, array_class, on_load = config
+      source = JSON.__coerce_str(source)
+      source = source.dup.force_encoding(Encoding::UTF_8) if source.encoding == Encoding::BINARY
       begin
-        value = Primitive.rb_zruby_json_parse(source, ParserError, NestingError, flags, nesting ? Primitive.coerce_to(nesting, :int) : 0)
+        value = Primitive.rb_zruby_json_parse(source, ParserError, NestingError, flags, nesting)
       rescue ParserError => e
         if (m = /at line (\d+) column (\d+)\z/.match(e.message))
           e.instance_variable_set(:@line, m[1].to_i)
@@ -696,14 +695,13 @@ module ZRuby
         end
         raise e
       end
-      value = JSON.__object_class(value, object_class, array_class) if object_class || array_class
-      value = JSON.__on_load(value, on_load) if on_load
-      value
+      return value unless object_class || array_class || on_load
+      JSON.__load(value, object_class, array_class, flags & 2 != 0, on_load)
     end
 
     #: (untyped, ?untyped, **untyped) -> untyped
     def parse source, opts = nil, **kw
-      JSON.__parse(source, JSON.__options(opts, kw))
+      JSON.__parse(source, JSON.__parse_config(JSON.__options(opts, kw)))
     end
 
     #: (untyped, **untyped) -> untyped

@@ -24,11 +24,11 @@ const parse_freeze = 2;
 const parse_allow_duplicate_key = 4;
 
 /// `Primitive.rb_zruby_json_parse(source, error_class, nesting_error_class, flags, max_nesting)`.
-/// `max_nesting` 0 is unlimited.
+/// `max_nesting` 0 is unlimited, and a negative one rejects any container.
 pub fn primitiveParse(rt: *Runtime, source: Value, error_class: Value, nesting_class: Value, flags_v: Value, max_nesting_v: Value) Error!Value {
     if (!source.isString()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(source)});
     const flags = flags_v.toInt();
-    const max_nesting: usize = @intCast(max_nesting_v.toInt());
+    const max_nesting = max_nesting_v.toInt();
 
     // Copied out: building the result allocates, which can move the String.
     const text = try rt.mem.dupe(u8, source.cast(RString).slice());
@@ -46,7 +46,7 @@ pub fn primitiveParse(rt: *Runtime, source: Value, error_class: Value, nesting_c
     // Open containers, innermost last. A key on top is waiting for its value;
     // containers are only ever Hashes and Arrays.
     const stack = scope.hold(RArray, try RArray.init(rt, 8, rt.cArray));
-    var depth: usize = 0;
+    var depth: i64 = 0;
 
     while (true) {
         const token = scanner.nextAlloc(rt.mem, .alloc_if_needed) catch |err| switch (err) {
@@ -162,7 +162,7 @@ const Config = struct {
     object_nl: []const u8,
     array_nl: []const u8,
     flags: i64,
-    max_nesting: usize,
+    max_nesting: i64,
 };
 
 /// Nesting past this hands the value to the Ruby generator rather than risk the
@@ -188,7 +188,7 @@ pub fn primitiveGenerate(rt: *Runtime, value: Value, config_v: Value, depth_v: V
         .object_nl = strings[3],
         .array_nl = strings[4],
         .flags = (try cfg_ary.get(5)).toInt(),
-        .max_nesting = @intCast((try cfg_ary.get(6)).toInt()),
+        .max_nesting = (try cfg_ary.get(6)).toInt(),
     };
 
     var out: std.ArrayList(u8) = .empty;
@@ -262,9 +262,9 @@ fn write(mem: std.mem.Allocator, out: *std.ArrayList(u8), rt: *Runtime, cfg: *co
             try out.appendSlice(mem, cfg.object_nl);
             try repeat(mem, out, cfg.indent, inner);
 
-            // A Hash with both String and Symbol keys may name one key twice;
-            // that check is the Ruby generator's.
-            const kind: @TypeOf(key_kind.?) = if (pair.key.isSymbol()) .symbol else .string;
+            // Mixed key types, or any key that isn't a String or Symbol, may name one
+            // key twice (`"1"` and `1`); that check is the Ruby generator's.
+            const kind: @TypeOf(key_kind.?) = if (pair.key.isSymbol()) .symbol else if (pair.key.isString()) .string else return error.Fallback;
             if (key_kind) |k| {
                 if (k != kind) return error.Fallback;
             } else key_kind = kind;
@@ -285,21 +285,16 @@ fn write(mem: std.mem.Allocator, out: *std.ArrayList(u8), rt: *Runtime, cfg: *co
 }
 
 fn enter(cfg: *const Config, depth: usize) Fallback!usize {
-    if (cfg.max_nesting != 0 and depth >= cfg.max_nesting) return error.Fallback;
+    if (cfg.max_nesting != 0 and @as(i64, @intCast(depth)) >= cfg.max_nesting) return error.Fallback;
     if (depth >= native_depth_limit) return error.Fallback;
     return depth + 1;
 }
 
-/// A key as `to_s` would give it, for the classes whose `to_s` can't be redefined.
+/// A String or Symbol key.
 fn writeKey(mem: std.mem.Allocator, out: *std.ArrayList(u8), rt: *Runtime, cfg: *const Config, k: Value) Fallback!void {
     if (k.isSymbol()) return writeString(mem, out, rt.id2name(k.toSymbolId()), cfg.flags);
-    if (cfg.flags & gen_strict != 0) {
-        if (!k.isString()) return error.Fallback;
-    }
-    if (k.isString() and k.header().class == rt.cString) return writeString(mem, out, try validString(k), cfg.flags);
-    if (k.isFixnum()) return out.print(mem, "\"{d}\"", .{k.toInt()});
-    if (k.isNil()) return out.appendSlice(mem, "\"\"");
-    return error.Fallback;
+    if (k.header().class != rt.cString) return error.Fallback;
+    return writeString(mem, out, try validString(k), cfg.flags);
 }
 
 fn validString(v: Value) Fallback![]const u8 {
@@ -509,4 +504,64 @@ test "ZRuby::JSON.generate calls to_json on other objects and pretty-prints" {
     try testing.expectEqualStrings(
         \\["[\"custom\",\"plain\",\"sym\"]", "{\n  \"a\": [\n    1,\n    {}\n  ],\n  \"b\": []\n}"]
     , v.cast(RString).slice());
+}
+
+test "ZRuby::JSON rejects every container under a negative max_nesting" {
+    const mem = testing.allocator;
+    const proc = try Process.init(mem);
+    defer proc.deinit(mem);
+
+    const v = try proc.evalString(mem,
+        \\parse = begin; ZRuby::JSON.parse("[1]", max_nesting: -1); rescue ZRuby::JSON::NestingError => e; e.message; end
+        \\gen = begin; ZRuby::JSON.generate([1], max_nesting: -1); rescue ZRuby::JSON::NestingError => e; e.message[/\A[^.]*/]; end
+        \\[parse, gen, ZRuby::JSON.parse("1", max_nesting: -1), ZRuby::JSON.generate(1, max_nesting: -1)].inspect
+    );
+    try testing.expectEqualStrings(
+        \\["nesting of 1 is too deep", "nesting of 1 is too deep", 1, "1"]
+    , v.cast(RString).slice());
+}
+
+test "ZRuby::JSON.generate raises on keys that convert to the same name" {
+    const mem = testing.allocator;
+    const proc = try Process.init(mem);
+    defer proc.deinit(mem);
+
+    const v = try proc.evalString(mem,
+        \\[{"1" => 1, 1 => 2}, {nil => 1, "" => 2}, {1 => 1, 2 => 2}].map do |h|
+        \\  ZRuby::JSON.generate(h)
+        \\rescue ZRuby::JSON::GeneratorError => e
+        \\  e.message
+        \\end.inspect
+    );
+    try testing.expectEqualStrings(
+        \\["detected duplicate key \"1\" in {\"1\" => 1, 1 => 2}", "detected duplicate key \"\" in {nil => 1, \"\" => 2}", "{\"1\":1,\"2\":2}"]
+    , v.cast(RString).slice());
+}
+
+test "ZRuby::JSON::Coder rejects core subclasses and leaves on_load to parsing" {
+    const mem = testing.allocator;
+    const proc = try Process.init(mem);
+    defer proc.deinit(mem);
+
+    const v = try proc.evalString(mem,
+        \\calls = 0
+        \\coder = ZRuby::JSON::Coder.new(on_load: ->(x) { calls += 1; x })
+        \\built = calls
+        \\sub = begin; coder.dump(Class.new(String).new("x")); rescue ZRuby::JSON::GeneratorError => e; e.message.end_with?("not allowed in JSON"); end
+        \\coder.load("[1]")
+        \\[built, sub, calls].inspect
+    );
+    try testing.expectEqualStrings("[0, true, 2]", v.cast(RString).slice());
+}
+
+test "ZRuby::JSON.parse keeps freeze: when on_load rebuilds the tree" {
+    const mem = testing.allocator;
+    const proc = try Process.init(mem);
+    defer proc.deinit(mem);
+
+    const v = try proc.evalString(mem,
+        \\h = ZRuby::JSON.parse('{"a":[1]}', freeze: true, on_load: ->(x) { x })
+        \\[h.frozen?, h["a"].frozen?, ZRuby::JSON::State.new(ZRuby::JSON::State.new.to_h).max_nesting].inspect
+    );
+    try testing.expectEqualStrings("[true, true, 100]", v.cast(RString).slice());
 }
