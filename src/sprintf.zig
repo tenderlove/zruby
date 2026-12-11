@@ -420,8 +420,11 @@ test "sprintf: a float directive refuses a non-numeric argument" {
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
-    const ex = try vm.expectRaises(mem, vm.eTypeError(), "sprintf('%f', 'x')");
-    try testing.expectEqualStrings("can't convert String into Float", ex.getMessage().?.slice());
+    // As Float() refuses them, in CRuby's words.
+    const ex = try vm.expectRaises(mem, vm.eArgumentError(), "sprintf('%f', 'x')");
+    try testing.expectEqualStrings("invalid value for Float(): \"x\"", ex.getMessage().?.slice());
+    const nil_ex = try vm.expectRaises(mem, vm.eTypeError(), "sprintf('%f', nil)");
+    try testing.expectEqualStrings("can't convert nil into Float", nil_ex.getMessage().?.slice());
 }
 
 test "sprintf: String#% spreads an Array across the directives" {
@@ -437,4 +440,20 @@ test "sprintf: String#% spreads an Array across the directives" {
     // a String stays a String.
     try expectFmt(vm, mem, "plain", "'%s' % 'plain'");
     try expectFmt(vm, mem, "99.50%", "'%.2f%%' % 99.5");
+}
+
+test "sprintf: arguments convert through Float() and Integer(), as in CRuby" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Every expectation here was taken from CRuby.
+    try expectFmt(vm, mem,
+        \\["1180591620717411303424.000000", "1.180592e+21", "1.500000", "1.5", "31", "1", "100000000000000000000", "ff", "1000", "-3", "TypeError", "ArgumentError", "FloatDomainError"]
+    ,
+        \\ok = [["%f", 2**70], ["%e", 2**70], ["%f", "1.5"], ["%.1f", 3r/2], ["%d", "0x1f"], ["%d", 3r/2], ["%d", 1e20], ["%x", "255"],
+        \\      ["%d", "1_000"], ["%d", -3.7]].map { |f, x| format(f, x) }
+        \\bad = [nil, "x", Float::NAN].map { |x| begin; format("%d", x); rescue => e; e.class.name; end }
+        \\(ok + bad).inspect
+    );
 }
