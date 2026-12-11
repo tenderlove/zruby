@@ -4538,28 +4538,33 @@ test "backticks hand the child what ENV holds" {
     try testing.expectEqualStrings("from-env\n", (try vm.evalString(mem, "`echo $ZRUBY_BACKTICK_TEST`")).cast(RString).slice());
 }
 
-test "other threads keep running while backticks wait on the child" {
+test "other threads keep running while a popen close waits on the child" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // The child closes its stdout and keeps running, so the read sees EOF at once and
-    // the wait for the exit is what takes the time. The main thread counts how many
-    // commands of its own it gets through meanwhile: a parked wait leaves it the whole
-    // 0.3s, a `waitpid` that blocked the OS thread would freeze it after a couple.
-    const n = try vm.evalString(mem,
-        \\$done = false
-        \\t = Thread.new { `exec >&-; sleep 0.3`; $done = true }
-        \\Thread.pass
+    // `close` has to wait for the exit. A parked wait leaves the main thread passing
+    // for the rest of the second; a `waitpid` that blocked the OS thread would hold it
+    // from the first pass until the child exits. Backticks close their pipe the same way.
+    const v = try vm.evalString(mem,
+        \\t = Thread.new do
+        \\  io = IO.popen("exec >&-; sleep 1")
+        \\  io.read
+        \\  $reaping = true
+        \\  io.close
+        \\  $done = true
+        \\  $?.success?
+        \\end
+        \\Thread.pass until $reaping
         \\n = 0
         \\until $done
-        \\  `true`
+        \\  Thread.pass
         \\  n += 1
         \\end
-        \\t.join
-        \\n
+        \\[n >= 3, t.value, `echo hi`].inspect
     );
-    try testing.expect(n.toInt() >= 10);
+    try testing.expectEqualStrings("[true, true, \"hi\\n\"]", v.cast(RString).slice());
 }
 
 test "File.file? and File.directory? take a path, anything with to_path, or an open IO" {
