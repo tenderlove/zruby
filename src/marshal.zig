@@ -326,9 +326,29 @@ const Dumper = struct {
         } else if (d == 0.0) {
             try self.writeBytes(if (std.math.signbit(d)) "-0" else "0");
         } else {
-            var fbuf: [64]u8 = undefined;
-            const s = std.fmt.bufPrint(&fbuf, "{d}", .{d}) catch unreachable;
-            try self.writeBytes(s);
+            // CRuby's `w_float`: the shortest digits, with an exponent once the
+            // point falls outside them or more than three zeros before them.
+            const shortest = RNumeric.shortestDigits(d);
+            const digits = shortest.digits();
+            const decpt = shortest.decpt;
+            // Sign, 17 digits, point, and "e-324"; or "0.000" and 17 digits.
+            var fbuf: [32]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&fbuf);
+            if (d < 0) w.writeByte('-') catch unreachable;
+            if (decpt < -3 or decpt > digits.len) {
+                w.writeByte(digits[0]) catch unreachable;
+                if (digits.len > 1) w.print(".{s}", .{digits[1..]}) catch unreachable;
+                w.print("e{d}", .{decpt - 1}) catch unreachable;
+            } else if (decpt > 0) {
+                const point: usize = @intCast(decpt);
+                w.writeAll(digits[0..point]) catch unreachable;
+                if (point < digits.len) w.print(".{s}", .{digits[point..]}) catch unreachable;
+            } else {
+                w.writeAll("0.") catch unreachable;
+                w.splatByteAll('0', @intCast(-decpt)) catch unreachable;
+                w.writeAll(digits) catch unreachable;
+            }
+            try self.writeBytes(w.buffered());
         }
     }
 

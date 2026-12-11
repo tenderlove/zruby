@@ -626,25 +626,41 @@ pub const RNumeric = struct {
     /// Ruby's Float#to_s, CRuby's `flo_to_s`: the shortest round-tripping digits, in
     /// fixed notation when the point falls inside them or close by, with an exponent
     /// otherwise, always with a digit after the point.
-    pub fn formatFloat(buf: *[66]u8, d: f64) []const u8 {
-        if (std.math.isNan(d)) return "NaN";
-        if (std.math.isInf(d)) return if (d < 0) "-Infinity" else "Infinity";
+    /// The shortest decimal digits that round-trip a finite `|d|`, CRuby's
+    /// `ruby_dtoa` mode 0: no trailing zeros, at least one digit.
+    pub const ShortestDigits = struct {
+        buf: [20]u8,
+        len: usize,
+        /// Where the point goes, counted in digits from the left.
+        decpt: i32,
 
+        pub fn digits(self: *const ShortestDigits) []const u8 {
+            return self.buf[0..self.len];
+        }
+    };
+
+    pub fn shortestDigits(d: f64) ShortestDigits {
         // `{e}` gives the shortest digits as `D.DDDDeX`; split them from the exponent.
         var sci_buf: [40]u8 = undefined;
         const sci = std.fmt.bufPrint(&sci_buf, "{e}", .{@abs(d)}) catch unreachable;
         const e_at = std.mem.indexOfScalar(u8, sci, 'e').?;
-        var digit_buf: [20]u8 = undefined;
-        var n: usize = 0;
+        var r: ShortestDigits = .{ .buf = undefined, .len = 0, .decpt = undefined };
         for (sci[0..e_at]) |ch| if (ch != '.') {
-            digit_buf[n] = ch;
-            n += 1;
+            r.buf[r.len] = ch;
+            r.len += 1;
         };
-        while (n > 1 and digit_buf[n - 1] == '0') n -= 1;
-        const digits = digit_buf[0..n];
-        const exp = std.fmt.parseInt(i32, sci[e_at + 1 ..], 10) catch unreachable;
-        // Where the point goes, counted in digits from the left.
-        const decpt = exp + 1;
+        while (r.len > 1 and r.buf[r.len - 1] == '0') r.len -= 1;
+        r.decpt = (std.fmt.parseInt(i32, sci[e_at + 1 ..], 10) catch unreachable) + 1;
+        return r;
+    }
+
+    pub fn formatFloat(buf: *[66]u8, d: f64) []const u8 {
+        if (std.math.isNan(d)) return "NaN";
+        if (std.math.isInf(d)) return if (d < 0) "-Infinity" else "Infinity";
+
+        const shortest = shortestDigits(d);
+        const digits = shortest.digits();
+        const decpt = shortest.decpt;
 
         var w: std.Io.Writer = .fixed(buf);
         if (std.math.signbit(d)) w.writeByte('-') catch unreachable;
