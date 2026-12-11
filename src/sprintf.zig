@@ -214,6 +214,20 @@ fn appendFloat(
 ) Error!void {
     const d = try floatArg(rt, v);
 
+    if (!std.math.isFinite(d)) {
+        // C spells these inf and nan, uppercased by %E and %G, and pads them
+        // with zeros; CRuby prints Inf and NaN, padded with spaces, and never
+        // signs a NaN negative.
+        const nan = std.math.isNan(d);
+        const sign: []const u8 = if (!nan and d < 0) "-" else if (flags.plus) "+" else if (flags.space) " " else "";
+        const pad = (width orelse 0) -| (sign.len + 3);
+        if (!flags.minus) try out.appendNTimes(rt.mem, ' ', pad);
+        try out.appendSlice(rt.mem, sign);
+        try out.appendSlice(rt.mem, if (nan) "NaN" else "Inf");
+        if (flags.minus) try out.appendNTimes(rt.mem, ' ', pad);
+        return;
+    }
+
     var spec: [40]u8 = undefined;
     const fmt = buildSpec(&spec, conv, flags, width, prec);
 
