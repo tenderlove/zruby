@@ -324,12 +324,23 @@ class Rational
     # Both exact as doubles, so one division rounds once.
     return n.to_f / d.to_f if n.abs < 9007199254740992 && d < 9007199254740992
 
-    # Otherwise 64 significant bits of the quotient, then the scale back. That
-    # rounds twice, which can be an ulp off where CRuby is not.
+    # Otherwise the quotient in units of the result's last bit, rounded once,
+    # half to even. The last bit is 52 below the leading one, but never below
+    # 2**-1074, where the subnormals end.
     mag = n.abs
-    shift = d.bit_length - mag.bit_length + 64
-    q = shift >= 0 ? (mag << shift) / d : mag / (d << -shift)
-    f = q.to_f / 2.0 ** shift
+    e = mag.bit_length - d.bit_length
+    e -= 1 if e >= 0 ? mag < (d << e) : (mag << -e) < d
+    # Now 2**e <= mag / d < 2**(e + 1).
+    return n < 0 ? -Float::INFINITY : Float::INFINITY if e > 1023
+    lsb = e - 52
+    lsb = -1074 if lsb < -1074
+    num = lsb < 0 ? mag << -lsb : mag
+    den = lsb < 0 ? d : d << lsb
+    q, r = num.divmod(den)
+    q += 1 if r * 2 > den || (r * 2 == den && q.odd?)
+    # q fits in 53 bits, so both conversions are exact, and so is the product
+    # unless it overflows, which rounds to Infinity as it should.
+    f = q.to_f * 2.0 ** lsb
     n < 0 ? -f : f
   end
 
