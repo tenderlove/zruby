@@ -736,8 +736,14 @@ pub const RClass = extern struct {
         try checkSuperclass(rt, super);
         const scope = rt.newScope();
         defer scope.release();
+        try rt.checkClassOwner(klass);
         const k = scope.hold(RClass, klass);
         const s = scope.holdRef(super);
+        // A singleton class made before now has `Class` as its super; it needs the
+        // superclass's metaclass instead.
+        const early_meta = rt.classOf(k.get());
+        const had_meta = early_meta.cast(RClass).attached == k.get();
+        const super_meta = scope.holdRef(if (had_meta) try rt.singletonClassOf(s.get()) else Value.qnil);
         k.ptr().setSuper(rt.heap, s.get());
         {
             rt.lockHierarchy();
@@ -745,6 +751,10 @@ pub const RClass = extern struct {
             k.ptr().setAllocFuncs(s.get().cast(RClass).allocFunc(), s.get().cast(RClass).cextAllocFunc());
             try rt.appendWeak(s.get(), "subclasses", k.get());
             try rebuildStarts(k.get(), rt);
+            if (had_meta) {
+                rt.classOf(k.get()).cast(RClass).setSuper(rt.heap, super_meta.get());
+                try rt.appendWeak(super_meta.get(), "subclasses", rt.classOf(k.get()));
+            }
         }
         rt.recomputeIvarEstimate(k.get());
         try rt.ensureMetaclass(k.get());
@@ -954,24 +964,32 @@ pub const RClass = extern struct {
                     try rt.includeModule(dest_meta.get(), mods.get().cast(RArray).slice()[i]);
                 }
             }
+            try copyPrepends(rt, dest_meta.get(), om.get());
         }
 
-        if (o.ptr().getOrigin().isHeapObject()) {
-            var n: usize = 0;
-            var p = o.ptr().getSuper();
-            while (p != o.ptr().getOrigin()) : (p = p.cast(RClass).getSuper()) n += 1;
-            const mods = scope.holdRef(try RArray.init(rt, n, rt.cArray));
-            p = o.ptr().getSuper();
-            while (p != o.ptr().getOrigin()) : (p = p.cast(RClass).getSuper()) mods.get().cast(RArray).pushPresized(rt.heap, p.resolveIClass());
-            // Reverse order so earlier modules stay on top.
-            var i = n;
-            while (i > 0) {
-                i -= 1;
-                try rt.prependModule(d.get(), mods.get().cast(RArray).slice()[i]);
-            }
-        }
-
+        try copyPrepends(rt, d.get(), o.get());
         return d.get();
+    }
+
+    fn copyPrepends(rt: *Runtime, dest: Value, orig: Value) Error!void {
+        const origin = orig.cast(RClass).getOrigin();
+        if (!origin.isHeapObject()) return;
+        const scope = rt.newScope();
+        defer scope.release();
+        const d = scope.holdRef(dest);
+        const o = scope.holdRef(orig);
+        var n: usize = 0;
+        var p = orig.cast(RClass).getSuper();
+        while (p != origin) : (p = p.cast(RClass).getSuper()) n += 1;
+        const mods = scope.holdRef(try RArray.init(rt, n, rt.cArray));
+        p = o.get().cast(RClass).getSuper();
+        while (p != o.get().cast(RClass).getOrigin()) : (p = p.cast(RClass).getSuper()) mods.get().cast(RArray).pushPresized(rt.heap, p.resolveIClass());
+        // Reverse order so earlier modules stay on top.
+        var i = n;
+        while (i > 0) {
+            i -= 1;
+            try rt.prependModule(d.get(), mods.get().cast(RArray).slice()[i]);
+        }
     }
 
     fn modNesting(rt: *Runtime, _: Value) Error!Value {
@@ -3119,10 +3137,12 @@ test "inherited runs for class definitions and Class.new, after the constant is 
         \\class Child < Base; end
         \\Class.new(Base) { $log << :block }
         \\$log << Base.subclasses.size
+        \\class Struct; def self.inherited(sub) = ($log << :struct; super); end
+        \\Struct.new(:a)
         \\$log.inspect
     );
     try testing.expectEqualStrings(
-        "[[Base, \"Child\"], :body, [Base, nil], :block, 2]",
+        "[[Base, \"Child\"], :body, [Base, nil], :block, 2, :struct]",
         out.cast(RString).slice(),
     );
 }
@@ -3139,10 +3159,15 @@ test "Class.allocate returns an uninitialized class that Class#initialize sets u
         \\r << c.superclass << c.new.hi << (c.send(:initialize) rescue $!.message)
         \\r << (c.attached_object rescue $!.message).start_with?("'#<Class:")
         \\r << c.singleton_class.attached_object.equal?(c)
+        \\class Base; def self.cm = :cm; end
+        \\early = Class.allocate
+        \\early.singleton_class
+        \\early.send(:initialize, Base)
+        \\r << early.cm
         \\r.inspect
     );
     try testing.expectEqualStrings(
-        "[\"can't instantiate uninitialized class\", \"uninitialized class\", String, :hi, \"already initialized class\", true, true]",
+        "[\"can't instantiate uninitialized class\", \"uninitialized class\", String, :hi, \"already initialized class\", true, true, :cm]",
         out.cast(RString).slice(),
     );
 }
@@ -3155,12 +3180,13 @@ test "dup keeps the singleton class's ancestors" {
     const out = try vm.evalString(mem,
         \\module Greet; def hello = :hello; end
         \\class Base; def self.message = :text; end
-        \\class Sub < Base; extend Greet; end
+        \\module Loud; def message = [:loud, super]; end
+        \\class Sub < Base; extend Greet; singleton_class.prepend Loud; end
         \\d = Sub.dup
         \\[d.hello, d.message, d.superclass, (BasicObject.dup rescue $!.message)].inspect
     );
     try testing.expectEqualStrings(
-        "[:hello, :text, Base, \"can't copy the root class\"]",
+        "[:hello, [:loud, :text], Base, \"can't copy the root class\"]",
         out.cast(RString).slice(),
     );
 }

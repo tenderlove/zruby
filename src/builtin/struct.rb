@@ -94,6 +94,7 @@ class Struct
         end
         parent.const_set(name, klass)
       end
+      Primitive.send(parent, :inherited, klass)
       Primitive.rb_setiv(klass, :__members__, members)
       Primitive.rb_setiv(klass, :__keyword_init__, keyword_init)
       Primitive.rb_struct_define(klass, members)
