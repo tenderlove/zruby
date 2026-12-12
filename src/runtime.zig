@@ -764,6 +764,7 @@ pub const Runtime = struct {
         const scope = self.newScope();
         defer scope.release();
         const f = scope.holdRef(self.cFile);
+        const consts = scope.holdRef(try self.defineModuleUnder(f.get(), "Constants"));
 
         const sep = scope.holdRef(try self.newFrozenString("/"));
         try self.constSet(f.get(), try self.intern("SEPARATOR"), sep.get());
@@ -775,15 +776,15 @@ pub const Runtime = struct {
             const null_file = scope.holdRef(try self.newFrozenString("NUL"));
             try self.constSet(f.get(), try self.intern("ALT_SEPARATOR"), alt.get());
             try self.constSet(f.get(), try self.intern("PATH_SEPARATOR"), path_sep.get());
-            try self.constSet(f.get(), try self.intern("NULL"), null_file.get());
-            try self.constSet(f.get(), try self.intern("FNM_SYSCASE"), Value.fromInt(8));
+            try self.constSet(consts.get(), try self.intern("NULL"), null_file.get());
+            try self.constSet(consts.get(), try self.intern("FNM_SYSCASE"), Value.fromInt(8));
         } else {
             const path_sep = scope.holdRef(try self.newFrozenString(":"));
             const null_file = scope.holdRef(try self.newFrozenString("/dev/null"));
             try self.constSet(f.get(), try self.intern("ALT_SEPARATOR"), .qnil);
             try self.constSet(f.get(), try self.intern("PATH_SEPARATOR"), path_sep.get());
-            try self.constSet(f.get(), try self.intern("NULL"), null_file.get());
-            try self.constSet(f.get(), try self.intern("FNM_SYSCASE"), Value.fromInt(0));
+            try self.constSet(consts.get(), try self.intern("NULL"), null_file.get());
+            try self.constSet(consts.get(), try self.intern("FNM_SYSCASE"), Value.fromInt(0));
         }
     }
 

@@ -1,12 +1,14 @@
 # frozen_string_literal: true
 
 class File
-  FNM_NOESCAPE = 0x01
-  FNM_PATHNAME = 0x02
-  FNM_DOTMATCH = 0x04
-  FNM_CASEFOLD = 0x08
-  FNM_EXTGLOB = 0x10
-  FNM_SHORTNAME = 0
+  module Constants
+    FNM_NOESCAPE = 0x01
+    FNM_PATHNAME = 0x02
+    FNM_DOTMATCH = 0x04
+    FNM_CASEFOLD = 0x08
+    FNM_EXTGLOB = 0x10
+    FNM_SHORTNAME = 0
+  end
 
   # @frozen
   #: (String, untyped, ?Integer) -> bool
