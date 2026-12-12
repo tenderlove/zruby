@@ -4398,7 +4398,9 @@ pub const Compiler = struct {
         const at = try scope.readVariable(index, header);
         try branchUnless(scope, try scope.pushCall(at, "<=", &.{limit}), fail);
 
-        const inner = ctx.nested();
+        // A missing key at one offset is only a mismatch there: a later offset
+        // may still match.
+        const inner: PatternCtx = .{ .single = false, .cache = null };
         for (reqs, 0..) |req, k| {
             const pos = if (k == 0) at else try scope.pushCall(at, "+", &.{try scope.pushLoadi(k)});
             const elem = try scope.pushCall(ary, "[]", &.{pos});
@@ -4443,11 +4445,15 @@ pub const Compiler = struct {
         }
         const key_list = try scope.pushCall(fcore, "pm_keys", keys);
 
-        // `**rest` takes every other pair, so #deconstruct_keys is asked for all of them.
+        // `**rest` takes every other pair and `**nil` has to see that there are
+        // none, so either asks #deconstruct_keys for all of them.
         const rest = node.*.rest;
-        const binds_rest = if (rest) |r| c.PM_NODE_TYPE(r) == c.PM_ASSOC_SPLAT_NODE and
-            @as(*const c.pm_assoc_splat_node_t, @ptrCast(@alignCast(r))).*.value != null else false;
-        const wanted = if (binds_rest) try scope.pushLoadNil() else key_list;
+        const wants_all = if (rest) |r| switch (c.PM_NODE_TYPE(r)) {
+            c.PM_ASSOC_SPLAT_NODE => @as(*const c.pm_assoc_splat_node_t, @ptrCast(@alignCast(r))).*.value != null,
+            c.PM_NO_KEYWORDS_PARAMETER_NODE => true,
+            else => false,
+        } else false;
+        const wanted = if (wants_all) try scope.pushLoadNil() else key_list;
         // Called here rather than in a helper, so the caller's refinements apply.
         try branchUnless(scope, try scope.pushCall(val, "respond_to?", &.{try scope.pushLoadSymbol("deconstruct_keys")}), fail);
         const hash = try scope.pushCall(fcore, "pm_check_deconstruct_keys", &.{try scope.pushCall(val, "deconstruct_keys", &.{wanted})});
