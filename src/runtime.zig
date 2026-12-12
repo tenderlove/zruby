@@ -704,13 +704,7 @@ pub const Runtime = struct {
         // still leaves the program an empty Array to read.
         _ = try self.defineConst("ARGV", try RArray.init(self, 0, self.cArray));
 
-        try self.defineStringConst("RUBY_ENGINE", version.engine);
-        try self.defineStringConst("RUBY_ENGINE_VERSION", version.version);
-        try self.defineStringConst("RUBY_VERSION", version.ruby_version);
-        _ = try self.defineConst("RUBY_PATCHLEVEL", Value.fromInt(version.ruby_patchlevel));
-        try self.defineStringConst("RUBY_PLATFORM", version.platform);
-        try self.defineStringConst("RUBY_RELEASE_DATE", version.release_date);
-        try self.defineStringConst("RUBY_DESCRIPTION", version.description);
+        try self.defineVersionConsts();
 
         // Last, like CRuby's `Init_top_self`: it needs `Object` to have an allocator
         // and a `Kernel` to inherit, so everything above has to be standing first.
@@ -793,12 +787,37 @@ pub const Runtime = struct {
         }
     }
 
-    fn defineStringConst(self: *Runtime, name: []const u8, bytes: []const u8) !void {
+    /// Each `Ruby::X` is the same object as the top-level `RUBY_X`.
+    fn defineVersionConsts(self: *Runtime) !void {
         const scope = self.newScope();
         defer scope.release();
-        const str = scope.holdRef(try self.newString(bytes));
-        str.get().freeze();
-        try self.constSet(self.cObject, try self.intern(name), str.get());
+        const mRuby = scope.holdRef(try self.defineModule("Ruby"));
+        try self.defineVersionConst(mRuby, "PATCHLEVEL", Value.fromInt(version.ruby_patchlevel));
+        const strings = .{
+            .{ "VERSION", version.ruby_version },
+            .{ "RELEASE_DATE", version.release_date },
+            .{ "PLATFORM", version.platform },
+            .{ "DESCRIPTION", version.description },
+            .{ "COPYRIGHT", version.copyright },
+            .{ "ENGINE", version.engine },
+            .{ "ENGINE_VERSION", version.version },
+            .{ "REVISION", version.revision },
+        };
+        inline for (strings) |c| {
+            const str = try self.newString(c[1]);
+            str.freeze();
+            try self.defineVersionConst(mRuby, c[0], str);
+        }
+    }
+
+    fn defineVersionConst(self: *Runtime, mRuby: handle.Ref, comptime name: []const u8, value: Value) !void {
+        const scope = self.newScope();
+        defer scope.release();
+        const held = scope.holdRef(value);
+        const id = try self.intern(name);
+        const top_id = try self.intern("RUBY_" ++ name);
+        try self.constSet(mRuby.get(), id, held.get());
+        try self.constSet(self.cObject, top_id, held.get());
     }
 
     /// Give the class held in `slot` its `classpath` string.

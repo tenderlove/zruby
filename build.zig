@@ -703,6 +703,7 @@ pub fn build(b: *std.Build) void {
     build_opts.addOption([]const u8, "ruby_version", ruby_version);
     build_opts.addOption([]const u8, "ruby_platform", b.fmt("{s}-{s}", .{ platform.cpu, platform.os }));
     build_opts.addOption([]const u8, "git_rev", gitLine(b, &.{ "git", "rev-parse", "--short", "HEAD" }));
+    build_opts.addOption([]const u8, "git_rev_full", gitLine(b, &.{ "git", "rev-parse", "HEAD" }));
     build_opts.addOption([]const u8, "git_branch", gitLine(b, &.{ "git", "rev-parse", "--abbrev-ref", "HEAD" }));
     build_opts.addOption([]const u8, "git_date", gitLine(b, &.{ "git", "show", "-s", "--format=%cI", "HEAD" }));
 
