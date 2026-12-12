@@ -7,6 +7,12 @@ module ZRuby
       Primitive.rb_etc_constants
     end
 
+    # Converts a uid or gid argument the way a C `unsigned int` parameter would.
+    #: (untyped) -> Integer
+    def self.to_id id
+      Integer === id ? id : Primitive.coerce_to(id, :long)
+    end
+
     #: (Integer, ?(Integer | String)?) -> Array[untyped]?
     def self.passwd op, key = nil
       Primitive.rb_etc_passwd(op, key)

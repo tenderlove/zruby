@@ -7,6 +7,7 @@ const Value = @import("value.zig").Value;
 const RString = @import("string.zig").RString;
 const RArray = @import("array.zig").RArray;
 const errno = @import("errno.zig");
+const TypeSet = @import("object.zig").TypeSet;
 
 const c = std.c;
 const is_darwin = builtin.os.tag.isDarwin();
@@ -81,8 +82,8 @@ fn groupToArray(rt: *Runtime, gr: *const c.group) Error!Value {
 }
 
 /// Runs a `get*_r` lookup, growing the scratch buffer while it reports ERANGE.
-/// Returns null when there is no such entry.
-fn lookup(rt: *Runtime, comptime T: type, comptime f: anytype, key: anytype, comptime toArray: fn (*Runtime, *const T) Error!Value) Error!Value {
+/// Returns nil when there is no such entry.
+fn lookup(rt: *Runtime, comptime T: type, comptime f: anytype, comptime fname: []const u8, key: anytype, comptime toArray: fn (*Runtime, *const T) Error!Value) Error!Value {
     var stack_buf: [4096]u8 = undefined;
     var heap_buf: ?[]u8 = null;
     defer if (heap_buf) |b| rt.mem.free(b);
@@ -91,21 +92,109 @@ fn lookup(rt: *Runtime, comptime T: type, comptime f: anytype, key: anytype, com
         var ent: T = undefined;
         var result: ?*T = null;
         const rc = f(key, &ent, buf.ptr, buf.len, &result);
-        if (rc == @intFromEnum(c.E.RANGE)) {
-            const grown = try rt.mem.alloc(u8, buf.len * 2);
-            if (heap_buf) |b| rt.mem.free(b);
-            heap_buf = grown;
-            buf = grown;
-            continue;
+        if (result) |found| return toArray(rt, found);
+        const e: c.E = @fromBackingInt(@intCast(rc));
+        switch (e) {
+            .RANGE => {
+                const grown = try rt.mem.alloc(u8, buf.len * 2);
+                if (heap_buf) |b| rt.mem.free(b);
+                heap_buf = grown;
+                buf = grown;
+            },
+            .INTR => {},
+            // POSIX lets these mean "no such entry", like 0 does.
+            .SUCCESS, .NOENT, .SRCH, .BADF, .PERM => return .qnil,
+            else => return errno.raise(rt, e, null, fname),
         }
-        if (rc == @intFromEnum(c.E.INTR)) continue;
-        const found = result orelse return .qnil;
-        return toArray(rt, found);
     }
 }
 
+/// Copies the strings a `get*ent` entry points at, which live in a libc buffer
+/// that the next call on any thread overwrites.
+const StrCopier = struct {
+    buf: []u8,
+    pos: usize = 0,
+
+    fn size(s: ?[*:0]const u8) usize {
+        return cString(s).len + 1;
+    }
+
+    fn copy(self: *StrCopier, s: ?[*:0]const u8) [*:0]const u8 {
+        const src = cString(s);
+        const dst = self.buf[self.pos..][0 .. src.len + 1];
+        @memcpy(dst[0..src.len], src);
+        dst[src.len] = 0;
+        self.pos += dst.len;
+        return dst[0..src.len :0].ptr;
+    }
+};
+
+/// Guards the process-wide `get*ent` iterators, which Ractors on other threads share.
+var ent_lock: std.atomic.Mutex = .unlocked;
+
+fn lockEnt() void {
+    while (!ent_lock.tryLock()) std.Thread.yield() catch {};
+}
+
+const passwd_strs = if (is_darwin)
+    .{ "name", "passwd", "class", "gecos", "dir", "shell" }
+else
+    .{ "name", "passwd", "gecos", "dir", "shell" };
+
+fn getpwent(rt: *Runtime) Error!Value {
+    var buf: []u8 = &.{};
+    defer rt.mem.free(buf);
+    var copy: c.passwd = undefined;
+    {
+        lockEnt();
+        defer ent_lock.unlock();
+        const pw = c.getpwent() orelse return .qnil;
+        copy = pw.*;
+        var total: usize = 0;
+        inline for (passwd_strs) |f| total += StrCopier.size(@field(pw, f));
+        buf = try rt.mem.alloc(u8, total);
+        var sc: StrCopier = .{ .buf = buf };
+        inline for (passwd_strs) |f| @field(copy, f) = sc.copy(@field(pw, f));
+    }
+    return passwdToArray(rt, &copy);
+}
+
+fn getgrent(rt: *Runtime) Error!Value {
+    var buf: []u8 = &.{};
+    defer rt.mem.free(buf);
+    var members: ?[:null]?[*:0]const u8 = null;
+    defer if (members) |m| rt.mem.free(m);
+    var copy: c.group = undefined;
+    {
+        lockEnt();
+        defer ent_lock.unlock();
+        const gr = c.getgrent() orelse return .qnil;
+        copy = gr.*;
+        var count: usize = 0;
+        var total = StrCopier.size(gr.name) + StrCopier.size(gr.passwd);
+        while (gr.mem[count]) |m| : (count += 1) total += StrCopier.size(m);
+        buf = try rt.mem.alloc(u8, total);
+        const copied = try rt.mem.allocSentinel(?[*:0]const u8, count, null);
+        members = copied;
+        var sc: StrCopier = .{ .buf = buf };
+        copy.name = sc.copy(gr.name);
+        copy.passwd = sc.copy(gr.passwd);
+        for (copied, 0..) |*m, i| m.* = sc.copy(gr.mem[i]);
+        copy.mem = copied.ptr;
+    }
+    return groupToArray(rt, &copy);
+}
+
+fn lockedEnt(comptime f: fn () callconv(.c) void) void {
+    lockEnt();
+    defer ent_lock.unlock();
+    f();
+}
+
 fn nameArg(rt: *Runtime, key: Value) Error![:0]u8 {
-    return rt.mem.dupeSentinel(u8, key.cast(RString).slice(), 0);
+    const name = key.cast(RString).slice();
+    if (std.mem.indexOfScalar(u8, name, 0) != null) return rt.raiseWith(rt.eArgumentError, "string contains null byte");
+    return rt.mem.dupeSentinel(u8, name, 0);
 }
 
 /// `Primitive.rb_etc_passwd(op, key)`
@@ -115,17 +204,17 @@ fn nameArg(rt: *Runtime, key: Value) Error![:0]u8 {
 pub fn builtinPasswd(rt: *Runtime, op: Value, key: Value) Error!Value {
     switch (op.toInt()) {
         0 => {
-            if (key.isFixnum()) {
-                const uid = std.math.cast(c.uid_t, key.toInt()) orelse return .qnil;
-                return lookup(rt, c.passwd, c.getpwuid_r, uid, passwdToArray);
+            if (key.isString()) {
+                const name = try nameArg(rt, key);
+                defer rt.mem.free(name);
+                return lookup(rt, c.passwd, c.getpwnam_r, "getpwnam_r", name.ptr, passwdToArray);
             }
-            const name = try nameArg(rt, key);
-            defer rt.mem.free(name);
-            return lookup(rt, c.passwd, c.getpwnam_r, name.ptr, passwdToArray);
+            const uid = try idArg(rt, c.uid_t, key);
+            return lookup(rt, c.passwd, c.getpwuid_r, "getpwuid_r", uid, passwdToArray);
         },
-        1 => return if (c.getpwent()) |pw| passwdToArray(rt, pw) else .qnil,
-        2 => c.setpwent(),
-        else => c.endpwent(),
+        1 => return getpwent(rt),
+        2 => lockedEnt(c.setpwent),
+        else => lockedEnt(c.endpwent),
     }
     return .qnil;
 }
@@ -134,24 +223,44 @@ pub fn builtinPasswd(rt: *Runtime, op: Value, key: Value) Error!Value {
 pub fn builtinGroup(rt: *Runtime, op: Value, key: Value) Error!Value {
     switch (op.toInt()) {
         0 => {
-            if (key.isFixnum()) {
-                const gid = std.math.cast(c.gid_t, key.toInt()) orelse return .qnil;
-                return lookup(rt, c.group, c.getgrgid_r, gid, groupToArray);
+            if (key.isString()) {
+                const name = try nameArg(rt, key);
+                defer rt.mem.free(name);
+                return lookup(rt, c.group, c.getgrnam_r, "getgrnam_r", name.ptr, groupToArray);
             }
-            const name = try nameArg(rt, key);
-            defer rt.mem.free(name);
-            return lookup(rt, c.group, c.getgrnam_r, name.ptr, groupToArray);
+            const gid = try idArg(rt, c.gid_t, key);
+            return lookup(rt, c.group, c.getgrgid_r, "getgrgid_r", gid, groupToArray);
         },
-        1 => return if (c.getgrent()) |gr| groupToArray(rt, gr) else .qnil,
-        2 => c.setgrent(),
-        else => c.endgrent(),
+        1 => return getgrent(rt),
+        2 => lockedEnt(c.setgrent),
+        else => lockedEnt(c.endgrent),
     }
     return .qnil;
 }
 
+/// A sysconf/confstr name, range-checked like an `int` argument.
+fn confName(rt: *Runtime, name: Value) Error!c_int {
+    if (name.isBignum()) return rt.raiseWith(rt.eRangeError, "bignum too big to convert into 'long'");
+    if (!name.isFixnum()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{TypeSet.conversionName(rt, name)});
+    const n = name.toInt();
+    if (n > std.math.maxInt(c_int)) return rt.raisef(rt.eRangeError, "integer {d} too big to convert to 'int'", .{n});
+    if (n < std.math.minInt(c_int)) return rt.raisef(rt.eRangeError, "integer {d} too small to convert to 'int'", .{n});
+    return @intCast(n);
+}
+
+/// A uid or gid, range-checked like an `unsigned int` argument; -1 wraps to the maximum id.
+fn idArg(rt: *Runtime, comptime T: type, key: Value) Error!T {
+    if (key.isBignum()) return rt.raiseWith(rt.eRangeError, "bignum too big to convert into 'unsigned long'");
+    if (!key.isFixnum()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{TypeSet.conversionName(rt, key)});
+    const n = key.toInt();
+    if (n > std.math.maxInt(T)) return rt.raisef(rt.eRangeError, "integer {d} too big to convert to 'unsigned int'", .{n});
+    if (n < std.math.minInt(i32)) return rt.raisef(rt.eRangeError, "integer {d} too small to convert to 'unsigned int'", .{n});
+    return @truncate(@as(u64, @bitCast(n)));
+}
+
 /// `Primitive.rb_etc_sysconf(name)` -> Integer, or nil when the limit is indeterminate.
 pub fn builtinSysconf(rt: *Runtime, name: Value) Error!Value {
-    const n = std.math.cast(c_int, name.toInt()) orelse return errno.raise(rt, .INVAL, null, "sysconf");
+    const n = try confName(rt, name);
     std.c._errno().* = 0;
     const ret = c.sysconf(n);
     if (ret == -1) {
@@ -164,7 +273,7 @@ pub fn builtinSysconf(rt: *Runtime, name: Value) Error!Value {
 
 /// `Primitive.rb_etc_confstr(name)` -> String, or nil when the variable has no value.
 pub fn builtinConfstr(rt: *Runtime, name: Value) Error!Value {
-    const n = std.math.cast(c_int, name.toInt()) orelse return errno.raise(rt, .INVAL, null, "confstr");
+    const n = try confName(rt, name);
     std.c._errno().* = 0;
     const len = confstr(n, null, 0);
     if (len == 0) {
@@ -232,4 +341,47 @@ test "ZRuby::Etc.sysconf returns limits and raises EINVAL for unknown names" {
         \\[pagesize > 0, e, ZRuby::Etc.uname.size, ZRuby::Etc.nprocessors >= 1].inspect
     );
     try testing.expectEqualStrings("[true, \"Invalid argument - sysconf\", 5, true]", v.cast(RString).slice());
+}
+
+test "ZRuby::Etc range-checks ids and sysconf names and rejects NUL in names" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\err = ->(&b) { begin; b.(); rescue => e; [e.class, e.message]; end }
+        \\[err.() { ZRuby::Etc.passwd(0, 2**70) }, err.() { ZRuby::Etc.group(0, 2**32) },
+        \\ err.() { ZRuby::Etc.sysconf(2**70) }, err.() { ZRuby::Etc.confstr(-2**32) },
+        \\ err.() { ZRuby::Etc.passwd(0) }, ZRuby::Etc.passwd(0, -1),
+        \\ err.() { ZRuby::Etc.passwd(0, "root\0x") }, err.() { ZRuby::Etc.group(0, "wheel\0x") }].inspect
+    );
+    try testing.expectEqualStrings(
+        "[[RangeError, \"bignum too big to convert into 'unsigned long'\"], " ++
+            "[RangeError, \"integer 4294967296 too big to convert to 'unsigned int'\"], " ++
+            "[RangeError, \"bignum too big to convert into 'long'\"], " ++
+            "[RangeError, \"integer -4294967296 too small to convert to 'int'\"], " ++
+            "[TypeError, \"no implicit conversion of nil into Integer\"], nil, " ++
+            "[ArgumentError, \"string contains null byte\"], [ArgumentError, \"string contains null byte\"]]",
+        v.cast(RString).slice(),
+    );
+}
+
+test "ZRuby::Etc walks the passwd and group databases" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\ZRuby::Etc.passwd(2)
+        \\users = []
+        \\while (pw = ZRuby::Etc.passwd(1)); users << pw; end
+        \\ZRuby::Etc.passwd(3)
+        \\ZRuby::Etc.group(2)
+        \\groups = []
+        \\while (gr = ZRuby::Etc.group(1)); groups << gr; end
+        \\ZRuby::Etc.group(3)
+        \\[users.any? { it[2] == Process.uid }, groups.any? { it[2] == Process.gid },
+        \\ groups.all? { it[3].all?(String) }].inspect
+    );
+    try testing.expectEqualStrings("[true, true, true]", v.cast(RString).slice());
 }
