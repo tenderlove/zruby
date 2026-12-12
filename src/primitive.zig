@@ -424,6 +424,9 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_proc_arity", method.RBlock.procArity, .initOne(.fixnum)),
     Builtin.of("rb_proc_source_location", method.primitiveProcSourceLocation, .initMany(&.{ .array, .nil })),
     Builtin.of("rb_class_new", @import("class.zig").RClass.primitiveClassNew, .initOne(.class)),
+    Builtin.of("rb_class_initialize", @import("class.zig").RClass.primitiveClassInitialize, .initOne(.class)),
+    Builtin.of("rb_class_subclasses", @import("class.zig").RClass.primitiveClassSubclasses, .initOne(.array)),
+    Builtin.of("rb_class_attached_object", @import("class.zig").RClass.primitiveClassAttachedObject, .top),
     Builtin.of("rb_module_new", @import("class.zig").RClass.primitiveModuleNew, .initOne(.module)),
     Builtin.of("rb_mod_dup", @import("class.zig").RClass.primitiveModDup, .top),
     Builtin.of("rb_mod_init_copy", @import("class.zig").RClass.primitiveModInitCopy, .top),
@@ -782,8 +785,10 @@ fn methodBodyOwner(_: *Runtime, m: Value) Error!Value {
 
 /// `Primitive.rb_class_superclass(cls)` — the next *real* class up, skipping the
 /// iclasses spliced in by `include`. `BasicObject`'s super is nil.
-fn classSuperclass(_: *Runtime, cls: Value) Error!Value {
-    return cls.superclassOf();
+fn classSuperclass(rt: *Runtime, cls: Value) Error!Value {
+    const s = cls.superclassOf();
+    if (s == Value.qnil and @import("class.zig").RClass.isUninitialized(rt, cls)) return rt.raiseWith(rt.eTypeError, "uninitialized class");
+    return s;
 }
 
 /// Resolve a `Primitive.<name>` call to its table index, or null if unknown.
