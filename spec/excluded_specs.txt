@@ -58,7 +58,6 @@ load_error	spec/ruby/language/for_spec.rb
 load_error	spec/ruby/language/it_parameter_spec.rb
 load_error	spec/ruby/language/next_spec.rb
 load_error	spec/ruby/language/numbered_parameters_spec.rb
-load_error	spec/ruby/language/pattern_matching_spec.rb
 load_error	spec/ruby/language/precedence_spec.rb
 load_error	spec/ruby/language/predefined_spec.rb
 load_error	spec/ruby/language/regexp_spec.rb

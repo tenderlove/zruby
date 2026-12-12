@@ -278,6 +278,33 @@ class KeyError < IndexError
   end
 end
 
+class NoMatchingPatternError < StandardError
+end
+
+class NoMatchingPatternKeyError < NoMatchingPatternError
+  # @frozen
+  #: (?untyped, ?matchee: untyped, ?key: untyped) -> void
+  def initialize message = nil, matchee: no_matchee = true, key: no_key = true
+    super(message)
+    @matchee = matchee unless no_matchee
+    @key = key unless no_key
+  end
+
+  # @frozen
+  #: () -> untyped
+  def matchee
+    raise ArgumentError, "no matchee is available" unless instance_variable_defined?(:@matchee)
+    @matchee
+  end
+
+  # @frozen
+  #: () -> untyped
+  def key
+    raise ArgumentError, "no key is available" unless instance_variable_defined?(:@key)
+    @key
+  end
+end
+
 class StopIteration < IndexError
   # @frozen
   #: () -> untyped

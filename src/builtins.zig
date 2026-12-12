@@ -5040,3 +5040,29 @@ test "an anonymous ** or & is passed on by a bare ** or &, and by a bare super" 
         \\[[[], {a: 1}, nil], [[], {}, nil], [[5], {z: 0, a: 1, q: 9}, nil], [[], {}, :b], [[], {}, nil], [[], {}, :c], [[1], {k: 3}, :all], [[1], {k: 2}, :q], [[], {k: 3}, nil]]
     , v.cast(RString).slice());
 }
+
+test "case/in binds through nested patterns, tries each offset of a find pattern, and deconstructs the subject once" {
+    try expectEvalString(
+        \\[[:pair, 1, [2, 3]], [:find, 9, [0], [10]], [:named, "B", {z: 1}], :guarded, 1, true, false, 3, "[0]", :b]
+    ,
+        \\def t(x)
+        \\  case x
+        \\  in [Integer => a, [*rest]] then [:pair, a, rest]
+        \\  in [*pre, :x, y, *post] then [:find, y, pre, post]
+        \\  in {name: String => n, **rest} then [:named, n, rest]
+        \\  in Integer => n if n > 100 then :guarded
+        \\  end
+        \\end
+        \\o = Object.new
+        \\$calls = 0
+        \\def o.deconstruct = ($calls += 1; [0, 1])
+        \\picked = case o
+        \\         in [1, 2] then 0
+        \\         in [0, 1] then 1
+        \\         end
+        \\{a: {b: [3, 4]}} => {a: {b: [first, *]}}
+        \\missing = begin; case [0]; in []; end; rescue NoMatchingPatternError => e; e.message; end
+        \\key = begin; {a: 1} => {b:}; rescue NoMatchingPatternKeyError => e; e.key; end
+        \\[t([1, [2, 3]]), t([0, :x, 9, 10]), t({name: "B", z: 1}), t(500), picked, ($calls == 1), (5 in String), first, missing, key].inspect
+    );
+}

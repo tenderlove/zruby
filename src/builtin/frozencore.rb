@@ -174,6 +174,99 @@ class RubyVM::FrozenCore
     false
   end
 
+  # Pattern matching (`case/in`, `=>`, `in`). The compiler emits the tests and
+  # branches; these do the parts that need a Ruby-level check or error.
+
+  # Holds the `case` subject's #deconstruct, which every array or find pattern
+  # in the `case` shares.
+  # @frozen
+  #: () -> Array
+  def pm_cache
+    []
+  end
+
+  # @frozen
+  #: (Array) -> bool
+  def pm_cached cache
+    cache.length > 0
+  end
+
+  # @frozen
+  #: (untyped) -> Array
+  def pm_check_deconstruct ary
+    raise TypeError, "deconstruct must return Array" unless Primitive.rb_builtin_is_array(ary)
+    ary
+  end
+
+  # @frozen
+  #: (untyped) -> Hash
+  def pm_check_deconstruct_keys hash
+    raise TypeError, "deconstruct_keys must return Hash" unless Hash === hash
+    hash
+  end
+
+  # @frozen
+  #: (*Symbol) -> Array
+  def pm_keys *keys
+    keys
+  end
+
+  # @frozen
+  #: (Array, Integer, bool) -> bool
+  def pm_length_ok ary, count, rest
+    rest ? ary.length >= count : ary.length == count
+  end
+
+  # What `*rest` binds: everything between the leading and trailing patterns.
+  # @frozen
+  #: (Array, Integer, Integer) -> Array
+  def pm_slice ary, from, post
+    ary[from, ary.length - from - post]
+  end
+
+  # @frozen
+  #: (Array, Integer) -> Integer
+  def pm_find_limit ary, count
+    ary.length - count
+  end
+
+  # @frozen
+  #: (Array, Integer, Integer) -> Array
+  def pm_find_post ary, at, count
+    ary[(at + count)..]
+  end
+
+  # A `=>` (or lone `in` clause) whose hash pattern names a missing key says
+  # which key it was.
+  # @frozen
+  #: (Hash, Symbol) -> true
+  def pm_key_required hash, key
+    return true if hash.key?(key)
+    raise NoMatchingPatternKeyError.new("key not found: #{key.inspect}", matchee: hash, key: key)
+  end
+
+  # What `**rest` binds: the pairs the pattern didn't name.
+  # @frozen
+  #: (Hash, Array) -> Hash
+  def pm_hash_rest hash, keys
+    rest = hash.dup
+    keys.each { |k| rest.delete(k) }
+    rest
+  end
+
+  # @frozen
+  #: (Hash, Array) -> bool
+  def pm_hash_rest_empty hash, keys
+    hash.each_key { |k| return false unless keys.include?(k) }
+    true
+  end
+
+  # @frozen
+  #: (untyped) -> bot
+  def pm_no_match value
+    raise NoMatchingPatternError, value.inspect
+  end
+
   # `rescue *list`: each element has to be a class or module.
   # @frozen
   #: (untyped, untyped) -> bool

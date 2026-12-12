@@ -1,0 +1,1 @@
+fails(Time.new with calendar fields is not implemented):Pattern matching Ruby 3.1 improvements supports pinning expressions in hash pattern
