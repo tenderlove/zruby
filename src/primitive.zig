@@ -13,6 +13,7 @@ const regexp = @import("regexp.zig");
 const method = @import("method.zig");
 const io = @import("io.zig");
 const io_console = @import("io_console.zig");
+const etc = @import("etc.zig");
 const socket = @import("socket.zig");
 const errno = @import("errno.zig");
 const dir = @import("dir.zig");
@@ -85,6 +86,14 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_io_console_winsize", io_console.builtinWinsize, .initOne(.array)),
     Builtin.of("rb_io_console_flush", io_console.builtinFlush, .top),
     Builtin.of("rb_io_console_ttyname", io_console.builtinTtyname, .initMany(&.{ .string, .nil })),
+    Builtin.of("rb_etc_constants", etc.builtinConstants, .initOne(.array)).leaf(),
+    Builtin.of("rb_etc_passwd", etc.builtinPasswd, .initMany(&.{ .array, .nil })),
+    Builtin.of("rb_etc_group", etc.builtinGroup, .initMany(&.{ .array, .nil })),
+    Builtin.of("rb_etc_sysconf", etc.builtinSysconf, .initMany(&.{ .fixnum, .nil })),
+    Builtin.of("rb_etc_confstr", etc.builtinConfstr, .initMany(&.{ .string, .nil })),
+    Builtin.of("rb_etc_uname", etc.builtinUname, .initOne(.array)).leaf(),
+    Builtin.of("rb_etc_getlogin", etc.builtinGetlogin, .initMany(&.{ .string, .nil })).leaf(),
+    Builtin.of("rb_etc_nprocessors", etc.builtinNprocessors, .initOne(.fixnum)),
     Builtin.of("rb_builtin_io_set_nonblock", io.builtinIoSetNonblock, .top),
     Builtin.of("rb_builtin_io_set_timeout", io.builtinIoSetTimeout, .top),
     Builtin.of("rb_builtin_io_autoclose_p", io.builtinIoAutocloseP, .initMany(&.{ .true_, .false_ })),

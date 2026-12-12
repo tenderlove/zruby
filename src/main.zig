@@ -913,6 +913,7 @@ test {
     _ = @import("sprintf.zig");
     _ = @import("io.zig");
     _ = @import("io_console.zig");
+    _ = @import("etc.zig");
     _ = @import("socket.zig");
     _ = @import("openssl.zig");
     _ = @import("time.zig");

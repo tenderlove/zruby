@@ -374,6 +374,18 @@ test "File.fnmatch expands braces only under FNM_EXTGLOB" {
     try testing.expectEqualStrings("[false, true, true, false]", v.cast(RString).slice());
 }
 
+test "NULL and the FNM flags live in File::Constants, so IO sees them too" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\[IO::NULL, IO::FNM_CASEFOLD, File.const_defined?(:NULL, false),
+        \\ File::Constants.const_defined?(:FNM_SYSCASE, false)].inspect
+    );
+    try testing.expectEqualStrings("[\"/dev/null\", 8, false, true]", v.cast(RString).slice());
+}
+
 fn globTree(mem: std.mem.Allocator) !Scratch {
     var scratch = try Scratch.init(mem);
     errdefer scratch.deinit();
