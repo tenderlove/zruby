@@ -1,1 +1,1 @@
-fails:Zlib.deflate deflates some data
+incompatible(zig-deflate):Zlib.deflate deflates some data

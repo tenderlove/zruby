@@ -287,6 +287,12 @@ C extension support is experimental, but working for real extensions compiled wi
 Extensions have to be compiled against ZRuby's own `ruby.h`, and extensions built for CRuby won't load.
 See [docs/c-extensions.md](docs/c-extensions.md) for the handle design and details.
 
+### Zlib output differs slightly
+
+ZRuby's `zlib` is built on Zig's deflate implementation instead of C zlib.
+It's fully interoperable: data compressed by ZRuby decompresses with any zlib, and ZRuby decompresses anything zlib produces.
+The compressed bytes just aren't identical to C zlib's, so output sizes and the chunks yielded by `Zlib::Deflate#deflate` can be a little different.
+
 ## Architecture
 
 ### Interpreter
