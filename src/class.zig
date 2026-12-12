@@ -704,15 +704,84 @@ pub const RClass = extern struct {
     /// `Primitive.rb_class_new(klass, super)`: an anonymous subclass of `super`, with
     /// its metaclass made up front as every class's is.
     pub fn primitiveClassNew(rt: *Runtime, super: Value) Error!Value {
-        if (!super.isClass()) return rt.raisef(rt.eTypeError, "superclass must be an instance of Class (given an instance of {s})", .{rt.nameOfClassOf(super)});
-        if (super.cast(RClass).attached != Value.absent) return rt.raiseWith(rt.eTypeError, "can't make subclass of singleton class");
-        if (super == rt.cClass) return rt.raiseWith(rt.eTypeError, "can't make subclass of Class");
-        try super.cast(RClass).checkInheritable(rt);
+        try checkSuperclass(rt, super);
         const scope = rt.newScope();
         defer scope.release();
         const cls = scope.holdRef(try rt.classBoot(Value.qnil, super));
         try rt.ensureMetaclass(cls.get());
         return cls.get();
+    }
+
+    fn checkSuperclass(rt: *Runtime, super: Value) Error!void {
+        if (!super.isClass()) return rt.raisef(rt.eTypeError, "superclass must be an instance of Class (given an instance of {s})", .{rt.nameOfClassOf(super)});
+        if (super.cast(RClass).attached != Value.absent) return rt.raiseWith(rt.eTypeError, "can't make subclass of singleton class");
+        if (super == rt.cClass) return rt.raiseWith(rt.eTypeError, "can't make subclass of Class");
+        try super.cast(RClass).checkInheritable(rt);
+    }
+
+    /// What `Class.allocate` makes: no superclass until `Class#initialize` gives it one.
+    pub fn uninitializedClassAlloc(rt: *Runtime, class: Value) Error!Value {
+        return RClass.init(rt, Value.qnil, Value.qnil, class);
+    }
+
+    pub fn isUninitialized(rt: *Runtime, class: Value) bool {
+        const c = class.cast(RClass);
+        return class.isClass() and c.getSuper() == Value.qnil and c.attached == Value.absent and class != rt.cBasicObject;
+    }
+
+    /// `Primitive.rb_class_initialize(klass, super)`: gives a class from `Class.allocate`
+    /// its superclass.
+    pub fn primitiveClassInitialize(rt: *Runtime, klass: Value, super: Value) Error!Value {
+        if (!isUninitialized(rt, klass)) return rt.raiseWith(rt.eTypeError, "already initialized class");
+        try checkSuperclass(rt, super);
+        const scope = rt.newScope();
+        defer scope.release();
+        const k = scope.hold(RClass, klass);
+        const s = scope.holdRef(super);
+        k.ptr().setSuper(rt.heap, s.get());
+        {
+            rt.lockHierarchy();
+            defer rt.unlockHierarchy();
+            k.ptr().setAllocFuncs(s.get().cast(RClass).allocFunc(), s.get().cast(RClass).cextAllocFunc());
+            try rt.appendWeak(s.get(), "subclasses", k.get());
+            try rebuildStarts(k.get(), rt);
+        }
+        rt.recomputeIvarEstimate(k.get());
+        try rt.ensureMetaclass(k.get());
+        return k.get();
+    }
+
+    /// `Primitive.rb_class_subclasses(klass)`
+    pub fn primitiveClassSubclasses(rt: *Runtime, klass: Value) Error!Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const k = scope.hold(RClass, klass);
+        rt.lockHierarchy();
+        defer rt.unlockHierarchy();
+        var n: usize = 0;
+        if (k.ptr().weakList("subclasses").isHeapObject()) {
+            for (k.ptr().weakList("subclasses").cast(WeakList).slots()) |sub| {
+                if (isListedSubclass(sub)) n += 1;
+            }
+        }
+        const out = try RArray.init(rt, n, rt.cArray);
+        if (n == 0) return out;
+        for (k.ptr().weakList("subclasses").cast(WeakList).slots()) |sub| {
+            if (isListedSubclass(sub)) out.cast(RArray).pushPresized(rt.heap, sub);
+        }
+        return out;
+    }
+
+    fn isListedSubclass(sub: Value) bool {
+        return sub.isHeapObject() and sub.cast(RClass).attached == Value.absent;
+    }
+
+    /// `Primitive.rb_class_attached_object(klass)`
+    pub fn primitiveClassAttachedObject(rt: *Runtime, klass: Value) Error!Value {
+        const att = klass.cast(RClass).attached;
+        if (att != Value.absent) return att;
+        var buf: [128]u8 = undefined;
+        return rt.raisef(rt.eTypeError, "'{s}' is not a singleton class", .{klass.cast(RClass).class2name(&buf)});
     }
 
     /// `Primitive.rb_module_new(klass)`: an anonymous instance of `klass`, `Module`
@@ -797,8 +866,11 @@ pub const RClass = extern struct {
         defer scope.release();
         const s = scope.holdRef(self);
 
+        if (s.get() == rt.cBasicObject) return rt.raiseWith(rt.eTypeError, "can't copy the root class");
         if (s.get().isClass()) {
-            const cls = scope.hold(RClass, try RClass.init(rt, Value.qnil, rt.cObject, rt.classOf(s.get())));
+            // The real superclass now, so the metaclass made below has the right super.
+            const sup = realSuper(s.get().cast(RClass).getSuper());
+            const cls = scope.hold(RClass, try RClass.init(rt, Value.qnil, sup, rt.classOf(s.get())));
             try rt.ensureMetaclass(cls.get());
             return cls.get();
         }
@@ -860,10 +932,27 @@ pub const RClass = extern struct {
         const orig_meta = rt.classOf(o.get());
         if (orig_meta.isHeapObject() and orig_meta.cast(RClass).attached == o.get()) {
             const om = scope.hold(RClass, orig_meta);
+            const dest_meta = scope.hold(RClass, try rt.singletonClassOf(d.get()));
             if (om.ptr().methodTable().isHeapObject()) {
-                const dest_meta = scope.hold(RClass, try rt.singletonClassOf(d.get()));
                 const meta_mt = try om.ptr().methodTable().cast(IdTable).clone(rt);
                 rt.heap.publishRef(dest_meta.get(), &dest_meta.ptr().method_table, meta_mt);
+            }
+            // Modules extended into the original, oldest first so the newest stays on top.
+            const meta_origin = om.ptr().getOrigin();
+            const below = if (meta_origin.isHeapObject()) meta_origin else om.get();
+            var n: usize = 0;
+            var p = below.cast(RClass).getSuper();
+            while (p.isIClass()) : (p = p.cast(RClass).getSuper()) n += 1;
+            if (n > 0) {
+                const mods = scope.holdRef(try RArray.init(rt, n, rt.cArray));
+                p = om.ptr().getOrigin();
+                p = (if (p.isHeapObject()) p else om.get()).cast(RClass).getSuper();
+                while (p.isIClass()) : (p = p.cast(RClass).getSuper()) mods.get().cast(RArray).pushPresized(rt.heap, p.resolveIClass());
+                var i = n;
+                while (i > 0) {
+                    i -= 1;
+                    try rt.includeModule(dest_meta.get(), mods.get().cast(RArray).slice()[i]);
+                }
             }
         }
 
@@ -3011,6 +3100,69 @@ test "Module.nesting lists the enclosing scopes, innermost first" {
         \\[$n, Module.nesting].inspect
     );
     try testing.expectEqualStrings("[[A::B, A], []]", out.cast(RString).slice());
+}
+
+test "inherited runs for class definitions and Class.new, after the constant is set and before the body" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\$log = []
+        \\class Base
+        \\  def self.inherited sub
+        \\    $log << [self, sub.name]
+        \\    super
+        \\  end
+        \\end
+        \\class Child < Base; $log << :body; end
+        \\class Child < Base; end
+        \\Class.new(Base) { $log << :block }
+        \\$log << Base.subclasses.size
+        \\$log.inspect
+    );
+    try testing.expectEqualStrings(
+        "[[Base, \"Child\"], :body, [Base, nil], :block, 2]",
+        out.cast(RString).slice(),
+    );
+}
+
+test "Class.allocate returns an uninitialized class that Class#initialize sets up once" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\c = Class.allocate
+        \\r = [(c.new rescue $!.message), (c.superclass rescue $!.message)]
+        \\c.send(:initialize, String) { def hi = :hi }
+        \\r << c.superclass << c.new.hi << (c.send(:initialize) rescue $!.message)
+        \\r << (c.attached_object rescue $!.message).start_with?("'#<Class:")
+        \\r << c.singleton_class.attached_object.equal?(c)
+        \\r.inspect
+    );
+    try testing.expectEqualStrings(
+        "[\"can't instantiate uninitialized class\", \"uninitialized class\", String, :hi, \"already initialized class\", true, true]",
+        out.cast(RString).slice(),
+    );
+}
+
+test "dup keeps the singleton class's ancestors" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\module Greet; def hello = :hello; end
+        \\class Base; def self.message = :text; end
+        \\class Sub < Base; extend Greet; end
+        \\d = Sub.dup
+        \\[d.hello, d.message, d.superclass, (BasicObject.dup rescue $!.message)].inspect
+    );
+    try testing.expectEqualStrings(
+        "[:hello, :text, Base, \"can't copy the root class\"]",
+        out.cast(RString).slice(),
+    );
 }
 
 test "alloc_func bubbles down to subclasses without clobbering overrides and rejects singleton classes" {

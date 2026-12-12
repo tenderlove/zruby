@@ -696,7 +696,7 @@ pub const Runtime = struct {
         try self.undefAllocFunc(self.cTrueClass);
         try self.undefAllocFunc(self.cFalseClass);
         try self.undefAllocFunc(self.cSymbol);
-        try self.undefAllocFunc(self.cClass);
+        try self.defineAllocFunc(self.cClass, RClass.uninitializedClassAlloc);
         try self.undefAllocFunc(self.cModule);
 
         // `ARGV`: empty here, because the command line is the caller's to know. An
@@ -2255,6 +2255,11 @@ pub const Runtime = struct {
             ));
             // Set the class constant before executing the class body.
             try self.constSet(base.get(), id, created.get());
+            try self.ensureMetaclass(created.get());
+            if (!self.booting) {
+                const inherited = try self.intern("inherited");
+                _ = try self.funcall(created.get().superclassOf(), inherited, &.{created.get()});
+            }
             break :create created;
         };
 
@@ -2308,7 +2313,7 @@ pub const Runtime = struct {
         if (id == self.id_initialize) self.recomputeIvarEstimate(cls.get());
     }
 
-    fn recomputeIvarEstimate(self: *Runtime, class: Value) void {
+    pub fn recomputeIvarEstimate(self: *Runtime, class: Value) void {
         var total: usize = 0;
         var klass = class;
         while (klass.isHeapObject()) : (klass = klass.cast(RClass).getSuper()) {
@@ -2390,6 +2395,7 @@ pub const Runtime = struct {
     }
 
     pub fn undefinedAlloc(rt: *Runtime, class: Value) Error!Value {
+        if (RClass.isUninitialized(rt, class)) return rt.raiseWith(rt.eTypeError, "can't instantiate uninitialized class");
         var buf: [128]u8 = undefined;
         return rt.raisef(rt.eTypeError, "allocator undefined for {s}", .{class.cast(RClass).class2name(&buf)});
     }
