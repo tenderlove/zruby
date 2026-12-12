@@ -326,9 +326,29 @@ const Dumper = struct {
         } else if (d == 0.0) {
             try self.writeBytes(if (std.math.signbit(d)) "-0" else "0");
         } else {
-            var fbuf: [64]u8 = undefined;
-            const s = std.fmt.bufPrint(&fbuf, "{d}", .{d}) catch unreachable;
-            try self.writeBytes(s);
+            // CRuby's `w_float`: the shortest digits, with an exponent once the
+            // point falls outside them or more than three zeros before them.
+            const shortest = RNumeric.shortestDigits(d);
+            const digits = shortest.digits();
+            const decpt = shortest.decpt;
+            // Sign, 17 digits, point, and "e-324"; or "0.000" and 17 digits.
+            var fbuf: [32]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&fbuf);
+            if (d < 0) w.writeByte('-') catch unreachable;
+            if (decpt < -3 or decpt > digits.len) {
+                w.writeByte(digits[0]) catch unreachable;
+                if (digits.len > 1) w.print(".{s}", .{digits[1..]}) catch unreachable;
+                w.print("e{d}", .{decpt - 1}) catch unreachable;
+            } else if (decpt > 0) {
+                const point: usize = @intCast(decpt);
+                w.writeAll(digits[0..point]) catch unreachable;
+                if (point < digits.len) w.print(".{s}", .{digits[point..]}) catch unreachable;
+            } else {
+                w.writeAll("0.") catch unreachable;
+                w.splatByteAll('0', @intCast(-decpt)) catch unreachable;
+                w.writeAll(digits) catch unreachable;
+            }
+            try self.writeBytes(w.buffered());
         }
     }
 
@@ -1432,6 +1452,21 @@ test "Marshal loads a string in any other encoding as binary" {
         "[[130, 160], #<Encoding:BINARY (ASCII-8BIT)>, #<Encoding:UTF-8>, #<Encoding:UTF-8>, #<Encoding:BINARY (ASCII-8BIT)>]",
         out.cast(RString).slice(),
     );
+}
+
+test "Marshal dumps a Float in CRuby's shortest form, however large or small" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // CRuby's bytes after the 4-byte header ("\x04\bf" and the length).
+    const out = try vm.evalString(mem,
+        \\fs = [1.0e300, -1.0e-300, 100.0, 1.5, 0.001, 0.0001, 123456789012345680.0, 1.0e16, 5.0e-324, 1.7976931348623157e308, -2.5e-5, 12345.678]
+        \\[fs.map { |f| Marshal.dump(f)[4..] }, fs.all? { |f| Marshal.load(Marshal.dump(f)).eql?(f) }].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[["1e300", "-1e-300", "1e2", "1.5", "0.001", "0.0001", "1.2345678901234568e17", "1e16", "5e-324", "1.7976931348623157e308", "-2.5e-5", "12345.678"], true]
+    , out.cast(RString).slice());
 }
 
 test "Marshal round-trips core types, links, and user hooks" {

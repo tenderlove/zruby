@@ -626,25 +626,41 @@ pub const RNumeric = struct {
     /// Ruby's Float#to_s, CRuby's `flo_to_s`: the shortest round-tripping digits, in
     /// fixed notation when the point falls inside them or close by, with an exponent
     /// otherwise, always with a digit after the point.
-    pub fn formatFloat(buf: *[66]u8, d: f64) []const u8 {
-        if (std.math.isNan(d)) return "NaN";
-        if (std.math.isInf(d)) return if (d < 0) "-Infinity" else "Infinity";
+    /// The shortest decimal digits that round-trip a finite `|d|`, CRuby's
+    /// `ruby_dtoa` mode 0: no trailing zeros, at least one digit.
+    pub const ShortestDigits = struct {
+        buf: [20]u8,
+        len: usize,
+        /// Where the point goes, counted in digits from the left.
+        decpt: i32,
 
+        pub fn digits(self: *const ShortestDigits) []const u8 {
+            return self.buf[0..self.len];
+        }
+    };
+
+    pub fn shortestDigits(d: f64) ShortestDigits {
         // `{e}` gives the shortest digits as `D.DDDDeX`; split them from the exponent.
         var sci_buf: [40]u8 = undefined;
         const sci = std.fmt.bufPrint(&sci_buf, "{e}", .{@abs(d)}) catch unreachable;
         const e_at = std.mem.indexOfScalar(u8, sci, 'e').?;
-        var digit_buf: [20]u8 = undefined;
-        var n: usize = 0;
+        var r: ShortestDigits = .{ .buf = undefined, .len = 0, .decpt = undefined };
         for (sci[0..e_at]) |ch| if (ch != '.') {
-            digit_buf[n] = ch;
-            n += 1;
+            r.buf[r.len] = ch;
+            r.len += 1;
         };
-        while (n > 1 and digit_buf[n - 1] == '0') n -= 1;
-        const digits = digit_buf[0..n];
-        const exp = std.fmt.parseInt(i32, sci[e_at + 1 ..], 10) catch unreachable;
-        // Where the point goes, counted in digits from the left.
-        const decpt = exp + 1;
+        while (r.len > 1 and r.buf[r.len - 1] == '0') r.len -= 1;
+        r.decpt = (std.fmt.parseInt(i32, sci[e_at + 1 ..], 10) catch unreachable) + 1;
+        return r;
+    }
+
+    pub fn formatFloat(buf: *[66]u8, d: f64) []const u8 {
+        if (std.math.isNan(d)) return "NaN";
+        if (std.math.isInf(d)) return if (d < 0) "-Infinity" else "Infinity";
+
+        const shortest = shortestDigits(d);
+        const digits = shortest.digits();
+        const decpt = shortest.decpt;
 
         var w: std.Io.Writer = .fixed(buf);
         if (std.math.signbit(d)) w.writeByte('-') catch unreachable;
@@ -866,6 +882,16 @@ test "Rational rounding and conversions" {
         \\[x.floor, x.ceil, x.round, (-7/3r).floor, (5/2r).round, (-5/2r).round, (5/2r).round(half: :even), x.floor(1), x.round(-1), (1/3r).to_f, 0.75.to_r, Rational("-1.25"), Rational(2, -4), Rational(0.5), 6.gcd(4), 1.quo(3), {1/2r => :a}[Rational(1, 2)]].inspect
     ,
         \\[2, 3, 2, -3, 3, -3, 2, (23/10), 0, 0.3333333333333333, (3/4), (-5/4), (-1/2), (1/2), 2, (1/3), :a]
+    );
+}
+
+test "Rational#to_f rounds to the nearest Float, subnormals and overflow included" {
+    try expectInspect(
+        \\[Rational(1, 2**1074), Rational(-3, 2**1075), Rational(1, 2**1076), Rational(3, 2**1076), Rational(2**1100 + 1, 2**76),
+        \\ Rational(1, 3 * 2**1000), Rational(2**1024 - 2**970, 1), Rational(10**400 + 1, 10**400), Rational(1, 10**320),
+        \\ 5e-324.to_r, 2.2250738585072014e-308.to_r, Rational(2**60 + 1, 2**1100)].map(&:to_f).inspect
+    ,
+        \\[5.0e-324, -1.0e-323, 0.0, 5.0e-324, Infinity, 3.110878728344063e-302, Infinity, 1.0, 1.0e-320, 5.0e-324, 2.2250738585072014e-308, 8.487983164e-314]
     );
 }
 

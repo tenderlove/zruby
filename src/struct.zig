@@ -189,6 +189,17 @@ test "Struct enumerates, digs, and deconstructs" {
     );
 }
 
+test "Struct#== and eql? take a member identical to its counterpart as equal, even NaN" {
+    // CRuby's rb_equal and rb_eql check identity first, and NaN is not == to itself.
+    try expectInspect(
+        \\S = Struct.new(:a)
+        \\x = Float::NAN
+        \\[S.new(x) == S.new(x), S.new(x).eql?(S.new(x)), S.new(x) == S.new(0.0 / 0.0)].inspect
+    ,
+        \\[true, true, false]
+    );
+}
+
 test "Struct values stay apart from instance variables, and a cycle inspects as ..." {
     try expectInspect(
         \\Point = Struct.new(:x, :y)
