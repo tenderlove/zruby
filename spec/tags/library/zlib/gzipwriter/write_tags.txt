@@ -1,1 +1,1 @@
-fails:Zlib::GzipWriter#write handles inputs of 2^23 bytes
+incompatible(zig-deflate):Zlib::GzipWriter#write handles inputs of 2^23 bytes
