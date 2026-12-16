@@ -117,10 +117,12 @@ inline fn toVal(rt: *Runtime, c_val: usize) Value {
 }
 
 inline fn toC(rt: *Runtime, val: Value) usize {
+    std.debug.assert(!val.isStackBlock());
     return rt.shared.c_handles.toCValue(rt, val) catch raiseErr(rt, error.OutOfMemory);
 }
 
 inline fn toGlobalC(rt: *Runtime, val: Value) usize {
+    std.debug.assert(!val.isStackBlock());
     return rt.shared.c_handles.toGlobalCValue(rt, val) catch raiseErr(rt, error.OutOfMemory);
 }
 
@@ -3929,4 +3931,70 @@ test "GC scans C stacks of suspended fibers and keeps their C handles alive" {
         "[:f1_suspended, :f2_suspended, \"kept_on_suspended_fiber_cstack\", \"kept_on_suspended_fiber_cstack\", \"kept_on_suspended_fiber_cstack\"]",
         res.cast(RString).slice(),
     );
+}
+
+test "stack_block: C-API block helpers handle non-escaping stack blocks and lazy materialization" {
+    const testing = std.testing;
+    const Process = @import("../process.zig").Process;
+
+    const Helper = struct {
+        fn checkAndYield(recv: usize) callconv(.c) usize {
+            _ = recv;
+            if (rb_block_given_p() == 0) return Value.qfalse.raw();
+            return rb_yield(Value.fromInt(21).raw());
+        }
+
+        fn captureProc(recv: usize) callconv(.c) usize {
+            _ = recv;
+            return rb_block_proc();
+        }
+
+        fn forwardSuper(recv: usize) callconv(.c) usize {
+            _ = recv;
+            return rb_call_super(0, null);
+        }
+
+        fn forwardBlockCall(recv: usize) callconv(.c) usize {
+            const rt = getActiveRuntime();
+            const mid: usize = @intFromEnum(rt.intern("c_sb_target") catch unreachable);
+            return rb_block_call(recv, mid, 0, null, null, Value.qnil.raw());
+        }
+    };
+
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    rb_define_method(rb_cObject, "c_sb_yield", @ptrCast(&Helper.checkAndYield), 0);
+    rb_define_method(rb_cObject, "c_sb_proc", @ptrCast(&Helper.captureProc), 0);
+    rb_define_method(rb_cObject, "c_sb_block_call", @ptrCast(&Helper.forwardBlockCall), 0);
+
+    const script =
+        \\class CapiSbBase
+        \\  def c_sb_super
+        \\    yield 40
+        \\  end
+        \\end
+        \\class CapiSbSub < CapiSbBase
+        \\  def c_sb_target
+        \\    yield 99
+        \\  end
+        \\end
+        \\CapiSbSub
+    ;
+    const sub_cls = try vm.evalString(mem, script);
+    rb_define_method(toC(vm.vm.rt, sub_cls), "c_sb_super", @ptrCast(&Helper.forwardSuper), 0);
+
+    const out = try vm.evalString(mem,
+        \\sub = CapiSbSub.new
+        \\a = sub.c_sb_yield
+        \\b = sub.c_sb_yield { |x| x * 2 }
+        \\p = sub.c_sb_proc { 77 }
+        \\GC.start
+        \\c = p.call
+        \\d = sub.c_sb_super { |x| x + 2 }
+        \\e = sub.c_sb_block_call { |x| x + 1 }
+        \\[a, b, c, d, e].inspect
+    );
+    try testing.expectEqualStrings("[false, 42, 77, 42, 100]", out.cast(RString).slice());
 }

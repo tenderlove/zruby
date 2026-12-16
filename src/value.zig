@@ -74,6 +74,18 @@ pub const Value = enum(u64) {
     pub const SYMBOL_TAG: u64 = 0x0c;
     pub const SYMBOL_MASK: u64 = 0xff;
 
+    /// Stack-resident block descriptor: a 16-byte aligned `*RBlock` inside
+    /// `ExecutionContext.block_stack` with bit 2 (`0x04`) set.
+    /// - Low 3 bits are `0b100`, so `isHeapObject()` is false (GC never traces it
+    ///   as a heap object; `ExecutionContext.scanRoots` walks live `StackBlock`s).
+    /// - Low 4 bits are `0x04` and `raw > qnil.raw()` (valid pointers are >= 0x1000),
+    ///   disjoint from `qfalse`/`qtrue`/`qnil` (`<= 0x24`), `Symbol` (`0x0c`),
+    ///   `qundef` (`0x1c`), Fixnum (`& 1`), and Flonum (`& 3 == 2`).
+    /// - `raw & ~STACK_BLOCK_TAG` recovers `*RBlock` branchlessly for both heap
+    ///   and stack blocks.
+    pub const STACK_BLOCK_TAG: u64 = 0x04;
+    pub const STACK_BLOCK_MASK: u64 = 0x0f;
+
     /// The byte whose repetition yields `qundef`. Use with
     /// `@memset(std.mem.sliceAsBytes(slice), Value.undef_fill_byte)`.
     pub const undef_fill_byte: u8 = 0x1c;
@@ -112,11 +124,32 @@ pub const Value = enum(u64) {
         return self.raw() & SYMBOL_MASK == SYMBOL_TAG;
     }
 
+    pub inline fn isStackBlock(self: Value) bool {
+        return (self.raw() & STACK_BLOCK_MASK) == STACK_BLOCK_TAG and self.raw() > Value.qnil.raw();
+    }
+
+    pub inline fn fromStackBlock(ptr: *align(16) anyopaque) Value {
+        const addr = @intFromPtr(ptr);
+        std.debug.assert((addr & STACK_BLOCK_MASK) == 0 and addr > Value.qnil.raw());
+        return fromRaw(addr | STACK_BLOCK_TAG);
+    }
+
+    pub inline fn isBlock(self: Value) bool {
+        return self.isStackBlock() or self.isLayout(.block);
+    }
+
+    /// Recover `*T` (`*RBlock` or `*StackBlock`) from either a heap or stack block
+    /// without branching.
+    pub inline fn blockPtr(self: Value, comptime T: type) *T {
+        std.debug.assert(self.isBlock());
+        return @ptrFromInt(self.raw() & ~STACK_BLOCK_TAG);
+    }
+
     /// One of the four special constants (nil / true / false / undef). Symbols
-    /// share the `SPECIAL_TAG` low-3-bits space, so they are excluded by their
-    /// distinct low byte.
+    /// and stack blocks share the `SPECIAL_TAG` low-3-bits space, so they are
+    /// excluded here.
     pub inline fn isSpecial(self: Value) bool {
-        return self.raw() & TAG_MASK == SPECIAL_TAG and !self.isSymbol();
+        return self.raw() & TAG_MASK == SPECIAL_TAG and !self.isSymbol() and !self.isStackBlock();
     }
 
     pub inline fn isHash(self: Value) bool {
@@ -179,6 +212,7 @@ pub const Value = enum(u64) {
         if (self.isNil()) return .nil;
         if (self.isTrue()) return .true_;
         if (self.isFalse()) return .false_;
+        if (self.isStackBlock()) return .block;
         if (!self.isHeapObject()) return null;
         return switch (self.header().bits.layout) {
             .bignum => .bignum,
@@ -854,4 +888,30 @@ test "atomOf classifies immediates, which have no Layout" {
     // `undef` is not a Ruby value and has no atom, so a guard on it fails
     // rather than passing by accident.
     try std.testing.expectEqual(null, Value.qundef.atomOf());
+}
+
+test "stack_block: value tag is disjoint from heap objects and all immediates" {
+    var dummy: [4]u64 align(16) = .{ 0, 0, 0, 0 };
+    const v = Value.fromStackBlock(&dummy);
+
+    try testing.expect(v.isStackBlock());
+    try testing.expect(v.isBlock());
+    try testing.expect(!v.isHeapObject());
+    try testing.expect(!v.isSpecial());
+    try testing.expect(v.isTruthy());
+    try testing.expect(!v.isFixnum());
+    try testing.expect(!v.isFlonum());
+    try testing.expect(!v.isSymbol());
+    try testing.expect(!v.isNil());
+    try testing.expect(!v.isLayout(.block));
+    try testing.expectEqual(Atom.block, v.atomOf());
+    try testing.expectEqual(@as(*[4]u64, &dummy), v.blockPtr([4]u64));
+    try testing.expect(v == v);
+    try testing.expect(v != Value.qnil);
+
+    // Special constants and symbols must never misclassify as stack blocks.
+    for ([_]Value{ Value.qfalse, Value.qtrue, Value.qnil, Value.qundef, Value.absent, Value.fromInt(0), Value.fromInt(4), Value.fromSymbolId(@enumFromInt(1)) }) |other| {
+        try testing.expect(!other.isStackBlock());
+        try testing.expect(!other.isBlock());
+    }
 }

@@ -794,11 +794,12 @@ const Lifter = struct {
                 args[1],
                 try self.child(x.child),
             ),
-            .makeblock => |x| try scope.pushMakeBlock(
+            .makeblock => |x| try scope.pushMakeBlockWithEscape(
                 args[0],
                 args[1],
                 args[2],
                 try self.child(x.child),
+                x.escaped,
             ),
 
             .mov, .ldrslot, .strslot, .ldrarg, .pushregs, .popregs => unreachable,
@@ -1639,4 +1640,19 @@ test "lifting preserves @frozen and @final locks on alias" {
         \\   alias fin orig
         \\ end
     , 0);
+}
+
+test "stack_block: lifting preserves escaped makeblock on lambdas" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const both = try expectRoundTripWithRegs(mem, vm,
+        \\ def f(x)
+        \\   ->(y) { x + y }
+        \\ end
+    , 0, lir.num_regs);
+    defer both.deinit(mem);
+
+    try testing.expect(both.sawInsn(.makeblock));
 }

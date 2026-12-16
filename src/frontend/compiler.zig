@@ -1221,7 +1221,7 @@ pub const Compiler = struct {
         const cur = try scope.readVariable(.ep, scope.currentBlock());
         const ep = try scope.pushEscapeEnv(cur);
         try scope.writeVariable(.ep, scope.currentBlock(), ep);
-        const blk = try scope.pushMakeBlock(self_op, cref, ep, post_cfg);
+        const blk = try scope.pushMakeBlockEscaped(self_op, cref, ep, post_cfg);
 
         const index = primitive.indexOf(&primitive.table, "rb_set_end_proc").?;
         _ = try scope.pushInvokeBuiltin(index, "rb_set_end_proc", &.{blk});
@@ -1242,7 +1242,7 @@ pub const Compiler = struct {
         const cur = try scope.readVariable(.ep, scope.currentBlock());
         const ep = try scope.pushEscapeEnv(cur);
         try scope.writeVariable(.ep, scope.currentBlock(), ep);
-        return try scope.pushMakeBlock(self_op, cref, ep, lambda_cfg);
+        return try scope.pushMakeBlockEscaped(self_op, cref, ep, lambda_cfg);
     }
 
     fn compileSuperNode(self: *Compiler, scope: *Scope, node: *const c.pm_super_node_t) !*Insn {

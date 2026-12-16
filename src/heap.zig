@@ -76,12 +76,14 @@ pub const Heap = struct {
     /// Store `value` into `slot` (a field of heap object `obj`), running the
     /// collector's write barrier
     pub fn writeRef(self: *Heap, obj: Value, slot: *Value, value: Value) void {
+        std.debug.assert(!value.isStackBlock());
         self.gc.writeRef(self, obj, slot, value);
     }
 
     /// `writeRef` for a slot other Ractors read without a lock: a release store,
     /// so whatever `value` points at is complete before a reader can see it.
     pub fn publishRef(self: *Heap, obj: Value, slot: *Value, value: Value) void {
+        std.debug.assert(!value.isStackBlock());
         self.gc.publishRef(self, obj, slot, value);
     }
 

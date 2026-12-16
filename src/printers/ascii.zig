@@ -439,6 +439,7 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
             try printOpnd(i.cref, w);
             try w.print(", ", .{});
             try printOpnd(i.ep, w);
+            if (i.escaped) try w.print(" escaped", .{});
         },
         .escape_env => |i| {
             try printOpnd(insn, w);

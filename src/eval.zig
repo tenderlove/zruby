@@ -59,7 +59,7 @@ pub fn frameBinding(rt: *Runtime, self_v: Value, fp: usize) Error!Value {
     const env = scope.holdRef(cf.env);
     const block = scope.holdRef(cf.block);
     try rt.vm.escapeChain(code.get());
-    if (block.get().isLayout(.block)) block.set(try rt.vm.reifyBlock(block.get()));
+    if (block.get().isBlock()) block.set(try rt.vm.reifyBlock(block.get()));
     return newBinding(rt, recv.get(), method_mod.codeCref(code.get()), block.get(), code.get(), env.get());
 }
 
@@ -99,11 +99,11 @@ fn scopeChain(rt: *Runtime, alloc: std.mem.Allocator, code_in: Value) Error!std.
             const name = rt.id2name(id);
             if (!Compiler.isNumberedParam(name)) try names.append(alloc, name);
         }
-        const is_block = c.isLayout(.block);
+        const is_block = c.isBlock();
         try outer.append(alloc, .{
             .locals = names.items,
             .kind = if (is_block)
-                (if (c.cast(RBlock).isLambda()) .lambda else .block)
+                (if (c.blockPtr(RBlock).isLambda()) .lambda else .block)
             else if (iseq.is_method) .method else .other,
             .name = try alloc.dupe(u8, rt.id2name(iseq.name)),
             .qualify_owner = iseq.qualify_owner,
@@ -195,6 +195,14 @@ fn evalBlock(rt: *Runtime, self_v: Value, src: Value, binding: Value, file: Valu
         try field(rt, binding, .env)
     else if (outer_code.get().isNil()) Value.qnil else caller.?.env);
 
+    // Materialize after rooting `outer_code` and `env`: `materializeBlock` allocates
+    // on the heap (which can move `outer_code`/`env`) and may escape `env`'s frame.
+    if (blk.get().isStackBlock()) {
+        blk.set(try rt.vm.materializeBlock(blk.get()));
+        if (outer_code.get().isStackBlock()) outer_code.set(rt.vm.resolveBlock(outer_code.get()));
+        if (!env.get().isNil() and !env.get().isHeapObject()) env.set(rt.vm.liveEnv(env.get()));
+    }
+
     switch (under) {
         .none => {},
         .instance => cref.set(try RCRef.forInstance(rt, recv.get(), cref.get())),
@@ -213,8 +221,8 @@ fn evalBlock(rt: *Runtime, self_v: Value, src: Value, binding: Value, file: Valu
     const b = scope.holdRef(try RBlock.init(rt, rt.cProc, iseq.get(), cref.get(), recv.get(), blk.get(), env.get()));
     const home = if (outer_code.get().isLayout(.method))
         outer_code.get()
-    else if (outer_code.get().isLayout(.block))
-        outer_code.get().cast(RBlock).home
+    else if (outer_code.get().isBlock())
+        outer_code.get().blockPtr(RBlock).home
     else
         Value.qnil;
     if (!home.isNil()) rt.heap.writeRef(b.get(), &b.get().cast(RBlock).home, home);
@@ -230,7 +238,7 @@ fn findLocal(rt: *Runtime, b: Value, name: SymbolId) Error!?Slot {
     while (!code.isNil()) {
         const iseq = method_mod.codeIseq(code).cast(RISeq);
         for (iseq.localIds(), 0..) |id, i| if (id == name) return .{ .env = env, .offset = i };
-        if (!code.isLayout(.block)) return null;
+        if (!code.isBlock()) return null;
         const next = rt.vm.outerLevel(code) orelse return null;
         code = next.code;
         env = next.env;
@@ -321,7 +329,7 @@ pub fn primitiveLocalVariables(rt: *Runtime, b_in: Value) Error!Value {
             }
             if (!seen) _ = try RArray.arrayPush(rt, ary.get(), sym);
         }
-        if (!code.get().isLayout(.block)) break;
+        if (!code.get().isBlock()) break;
         const next = rt.vm.outerLevel(code.get()) orelse break;
         code.set(next.code);
     }

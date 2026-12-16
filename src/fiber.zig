@@ -91,15 +91,18 @@ pub const FiberState = struct {
         var recursion_guard = self.ec.recursion_guard;
         var svars = self.ec.svars;
         var catch_tags = self.ec.catch_tags;
+        var block_stack = self.ec.block_stack;
         recursion_guard.clearRetainingCapacity();
         svars.clearRetainingCapacity();
         catch_tags.clearRetainingCapacity();
+        block_stack.reset();
         self.ec = .{
             .stack = self.value_stack,
             .cstack_limit = cstackLimit(self.cstack),
             .recursion_guard = recursion_guard,
             .svars = svars,
             .catch_tags = catch_tags,
+            .block_stack = block_stack,
         };
         @memset(std.mem.sliceAsBytes(&self.ec.regs), Value.undef_fill_byte);
         self.on_cpu = false;

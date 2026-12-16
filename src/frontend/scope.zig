@@ -558,12 +558,21 @@ pub const Scope = struct {
     }
 
     pub fn pushMakeBlock(self: *Scope, self_op: *Insn, cref: *Insn, ep: *Insn, func: *Function) !*Insn {
+        return try self.pushMakeBlockWithEscape(self_op, cref, ep, func, false);
+    }
+
+    pub fn pushMakeBlockEscaped(self: *Scope, self_op: *Insn, cref: *Insn, ep: *Insn, func: *Function) !*Insn {
+        return try self.pushMakeBlockWithEscape(self_op, cref, ep, func, true);
+    }
+
+    pub fn pushMakeBlockWithEscape(self: *Scope, self_op: *Insn, cref: *Insn, ep: *Insn, func: *Function, escaped: bool) !*Insn {
         try self.children.append(self.allocator, func);
         return try self.pushInsn(.{ .makeblock = .{
             .self = self_op,
             .cref = cref,
             .ep = ep,
             .func = func,
+            .escaped = escaped,
         } });
     }
 

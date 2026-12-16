@@ -177,7 +177,7 @@ pub const LirInsn = union(enum) {
     defclass: struct { cbase: Reg, cref: Reg, super: Reg, name: []const u8, child: u16 },
     defsclass: struct { recv: Reg, cref: Reg, child: u16 },
 
-    makeblock: struct { dst: Reg, self: Reg, cref: Reg, ep: Reg, child: u16 },
+    makeblock: struct { dst: Reg, self: Reg, cref: Reg, ep: Reg, child: u16, escaped: bool = false },
     escape_env: struct { dst: Reg, cur: Reg },
     escape_block: struct { dst: Reg, cur: Reg },
     checkblock: BlockOp,
@@ -1262,6 +1262,7 @@ const LirAssembler = struct {
                 .cref = try site.read(x.cref),
                 .ep = try site.read(x.ep),
                 .child = try self.childIndexOf(x.func),
+                .escaped = x.escaped,
             } }),
             .escape_env => |x| try self.append(mem, insn, .{ .escape_env = .{
                 .dst = site.write(insn),

@@ -968,15 +968,24 @@ pub fn primitiveSetEndProc(rt: *Runtime, blk: Value) Error!Value {
 /// `Primitive.rb_block_lambda(strict)`: the method's block as a lambda. A Proc
 /// passed with `&` raises when `strict`, and is returned as it is otherwise.
 pub fn primitiveBlockLambda(rt: *Runtime, strict: Value) Error!Value {
-    const blk = rt.vm.methodBlock();
-    if (!blk.isLayout(.block)) return rt.raiseWith(rt.eArgumentError, "tried to create Proc object without a block");
-    if (blk.cast(RBlock).isLambda()) return blk;
-    if (blk.cast(RBlock).isProc()) {
-        if (!strict.isTruthy()) return blk;
+    const raw_blk = rt.vm.methodBlock();
+    if (!raw_blk.isBlock()) return rt.raiseWith(rt.eArgumentError, "tried to create Proc object without a block");
+    const blk = rt.vm.resolveBlock(raw_blk);
+    const b = blk.blockPtr(RBlock);
+    if (b.isLambda()) {
+        std.debug.assert(!blk.isStackBlock());
+        return blk;
+    }
+    if (b.isProc()) {
+        if (!strict.isTruthy()) {
+            std.debug.assert(!blk.isStackBlock());
+            return blk;
+        }
         return rt.raiseWith(rt.eArgumentError, "the lambda method requires a literal block");
     }
     const reified = try rt.vm.reifyBlock(blk);
     reified.cast(RBlock).markLambda();
+    rt.vm.ec.block_stack.syncReifiedLambda(reified);
     return reified;
 }
 
@@ -1067,6 +1076,7 @@ pub const RBlock = struct {
     /// `class` is `Proc` so a block that escapes as a value dispatches `#call`;
     /// blocks that only serve `yield` never read it.
     pub fn init(rt: *Runtime, class: Value, iseq: Value, cref: Value, self_v: Value, block: Value, ep: Value) !Value {
+        std.debug.assert(!block.isStackBlock());
         const scope = rt.newScope();
         defer scope.release();
         const cls = scope.holdRef(class);
@@ -1246,20 +1256,20 @@ pub fn primitiveDefineMethod(rt: *Runtime, targetv: Value, name: Value, bodyv: V
 }
 
 /// A frame's method slot holds whichever code object is running — an `RMethod`
-/// for a method (or class body), an `RBlock` for a block. These two accessors
-/// are what the interpreter's frame-relative reads (`Views.reload`,
-/// `load_cref`) go through so neither caller carries the layout switch.
-/// `codeIseq` needs none: both keep their code at the same offset, so it is one
-/// load on every call and return.
-pub fn codeIseq(v: Value) Value {
-    std.debug.assert(v.header().bits.layout == .method or v.header().bits.layout == .block);
-    return v.cast(RBlock).iseq;
+/// for a method (or class body), or a heap/stack `RBlock` for a block. These
+/// accessors handle all three; `codeIseq` needs no branch because `RMethod` and
+/// `RBlock` keep `iseq` at the same offset and masking `STACK_BLOCK_TAG` turns
+/// both heap and stack blocks into `*RBlock`.
+pub inline fn codeIseq(v: Value) Value {
+    std.debug.assert(v.isLayout(.method) or v.isBlock());
+    return @as(*const RBlock, @ptrFromInt(v.raw() & ~Value.STACK_BLOCK_TAG)).iseq;
 }
 
 /// The env a code object captured when it was created: an `RBlock`'s `ep`, or the
 /// same ep carried on the def of a `define_method` body, whose frame is a method
 /// frame but whose locals still nest inside the block's creator.
 pub fn codeEp(v: Value) Value {
+    if (v.isStackBlock()) return v.blockPtr(RBlock).ep;
     return switch (v.header().bits.layout) {
         .method => v.cast(RMethod).body().ep,
         .block => v.cast(RBlock).ep,
@@ -1268,6 +1278,7 @@ pub fn codeEp(v: Value) Value {
 }
 
 pub fn codeCref(v: Value) Value {
+    if (v.isStackBlock()) return v.blockPtr(RBlock).cref;
     return switch (v.header().bits.layout) {
         .method => v.cast(RMethod).body().cref,
         .block => v.cast(RBlock).cref,
@@ -1277,8 +1288,8 @@ pub fn codeCref(v: Value) Value {
 
 pub fn codeBacktraceOwner(v: Value) Value {
     if (v.isLayout(.method)) return v.cast(RMethod).backtraceOwner();
-    if (v.isLayout(.block)) {
-        const home = v.cast(RBlock).home;
+    if (v.isBlock()) {
+        const home = v.blockPtr(RBlock).home;
         if (home.isLayout(.method)) return home.cast(RMethod).backtraceOwner();
     }
     return Value.qnil;

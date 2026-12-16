@@ -334,6 +334,7 @@ pub const Instruction = union(InstructionName) {
         cref: *Insn,
         ep: *Insn, // The env this block captures
         func: *Function,
+        escaped: bool = false,
     },
 
     escape_env: struct {

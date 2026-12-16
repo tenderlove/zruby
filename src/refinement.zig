@@ -172,8 +172,8 @@ fn addActivatedRefinement(rt: *Runtime, activated: Value, target: Value, ref_mod
 }
 
 fn modRefine(rt: *Runtime, self: Value, target_arg: Value) Error!Value {
-    const blk = rt.vm.ec.passed_block;
-    if (!blk.isLayout(.block)) {
+    const raw_blk = rt.vm.ec.passed_block;
+    if (!raw_blk.isBlock()) {
         return rt.raiseWith(rt.eArgumentError, "no block given");
     }
     try ensureClassOrModule(rt, target_arg);
@@ -184,7 +184,7 @@ fn modRefine(rt: *Runtime, self: Value, target_arg: Value) Error!Value {
     defer scope.release();
     const mod = scope.hold(RClass, self);
     const target = scope.holdRef(target_arg);
-    const b = scope.holdRef(blk);
+    const b = scope.holdRef(try rt.vm.materializeBlock(raw_blk));
 
     if (!mod.ptr().refinements.isHeapObject()) {
         const h = try IdentityHash.init(rt, 8, Value.absent);
@@ -280,8 +280,15 @@ fn replaceCallerFrameCref(rt: *Runtime, caller_fp: usize, new_cref: Value) void 
     if (code.isLayout(.method)) {
         const def_v = code.cast(RMethod).def;
         rt.heap.writeRef(def_v, &code.cast(RMethod).body().cref, new_cref);
+    } else if (code.isStackBlock()) {
+        const sb = code.blockPtr(@import("backends/vm/interpreter.zig").StackBlock);
+        sb.block.cref = new_cref;
+        if (sb.reified.isLayout(.block)) {
+            rt.heap.writeRef(sb.reified, &sb.reified.cast(RBlock).cref, new_cref);
+        }
     } else if (code.isLayout(.block)) {
         rt.heap.writeRef(code, &code.cast(RBlock).cref, new_cref);
+        rt.vm.ec.block_stack.syncReifiedCref(code, new_cref);
     }
 }
 

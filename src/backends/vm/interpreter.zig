@@ -134,6 +134,190 @@ const handle = @import("../../handle.zig");
 const bridge = @import("../../capi/bridge.zig");
 const HandleSlot = @import("../../capi/handle_pool.zig").HandleSlot;
 
+pub const StackBlock = struct {
+    /// Identical prefix to heap `RBlock` and 16-byte aligned so
+    /// `Value.fromStackBlock(&sb.block)` tags bit 2 (`0x04`) and `raw & ~0x04`
+    /// recovers `*RBlock` branchlessly for both heap and stack blocks.
+    block: RBlock align(16),
+    /// Creator frame's `fp`. Entries with `owner_fp >= sp` belong to returned
+    /// or unwound frames and are trimmed automatically.
+    owner_fp: usize,
+    /// Cached heap `RBlock` once materialized via `materializeBlock`/`reifyBlock`,
+    /// or `.qnil`.
+    reified: Value,
+
+    comptime {
+        std.debug.assert(@offsetOf(StackBlock, "block") == 0);
+        std.debug.assert(@alignOf(StackBlock) >= 16);
+    }
+};
+
+pub const BlockChunk = struct {
+    prev: ?*BlockChunk = null,
+    next: ?*BlockChunk = null,
+    slots: [chunk_cap]StackBlock align(16) = undefined,
+
+    pub const chunk_cap = 32;
+};
+
+/// Per-`ExecutionContext` linked-chunk stack of non-escaping `StackBlock`s.
+/// Chunk addresses never move while live, so tagged pointers (`Value.fromStackBlock`)
+/// remain stable across nested calls, fibers, and `SIGPROF` sampling.
+pub const BlockStack = struct {
+    head: ?*BlockChunk = null,
+    cur: ?*BlockChunk = null,
+    cur_len: usize = 0,
+    /// `top.owner_fp + 1` when non-empty, or `0` when empty. Lets frame returns
+    /// skip trimming in one comparison without touching chunk memory.
+    top_fp_plus1: usize = 0,
+
+    pub fn deinit(self: *BlockStack, mem: std.mem.Allocator) void {
+        var chunk = self.head;
+        while (chunk) |c| {
+            const next = c.next;
+            mem.destroy(c);
+            chunk = next;
+        }
+        self.* = .{};
+    }
+
+    pub fn reset(self: *BlockStack) void {
+        self.cur = self.head;
+        self.cur_len = 0;
+        self.top_fp_plus1 = 0;
+    }
+
+    inline fn updateTopFp(self: *BlockStack) void {
+        if (self.cur) |c| {
+            if (self.cur_len > 0) {
+                self.top_fp_plus1 = c.slots[self.cur_len - 1].owner_fp + 1;
+                return;
+            }
+            std.debug.assert(c.prev == null);
+        }
+        self.top_fp_plus1 = 0;
+    }
+
+    pub noinline fn trim(self: *BlockStack, min_fp: usize) void {
+        if (self.top_fp_plus1 <= min_fp) return;
+        var c = self.cur orelse return;
+        while (true) {
+            while (self.cur_len > 0 and c.slots[self.cur_len - 1].owner_fp >= min_fp) {
+                self.cur_len -= 1;
+            }
+            if (self.cur_len > 0) break;
+            if (c.prev) |p| {
+                c = p;
+                self.cur = p;
+                self.cur_len = BlockChunk.chunk_cap;
+            } else {
+                break;
+            }
+        }
+        self.updateTopFp();
+    }
+
+    pub fn alloc(self: *BlockStack, mem: std.mem.Allocator, owner_fp: usize, iseq: Value) !*StackBlock {
+        if (self.top_fp_plus1 > owner_fp + 1) {
+            self.trim(owner_fp + 1);
+        }
+        if (self.top_fp_plus1 == owner_fp + 1) {
+            var c = self.cur.?;
+            var i = self.cur_len;
+            search: while (true) {
+                while (i > 0) {
+                    i -= 1;
+                    const slot = &c.slots[i];
+                    if (slot.owner_fp < owner_fp) break :search;
+                    if (slot.block.iseq == iseq) return slot;
+                }
+                if (c.prev) |p| {
+                    if (p.slots[BlockChunk.chunk_cap - 1].owner_fp == owner_fp) {
+                        c = p;
+                        i = BlockChunk.chunk_cap;
+                        continue;
+                    }
+                }
+                break;
+            }
+        }
+        var c = self.cur orelse blk: {
+            const fresh = try mem.create(BlockChunk);
+            fresh.* = .{};
+            self.head = fresh;
+            self.cur = fresh;
+            self.cur_len = 0;
+            break :blk fresh;
+        };
+        if (self.cur_len == BlockChunk.chunk_cap) {
+            const next = c.next orelse blk: {
+                const fresh = try mem.create(BlockChunk);
+                fresh.* = .{ .prev = c };
+                c.next = fresh;
+                break :blk fresh;
+            };
+            c = next;
+            self.cur = next;
+            self.cur_len = 0;
+        }
+        const slot = &c.slots[self.cur_len];
+        self.cur_len += 1;
+        self.top_fp_plus1 = owner_fp + 1;
+        return slot;
+    }
+
+    pub fn syncReifiedCref(self: *BlockStack, reified: Value, new_cref: Value) void {
+        const cur = self.cur orelse return;
+        var chunk = self.head;
+        while (chunk) |c| {
+            const n = if (c == cur) self.cur_len else BlockChunk.chunk_cap;
+            for (c.slots[0..n]) |*sb| {
+                if (sb.reified == reified) sb.block.cref = new_cref;
+            }
+            if (c == cur) break;
+            chunk = c.next;
+        }
+    }
+
+    pub fn syncReifiedLambda(self: *BlockStack, reified: Value) void {
+        const cur = self.cur orelse return;
+        var chunk = self.head;
+        while (chunk) |c| {
+            const n = if (c == cur) self.cur_len else BlockChunk.chunk_cap;
+            for (c.slots[0..n]) |*sb| {
+                if (sb.reified == reified) sb.block.markLambda();
+            }
+            if (c == cur) break;
+            chunk = c.next;
+        }
+    }
+
+    pub fn scanRoots(self: *BlockStack, ctx: anytype, comptime visit: fn (@TypeOf(ctx), *Value) void) void {
+        const cur = self.cur orelse return;
+        var chunk = self.head;
+        while (chunk) |c| {
+            const n = if (c == cur) self.cur_len else BlockChunk.chunk_cap;
+            for (c.slots[0..n]) |*sb| {
+                inline for (.{
+                    &sb.block.header.class,
+                    &sb.block.fields,
+                    &sb.block.iseq,
+                    &sb.block.cref,
+                    &sb.block.self,
+                    &sb.block.block,
+                    &sb.block.ep,
+                    &sb.block.home,
+                    &sb.reified,
+                }) |slot| {
+                    if (slot.isHeapObject()) visit(ctx, slot);
+                }
+            }
+            if (c == cur) break;
+            chunk = c.next;
+        }
+    }
+};
+
 pub const ExecutionContext = struct {
     regs: [lir.total_regs]Value = undefined,
     stack: []Value,
@@ -154,6 +338,7 @@ pub const ExecutionContext = struct {
     /// reached from outside, the module that defines it, which the default one names.
     private_const_ref: Value = .qnil,
     handle_stack: HandleStack = .{},
+    block_stack: BlockStack = .{},
     recursion_guard: std.ArrayList(RecursionEntry) = .empty,
     /// `$~` for the frames that have set it, by frame pointer, lowest first. Only an
     /// entry whose frame has `FrameCall.flags.has_svar` is live: an entry above the
@@ -203,6 +388,7 @@ pub const ExecutionContext = struct {
     pub const Svar = struct { fp: usize, backref: Value };
 
     pub fn deinit(self: *ExecutionContext, mem: std.mem.Allocator) void {
+        self.block_stack.deinit(mem);
         self.recursion_guard.deinit(mem);
         self.svars.deinit(mem);
         self.catch_tags.deinit(mem);
@@ -226,6 +412,8 @@ pub const ExecutionContext = struct {
         for (hs.handles[0..hs.len]) |*slot| {
             if (slot.isHeapObject()) visit(ctx, slot);
         }
+        self.block_stack.trim(self.sp);
+        self.block_stack.scanRoots(ctx, visit);
         self.trimSvars();
         for (self.svars.items) |*e| {
             if (e.backref.isHeapObject()) visit(ctx, &e.backref);
@@ -392,6 +580,7 @@ pub fn resolveBacktrace(alloc: std.mem.Allocator, ec: *const ExecutionContext, s
 /// What runs in a frame whose `frame_method` slot holds `code`; null for anything a
 /// frame cannot hold.
 pub fn frameKind(code: Value) ?FrameKind {
+    if (code.isStackBlock()) return .ruby;
     if (!code.isHeapObject()) return null;
     return switch (code.header().bits.layout) {
         .block => .ruby,
@@ -555,8 +744,8 @@ pub const VM = struct {
     /// `frame_env` slot, reading through that slot turns a stale stack base into the
     /// live heap env. A frame that never escaped stores its own base there, so this is
     /// the identity for it and no caller needs to know which case it is in.
-    inline fn liveEnv(self: *VM, ep: Value) Value {
-        if (ep.isHeapObject()) return ep;
+    pub inline fn liveEnv(self: *VM, ep: Value) Value {
+        if (!ep.isFixnum()) return ep;
         return self.ec.stack[@as(usize, @intCast(ep.toInt())) - frame_header_len + frame_env];
     }
 
@@ -564,12 +753,38 @@ pub const VM = struct {
         const existing = self.ec.stack[frame_fp + frame_env];
         if (existing.isHeapObject()) return existing;
 
+        // Materialize any stack blocks in the frame header before copying to
+        // the heap `ArrayBuffer`, so no heap object ever holds a StackBlock.
+        if (self.ec.stack[frame_fp + frame_method].isStackBlock()) {
+            const reified = try self.materializeBlock(self.ec.stack[frame_fp + frame_method]);
+            self.ec.stack[frame_fp + frame_method] = reified;
+        }
+        if (self.ec.stack[frame_fp + frame_block].isStackBlock()) {
+            const reified = try self.materializeBlock(self.ec.stack[frame_fp + frame_block]);
+            self.ec.stack[frame_fp + frame_block] = reified;
+        }
+        if (self.ec.stack[frame_fp + frame_env].isHeapObject()) {
+            return self.ec.stack[frame_fp + frame_env];
+        }
+
         const len: usize = frame_header_len + @as(usize, frameSlots(self.ec.stack[frame_fp + frame_method]));
         const buf = try ArrayBuffer.init(self.rt, len);
         buf.cast(ArrayBuffer).len = len;
 
         const slots = buf.cast(ArrayBuffer).slice();
-        for (0..len) |i| self.rt.heap.writeRef(buf, &slots[i], self.ec.stack[frame_fp + i]);
+        for (0..len) |i| {
+            const val = self.ec.stack[frame_fp + i];
+            // Spill slots past `env_size` are only read from `ec.stack` by
+            // `ldrslot`, never from the heap `ArrayBuffer`. Omit any
+            // `StackBlock` in a spill slot (e.g. `.fwd_block` across a rescue)
+            // so no heap object ever holds a `StackBlock` pointer.
+            if (val.isStackBlock()) {
+                std.debug.assert(i >= frame_header_len);
+                self.rt.heap.writeRef(buf, &slots[i], Value.qnil);
+            } else {
+                self.rt.heap.writeRef(buf, &slots[i], val);
+            }
+        }
         // The copy's own env handle named the stack base it was copied from; point it at
         // itself so the copy is self-consistent if anything resolves depth 0 through it.
         self.rt.heap.writeRef(buf, &slots[frame_env], buf);
@@ -596,7 +811,7 @@ pub const VM = struct {
         var f = from_fp;
         while (f > target) {
             const running = self.ec.stack[f + frame_method];
-            if (running.isLayout(.block) and running.cast(RBlock).isLambda() and
+            if (running.isBlock() and running.blockPtr(RBlock).isLambda() and
                 self.homeFrame(running, from_fp) == target) return true;
             f = @intCast(self.ec.stack[f + frame_prev_fp].toInt());
         }
@@ -609,8 +824,8 @@ pub const VM = struct {
     fn svarFrame(self: *VM, fp: usize) usize {
         var cur_fp = fp;
         var code = self.ec.stack[fp + frame_method];
-        while (code.isLayout(.block)) {
-            const ep = code.cast(RBlock).ep;
+        while (code.isBlock()) {
+            const ep = code.blockPtr(RBlock).ep;
             const base = if (ep.isFixnum()) @as(usize, @intCast(ep.toInt())) else self.liveEnvBase(ep, cur_fp) orelse break;
             cur_fp = base - frame_header_len;
             code = self.ec.stack[cur_fp + frame_method];
@@ -675,21 +890,24 @@ pub const VM = struct {
     /// The frame a block's outermost level runs in, if it is still running.
     fn homeFrame(self: *VM, blk: Value, from_fp: usize) ?usize {
         var code = blk;
-        while (code.isLayout(.block)) {
-            const ep = code.cast(RBlock).ep;
+        while (code.isBlock()) {
+            const ep = code.blockPtr(RBlock).ep;
             const base = if (ep.isFixnum()) @as(usize, @intCast(ep.toInt())) else self.liveEnvBase(ep, from_fp) orelse return null;
             code = self.ec.stack[base - frame_header_len + frame_method];
-            if (!code.isLayout(.block)) return base - frame_header_len;
+            if (!code.isBlock()) return base - frame_header_len;
         }
         return null;
     }
 
-    /// The frame a `break` in `blk`, running at `from_fp`, leaves: the call its
-    /// creator passed it to, provided both are still running.
+    inline fn codeIsBlock(code: Value) bool {
+        std.debug.assert(code.isBlock() or code.isLayout(.method));
+        return (code.raw() & Value.STACK_BLOCK_TAG) != 0 or code.header().bits.layout == .block;
+    }
+
     /// The block `yield` means in the frame at `fp`.
     fn yieldBlock(self: *VM, fp: usize) Value {
         const code = self.ec.stack[fp + frame_method];
-        if (code.isLayout(.block)) return code.cast(RBlock).block;
+        if (codeIsBlock(code)) return code.blockPtr(RBlock).block;
         if (self.frameCall(fp).flags.bmethod) return code.cast(RMethod).body().block;
         return self.ec.stack[fp + frame_block];
     }
@@ -699,12 +917,12 @@ pub const VM = struct {
     }
 
     /// `instance_exec` and `Proc.new` run a copy of the block they were passed.
-    fn sameBlock(passed: Value, running: Value) bool {
+    fn sameBlock(self: *VM, passed: Value, running: Value) bool {
         if (passed == running) return true;
-        if (!passed.isLayout(.block) or !running.isLayout(.block)) return false;
-        const a = passed.cast(RBlock);
-        const b = running.cast(RBlock);
-        return a.iseq == b.iseq and a.ep == b.ep;
+        if (!passed.isBlock() or !running.isBlock()) return false;
+        const a = passed.blockPtr(RBlock);
+        const b = running.blockPtr(RBlock);
+        return a.iseq == b.iseq and self.liveEnv(a.ep) == self.liveEnv(b.ep);
     }
 
     fn breakTarget(self: *VM, from_fp: usize, blk: Value) ?usize {
@@ -718,7 +936,7 @@ pub const VM = struct {
             const p: usize = @intCast(prev.toInt());
             // The block is gone from the frame that took it once that call returned,
             // even if the slots have been reused since.
-            if (p == creator) return if (sameBlock(self.ec.stack[f + frame_block], blk)) f else null;
+            if (p == creator) return if (self.sameBlock(self.ec.stack[f + frame_block], blk)) f else null;
             if (p < creator) return null;
             f = p;
         }
@@ -814,13 +1032,14 @@ pub const VM = struct {
         // themselves stay, and are where every value the pad reads lives.
         at.sp.* = at.base.* + frameSlots(self.ec.stack[landing.fp + frame_method]);
         self.ec.sp = at.sp.*;
+        if (self.ec.block_stack.top_fp_plus1 > self.ec.sp) self.ec.block_stack.trim(self.ec.sp);
         self.ec.fp = landing.fp;
         at.v.method = &self.ec.stack[landing.fp + frame_method];
         at.v.reload();
     }
 
     /// Push a Ruby frame at `at.sp.*` and switch the dispatch loop's cursor into it.
-    inline fn enterFrame(self: *VM, fc: FrameCall, method: Value, blk: Value, at: Cursor) RtError!void {
+    inline fn enterFrame(self: *VM, comptime is_block: bool, fc: FrameCall, method: Value, blk: Value, at: Cursor) RtError!void {
         const sp = at.sp.*;
         if (sp + frame_header_len > self.ec.stack.len) {
             self.ec.sp = sp;
@@ -831,7 +1050,7 @@ pub const VM = struct {
         self.ec.stack[sp + frame_method] = method;
         self.ec.stack[sp + frame_block] = blk;
         self.ec.stack[sp + frame_env] = Value.fromInt(@intCast(sp + frame_header_len));
-        self.ec.stack[sp + frame_self] = if (method.isLayout(.block)) method.cast(RBlock).self else self.ec.regs[lir.arg(0)];
+        self.ec.stack[sp + frame_self] = if (is_block) method.blockPtr(RBlock).self else self.ec.regs[lir.arg(0)];
         at.fp.* = sp;
         at.sp.* = sp + frame_header_len;
         at.base.* = sp + frame_header_len;
@@ -845,6 +1064,7 @@ pub const VM = struct {
     /// `leave`'s steps for a frame other than the running one: resume its caller after
     /// the call that pushed it, with `result` as that call's value.
     inline fn leaveFrame(self: *VM, done: usize, result: Value, at: Cursor) void {
+        if (self.ec.block_stack.top_fp_plus1 > done) self.ec.block_stack.trim(done);
         const fp: usize = @intCast(self.ec.stack[done + frame_prev_fp].toInt());
         const fc = self.frameCall(done);
         at.fp.* = fp;
@@ -1951,6 +2171,7 @@ pub const VM = struct {
         const entry_sp = self.ec.sp;
         const entry_fp = self.ec.fp;
         defer {
+            if (self.ec.block_stack.top_fp_plus1 > entry_sp) self.ec.block_stack.trim(entry_sp);
             self.ec.sp = entry_sp;
             self.ec.fp = entry_fp;
         }
@@ -2050,16 +2271,137 @@ pub const VM = struct {
         return self.ec.stack[method_fp + frame_block];
     }
 
+    /// If `blk` is a `StackBlock` that was already materialized onto the heap,
+    /// return its cached heap `RBlock`; otherwise return `blk` unchanged.
+    pub fn resolveBlock(_: *const VM, blk: Value) Value {
+        if (blk.isStackBlock()) {
+            const sb = blk.blockPtr(StackBlock);
+            if (sb.reified.isLayout(.block)) return sb.reified;
+        }
+        return blk;
+    }
+
+    /// Materialize a `StackBlock` as a heap `RBlock` and escape its envs (without
+    /// setting `proc = 1`, so `lambda` still treats it as a literal block until
+    /// `reifyBlock` runs). Already-heap `RBlock`s pass through unchanged.
+    pub fn materializeBlock(self: *VM, blk_in: Value) RtError!Value {
+        if (!blk_in.isStackBlock()) return blk_in;
+        const sb = blk_in.blockPtr(StackBlock);
+        if (sb.reified.isLayout(.block)) return sb.reified;
+
+        if (sb.block.block.isStackBlock()) {
+            @branchHint(.unlikely);
+            sb.block.block = try self.materializeBlock(sb.block.block);
+        }
+        // `sb.block` fields are GC-rooted by `BlockStack.scanRoots` and `sb`'s
+        // chunk address never moves, so allocating directly avoids a temporary
+        // handle scope and copies the pre-built `RBlock` header and fields in one go.
+        const words = try self.rt.heap.allocCell(@sizeOf(RBlock));
+        const b: *RBlock = @ptrCast(words.ptr);
+        b.* = sb.block;
+        sb.reified = Value.fromHeapPtr(b);
+        errdefer sb.reified = .qnil;
+
+        const ep = sb.block.ep;
+        const needs_escape = (!ep.isNil() and (!ep.isHeapObject() or ep.cast(ArrayBuffer).slice()[frame_method].isBlock())) or
+            sb.block.block.isBlock();
+        if (needs_escape) {
+            try self.escapeBlockEnvs(sb.reified);
+            // Keep the StackBlock's `ep` in sync with the escaped heap env so
+            // `sameBlock` and `breakTarget` see the live env through either handle.
+            sb.block.ep = sb.reified.cast(RBlock).ep;
+        }
+        return sb.reified;
+    }
+
     /// A block becoming a value, which it is the first moment it can outlive the
     /// frame that created it, so its env moves off the stack. A fixnum `ep` is that
     /// frame's stack base; an escaped (heap) or env-less (nil) one has nothing to do.
     pub fn reifyBlock(self: *VM, blk_in: Value) RtError!Value {
+        if (blk_in.isStackBlock()) {
+            const blk = try self.materializeBlock(blk_in);
+            blk.cast(RBlock).markProc();
+            return blk;
+        }
         const scope = self.rt.newScope();
         defer scope.release();
         const blk = scope.holdRef(blk_in);
         try self.escapeBlockEnvs(blk.get());
         blk.get().cast(RBlock).markProc();
         return blk.get();
+    }
+
+    noinline fn makeStackBlockSlow(
+        self: *VM,
+        fp: usize,
+        iseq_val: Value,
+        cref: Value,
+        self_v: Value,
+        ep: Value,
+    ) RtError!Value {
+        const sb = try self.ec.block_stack.alloc(self.rt.mem, fp, iseq_val);
+        var fc = self.frameCall(fp);
+        if (!fc.flags.has_stack_block) {
+            fc.flags.has_stack_block = true;
+            self.ec.stack[fp + frame_ret_pc] = fc.toValue();
+        }
+        const maker = self.ec.stack[fp + frame_method];
+        const home = if (maker.isLayout(.method)) maker else if (maker.isBlock()) maker.blockPtr(RBlock).home else Value.qnil;
+        sb.* = .{
+            .block = .{
+                .header = .{
+                    .bits = .{
+                        .layout = .block,
+                        .payload = .{ .block = .{ .lambda = @intFromBool(iseq_val.cast(RISeq).arity.lambda) } },
+                    },
+                    .class = self.rt.cProc,
+                },
+                .iseq = iseq_val,
+                .cref = cref,
+                .self = self_v,
+                .block = self.yieldBlock(fp),
+                .ep = ep,
+                .home = home,
+            },
+            .owner_fp = fp,
+            .reified = .qnil,
+        };
+        return Value.fromStackBlock(&sb.block);
+    }
+
+    noinline fn makeHeapBlock(self: *VM, fp: usize, x: MakeBlock) RtError!Value {
+        const cap0 = self.yieldBlock(fp);
+        if (cap0.isStackBlock()) {
+            @branchHint(.unlikely);
+            _ = try self.materializeBlock(cap0);
+        }
+        // All operands live in GC-rooted `ec.regs`, `ec.stack`, `BlockStack`,
+        // or `rt.cProc`, so we can allocate directly without a temporary HandleScope
+        // and re-read everything fresh after `allocCell`.
+        const words = try self.rt.heap.allocCell(@sizeOf(RBlock));
+        const maker = self.ec.stack[fp + frame_method];
+        const iseq_val = method_mod.codeIseq(maker).cast(RISeq).childSlice()[x.child];
+        const cap_blk = self.resolveBlock(self.yieldBlock(fp));
+        std.debug.assert(!cap_blk.isStackBlock());
+        const ep = self.liveEnv(self.ec.regs[x.ep]);
+        const home = if (maker.isLayout(.method)) maker else if (maker.isBlock()) maker.blockPtr(RBlock).home else Value.qnil;
+        const b: *RBlock = @ptrCast(words.ptr);
+        b.* = .{
+            .header = .{
+                .bits = .{
+                    .layout = .block,
+                    .payload = .{ .block = .{ .lambda = @intFromBool(iseq_val.cast(RISeq).arity.lambda) } },
+                },
+                .class = self.rt.cProc,
+            },
+            .iseq = iseq_val,
+            .cref = self.ec.regs[x.cref],
+            .self = self.ec.regs[x.self],
+            .block = cap_blk,
+            .ep = ep,
+            .home = home,
+        };
+        return Value.fromHeapPtr(b);
     }
 
     /// A block that outlives its frame takes every env it reaches with it: the outer
@@ -2071,7 +2413,12 @@ pub const VM = struct {
         try self.escapeChain(blk.get());
         while (blk.get().isLayout(.block)) {
             const yielded = blk.get().cast(RBlock).block;
-            if (yielded.isLayout(.block)) try self.escapeBlockEnvs(yielded);
+            if (yielded.isStackBlock()) {
+                const mat = try self.materializeBlock(yielded);
+                self.rt.heap.writeRef(blk.get(), &blk.get().cast(RBlock).block, mat);
+            } else if (yielded.isLayout(.block)) {
+                try self.escapeBlockEnvs(yielded);
+            }
             const next = self.outerLevel(blk.get()) orelse return;
             blk.set(next.code);
         }
@@ -2095,7 +2442,7 @@ pub const VM = struct {
         if (prev.isNil()) return .qnil;
         const caller_fp = self.rubyFrameAt(@intCast(prev.toInt())) orelse return .qnil;
         var running = self.ec.stack[caller_fp + frame_method];
-        if (running.isLayout(.block)) running = running.cast(RBlock).home;
+        if (running.isBlock()) running = running.blockPtr(RBlock).home;
         if (!running.isLayout(.method)) return .qnil;
         const m = running.cast(RMethod);
         const id = if (callee) m.name else m.body().original_id;
@@ -2188,11 +2535,15 @@ pub const VM = struct {
         const scope = self.rt.newScope();
         defer scope.release();
         const code = scope.holdRef(code_in);
-        while (code.get().isLayout(.block)) {
-            const ep = code.get().cast(RBlock).ep;
+        while (code.get().isBlock()) {
+            const ep = code.get().blockPtr(RBlock).ep;
             if (ep.isFixnum()) {
                 const buf = try self.escapeFrame(@as(usize, @intCast(ep.toInt())) - frame_header_len);
-                self.rt.heap.writeRef(code.get(), &code.get().cast(RBlock).ep, buf);
+                if (code.get().isStackBlock()) {
+                    code.get().blockPtr(RBlock).ep = buf;
+                } else {
+                    self.rt.heap.writeRef(code.get(), &code.get().cast(RBlock).ep, buf);
+                }
             } else if (!ep.isHeapObject()) return;
             const next = self.outerLevel(code.get()) orelse return;
             code.set(next.code);
@@ -2206,7 +2557,7 @@ pub const VM = struct {
         // A block frame carries an `RBlock` here, and the `invokeblock` that pushed it
         // names no call site, so there is no `Call` word to decode at `ret_pc - 1`.
         // Synthesize one from the header: the width that landed, forwarding nothing.
-        if (self.ec.stack[fp + frame_method].isLayout(.block)) {
+        if (self.ec.stack[fp + frame_method].isBlock()) {
             return (CallInfo{
                 .name = @fromBackingInt(@intCast(0)),
                 .argc = @intCast(self.frameCall(fp).argc),
@@ -2929,7 +3280,7 @@ pub const VM = struct {
                         pc += 1;
                         continue :vm v.step(publish, pc);
                     }
-                    self.enterFrame(.{ .pc = @intCast(pc + 1), .argc = info.argc }, target, .qnil, cursor) catch |err| {
+                    self.enterFrame(false, .{ .pc = @intCast(pc + 1), .argc = info.argc }, target, .qnil, cursor) catch |err| {
                         try self.intoHandler(err, cursor, entry_sp);
                         continue :vm v.step(publish, pc);
                     };
@@ -2947,7 +3298,7 @@ pub const VM = struct {
                     break :static m;
                 } else if (info.flags.is_super) sup: {
                     var running = self.ec.stack[fp + frame_method];
-                    if (running.isLayout(.block)) running = running.cast(RBlock).home;
+                    if (running.isBlock()) running = running.blockPtr(RBlock).home;
                     if (!running.isLayout(.method)) {
                         const err = self.rt.raiseSuperOutsideMethod();
                         try self.intoHandler(err, cursor, entry_sp);
@@ -3095,7 +3446,7 @@ pub const VM = struct {
                             continue :vm v.step(publish, pc);
                         }
                         const passed_blk = if (info.flags.has_block) regs[lir.blk_transfer] else .qnil;
-                        self.enterFrame(.{ .pc = @intCast(pc + 1), .argc = info.argc }, blk, passed_blk, cursor) catch |err| {
+                        self.enterFrame(true, .{ .pc = @intCast(pc + 1), .argc = info.argc }, blk, passed_blk, cursor) catch |err| {
                             try self.intoHandler(err, cursor, entry_sp);
                             continue :vm v.step(publish, pc);
                         };
@@ -3374,7 +3725,7 @@ pub const VM = struct {
                             },
                             .callee_overflow = bound.calleeOverflow(),
                         };
-                        self.enterFrame(fc, blk, passed_blk, cursor) catch |err| {
+                        self.enterFrame(true, fc, blk, passed_blk, cursor) catch |err| {
                             try self.intoHandler(err, cursor, entry_sp);
                             continue :vm v.step(publish, pc);
                         };
@@ -3399,7 +3750,7 @@ pub const VM = struct {
                             },
                             .callee_overflow = @intCast(@min(callee_overflow, 255)),
                         };
-                        self.enterFrame(fc, target, passed_blk, cursor) catch |err| {
+                        self.enterFrame(false, fc, target, passed_blk, cursor) catch |err| {
                             try self.intoHandler(err, cursor, entry_sp);
                             continue :vm v.step(publish, pc);
                         };
@@ -3519,7 +3870,7 @@ pub const VM = struct {
                     continue :vm v.step(publish, pc);
                 };
 
-                self.enterFrame(.{ .pc = @intCast(pc + 1) }, mv, .qnil, cursor) catch |err| {
+                self.enterFrame(false, .{ .pc = @intCast(pc + 1) }, mv, .qnil, cursor) catch |err| {
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.step(publish, pc);
                 };
@@ -3544,7 +3895,7 @@ pub const VM = struct {
                     continue :vm v.step(publish, pc);
                 };
 
-                self.enterFrame(.{ .pc = @intCast(pc + 1) }, mv, .qnil, cursor) catch |err| {
+                self.enterFrame(false, .{ .pc = @intCast(pc + 1) }, mv, .qnil, cursor) catch |err| {
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.step(publish, pc);
                 };
@@ -3567,7 +3918,7 @@ pub const VM = struct {
                     continue :vm v.step(publish, pc);
                 };
 
-                self.enterFrame(.{ .pc = @intCast(pc + 1) }, mv, .qnil, cursor) catch |err| {
+                self.enterFrame(false, .{ .pc = @intCast(pc + 1) }, mv, .qnil, cursor) catch |err| {
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.step(publish, pc);
                 };
@@ -3577,23 +3928,31 @@ pub const VM = struct {
             },
             .makeblock => {
                 const x: MakeBlock = @bitCast(v.words[pc]);
+                if (x.escaped == 0) {
+                    const iseq_val = v.iseq.childSlice()[x.child];
+                    const bs = &self.ec.block_stack;
+                    if (bs.top_fp_plus1 == fp + 1) {
+                        std.debug.assert(bs.cur != null and bs.cur_len > 0);
+                        const top = &bs.cur.?.slots[bs.cur_len - 1];
+                        if (top.block.iseq == iseq_val) {
+                            std.debug.assert(!iseq_val.cast(RISeq).arity.lambda);
+                            top.block.header.bits.payload = .{ .block = .{} };
+                            top.block.cref = regs[x.cref];
+                            top.block.self = regs[x.self];
+                            top.block.block = self.yieldBlock(fp);
+                            top.block.ep = regs[x.ep];
+                            top.reified = .qnil;
+                            regs[x.dst] = Value.fromStackBlock(&top.block);
+                            pc += 1;
+                            continue :vm v.step(publish, pc);
+                        }
+                    }
+                    regs[x.dst] = try self.makeStackBlockSlow(fp, iseq_val, regs[x.cref], regs[x.self], regs[x.ep]);
+                    pc += 1;
+                    continue :vm v.step(publish, pc);
+                }
                 self.ec.sp = sp;
-                const captured_block = self.yieldBlock(fp);
-                // Operands read out before the allocation, which can move anything
-                // the registers point at and stale `v.iseq.childSlice()`.
-                regs[x.dst] = try RBlock.init(
-                    self.rt,
-                    self.rt.cProc,
-                    v.iseq.childSlice()[x.child],
-                    regs[x.cref],
-                    regs[x.self],
-                    captured_block,
-                    regs[x.ep],
-                );
-                // Read after the allocation, which may have moved the entry.
-                const maker = self.ec.stack[fp + frame_method];
-                const home = if (maker.isLayout(.method)) maker else if (maker.isLayout(.block)) maker.cast(RBlock).home else Value.qnil;
-                self.rt.heap.writeRef(regs[x.dst], &regs[x.dst].cast(RBlock).home, home);
+                regs[x.dst] = try self.makeHeapBlock(fp, x);
                 v.reload();
                 pc += 1;
                 continue :vm v.step(publish, pc);
@@ -3611,12 +3970,11 @@ pub const VM = struct {
                 const x: EscapeEnv = @bitCast(v.words[pc]);
                 // Binding a block to a `&b` parameter reifies it as a value, which is
                 // the first moment it can outlive the frame that created it — so this
-                // is where its env stops being stack-resident. `yield` and
-                // `block_given?` read the block slot without coming through here, so a
-                // block that is only called back into never escapes and `each { }`
-                // stays allocation-free.
+                // is where a stack block materializes on the heap and its env moves
+                // off the stack. `yield` and `block_given?` read the block slot
+                // without coming through here, so `each { }` stays allocation-free.
                 regs[x.dst] = regs[x.cur];
-                if (regs[x.cur].isLayout(.block)) {
+                if (regs[x.cur].isBlock()) {
                     self.ec.sp = sp;
                     regs[x.dst] = try self.reifyBlock(regs[x.cur]);
                     v.reload();
@@ -3629,20 +3987,21 @@ pub const VM = struct {
                 const bv = regs[x.src];
                 // `yield` with no block. The qnil is the same one `block_given?`
                 // tests, arriving here through `ldrblock`.
-                if (!bv.isHeapObject()) {
+                if (bv.raw() <= Value.qnil.raw()) {
+                    @branchHint(.unlikely);
                     self.ec.sp = sp;
                     const err = self.rt.raiseWith(self.rt.eLocalJumpError, "no block given (yield)");
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.step(publish, pc);
                 }
-                std.debug.assert(bv.header().bits.layout == .block);
+                std.debug.assert(bv.isBlock());
                 regs[x.dst] = bv;
                 pc += 1;
                 continue :vm v.step(publish, pc);
             },
             .ldrblockself => {
                 const x: Mov = @bitCast(v.words[pc]);
-                regs[x.dst] = regs[x.src].cast(RBlock).self;
+                regs[x.dst] = regs[x.src].blockPtr(RBlock).self;
                 pc += 1;
                 continue :vm v.step(publish, pc);
             },
@@ -3651,7 +4010,7 @@ pub const VM = struct {
                 self.ec.sp = sp;
 
                 const blk0 = regs[lir.blk_transfer];
-                const b0 = blk0.cast(RBlock);
+                const b0 = blk0.blockPtr(RBlock);
                 const iseq0 = b0.iseq.cast(RISeq);
                 const bar = iseq0.arity;
                 const lambda = b0.isLambda();
@@ -3667,7 +4026,7 @@ pub const VM = struct {
                         pc += 1;
                         continue :vm v.step(publish, pc);
                     }
-                    self.enterFrame(.{ .pc = @intCast(pc + 1), .argc = x.argc }, blk0, .qnil, cursor) catch |err| {
+                    self.enterFrame(true, .{ .pc = @intCast(pc + 1), .argc = x.argc }, blk0, .qnil, cursor) catch |err| {
                         try self.intoHandler(err, cursor, entry_sp);
                         continue :vm v.step(publish, pc);
                     };
@@ -3735,7 +4094,7 @@ pub const VM = struct {
                     .flags = .{ .rest_prebuilt = bound.rest_prebuilt },
                     .callee_overflow = bound.calleeOverflow(),
                 };
-                self.enterFrame(fc, blk, .qnil, cursor) catch |err| {
+                self.enterFrame(true, fc, blk, .qnil, cursor) catch |err| {
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.step(publish, pc);
                 };
@@ -3881,6 +4240,11 @@ pub const VM = struct {
 
                 const done = fp;
                 const fc = self.frameCall(done);
+                if (fc.flags.has_stack_block) {
+                    @branchHint(.unlikely);
+                    self.ec.block_stack.trim(done);
+                }
+                std.debug.assert(self.ec.block_stack.top_fp_plus1 <= done);
                 fp = @intCast(self.ec.stack[done + frame_prev_fp].toInt());
                 pc = fc.pc;
                 base = fp + frame_header_len;
@@ -3909,7 +4273,7 @@ pub const VM = struct {
                 const target = if (x.is_break) blk: {
                     const running = self.ec.stack[fp + frame_method];
                     // A `define_method` body or a lambda: `break` is its `return`.
-                    if (running.isLayout(.method) or running.cast(RBlock).isLambda()) break :blk fp;
+                    if (running.isLayout(.method) or running.blockPtr(RBlock).isLambda()) break :blk fp;
                     break :blk self.breakTarget(fp, running) orelse {
                         try self.intoHandler(self.rt.raiseWith(self.rt.eLocalJumpError, "break from proc-closure"), cursor, entry_sp);
                         continue :vm v.step(publish, pc);
@@ -3931,7 +4295,7 @@ pub const VM = struct {
                         if (running.isLayout(.method)) break;
                         // A block run as a lambda keeps its own `return`, whatever the
                         // compiler counted: CRuby's `VM_FRAME_FLAG_LAMBDA` stop.
-                        if (running.cast(RBlock).isLambda()) break;
+                        if (running.blockPtr(RBlock).isLambda()) break;
                         const ep = method_mod.codeEp(running);
                         if (ep.isFixnum()) {
                             env = @intCast(ep.toInt());
@@ -4279,12 +4643,12 @@ pub const VM = struct {
 
     /// Invoke a block/`Proc` from native code
     pub fn callBlock(self: *VM, blk: Value, args: []const Value) RtError!Value {
-        const b = blk.cast(RBlock);
+        const b = blk.blockPtr(RBlock);
         return self.callISeqMethodWithBlock(blk, b.self, args, .qnil);
     }
 
     pub fn callISeqMethodWithBlock(self: *VM, method: Value, recv: Value, args: []const Value, blk: Value) RtError!Value {
-        if (args.len > 1 and method.isLayout(.block) and method_mod.codeIseq(method).cast(RISeq).arity.packs) {
+        if (args.len > 1 and method.isBlock() and method_mod.codeIseq(method).cast(RISeq).arity.packs) {
             const scope = self.rt.newScope();
             defer scope.release();
             const m = scope.holdRef(method);
@@ -4333,15 +4697,16 @@ pub const VM = struct {
         staged[0] = recv;
         for (args, 0..) |a, i| staged[i + 1] = a;
 
-        const is_lambda = method.isLayout(.block) and method.cast(RBlock).isLambda();
+        const is_block = method.isBlock();
+        const is_lambda = is_block and method.blockPtr(RBlock).isLambda();
         var given = args.len;
-        if (method.isLayout(.block) and ar.packs) {
+        if (is_block and ar.packs) {
             if (args.len <= 1) {
                 staged[1] = if (args.len == 1) args[0] else .qnil;
                 staged[2] = Value.fromInt(@intCast(args.len));
             }
             given = 2;
-        } else if (method.isLayout(.block) and !is_lambda) {
+        } else if (is_block and !is_lambda) {
             if (given == 1) {
                 if (blockAutosplatLen(ar, staged[1])) |n| {
                     if (n + 1 > lir.max_args) {
@@ -4364,6 +4729,7 @@ pub const VM = struct {
         const entry_sp = self.ec.sp;
         const entry_fp = self.ec.fp;
         defer {
+            if (self.ec.block_stack.top_fp_plus1 > entry_sp) self.ec.block_stack.trim(entry_sp);
             @memcpy(&self.ec.regs, self.ec.stack[entry_sp..][0..lir.total_regs]);
             self.ec.sp = entry_sp;
             self.ec.fp = entry_fp;
@@ -4385,7 +4751,7 @@ pub const VM = struct {
         self.ec.stack[frame_at + frame_method] = method;
         self.ec.stack[frame_at + frame_block] = blk;
         self.ec.stack[frame_at + frame_env] = Value.fromInt(@intCast(frame_at + frame_header_len));
-        self.ec.stack[frame_at + frame_self] = if (method.isLayout(.block)) method.cast(RBlock).self else staged[0];
+        self.ec.stack[frame_at + frame_self] = if (is_block) method.blockPtr(RBlock).self else staged[0];
 
         self.ec.pending_call_info = (CallInfo{
             .name = @fromBackingInt(@intCast(0)),
@@ -4407,19 +4773,19 @@ pub const VM = struct {
         const callee_kw = iseq.kwNameSlice();
         const kw_tail = hasKeywordTail(ar);
         if (kw_tail) {
-            if ((!method.isLayout(.block) or is_lambda) and !ar.acceptsPositional(given)) return self.rt.raiseArityFor(ar, given);
+            if ((!is_block or is_lambda) and !ar.acceptsPositional(given)) return self.rt.raiseArityFor(ar, given);
             try cc.bindKeywordTail(ar, callee_kw, null, false);
         } else if (hasOptionalTail(ar)) {
-            if ((!method.isLayout(.block) or is_lambda) and !ar.acceptsPositional(given)) return self.rt.raiseArityFor(ar, given);
+            if ((!is_block or is_lambda) and !ar.acceptsPositional(given)) return self.rt.raiseArityFor(ar, given);
             try cc.bindOptionalTail(ar, given);
         } else if (callee_kw.len > 0) {
             if (is_lambda and !ar.acceptsPositional(given)) return self.rt.raiseArityFor(ar, given);
             try cc.bindKeywords(ar, given, &.{}, callee_kw);
-            if (method.isLayout(.block) and !is_lambda) cc.fill(CallConv.window, ar.required, .qnil);
+            if (is_block and !is_lambda) cc.fill(CallConv.window, ar.required, .qnil);
         } else {
             if (is_lambda and !ar.acceptsPositional(given)) return self.rt.raiseArityFor(ar, given);
             try cc.fillAbsentParams(ar, given);
-            if (method.isLayout(.block) and !is_lambda) cc.fill(CallConv.window, ar.required, .qnil);
+            if (is_block and !is_lambda) cc.fill(CallConv.window, ar.required, .qnil);
         }
         if (cc.rest_prebuilt) {
             self.ec.stack[frame_at + frame_ret_pc] = (FrameCall{
@@ -4519,11 +4885,13 @@ const FrameCall = bitpack struct(u64) {
         rest_prebuilt: bool = false,
         /// This frame has an entry in `ec.svars`.
         has_svar: bool = false,
+        /// This frame owns at least one `StackBlock` on `ec.block_stack`.
+        has_stack_block: bool = false,
         caller_has_dropargs: bool = false,
         /// A `define_method` body: `yield` and `block_given?` mean the block it
         /// closed over, kept on its def, not the one passed to the call.
         bmethod: bool = false,
-        _pad: u4 = 0,
+        _pad: u3 = 0,
     };
 
     /// The widest call `argc` can hold; the splat expansion checks it and raises the
@@ -4827,7 +5195,7 @@ pub const GatherRest = bitpack struct(u64) { op: Op, dst: u8, layout: u8, first:
 pub const DefModule = bitpack struct(u64) { op: Op, cbase: u8, cref: u8, sym: u16, child: u16, _pad: u8 = 0 };
 pub const DefClass = bitpack struct(u64) { op: Op, cbase: u8, cref: u8, super: u8, sym: u16, child: u16 };
 pub const DefSClass = bitpack struct(u64) { op: Op, recv: u8, cref: u8, child: u16, _pad: u24 = 0 };
-pub const MakeBlock = bitpack struct(u64) { op: Op, dst: u8, self: u8, cref: u8, ep: u8, child: u16, _pad: u8 = 0 };
+pub const MakeBlock = bitpack struct(u64) { op: Op, dst: u8, self: u8, cref: u8, ep: u8, child: u16, escaped: u1 = 0, _pad: u7 = 0 };
 pub const EscapeEnv = bitpack struct(u64) { op: Op, dst: u8, cur: u8, _pad: u40 = 0 };
 // `saved` is always the top 16 bits, where `leave` finds it: see `savedAt`.
 pub const InvokeBlock = bitpack struct(u64) { op: Op, argc: u8, pair: u1, splat: u1 = 0, kwsplat: u1 = 0, _pad: u29 = 0, saved: u16 = 0 };
@@ -5505,6 +5873,7 @@ const Pools = struct {
                 .cref = try p.reg(x.cref),
                 .ep = try p.reg(x.ep),
                 .child = x.child,
+                .escaped = @intFromBool(x.escaped),
             }),
             .escape_block => |x| @bitCast(EscapeEnv{
                 .op = .escape_block,
@@ -6343,6 +6712,7 @@ pub fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir
             .cref = x.cref,
             .ep = x.ep,
             .child = x.child,
+            .escaped = x.escaped == 1,
         } },
         .escape_env => |x| .{ .escape_env = .{ .dst = x.dst, .cur = x.cur } },
         .escape_block => |x| .{ .escape_block = .{ .dst = x.dst, .cur = x.cur } },
@@ -14332,4 +14702,432 @@ test "callstatic and callfinal do not share a consts slot pair" {
     try testing.expect(static_k.? != final_k.?);
 
     try testing.expectEqual(Value.fromInt(2), try vm.evalString(mem, "\"x\".zruby_test_both_sites"));
+}
+
+test "stack_block: non-escaping blocks perform zero heap allocations" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const scope = vm.newScope();
+    defer scope.release();
+    const obj = scope.holdRef(try vm.evalString(mem,
+        \\class ZeroAllocBlocks
+        \\  def initialize
+        \\    @arr = [1, 2, 3, 4, 5]
+        \\  end
+        \\
+        \\  def call_once
+        \\    yield 1
+        \\  end
+        \\
+        \\  def yield_loop(n)
+        \\    i = 0
+        \\    s = 0
+        \\    while i < n
+        \\      s += call_once { |x| x + i }
+        \\      i += 1
+        \\    end
+        \\    s
+        \\  end
+        \\
+        \\  def nested_loop(n)
+        \\    i = 0
+        \\    s = 0
+        \\    while i < n
+        \\      s += call_once { |x| call_once { |y| x + y + i } }
+        \\      i += 1
+        \\    end
+        \\    s
+        \\  end
+        \\
+        \\  def each_break(n)
+        \\    i = 0
+        \\    s = 0
+        \\    while i < n
+        \\      @arr.each do |x|
+        \\        s += x
+        \\        break if x == 3
+        \\      end
+        \\      i += 1
+        \\    end
+        \\    s
+        \\  end
+        \\
+        \\  def for_loop(n)
+        \\    i = 0
+        \\    s = 0
+        \\    while i < n
+        \\      for x in @arr
+        \\        s += x
+        \\      end
+        \\      i += 1
+        \\    end
+        \\    s
+        \\  end
+        \\end
+        \\ZeroAllocBlocks.new
+    ));
+
+    // Warm up method caches.
+    _ = try vm.vm.rt.callRuby(obj.get(), "yield_loop", &.{Value.fromInt(2)});
+    _ = try vm.vm.rt.callRuby(obj.get(), "nested_loop", &.{Value.fromInt(2)});
+    _ = try vm.vm.rt.callRuby(obj.get(), "each_break", &.{Value.fromInt(2)});
+    _ = try vm.vm.rt.callRuby(obj.get(), "for_loop", &.{Value.fromInt(2)});
+
+    const before = vm.vm.rt.heap.allocation_count;
+    try testing.expectEqual(Value.fromInt(5050), try vm.vm.rt.callRuby(obj.get(), "yield_loop", &.{Value.fromInt(100)}));
+    try testing.expectEqual(Value.fromInt(5150), try vm.vm.rt.callRuby(obj.get(), "nested_loop", &.{Value.fromInt(100)}));
+    try testing.expectEqual(Value.fromInt(600), try vm.vm.rt.callRuby(obj.get(), "each_break", &.{Value.fromInt(100)}));
+    try testing.expectEqual(Value.fromInt(1500), try vm.vm.rt.callRuby(obj.get(), "for_loop", &.{Value.fromInt(100)}));
+    const after = vm.vm.rt.heap.allocation_count;
+
+    try testing.expectEqual(before, after);
+    try testing.expectEqual(@as(usize, 0), vm.vm.ec.block_stack.top_fp_plus1);
+}
+
+test "stack_block: materialize lazily on escape and preserve Proc/lambda semantics" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = (try vm.evalString(mem,
+        \\def take_block(&b)
+        \\  b
+        \\end
+        \\
+        \\def same_reified(...)
+        \\  a = take_block(...)
+        \\  b = take_block(...)
+        \\  [a.equal?(b), a.call]
+        \\end
+        \\
+        \\def escape_frame_then_lambda(...)
+        \\  x = 10
+        \\  f = -> { x }
+        \\  [f.call, lambda(...).call]
+        \\end
+        \\
+        \\def reify_then_lambda(...)
+        \\  _ = take_block(...)
+        \\  lambda(...)
+        \\rescue ArgumentError
+        \\  :arg_error
+        \\end
+        \\
+        \\def lambda_captures_yield
+        \\  -> { yield }
+        \\end
+        \\
+        \\def escape_outer_stack_block
+        \\  x = 10
+        \\  1.times do
+        \\    y = 20
+        \\    return proc { x + y }
+        \\  end
+        \\end
+        \\
+        \\def nested_binding_locals
+        \\  x = 7
+        \\  1.times do
+        \\    y = 8
+        \\    1.times do
+        \\      z = 9
+        \\      b = binding
+        \\      return [
+        \\        b.local_variable_get(:x),
+        \\        b.local_variable_get(:y),
+        \\        b.local_variable_get(:z),
+        \\        eval("x + y + z", b),
+        \\      ]
+        \\    end
+        \\  end
+        \\end
+        \\
+        \\p1 = take_block { 99 }
+        \\p2 = lambda_captures_yield { 42 }
+        \\p3 = escape_outer_stack_block
+        \\GC.start
+        \\[
+        \\  p1.call,
+        \\  same_reified { 5 }.inspect,
+        \\  escape_frame_then_lambda { 42 }.inspect,
+        \\  reify_then_lambda { 42 },
+        \\  p2.call,
+        \\  p3.call,
+        \\  nested_binding_locals.inspect,
+        \\]
+    )).cast(RArray);
+
+    try testing.expectEqual(Value.fromInt(99), try out.get(0));
+    try testing.expectEqualStrings("[true, 5]", (try out.get(1)).cast(RString).slice());
+    try testing.expectEqualStrings("[10, 42]", (try out.get(2)).cast(RString).slice());
+    try testing.expectEqual(Value.fromSymbolId(try vm.intern("arg_error")), try out.get(3));
+    try testing.expectEqual(Value.fromInt(42), try out.get(4));
+    try testing.expectEqual(Value.fromInt(30), try out.get(5));
+    try testing.expectEqualStrings("[7, 8, 9, 24]", (try out.get(6)).cast(RString).slice());
+    try testing.expectEqual(@as(usize, 0), vm.vm.ec.block_stack.top_fp_plus1);
+}
+
+test "stack_block: deep recursion, unwinds, fibers, refinements, and GC" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = (try vm.evalString(mem,
+        \\def call_blk
+        \\  yield
+        \\end
+        \\
+        \\# Exceeds BlockChunk.chunk_cap (32) to exercise multi-chunk allocation & trimming.
+        \\def deep_blocks(n, acc)
+        \\  if n == 0
+        \\    GC.start
+        \\    acc
+        \\  else
+        \\    call_blk { deep_blocks(n - 1, acc + n) }
+        \\  end
+        \\end
+        \\
+        \\# Break after escapeFrame + GC inside block (sameBlock across stack/heap views).
+        \\def break_after_escape
+        \\  x = 1
+        \\  call_blk do
+        \\    f = -> { x }
+        \\    GC.start
+        \\    break f.call + 41
+        \\  end
+        \\end
+        \\
+        \\# Exception unwind trims nested stack blocks cleanly.
+        \\def unwind_nested
+        \\  log = []
+        \\  begin
+        \\    call_blk do
+        \\      call_blk do
+        \\        raise "boom"
+        \\      ensure
+        \\        log << :inner
+        \\      end
+        \\    ensure
+        \\      log << :outer
+        \\    end
+        \\  rescue RuntimeError => e
+        \\    log << e.message
+        \\  end
+        \\  log.inspect
+        \\end
+        \\
+        \\# Fiber yielding from inside nested stack blocks across GC.
+        \\fib = Fiber.new do
+        \\  call_blk do
+        \\    call_blk do
+        \\      a = Fiber.yield(:first)
+        \\      GC.start
+        \\      a + 10
+        \\    end
+        \\  end
+        \\end
+        \\f1 = fib.resume
+        \\GC.start
+        \\f2 = fib.resume(32)
+        \\
+        \\# Concurrent Ractors executing non-escaping block loops.
+        \\r_res = 2.times.map do
+        \\  Ractor.new do
+        \\    s = 0
+        \\    i = 0
+        \\    while i < 50
+        \\      s += 1.times { |x| break x + i }
+        \\      i += 1
+        \\    end
+        \\    s
+        \\  end
+        \\end.map(&:value).inspect
+        \\
+        \\[deep_blocks(45, 0), break_after_escape, unwind_nested, f1, f2, r_res]
+    )).cast(RArray);
+
+    try testing.expectEqual(Value.fromInt(1035), try out.get(0));
+    try testing.expectEqual(Value.fromInt(42), try out.get(1));
+    try testing.expectEqualStrings("[:inner, :outer, \"boom\"]", (try out.get(2)).cast(RString).slice());
+    try testing.expectEqual(Value.fromSymbolId(try vm.intern("first")), try out.get(3));
+    try testing.expectEqual(Value.fromInt(42), try out.get(4));
+    try testing.expectEqualStrings("[1225, 1225]", (try out.get(5)).cast(RString).slice());
+    try testing.expectEqual(@as(usize, 0), vm.vm.ec.block_stack.top_fp_plus1);
+}
+
+test "stack_block: edge cases (spill slots, eval GC, loop reuse, for-in)" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = (try vm.evalString(mem,
+        \\# 1. Forwarding `...` block spilled across begin/rescue when escapeFrame runs.
+        \\def fwd_callee
+        \\  yield
+        \\end
+        \\def fwd_rescue(...)
+        \\  x = 1
+        \\  f = nil
+        \\  begin
+        \\    f = -> { x }
+        \\    raise "boom"
+        \\  rescue
+        \\    f.call + fwd_callee(...)
+        \\  end
+        \\end
+        \\r1 = fwd_rescue { 41 }
+        \\
+        \\# 2. Dynamic eval inside a method with a StackBlock and escaped env (moving-GC stress).
+        \\def eval_with_stack_block
+        \\  x = 10
+        \\  f = -> { x }
+        \\  s = "x + yield + f.call"
+        \\  eval(s)
+        \\end
+        \\r2 = eval_with_stack_block { 22 }
+        \\
+        \\# 3. Loop reusing the same (owner_fp, iseq) slot across escaping iterations.
+        \\def take_b(&b); b; end
+        \\procs = []
+        \\i = 0
+        \\while i < 3
+        \\  k = i
+        \\  procs << take_b { k }
+        \\  i += 1
+        \\end
+        \\r3 = [!procs[0].equal?(procs[1]), !procs[1].equal?(procs[2]), procs.map(&:call)]
+        \\
+        \\# 4. `for` loop with break, redo, return, and an escaping closure.
+        \\def for_edges
+        \\  closures = []
+        \\  redone = false
+        \\  sum = 0
+        \\  for x in [1, 2, 3, 4]
+        \\    if x == 2 && !redone
+        \\      redone = true
+        \\      sum += 10
+        \\      redo
+        \\    end
+        \\    closures << proc { x }
+        \\    sum += x
+        \\    break if x == 3
+        \\  end
+        \\  [sum, closures.map(&:call)]
+        \\end
+        \\def for_return
+        \\  for x in [10, 20, 30]
+        \\    return x + 1 if x == 20
+        \\  end
+        \\end
+        \\r4 = [for_edges, for_return]
+        \\
+        \\# 5. `lambda(...)` marks both `sb.reified` and backing `StackBlock` as lambda,
+        \\#    and fast-path loop reuse resets `header.bits.payload` on subsequent iterations.
+        \\def lam_then_yield_arity(...)
+        \\  _ = lambda(...)
+        \\  yield(1, 2)
+        \\rescue ArgumentError
+        \\  :arg_error
+        \\end
+        \\def lam_then_yield_return(...)
+        \\  _ = lambda(...)
+        \\  yield
+        \\  :after_yield
+        \\end
+        \\def call_lam_return
+        \\  lam_then_yield_return { return :from_block }
+        \\  :after_call
+        \\end
+        \\def yield_two_args
+        \\  yield(1, 2)
+        \\end
+        \\def lam_escape_then_fwd(...)
+        \\  _ = lambda(...)
+        \\  x = 1
+        \\  _ = -> { x }
+        \\  yield_two_args(...)
+        \\rescue ArgumentError
+        \\  :arg_error
+        \\end
+        \\def maybe_lam(make, ...)
+        \\  lambda(...) if make
+        \\  yield(1, 2)
+        \\rescue ArgumentError
+        \\  :arg_error
+        \\end
+        \\loop_lam = []
+        \\j = 0
+        \\while j < 2
+        \\  loop_lam << maybe_lam(j == 0) { |x| x }
+        \\  j += 1
+        \\end
+        \\r5 = [
+        \\  lam_then_yield_arity { |x| x },
+        \\  call_lam_return,
+        \\  lam_escape_then_fwd { |x| x },
+        \\  loop_lam,
+        \\]
+        \\
+        \\[r1, r2, r3.inspect, r4.inspect, r5.inspect]
+    )).cast(RArray);
+
+    try testing.expectEqual(Value.fromInt(42), try out.get(0));
+    try testing.expectEqual(Value.fromInt(42), try out.get(1));
+    try testing.expectEqualStrings("[true, true, [2, 2, 2]]", (try out.get(2)).cast(RString).slice());
+    try testing.expectEqualStrings("[[16, [3, 3, 3]], 21]", (try out.get(3)).cast(RString).slice());
+    try testing.expectEqualStrings("[:arg_error, :after_call, :arg_error, [:arg_error, 1]]", (try out.get(4)).cast(RString).slice());
+    try testing.expectEqual(@as(usize, 0), vm.vm.ec.block_stack.top_fp_plus1);
+}
+
+test "stack_block: Module#refine and using inside stack blocks" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = (try vm.evalString(mem,
+        \\def call_blk
+        \\  yield
+        \\end
+        \\def cap_and_yield(&b)
+        \\  yield
+        \\end
+        \\module StackBlockRef
+        \\  refine Integer do
+        \\    def zruby_sb_plus; self + 100; end
+        \\    def zruby_sb_sync; self + 41; end
+        \\  end
+        \\end
+        \\
+        \\r1 = call_blk do
+        \\  eval("using StackBlockRef; 5.zruby_sb_plus")
+        \\end
+        \\
+        \\# `using` inside a `&b` + `yield` stack block that later triggers escapeFrame.
+        \\r2 = cap_and_yield do
+        \\  using StackBlockRef
+        \\  x = 1
+        \\  f = -> { x }
+        \\  f.call.zruby_sb_sync
+        \\end
+        \\
+        \\# `escapeFrame` BEFORE `using` across two yields: 2nd yield still sees refinement.
+        \\def yield_twice
+        \\  [yield(true), yield(false)]
+        \\end
+        \\x = 1
+        \\r3 = yield_twice do |first|
+        \\  f = -> { x }
+        \\  using StackBlockRef if first
+        \\  f.call.zruby_sb_sync
+        \\end
+        \\
+        \\[r1, r2, r3.inspect]
+    )).cast(RArray);
+
+    try testing.expectEqual(Value.fromInt(105), try out.get(0));
+    try testing.expectEqual(Value.fromInt(42), try out.get(1));
+    try testing.expectEqualStrings("[42, 42]", (try out.get(2)).cast(RString).slice());
+    try testing.expectEqual(@as(usize, 0), vm.vm.ec.block_stack.top_fp_plus1);
 }
