@@ -3489,6 +3489,21 @@ pub fn builtinFileUnlink(rt: *Runtime, path_arg: Value) Error!Value {
     return Value.qnil;
 }
 
+pub fn builtinFileRename(rt: *Runtime, old_arg: Value, new_arg: Value) Error!Value {
+    var oldbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const old_path = try cPath(rt, old_arg, &oldbuf);
+    var newbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const new_path = try cPath(rt, new_arg, &newbuf);
+    const rc = std.c.rename(@ptrCast(&oldbuf), @ptrCast(&newbuf));
+    if (rc != 0) {
+        const e = std.c.errno(rc);
+        const pair = try std.fmt.allocPrint(rt.mem, "({s}, {s})", .{ old_path, new_path });
+        defer rt.mem.free(pair);
+        return errno.raise(rt, e, "rb_file_s_rename", pair);
+    }
+    return Value.fromInt(0);
+}
+
 /// `Primitive.rb_file_chown(path, owner, group)`; -1 leaves that id alone.
 pub fn builtinFileChown(rt: *Runtime, path_arg: Value, owner: Value, group: Value) Error!Value {
     var pathbuf: [std.fs.max_path_bytes]u8 = undefined;

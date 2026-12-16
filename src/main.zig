@@ -478,12 +478,15 @@ fn applyFeatureList(rt: *Runtime, list: []const u8, enabled: bool) void {
 
 fn takesSeparateValue(arg: []const u8, comptime profile: bool) bool {
     if (std.mem.startsWith(u8, arg, "--")) {
-        if (std.mem.eql(u8, arg, "--eval")) return true;
+        if (std.mem.eql(u8, arg, "--eval") or
+            std.mem.eql(u8, arg, "--enable") or
+            std.mem.eql(u8, arg, "--disable")) return true;
         return profile and (std.mem.eql(u8, arg, "--out") or
             std.mem.eql(u8, arg, "--interval") or
             std.mem.eql(u8, arg, "--top"));
     }
     for (arg[1..], 1..) |ch, i| {
+        if (!profile and ch == 'i') return false;
         const takes = switch (ch) {
             'e', 'r', 'I', 'W' => true,
             'o', 'i', 'n' => profile,
@@ -525,12 +528,66 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
         \\
     );
 
+    // Strip Ruby's `-i[extension]` in-place edit flag before `clap` (which cannot
+    // take an optional attached value), stopping at `--` or the first positional.
+    // Handles both standalone (`-i`, `-i.bak`) and bundled (`-vi.bak`) short flags.
+    const InplaceIter = struct {
+        inner: *std.process.Args.Iterator,
+        inplace: *?[]const u8,
+        done_flags: bool = false,
+        skip_next: bool = false,
+        buf: [32]u8 = undefined,
+
+        pub fn next(self: *@This()) ?[:0]const u8 {
+            while (self.inner.next()) |arg| {
+                if (profile or self.done_flags) return arg;
+                if (self.skip_next) {
+                    self.skip_next = false;
+                    return arg;
+                }
+                if (std.mem.eql(u8, arg, "--") or arg.len <= 1 or arg[0] != '-') {
+                    self.done_flags = true;
+                    return arg;
+                }
+                if (!std.mem.startsWith(u8, arg, "--")) {
+                    for (arg[1..], 1..) |ch, idx| {
+                        switch (ch) {
+                            'i' => {
+                                self.inplace.* = arg[idx + 1 ..];
+                                if (idx == 1) break;
+                                if (idx < self.buf.len) {
+                                    @memcpy(self.buf[0..idx], arg[0..idx]);
+                                    self.buf[idx] = 0;
+                                    return self.buf[0..idx :0];
+                                }
+                                return arg;
+                            },
+                            'e', 'r', 'I', 'W' => {
+                                if (idx + 1 == arg.len) self.skip_next = true;
+                                return arg;
+                            },
+                            else => {},
+                        }
+                    } else {
+                        return arg;
+                    }
+                    continue;
+                }
+                if (takesSeparateValue(arg, profile)) self.skip_next = true;
+                return arg;
+            }
+            return null;
+        }
+    };
+
     var flag_iter = iter.*;
+    var inplace: ?[]const u8 = null;
+    var parse_iter = InplaceIter{ .inner = iter, .inplace = &inplace };
     var diag = clap.Diagnostic{};
     // Parsing stops at the first positional, so a flag after the script name belongs
     // to the script and not to us — `zruby run foo.rb -v` is `ruby foo.rb -v`. What
     // is left sits in `iter`, and becomes `ARGV` below.
-    var res = clap.parseEx(clap.Help, &params, clap.parsers.default, iter, .{
+    var res = clap.parseEx(clap.Help, &params, clap.parsers.default, &parse_iter, .{
         .diagnostic = &diag,
         .allocator = gpa,
         .terminating_positional = 0,
@@ -623,6 +680,10 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
         defer scope.release();
         const name = scope.holdRef(try vm.newString(label));
         try vm.globalSet(try vm.intern("$0"), name.get());
+        if (inplace) |ext| {
+            const ext_s = scope.holdRef(try vm.newString(ext));
+            try vm.globalSet(.@"$-i", ext_s.get());
+        }
     }
 
     // `-v` with a program, like `ruby -v file.rb`: print the banner first, then run

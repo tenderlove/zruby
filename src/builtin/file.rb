@@ -321,6 +321,12 @@ class File < IO
   end
 
   # @frozen
+  #: (untyped, untyped) -> Integer
+  def self.rename old_name, new_name
+    Primitive.rb_file_rename(path_of(old_name), path_of(new_name))
+  end
+
+  # @frozen
   #: (Integer, *untyped) -> Integer
   def self.chmod mode, *paths
     mode = Primitive.coerce_to(mode, :long)

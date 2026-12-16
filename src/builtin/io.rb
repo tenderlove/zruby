@@ -1287,46 +1287,6 @@ class IO
   end
 end
 
-ARGF = Object.new
-$< = ARGF
-
-class << ARGF
-  include Enumerable
-
-  # @frozen
-  #: () -> String
-  def to_s
-    "ARGF"
-  end
-
-  # @frozen
-  #: () -> String
-  def inspect
-    "ARGF"
-  end
-
-  # @frozen
-  #: (*untyped, **untyped) -> String?
-  def gets *args, **opts
-    line = opts.empty? ? $stdin.gets(*args) : $stdin.gets(*args, **opts)
-    $_ = line
-  end
-
-  # @frozen
-  #: (*untyped, **untyped) -> String
-  def readline *args, **opts
-    line = gets(*args, **opts)
-    raise EOFError, "end of file reached" if line.nil?
-    line
-  end
-
-  # @frozen
-  #: (*untyped, **untyped) -> Array[String]
-  def readlines *args, **opts
-    opts.empty? ? $stdin.readlines(*args) : $stdin.readlines(*args, **opts)
-  end
-end
-
 module Kernel
   # @frozen
   #: (*untyped) -> nil
