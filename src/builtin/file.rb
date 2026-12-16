@@ -1,6 +1,6 @@
 class File < IO
   module Constants
-    RDONLY, WRONLY, RDWR, APPEND, CREAT, EXCL, NONBLOCK, TRUNC = Primitive.rb_file_oflags
+    RDONLY, WRONLY, RDWR, APPEND, CREAT, EXCL, NONBLOCK, TRUNC, LOCK_SH, LOCK_EX, LOCK_NB, LOCK_UN = Primitive.rb_file_oflags
     # Windows-only flags, 0 everywhere else.
     BINARY = 0
     SHARE_DELETE = 0
@@ -465,6 +465,12 @@ class File < IO
   end
 
   # @frozen
+  #: (untyped, untyped) -> Integer
+  def self.rename old_name, new_name
+    Primitive.rb_file_rename(path_of(old_name), path_of(new_name))
+  end
+
+  # @frozen
   #: (?Integer) -> Integer
   def self.umask *args
     raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..1)" if args.size > 1
@@ -528,6 +534,26 @@ class File < IO
   # @frozen
   #: () -> Time
   def birthtime; stat.birthtime; end
+
+  # @frozen
+  #: (Integer) -> (Integer | false)
+  def flock locking_constant
+    Primitive.rb_file_flock(self, Primitive.coerce_to(locking_constant, :long))
+  end
+
+  # @frozen
+  #: (Integer) -> Integer
+  def chmod mode
+    Primitive.rb_file_fchmod(self, Primitive.coerce_to(mode, :long))
+  end
+
+  # @frozen
+  #: (Integer?, Integer?) -> Integer
+  def chown owner, group
+    owner = owner.nil? ? -1 : Primitive.coerce_to(owner, :long)
+    group = group.nil? ? -1 : Primitive.coerce_to(group, :long)
+    Primitive.rb_file_fchown(self, owner, group)
+  end
 
   class Stat
     include Comparable

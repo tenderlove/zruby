@@ -3466,9 +3466,11 @@ pub fn builtinFileOflags(rt: *Runtime) Error!Value {
         .{ .APPEND = true },     .{ .CREAT = true },      .{ .EXCL = true },
         .{ .NONBLOCK = true },   .{ .TRUNC = true },
     };
-    const ary = try rt.newArray(flags.len);
+    const locks = [_]i64{ std.c.LOCK.SH, std.c.LOCK.EX, std.c.LOCK.NB, std.c.LOCK.UN };
+    const ary = try rt.newArray(flags.len + locks.len);
     const a = ary.cast(RArray);
     for (flags) |f| a.pushPresized(rt.heap, Value.fromInt(@as(u32, @bitCast(f))));
+    for (locks) |l| a.pushPresized(rt.heap, Value.fromInt(l));
     return ary;
 }
 
@@ -3496,14 +3498,20 @@ pub fn builtinFileUnlink(rt: *Runtime, path_arg: Value) Error!Value {
     return Value.qnil;
 }
 
+fn parseOwnerId(rt: *Runtime, val: Value) Error!u32 {
+    const n = val.toInt();
+    if (n < std.math.minInt(i32) or n > std.math.maxInt(u32)) {
+        return rt.raiseWith(rt.eRangeError, "integer out of range");
+    }
+    return @truncate(@as(u64, @bitCast(n)));
+}
+
 /// `Primitive.rb_file_chown(path, owner, group)`; -1 leaves that id alone.
 pub fn builtinFileChown(rt: *Runtime, path_arg: Value, owner: Value, group: Value) Error!Value {
     var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
     const path = try cPath(rt, path_arg, &pathbuf);
-    const uid: std.c.uid_t = @bitCast(std.math.cast(i32, owner.toInt()) orelse
-        return rt.raiseWith(rt.eRangeError, "integer out of range"));
-    const gid: std.c.gid_t = @bitCast(std.math.cast(i32, group.toInt()) orelse
-        return rt.raiseWith(rt.eRangeError, "integer out of range"));
+    const uid: std.c.uid_t = try parseOwnerId(rt, owner);
+    const gid: std.c.gid_t = try parseOwnerId(rt, group);
     const rc = std.c.fchownat(std.c.AT.FDCWD, @ptrCast(&pathbuf), uid, gid, 0);
     if (rc != 0) return errno.raise(rt, std.c.errno(rc), "apply2files", path);
     return Value.qnil;
@@ -3517,6 +3525,101 @@ pub fn builtinFileChmod(rt: *Runtime, path_arg: Value, mode_arg: Value) Error!Va
     const rc = std.c.chmod(@ptrCast(&pathbuf), mode);
     if (rc != 0) return errno.raise(rt, std.c.errno(rc), "apply2files", path);
     return Value.qnil;
+}
+
+const FlockJob = struct {
+    job: Job = .{ .run = run },
+    fd: i32,
+    op: c_int,
+    err: std.c.E = .INTR,
+
+    fn run(j: *Job) void {
+        const self: *FlockJob = @fieldParentPtr("job", j);
+        while (true) {
+            const rc = std.c.flock(self.fd, self.op);
+            if (rc == 0) {
+                self.err = .SUCCESS;
+                return;
+            }
+            const e = std.c.errno(rc);
+            if (e != .INTR or j.isInterrupted()) {
+                self.err = e;
+                return;
+            }
+        }
+    }
+};
+
+/// `Primitive.rb_file_flock(self, operation)`: advisory `flock(2)`. Returns `0` on
+/// success and `false` when `LOCK_NB` cannot acquire immediately.
+pub fn builtinFileFlock(rt: *Runtime, recv: Value, op_arg: Value) Error!Value {
+    _ = try castIO(rt, recv);
+    const op = std.math.cast(c_int, op_arg.toInt()) orelse
+        return rt.raiseWith(rt.eRangeError, "integer out of range");
+
+    const scope = rt.newScope();
+    defer scope.release();
+    const io_h = scope.hold(RIO, recv);
+    if (io_h.ptr().fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+
+    if ((op & std.c.LOCK.UN) != 0 and io_h.ptr().writable) {
+        _ = try builtinIoFlush(rt, io_h.get());
+    }
+
+    const err: std.c.E = if ((op & std.c.LOCK.NB) != 0) blk: {
+        while (true) {
+            const fd = io_h.ptr().fd;
+            if (fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+            const rc = std.c.flock(fd, op);
+            if (rc == 0) break :blk .SUCCESS;
+            const e = std.c.errno(rc);
+            if (e == .INTR) {
+                try rt.checkInterruptsBlocking();
+                continue;
+            }
+            break :blk e;
+        }
+    } else blk: {
+        while (true) {
+            const fd = io_h.ptr().fd;
+            if (fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+            var job: FlockJob = .{ .fd = fd, .op = op };
+            try rt.checkThreadInterrupt(true);
+            rt.scheduler.runBlocking(&job.job);
+            if (job.err == .INTR) {
+                try rt.checkInterruptsBlocking();
+                continue;
+            }
+            break :blk job.err;
+        }
+    };
+
+    if (err == .SUCCESS) return Value.fromInt(0);
+    if ((op & std.c.LOCK.NB) != 0 and (err == .AGAIN or err == .ACCES)) return Value.qfalse;
+    return errno.raise(rt, err, "rb_file_flock", null);
+}
+
+/// `Primitive.rb_file_fchmod(self, mode)`: `fchmod(2)` on an open `File`.
+pub fn builtinFileFchmod(rt: *Runtime, recv: Value, mode_arg: Value) Error!Value {
+    const rio = try castIO(rt, recv);
+    const mode = std.math.cast(std.c.mode_t, mode_arg.toInt()) orelse
+        return rt.raiseWith(rt.eRangeError, "integer out of range");
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    const rc = std.c.fchmod(rio.fd, mode);
+    if (rc != 0) return errno.raise(rt, std.c.errno(rc), "rb_file_chmod", null);
+    return Value.fromInt(0);
+}
+
+/// `Primitive.rb_file_fchown(self, owner, group)`: `fchown(2)` on an open `File`;
+/// -1 leaves that id alone.
+pub fn builtinFileFchown(rt: *Runtime, recv: Value, owner: Value, group: Value) Error!Value {
+    const rio = try castIO(rt, recv);
+    const uid: std.c.uid_t = try parseOwnerId(rt, owner);
+    const gid: std.c.gid_t = try parseOwnerId(rt, group);
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    const rc = std.c.fchown(rio.fd, uid, gid);
+    if (rc != 0) return errno.raise(rt, std.c.errno(rc), "rb_file_chown", null);
+    return Value.fromInt(0);
 }
 
 /// `Primitive.rb_file_link(old, new, symbolic)`: `File.symlink`, or `File.link` for a
@@ -3533,6 +3636,17 @@ pub fn builtinFileLink(rt: *Runtime, old_arg: Value, new_arg: Value, symbolic: V
         const rc = std.c.link(@ptrCast(&oldbuf), @ptrCast(&newbuf));
         if (rc != 0) return errno.raise(rt, std.c.errno(rc), "rb_file_s_link", old_path);
     }
+    return Value.fromInt(0);
+}
+
+/// `Primitive.rb_file_rename(old, new)`: `rename(2)` for `File.rename`.
+pub fn builtinFileRename(rt: *Runtime, old_arg: Value, new_arg: Value) Error!Value {
+    var oldbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const old_path = try cPath(rt, old_arg, &oldbuf);
+    var newbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const new_path = try cPath(rt, new_arg, &newbuf);
+    const rc = std.c.rename(@ptrCast(&oldbuf), @ptrCast(&newbuf));
+    if (rc != 0) return errno.raisef(rt, std.c.errno(rc), "rb_file_s_rename", "({s}, {s})", .{ old_path, new_path });
     return Value.fromInt(0);
 }
 
