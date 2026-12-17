@@ -181,7 +181,6 @@ load_error	spec/ruby/library/datetime/xmlschema_spec.rb
 load_error	spec/ruby/library/datetime/yday_spec.rb
 load_error	spec/ruby/library/datetime/zone_spec.rb
 load_error	spec/ruby/library/drb/start_service_spec.rb
-load_error	spec/ruby/library/expect/expect_spec.rb
 load_error	spec/ruby/library/fiddle/handle/initialize_spec.rb
 load_error	spec/ruby/library/getoptlong/each_option_spec.rb
 load_error	spec/ruby/library/getoptlong/each_spec.rb
