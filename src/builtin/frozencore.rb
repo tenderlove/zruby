@@ -9,7 +9,7 @@ class RubyVM::FrozenCore
       elsif Primitive.rb_builtin_is_array(res)
         res
       else
-        raise TypeError, "can't convert #{obj.class} to Array (#{obj.class}#to_ary gives #{res.class})"
+        raise ::TypeError, "can't convert #{obj.class} to Array (#{obj.class}#to_ary gives #{res.class})"
       end
     else
       [obj]
@@ -29,7 +29,7 @@ class RubyVM::FrozenCore
       if Primitive.rb_builtin_is_array(res)
         res
       else
-        raise TypeError, "can't convert #{obj.class} to Array (#{obj.class}#to_a gives #{res.class})"
+        raise ::TypeError, "can't convert #{obj.class} to Array (#{obj.class}#to_a gives #{res.class})"
       end
     else
       [obj]
@@ -39,16 +39,16 @@ class RubyVM::FrozenCore
   # @frozen
   #: (untyped) -> String
   def coerce_to_str obj
-    sentinel = Object.new
+    sentinel = ::Object.new
     res = Primitive.rb_check_funcall(obj, :to_str, sentinel)
     if sentinel.equal?(res)
       desc = nil.equal?(obj) || true.equal?(obj) || false.equal?(obj) ? obj.inspect : ::Kernel.instance_method(:class).bind_call(obj)
-      raise TypeError, "no implicit conversion of #{desc} into String"
+      raise ::TypeError, "no implicit conversion of #{desc} into String"
     end
     unless Primitive.rb_builtin_is_string(res)
       cls = ::Kernel.instance_method(:class).bind_call(obj)
       res_cls = ::Kernel.instance_method(:class).bind_call(res)
-      raise TypeError, "can't convert #{cls} into String (#{cls}#to_str gives #{res_cls})"
+      raise ::TypeError, "can't convert #{cls} into String (#{cls}#to_str gives #{res_cls})"
     end
     res
   end
@@ -58,11 +58,11 @@ class RubyVM::FrozenCore
   def coerce_to_array obj
     unless Primitive.rb_check_respond_to(obj, :to_ary)
       desc = obj.nil? || obj == true || obj == false ? obj.inspect : obj.class
-      raise TypeError, "no implicit conversion of #{desc} into Array"
+      raise ::TypeError, "no implicit conversion of #{desc} into Array"
     end
     res = Primitive.send(obj, :to_ary)
     unless Primitive.rb_builtin_is_array(res)
-      raise TypeError, "can't convert #{obj.class} into Array (#{obj.class}#to_ary gives #{res.class})"
+      raise ::TypeError, "can't convert #{obj.class} into Array (#{obj.class}#to_ary gives #{res.class})"
     end
     res
   end
@@ -72,11 +72,11 @@ class RubyVM::FrozenCore
   def coerce_to_hash obj
     unless Primitive.rb_check_respond_to(obj, :to_hash)
       desc = obj.nil? || obj == true || obj == false ? obj.inspect : obj.class
-      raise TypeError, "no implicit conversion of #{desc} into Hash"
+      raise ::TypeError, "no implicit conversion of #{desc} into Hash"
     end
     res = Primitive.send(obj, :to_hash)
-    unless res.is_a?(Hash)
-      raise TypeError, "can't convert #{obj.class} into Hash (#{obj.class}#to_hash gives #{res.class})"
+    unless res.is_a?(::Hash)
+      raise ::TypeError, "can't convert #{obj.class} into Hash (#{obj.class}#to_hash gives #{res.class})"
     end
     res
   end
@@ -114,26 +114,37 @@ class RubyVM::FrozenCore
   #: (untyped, untyped) -> nil
   def check_range b, e
     return nil if nil.equal?(b) || nil.equal?(e)
-    raise ArgumentError, "bad value for range" if (b <=> e).nil?
+    raise ::ArgumentError, "bad value for range" if (b <=> e).nil?
     nil
   end
 
   # @frozen
   #: (untyped) -> fix
   def coerce_to_long obj
-    if obj.is_a?(Float)
+    if ::Float === obj
       i = obj.to_i
-      raise RangeError, "float #{obj} out of range of integer" unless Primitive.rb_builtin_is_fixnum(i)
+      raise ::RangeError, "float #{obj} out of range of integer" unless Primitive.rb_builtin_is_fixnum(i)
       return i
     end
-    raise RangeError, "bignum too big to convert into 'long'" if obj.is_a?(Integer)
+    raise ::RangeError, "bignum too big to convert into 'long'" if ::Integer === obj
     unless Primitive.rb_check_respond_to(obj, :to_int)
-      desc = obj.nil? || obj == true || obj == false ? obj.inspect : obj.class
-      raise TypeError, "no implicit conversion of #{desc} into Integer"
+      desc =
+        if nil.equal?(obj)
+          "nil"
+        elsif true.equal?(obj)
+          "true"
+        elsif false.equal?(obj)
+          "false"
+        else
+          ::Kernel.instance_method(:class).bind_call(obj)
+        end
+      raise ::TypeError, "no implicit conversion of #{desc} into Integer"
     end
     res = Primitive.send(obj, :to_int)
     unless Primitive.rb_builtin_is_fixnum(res)
-      raise TypeError, "can't convert #{obj.class} into Integer (#{obj.class}#to_int gives #{res.class})"
+      klass = ::Kernel.instance_method(:class).bind_call(obj)
+      res_klass = ::Kernel.instance_method(:class).bind_call(res)
+      raise ::TypeError, "can't convert #{klass} into Integer (#{klass}#to_int gives #{res_klass})"
     end
     res
   end
@@ -144,11 +155,11 @@ class RubyVM::FrozenCore
     cref = Primitive.rb_caller_cref
     if Primitive.rb_cref_has_refinements(cref)
       unless Primitive.rb_respond_to_with_cref(obj, :to_proc, cref)
-        raise TypeError, "no implicit conversion of #{obj.class} into Proc"
+        raise ::TypeError, "no implicit conversion of #{obj.class} into Proc"
       end
       res = Primitive.rb_call_with_cref(obj, :to_proc, cref)
       unless Primitive.rb_builtin_is_proc(res)
-        raise TypeError, "can't convert #{obj.class} into Proc (#{obj.class}#to_proc gives #{res.class})"
+        raise ::TypeError, "can't convert #{obj.class} into Proc (#{obj.class}#to_proc gives #{res.class})"
       end
       if Primitive.rb_is_symbol_proc(res)
         res = Primitive.rb_block_inherit_refinements(res, cref)
@@ -156,11 +167,11 @@ class RubyVM::FrozenCore
       return res
     end
     unless Primitive.rb_respond_to(obj, :to_proc)
-      raise TypeError, "no implicit conversion of #{obj.class} into Proc"
+      raise ::TypeError, "no implicit conversion of #{obj.class} into Proc"
     end
     res = obj.to_proc
     unless Primitive.rb_builtin_is_proc(res)
-      raise TypeError, "can't convert #{obj.class} into Proc (#{obj.class}#to_proc gives #{res.class})"
+      raise ::TypeError, "can't convert #{obj.class} into Proc (#{obj.class}#to_proc gives #{res.class})"
     end
     res
   end
@@ -197,14 +208,14 @@ class RubyVM::FrozenCore
   # @frozen
   #: (untyped) -> Array
   def pm_check_deconstruct ary
-    raise TypeError, "deconstruct must return Array" unless Primitive.rb_builtin_is_array(ary)
+    raise ::TypeError, "deconstruct must return Array" unless Primitive.rb_builtin_is_array(ary)
     ary
   end
 
   # @frozen
   #: (untyped) -> Hash
   def pm_check_deconstruct_keys hash
-    raise TypeError, "deconstruct_keys must return Hash" unless Hash === hash
+    raise ::TypeError, "deconstruct_keys must return Hash" unless ::Hash === hash
     hash
   end
 
@@ -245,7 +256,7 @@ class RubyVM::FrozenCore
   #: (Hash, Symbol) -> true
   def pm_key_required hash, key
     return true if hash.key?(key)
-    raise NoMatchingPatternKeyError.new("key not found: #{key.inspect}", matchee: hash, key: key)
+    raise ::NoMatchingPatternKeyError.new("key not found: #{key.inspect}", matchee: hash, key: key)
   end
 
   # What `**rest` binds: the pairs the pattern didn't name.
@@ -267,7 +278,7 @@ class RubyVM::FrozenCore
   # @frozen
   #: (untyped) -> bot
   def pm_no_match value
-    raise NoMatchingPatternError, value.inspect
+    raise ::NoMatchingPatternError, value.inspect
   end
 
   # `rescue *list`: each element has to be a class or module.
@@ -278,7 +289,7 @@ class RubyVM::FrozenCore
     i = 0
     while i < ary.length
       klass = ary[i]
-      raise TypeError, "class or module required for rescue clause" unless Module === klass
+      raise ::TypeError, "class or module required for rescue clause" unless ::Module === klass
       return true if klass === exc
       i += 1
     end
@@ -312,6 +323,6 @@ class RubyVM::FrozenCore
   # @frozen
   #: (String) -> bot
   def raise_syntax_error msg
-    raise SyntaxError, msg
+    raise ::SyntaxError, msg
   end
 end

@@ -3,6 +3,7 @@ const encoding = @import("encoding.zig");
 const Value = @import("value.zig").Value;
 const object = @import("object.zig");
 const ObjectHeader = object.ObjectHeader;
+const RObject = object.RObject;
 const Layout = object.Layout;
 const Gc = @import("gc.zig").Gc;
 const Heap = @import("heap.zig").Heap;
@@ -578,6 +579,10 @@ pub const RClass = extern struct {
         return s;
     }
 
+    pub fn isSingleton(self: *const RClass) bool {
+        return self.header.bits.layout == .class and self.attached != Value.absent;
+    }
+
     /// Set once, by the first prepend, after `super` points at it.
     pub fn getOrigin(self: *const RClass) Value {
         return @atomicLoad(Value, &self.origin, .acquire);
@@ -989,7 +994,7 @@ pub const RClass = extern struct {
         // Walk again: RArray.init may have moved the scopes.
         scope = rt.vm.callerCref().cast(RCRef);
         while (scope) |sc| : (scope = sc.outer()) {
-            if (sc.outer() != null and !sc.pushed_by_eval) out.cast(RArray).pushPresized(rt.heap, sc.class_or_self);
+            if (sc.outer() != null and !sc.pushed_by_eval) out.cast(RArray).pushPresized(rt.heap, sc.crefClass());
         }
         return out;
     }
@@ -1913,6 +1918,42 @@ pub const RClass = extern struct {
         return Value.fromBool(recv.cvarDefined(rt, id));
     }
 
+    fn modClassVariables(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        if (args.len > 1) return rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 0..1)", .{args.len});
+        const inherit = args.len == 0 or args[0].isTruthy();
+
+        var names: std.ArrayList(SymbolId) = .empty;
+        defer names.deinit(rt.mem);
+        var cur_names: std.ArrayList(SymbolId) = .empty;
+        defer cur_names.deinit(rt.mem);
+        var seen: std.AutoHashMapUnmanaged(SymbolId, void) = .empty;
+        defer seen.deinit(rt.mem);
+
+        var cur: Value = recv;
+        var is_first = true;
+        while (cur.isHeapObject()) {
+            const actual = cur.resolveIClass();
+            if (actual.isHeapObject()) {
+                cur_names.clearRetainingCapacity();
+                try RObject.collectVarNames(rt, actual, Value.isClassVarName, &cur_names);
+                for (cur_names.items) |id| {
+                    const gop = try seen.getOrPut(rt.mem, id);
+                    if (!gop.found_existing) try names.append(rt.mem, id);
+                }
+            }
+            if (!inherit) break;
+            if (is_first) {
+                is_first = false;
+                cur = Value.cvarFrontKlass(cur);
+            } else {
+                cur = cur.cast(RClass).getSuper();
+            }
+        }
+        const out = try RArray.init(rt, names.items.len, rt.cArray);
+        for (names.items) |id| out.cast(RArray).pushPresized(rt.heap, Value.fromSymbolId(id));
+        return out;
+    }
+
     pub fn initialize(rt: *Runtime) !void {
         try rt.defineFrozenMethod(rt.cClass, "allocate", classAllocate);
         try rt.defineFrozenMethod(rt.cModule, "const_defined?", modConstDefined);
@@ -1956,6 +1997,7 @@ pub const RClass = extern struct {
         try rt.defineFrozenMethod(rt.cModule, "class_variable_get", modClassVariableGet);
         try rt.defineFrozenMethod(rt.cModule, "class_variable_set", modClassVariableSet);
         try rt.defineFrozenMethod(rt.cModule, "class_variable_defined?", modClassVariableDefined);
+        try rt.defineFrozenMethod(rt.cModule, "class_variables", modClassVariables);
         try rt.definePrivateFrozenMethod(rt.cModule, "module_function", modModuleFunction);
     }
 };

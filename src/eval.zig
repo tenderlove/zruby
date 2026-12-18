@@ -170,7 +170,10 @@ fn evalBlock(rt: *Runtime, self_v: Value, src: Value, binding: Value, file: Valu
     if (!src.isString()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(src)});
     if (!binding.isNil()) try checkBinding(rt, binding);
     if (!file.isNil() and !file.isString()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(file)});
-    if (!line.isNil() and !line.isFixnum()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(line)});
+    if (!line.isNil() and !line.isFixnum()) {
+        if (line.isBignum()) return rt.raiseWith(rt.eRangeError, "bignum too big to convert into 'int'");
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(line)});
+    }
 
     const scope = rt.newScope();
     defer scope.release();
@@ -190,7 +193,8 @@ fn evalBlock(rt: *Runtime, self_v: Value, src: Value, binding: Value, file: Valu
         try std.fmt.allocPrint(alloc, "(eval at {s}:{d})", .{ rt.id2name(method_mod.codeIseq(cf.code).cast(RISeq).origin_path), cf.line orelse 0 })
     else
         "(eval)";
-    const first_line: i32 = if (line.isNil()) 1 else @intCast(line.toInt());
+    const first_line: i32 = if (line.isNil()) 1 else std.math.cast(i32, line.toInt()) orelse
+        return rt.raiseWith(rt.eRangeError, "integer too big to convert into 'int'");
 
     const recv = scope.holdRef(if (binding.isNil()) self_v else try field(rt, binding, .self));
     const cref = scope.holdRef(if (!binding.isNil()) try field(rt, binding, .cref) else if (caller) |cf| method_mod.codeCref(cf.code) else rt.top_cref);
@@ -426,4 +430,21 @@ pub fn primitiveImplicitParameterDefined(rt: *Runtime, b: Value, name: Value) Er
     const held_b = scope.holdRef(b);
     const id = try implicitParamName(rt, name);
     return if (try findImplicitLocal(rt, held_b.get(), id) != null) .qtrue else .qfalse;
+}
+
+test "instance_eval lazy singleton materialization roots def and const values across GC" {
+    const testing = std.testing;
+    const Process = @import("process.zig").Process;
+
+    const vm = try Process.init(testing.allocator);
+    defer vm.deinit(testing.allocator);
+
+    const v = try vm.eval(try vm.compileString(testing.allocator,
+        \\o = Object.new
+        \\o.instance_eval("X = 'hello'; def greet; X; end")
+        \\o2 = Object.new
+        \\o2.instance_eval("class Inner; def self.tag; 'ok'; end; end")
+        \\[o.greet, o2.singleton_class::Inner.tag].join(":")
+    ));
+    try testing.expectEqualStrings("hello:ok", v.cast(RString).slice());
 }

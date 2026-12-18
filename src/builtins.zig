@@ -286,7 +286,7 @@ test "a builtin method can't be redefined unless ZRUBY_RELAXED is set" {
         "class Integer; def <(o) = true; end",
         "module Kernel; def frozen? = false; end",
         "class String; def length = 0; end",
-        "def ! = true",
+        "class BasicObject; def ! = true; end",
         "module Kernel; def puts(x) = nil; end",
         "class Array; alias_method :size, :first; end",
         "module M; def is_a?(c) = true; end; String.include(M)",

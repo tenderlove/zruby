@@ -15,7 +15,7 @@ pub const Options = struct {
 };
 
 const Func = struct { name: SymbolId, path: ?SymbolId };
-const Frame = struct { func: u32, line: ?u32 };
+const Frame = struct { func: u32, line: ?i32 };
 const Stack = struct { prefix: ?u32, frame: u32 };
 
 fn Interned(comptime T: type) type {
@@ -450,7 +450,7 @@ const Firefox = struct {
     func_category: std.ArrayList(Category) = .empty,
 
     frame_func: std.ArrayList(u32) = .empty,
-    frame_line: std.ArrayList(?u32) = .empty,
+    frame_line: std.ArrayList(?i32) = .empty,
     frame_category: std.ArrayList(Category) = .empty,
 
     stack_prefix: std.ArrayList(?u32) = .empty,

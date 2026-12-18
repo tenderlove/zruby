@@ -508,8 +508,8 @@ pub const Value = enum(u64) {
         return false;
     }
 
-    fn cvarFrontKlass(klass: Value) Value {
-        if (klass.isHeapObject() and klass.isClass() and klass.cast(RClass).attached != Value.absent) {
+    pub fn cvarFrontKlass(klass: Value) Value {
+        if (klass.isHeapObject() and klass.isClass() and klass.cast(RClass).isSingleton()) {
             const attached = klass.cast(RClass).attached;
             if (attached.isClass() or attached.isModule()) {
                 return attached;
@@ -607,6 +607,11 @@ pub const Value = enum(u64) {
     pub fn isInstanceVarName(rt: *const Runtime, name: SymbolId) bool {
         const s = rt.shared.symbols.nameOf(name);
         return s.len > 1 and s[0] == '@' and s[1] != '@';
+    }
+
+    pub fn isClassVarName(rt: *const Runtime, name: SymbolId) bool {
+        const s = rt.shared.symbols.nameOf(name);
+        return s.len > 2 and s[0] == '@' and s[1] == '@';
     }
 
     pub fn isFrozen(v: Value) bool {

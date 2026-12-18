@@ -12,7 +12,7 @@ pub const OriginId = enum(u32) {
 };
 
 pub const LineColumn = struct {
-    line: u32,
+    line: i32,
     column: u32,
 };
 
@@ -20,19 +20,21 @@ pub const SourceFile = struct {
     path: []const u8,
     src: []const u8,
     newlines: []const u32,
-    first_line: u32 = 1,
+    first_line: i32 = 1,
 
     pub fn lineColumn(self: SourceFile, offset: u32) LineColumn {
         const before = std.sort.lowerBound(u32, self.newlines, offset, orderOffset);
         const line_start: u32 = if (before == 0) 0 else self.newlines[before - 1] + 1;
-        return .{ .line = @intCast(before + self.first_line), .column = offset - line_start };
+        const line: i32 = @intCast(std.math.clamp(@as(i64, self.first_line) + @as(i64, @intCast(before)), std.math.minInt(i32), std.math.maxInt(i32)));
+        return .{ .line = line, .column = offset - line_start };
     }
 
-    /// The text of `line` (1-based), without its terminator. Empty for a line past
-    /// the end of the file.
-    pub fn lineText(self: SourceFile, line: u32) []const u8 {
-        if (line < self.first_line or line >= self.first_line + self.newlines.len + 1) return "";
-        const rel_line = line - self.first_line + 1;
+    /// The text of `line` (1-based by default, or offset from `first_line`),
+    /// without its terminator. Empty for a line outside the file.
+    pub fn lineText(self: SourceFile, line: i32) []const u8 {
+        const diff = @as(i64, line) - @as(i64, self.first_line);
+        if (diff < 0 or diff > self.newlines.len) return "";
+        const rel_line: usize = @intCast(diff + 1);
         const start: u32 = if (rel_line == 1) 0 else self.newlines[rel_line - 2] + 1;
         const end: u32 = if (rel_line - 1 < self.newlines.len)
             self.newlines[rel_line - 1]
@@ -65,7 +67,7 @@ pub const SourceMap = struct {
         return self.addFileWithLine(mem, path, src, 1);
     }
 
-    pub fn addFileWithLine(self: *SourceMap, mem: std.mem.Allocator, path: []const u8, src: []const u8, first_line: u32) !FileId {
+    pub fn addFileWithLine(self: *SourceMap, mem: std.mem.Allocator, path: []const u8, src: []const u8, first_line: i32) !FileId {
         var newlines: std.ArrayList(u32) = .empty;
         errdefer newlines.deinit(mem);
         for (src, 0..) |byte, i| {

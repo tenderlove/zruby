@@ -1237,43 +1237,47 @@ pub const RObject = struct {
         return if (intern) try rt.intern(slice) else rt.shared.symbols.lookup(slice);
     }
 
-    pub fn objInstanceVariables(rt: *Runtime, recv: Value) Error!Value {
-        const scope = rt.newScope();
-        defer scope.release();
-        const obj = scope.holdRef(recv);
-        const out = scope.hold(RArray, try RArray.init(rt, 0, rt.cArray));
-        if (!obj.get().isHeapObject()) return out.get();
-
-        const word = obj.get().header().shape();
+    /// Appends every live variable name on `obj` matching `pred` to `names`.
+    /// Does not allocate on the Ruby heap, so `obj` cannot move while scanning.
+    pub fn collectVarNames(
+        rt: *const Runtime,
+        obj: Value,
+        comptime pred: fn (*const Runtime, SymbolId) bool,
+        names: *std.ArrayList(SymbolId),
+    ) std.mem.Allocator.Error!void {
+        if (!obj.isHeapObject()) return;
+        const word = obj.header().shape();
         if (word.complex) {
-            var names: std.ArrayList(SymbolId) = .empty;
-            defer names.deinit(rt.mem);
-            var entries = obj.get().header().complexTable().iterator();
+            var entries = obj.header().complexTable().iterator();
             while (entries.next()) |e| {
-                if (Value.isInstanceVarName(rt, e.key) and e.value.* != Value.qundef) try names.append(rt.mem, e.key);
+                if (pred(rt, e.key) and e.value.* != Value.qundef) try names.append(rt.mem, e.key);
             }
-            for (names.items) |n| try out.ptr().push(rt, Value.fromSymbolId(n));
-            return out.get();
+            return;
         }
-        if (word.layout == .none or word.id == .root) return out.get();
+        if (word.layout == .none or word.id == .root) return;
 
         const count = rt.shared.shapes.at(word.id).fieldCount();
-        var names: [256]SymbolId = undefined;
+        var slot_names: [256]SymbolId = undefined;
         var it = rt.shared.shapes.fields(word.id);
-        while (it.next()) |f| names[f.slot] = f.name;
+        while (it.next()) |f| slot_names[f.slot] = f.name;
 
-        // Read every slot before `push` allocates: parked there, this could see
-        // another Ractor's class switch to a table.
-        var live: [256]SymbolId = undefined;
-        var n: usize = 0;
-        const fields = obj.get().header().fieldsBase();
+        const fields = obj.header().fieldsBase();
         for (0..count) |i| {
-            if (!Value.isInstanceVarName(rt, names[i]) or fields[i] == Value.qundef) continue;
-            live[n] = names[i];
-            n += 1;
+            if (pred(rt, slot_names[i]) and fields[i] != Value.qundef) {
+                try names.append(rt.mem, slot_names[i]);
+            }
         }
-        for (live[0..n]) |name| try out.ptr().push(rt, Value.fromSymbolId(name));
-        return out.get();
+    }
+
+    pub fn objInstanceVariables(rt: *Runtime, recv: Value) Error!Value {
+        // Read every slot before allocating `out`: parked there, this could see
+        // another Ractor's class switch to a table.
+        var names: std.ArrayList(SymbolId) = .empty;
+        defer names.deinit(rt.mem);
+        try collectVarNames(rt, recv, Value.isInstanceVarName, &names);
+        const out = try RArray.init(rt, names.items.len, rt.cArray);
+        for (names.items) |name| out.cast(RArray).pushPresized(rt.heap, Value.fromSymbolId(name));
+        return out;
     }
 
     fn objMethods(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
@@ -1335,7 +1339,7 @@ pub const RObject = struct {
             }
         }
         try rt.defineFrozenMethod(rt.cBasicObject, "==", objEqual);
-        try rt.defineFrozenMethod(rt.cBasicObject, "equal?", objEqual);
+        try rt.aliasMethod(rt.cBasicObject, try rt.intern("equal?"), .@"==");
         try rt.defineFrozenMethod(rt.cBasicObject, "__id__", objObjectId);
         try rt.defineEntry(rt.cBasicObject, try rt.intern("__send__"), .{ .frame_special = .{ .kind = .send, .arity = -1, .lock = .frozen } }, .public);
         try rt.defineFrozenMethod(rt.cBasicObject, "method_missing", runtime.methodMissingDefault);

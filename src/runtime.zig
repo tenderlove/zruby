@@ -22,6 +22,7 @@ const WeakList = @import("weak_list.zig").WeakList;
 const Arity = @import("frontend/function.zig").Arity;
 const Lock = @import("frontend/function.zig").Lock;
 const object = @import("object.zig");
+const primitive = @import("primitive.zig");
 const env = @import("env.zig");
 const Gc = @import("gc.zig").Gc;
 const Heap = @import("heap.zig").Heap;
@@ -621,6 +622,7 @@ pub const Runtime = struct {
         try self.nameClass(&self.cString, "String");
 
         try self.constSet(self.cObject, try self.intern("BasicObject"), self.cBasicObject);
+        try self.constSet(self.cBasicObject, try self.intern("BasicObject"), self.cBasicObject);
         try self.constSet(self.cObject, try self.intern("Object"), self.cObject);
         try self.constSet(self.cObject, try self.intern("Module"), self.cModule);
         try self.constSet(self.cObject, try self.intern("Class"), self.cClass);
@@ -1025,6 +1027,13 @@ pub const Runtime = struct {
         };
     }
 
+    /// Immediates other than `nil`/`true`/`false`, boxed numerics (Bignum, heap
+    /// Float), and interned fstrings cannot have a singleton class in Ruby.
+    pub fn cannotHaveSingleton(v: Value) bool {
+        if (!v.isHeapObject()) return !v.isNil() and v != Value.qtrue and v != Value.qfalse;
+        return v.isBignum() or v.isFloat() or (v.isString() and object.isFstring(v));
+    }
+
     /// Get or lazily create `obj`'s singleton class (metaclass). CRuby model: a
     /// class's metaclass has as its super the metaclass of the class's real
     /// superclass (skipping included module iclasses), created on the way up and
@@ -1032,16 +1041,16 @@ pub const Runtime = struct {
     /// class methods); any other object's singleton (including modules and
     /// refinements) has the object's own class as its super.
     pub fn singletonClassOf(self: *Runtime, obj_in: Value) !Value {
+        if (cannotHaveSingleton(obj_in)) {
+            return self.raiseWith(self.eTypeError, "can't define singleton");
+        }
         if (!obj_in.isHeapObject()) {
             return switch (obj_in) {
                 .qnil => self.cNilClass,
                 .qtrue => self.cTrueClass,
                 .qfalse => self.cFalseClass,
-                else => self.raiseWith(self.eTypeError, "can't define singleton"),
+                else => unreachable,
             };
-        }
-        if (obj_in.isString() and object.isFstring(obj_in)) {
-            return self.raiseWith(self.eTypeError, "can't define singleton");
         }
 
         const scope = self.newScope();
@@ -1772,37 +1781,32 @@ pub const Runtime = struct {
     }
 
     pub fn crefConstGet(self: *const Runtime, cref: Value, id: SymbolId) ?ConstHit {
-        _ = self;
         const innermost = cref.cast(RCRef).lexical();
 
+        // Walk enclosing lexical scopes, skipping the root `top_cref` (`Object`)
+        // unless we are at top level itself: a `BasicObject` subclass must not see
+        // `Object`'s constants via the implicit top-level cref.
         var scope: ?*RCRef = innermost;
         while (scope) |s| : (scope = s.outer()) {
+            if (s.outer() == null and s != innermost) break;
             if (constHitIn(s.crefClass(), id)) |hit| return hit;
         }
 
-        var klass = innermost.crefClass().cast(RClass).getSuper();
+        const inner_cls = innermost.crefClass();
+        var klass = inner_cls.cast(RClass).getSuper();
         while (klass.isHeapObject()) : (klass = klass.cast(RClass).getSuper()) {
             if (constHitIn(klass.resolveIClass(), id)) |hit| return hit;
+        }
+
+        if (inner_cls.isModule()) {
+            if (self.scopedConstGet(self.cObject, id)) |hit| return hit;
         }
 
         return null;
     }
 
     pub fn crefConstDefined(self: *const Runtime, cref: Value, id: SymbolId) bool {
-        _ = self;
-        const innermost = cref.cast(RCRef).lexical();
-
-        var scope: ?*RCRef = innermost;
-        while (scope) |s| : (scope = s.outer()) {
-            if (s.crefClass().cast(RClass).constDefined(id)) return true;
-        }
-
-        var klass = innermost.crefClass().cast(RClass).getSuper();
-        while (klass.isHeapObject()) : (klass = klass.cast(RClass).getSuper()) {
-            if (klass.resolveIClass().cast(RClass).constDefined(id)) return true;
-        }
-
-        return false;
+        return self.crefConstGet(cref, id) != null;
     }
 
     pub fn scopedConstGet(self: *const Runtime, owner: Value, id: SymbolId) ?ConstHit {
@@ -1923,22 +1927,31 @@ pub const Runtime = struct {
     }
 
     pub fn crefConstSet(self: *Runtime, cref: Value, id: SymbolId, val: Value) !void {
-        try self.constSet(try cref.cast(RCRef).lexical().definitionTarget(self), id, val);
+        const scope = self.newScope();
+        defer scope.release();
+        const cr = scope.holdRef(cref);
+        const v = scope.holdRef(val);
+        const target = try cr.get().cast(RCRef).lexical().definitionTarget(self);
+        try self.constSet(target, id, v.get());
     }
 
     pub fn constAssign(self: *Runtime, owner: Value, id: SymbolId, val: Value) Error!void {
-        const target = if (owner.isCref())
-            try owner.cast(RCRef).lexical().definitionTarget(self)
-        else if (owner.isClass() or owner.isModule())
-            owner
+        const scope = self.newScope();
+        defer scope.release();
+        const own = scope.holdRef(owner);
+        const v = scope.holdRef(val);
+        const target = if (own.get().isCref())
+            try own.get().cast(RCRef).lexical().definitionTarget(self)
+        else if (own.get().isClass() or own.get().isModule())
+            own.get()
         else
             return self.raisef(self.eTypeError, "assigning ::{s}: expected a class/module, got {s}", .{
                 self.shared.symbols.nameOf(id),
-                self.nameOfClassOf(owner),
+                self.nameOfClassOf(own.get()),
             });
         if (target.isFrozen()) return self.raiseFrozen(target);
         try self.checkConstRebindable(target, id);
-        try self.constSet(target, id, val);
+        try self.constSet(target, id, v.get());
     }
 
     fn checkConstRebindable(self: *Runtime, target: Value, id: SymbolId) Error!void {
@@ -2046,6 +2059,12 @@ pub const Runtime = struct {
         existing: struct { def: Value, lock: Lock = .none },
     };
 
+    fn notifySingletonMethodHook(self: *Runtime, cls: Value, hook: SymbolId, id: SymbolId) Error!void {
+        if (self.booting) return;
+        if (!cls.isClass() or !cls.cast(RClass).isSingleton()) return;
+        _ = try self.funcall(cls.cast(RClass).attached, hook, &.{Value.fromSymbolId(id)});
+    }
+
     /// Build a body and the entry that names it, and install the entry on `class`.
     /// Every reference the caller handed in is held: the def allocation can move the
     /// class, the entry allocation can move the def, and the table insert can move
@@ -2091,10 +2110,19 @@ pub const Runtime = struct {
 
         // A final method can't land above something that already overrides it.
         const made = entry.get().cast(RMethod);
-        if (made.lock != .final or self.booting or self.relaxed) return;
-        const definer = self.definerBelow(cls.get().cast(RClass).getSuper(), cls.get(), entry.get()) orelse return;
-        made.lock = .none;
-        return self.raiseRedefinitionError(.{ .kind = .final, .class = definer, .method = entry.get() });
+        if (made.lock == .final and !self.booting and !self.relaxed) {
+            if (self.definerBelow(cls.get().cast(RClass).getSuper(), cls.get(), entry.get())) |definer| {
+                made.lock = .none;
+                return self.raiseRedefinitionError(.{ .kind = .final, .class = definer, .method = entry.get() });
+            }
+        }
+        const fire_hook = switch (spec) {
+            .zsuper, .native, .cext, .frame_special => false,
+            else => true,
+        };
+        if (fire_hook) {
+            try self.notifySingletonMethodHook(cls.get(), .singleton_method_added, id);
+        }
     }
 
     const RedefinitionError = struct {
@@ -2272,32 +2300,40 @@ pub const Runtime = struct {
     }
 
     pub fn undefMethod(self: *Runtime, class: Value, id: SymbolId) !void {
-        if (class.isFrozen()) return self.raiseFrozen(class);
+        const scope = self.newScope();
+        defer scope.release();
+        const cls = scope.holdRef(class);
+        if (cls.get().isFrozen()) return self.raiseFrozen(cls.get());
 
-        const found = self.findInstanceMethod(class, id) orelse
-            return self.raiseUndefinedMethod(class, id);
+        const found = self.findInstanceMethod(cls.get(), id) orelse
+            return self.raiseUndefinedMethod(cls.get(), id);
         // A module's visibility-only entry resolves through whatever includes it.
-        if (!class.isModule() and self.resolveZSuper(class, found) == null)
-            return self.raiseUndefinedMethod(class, id);
+        if (!cls.get().isModule() and self.resolveZSuper(cls.get(), found) == null)
+            return self.raiseUndefinedMethod(cls.get(), id);
 
-        try self.checkRedefinable(class, id);
-        try self.methodTableSet(class, id, Value.qundef);
+        try self.checkRedefinable(cls.get(), id);
+        try self.methodTableSet(cls.get(), id, Value.qundef);
+        try self.notifySingletonMethodHook(cls.get(), .singleton_method_undefined, id);
     }
 
     /// `remove_method`: drop this class's own entry, so lookup goes on to the
     /// ancestors, unlike `undefMethod`, which blocks them.
     pub fn removeMethod(self: *Runtime, class: Value, id: SymbolId) !void {
-        try self.checkClassOwner(class);
-        if (class.isFrozen()) return self.raiseFrozen(class);
-        const mt = class.cast(RClass).methodTable();
+        const scope = self.newScope();
+        defer scope.release();
+        const cls = scope.holdRef(class);
+        try self.checkClassOwner(cls.get());
+        if (cls.get().isFrozen()) return self.raiseFrozen(cls.get());
+        const mt = cls.get().cast(RClass).methodTable();
         const own = if (mt.isHeapObject()) mt.cast(IdTable).get(id) else null;
         if (own == null or own.? == .qundef) {
             var buf: [128]u8 = undefined;
-            return self.raisef(self.eNameError, "method '{s}' not defined in {s}", .{ self.id2name(id), class.cast(RClass).class2name(&buf) });
+            return self.raisef(self.eNameError, "method '{s}' not defined in {s}", .{ self.id2name(id), cls.get().cast(RClass).class2name(&buf) });
         }
-        try self.checkRedefinable(class, id);
-        _ = class.cast(RClass).methodTable().cast(IdTable).remove(self.heap, id);
-        if (id == .initialize) self.recomputeIvarEstimate(class);
+        try self.checkRedefinable(cls.get(), id);
+        _ = cls.get().cast(RClass).methodTable().cast(IdTable).remove(self.heap, id);
+        if (id == .initialize) self.recomputeIvarEstimate(cls.get());
+        try self.notifySingletonMethodHook(cls.get(), .singleton_method_removed, id);
     }
 
     pub fn aliasMethod(self: *Runtime, class: Value, alias_id: SymbolId, original_id: SymbolId) !void {
@@ -2333,42 +2369,33 @@ pub const Runtime = struct {
     }
 
     pub fn defineISeqMethod(self: *Runtime, cref: Value, id: SymbolId, is: Value) !void {
-        const target = try cref.cast(RCRef).definitionTarget(self);
+        const scope = self.newScope();
+        defer scope.release();
+        const cr = scope.holdRef(cref);
+        const seq = scope.holdRef(is);
+        const tgt = scope.holdRef(try cr.get().cast(RCRef).definitionTarget(self));
 
-        if (target.isFrozen()) return self.raiseFrozen(target);
+        if (tgt.get().isFrozen()) return self.raiseFrozen(tgt.get());
 
         const visibility = if (id == .initialize)
             .private
         else
-            cref.cast(RCRef).visibility;
+            cr.get().cast(RCRef).visibility;
 
-        const is_mod_func = cref.cast(RCRef).is_module_func;
+        const is_mod_func = cr.get().cast(RCRef).is_module_func;
+        try self.defineEntry(
+            tgt.get(),
+            id,
+            .{ .iseq = .{ .iseq = seq.get(), .cref = cr.get() } },
+            visibility,
+        );
         if (is_mod_func) {
-            const scope = self.newScope();
-            defer scope.release();
-            const tgt = scope.holdRef(target);
-            const cr = scope.holdRef(cref);
-            const seq = scope.holdRef(is);
-
-            try self.defineEntry(
-                tgt.get(),
-                id,
-                .{ .iseq = .{ .iseq = seq.get(), .cref = cr.get() } },
-                visibility,
-            );
             const sclass = scope.holdRef(try self.singletonClassOf(tgt.get()));
             try self.defineEntry(
                 sclass.get(),
                 id,
                 .{ .iseq = .{ .iseq = seq.get(), .cref = cr.get() } },
                 .public,
-            );
-        } else {
-            return self.defineEntry(
-                target,
-                id,
-                .{ .iseq = .{ .iseq = is, .cref = cref } },
-                visibility,
             );
         }
     }
@@ -2396,9 +2423,10 @@ pub const Runtime = struct {
         defer scope.release();
         // All by-value copies out of VM registers, invisible to the collector.
         const is_scoped = !cbase.isCref();
-        const base = scope.holdRef(if (is_scoped) cbase else cbase.cast(RCRef).lexical().crefClass());
+        const cbase_h = scope.holdRef(cbase);
         const outer = scope.holdRef(outer_cref);
         const seq = scope.holdRef(iseq);
+        const base = scope.holdRef(if (is_scoped) cbase_h.get() else try cbase_h.get().cast(RCRef).lexical().definitionTarget(self));
 
         // CRuby names the offending value here ("5 is not a class/module"), which needs
         // an `inspect` this runtime does not have yet.
@@ -2443,10 +2471,11 @@ pub const Runtime = struct {
         defer scope.release();
         // All by-value copies out of VM registers, invisible to the collector.
         const is_scoped = !cbase.isCref();
-        const base = scope.holdRef(if (is_scoped) cbase else cbase.cast(RCRef).lexical().crefClass());
+        const cbase_h = scope.holdRef(cbase);
         const sup = scope.holdRef(super);
         const outer = scope.holdRef(outer_cref);
         const seq = scope.holdRef(iseq);
+        const base = scope.holdRef(if (is_scoped) cbase_h.get() else try cbase_h.get().cast(RCRef).lexical().definitionTarget(self));
 
         if (!base.get().isClass() and !base.get().isModule()) {
             return self.raiseWith(self.eTypeError, "the enclosing scope is not a class or module");
@@ -3905,24 +3934,49 @@ pub const Runtime = struct {
         }
     }
 
-    /// `NoMethodError` worded as CRuby words it, `prefix` naming the kind of miss. The
-    /// receiver half is CRuby's `%3$s%4$s` (`rb_make_no_method_exception`): named by what
-    /// it is where that reads better than naming its class.
-    fn raiseNoMethodAs(self: *Runtime, comptime prefix: []const u8, recv: Value, id: SymbolId) Error {
+    fn raiseNoMethodWith(self: *Runtime, recv_in: Value, id: SymbolId, comptime fmt: []const u8, args: anytype) Error {
+        const msg_bytes = std.fmt.allocPrint(self.mem, fmt, args) catch |err| return err;
+        defer self.mem.free(msg_bytes);
+
+        const scope = self.newScope();
+        defer scope.release();
+        const recv = scope.holdRef(recv_in);
+        const msg = scope.holdRef(self.newString(msg_bytes) catch |err| return err);
+        const exc = scope.holdRef(RException.init(self, self.eNoMethodError, msg.get()) catch |err| return err);
+        const id_recv = self.intern("@receiver") catch |err| return err;
+        exc.get().writeIvarUnchecked(self, id_recv, recv.get()) catch |err| return err;
+        const id_name = self.intern("@name") catch |err| return err;
+        exc.get().writeIvarUnchecked(self, id_name, Value.fromSymbolId(id)) catch |err| return err;
+        const id_priv = self.intern("@private_call") catch |err| return err;
+        exc.get().writeIvarUnchecked(self, id_priv, Value.qfalse) catch |err| return err;
+        return self.raiseException(exc.get());
+    }
+
+    /// `NoMethodError` worded as CRuby words it, `prefix` naming the kind of miss
+    /// and `suffix` separating the method name from the receiver description. The
+    /// receiver half is CRuby's `%3$s%4$s` (`rb_make_no_method_exception`): named by
+    /// what it is where that reads better than naming its class.
+    fn raiseNoMethodFormatted(self: *Runtime, comptime prefix: []const u8, comptime suffix: []const u8, recv: Value, id: SymbolId) Error {
         const name = self.shared.symbols.nameOf(id);
-        const e = self.eNoMethodError;
         var buf: [128]u8 = undefined;
-        if (recv == Value.qnil) return self.raisef(e, prefix ++ " '{s}' for nil", .{name});
-        if (recv == Value.qtrue) return self.raisef(e, prefix ++ " '{s}' for true", .{name});
-        if (recv == Value.qfalse) return self.raisef(e, prefix ++ " '{s}' for false", .{name});
+        if (recv == Value.qnil) return self.raiseNoMethodWith(recv, id, prefix ++ " '{s}'" ++ suffix ++ " for nil", .{name});
+        if (recv == Value.qtrue) return self.raiseNoMethodWith(recv, id, prefix ++ " '{s}'" ++ suffix ++ " for true", .{name});
+        if (recv == Value.qfalse) return self.raiseNoMethodWith(recv, id, prefix ++ " '{s}'" ++ suffix ++ " for false", .{name});
         if (recv.isClass()) {
-            return self.raisef(e, prefix ++ " '{s}' for class {s}", .{ name, recv.cast(RClass).class2name(&buf) });
+            return self.raiseNoMethodWith(recv, id, prefix ++ " '{s}'" ++ suffix ++ " for class {s}", .{ name, recv.cast(RClass).class2name(&buf) });
         }
         if (recv.isModule()) {
-            return self.raisef(e, prefix ++ " '{s}' for module {s}", .{ name, recv.cast(RClass).class2name(&buf) });
+            return self.raiseNoMethodWith(recv, id, prefix ++ " '{s}'" ++ suffix ++ " for module {s}", .{ name, recv.cast(RClass).class2name(&buf) });
         }
-        if (recv == self.top_self) return self.raisef(e, prefix ++ " '{s}' for main", .{name});
-        return self.raisef(e, prefix ++ " '{s}' for an instance of {s}", .{ name, self.nameOfClassOf(recv) });
+        if (recv == self.top_self) return self.raiseNoMethodWith(recv, id, prefix ++ " '{s}'" ++ suffix ++ " for main", .{name});
+        if (recv.isHeapObject() and recv.classOf().cast(RClass).isSingleton()) {
+            return self.raiseNoMethodWith(recv, id, prefix ++ " '{s}'" ++ suffix ++ " for #<{s}:0x{x:0>16}>", .{ name, self.nameOfClassOf(recv), recv.raw() });
+        }
+        return self.raiseNoMethodWith(recv, id, prefix ++ " '{s}'" ++ suffix ++ " for an instance of {s}", .{ name, self.nameOfClassOf(recv) });
+    }
+
+    fn raiseNoMethodAs(self: *Runtime, comptime prefix: []const u8, recv: Value, id: SymbolId) Error {
+        return self.raiseNoMethodFormatted(prefix, "", recv, id);
     }
 
     pub fn findMethodMissing(self: *Runtime, recv: Value) ?Value {
@@ -3952,27 +4006,21 @@ pub const Runtime = struct {
         return self.raiseWith(self.eNoMethodError, "super called outside of method");
     }
 
-    /// `NoMethodError` for a private method reached through a non-`self` receiver,
-    /// worded as CRuby words it.
+    /// `NoMethodError` for a private or protected method reached through a non-`self`
+    /// receiver, worded as CRuby words it.
     pub fn raiseHiddenMethod(self: *Runtime, recv: Value, id: SymbolId, visibility: RMethod.Visibility) Error {
-        const vis = @tagName(visibility);
-        const name = self.shared.symbols.nameOf(id);
-        const e = self.eNoMethodError;
-        var buf: [128]u8 = undefined;
-        if (recv.isClass()) {
-            return self.raisef(e, "{s} method '{s}' called for class {s}", .{ vis, name, recv.cast(RClass).class2name(&buf) });
-        }
-        if (recv.isModule()) {
-            return self.raisef(e, "{s} method '{s}' called for module {s}", .{ vis, name, recv.cast(RClass).class2name(&buf) });
-        }
-        return self.raisef(e, "{s} method '{s}' called for an instance of {s}", .{ vis, name, self.nameOfClassOf(recv) });
+        return switch (visibility) {
+            .private => self.raiseNoMethodFormatted("private method", " called", recv, id),
+            .protected => self.raiseNoMethodFormatted("protected method", " called", recv, id),
+            .public => unreachable,
+        };
     }
 
     /// `FrozenError`. CRuby appends `: <recv.inspect>`; supplied only where it costs
     /// no dispatch, since calling `inspect` from a raise path re-enters Ruby.
     pub fn raiseFrozen(self: *Runtime, recv_in: Value) Error {
         const e = self.eFrozenError;
-        const recv = if (recv_in.isClass() and recv_in.cast(RClass).attached != Value.absent)
+        const recv = if (recv_in.isClass() and recv_in.cast(RClass).isSingleton())
             recv_in.cast(RClass).attached
         else
             recv_in;
@@ -3984,6 +4032,13 @@ pub const Runtime = struct {
         if (recv == Value.qnil) return self.raiseWith(e, "can't modify frozen NilClass: nil");
         if (recv == Value.qtrue) return self.raiseWith(e, "can't modify frozen TrueClass: true");
         if (recv == Value.qfalse) return self.raiseWith(e, "can't modify frozen FalseClass: false");
+        if (recv.isFixnum()) return self.raisef(e, "can't modify frozen Integer: {d}", .{recv.toInt()});
+        if (recv.isSymbol()) {
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(self.mem);
+            _ = primitive.formatSymbolInspect(self, recv.toSymbolId(), &out) catch |err| return err;
+            return self.raisef(e, "can't modify frozen Symbol: {s}", .{out.items});
+        }
         return self.raisef(e, "can't modify frozen {s}", .{self.nameOfClassOf(recv)});
     }
 
@@ -4512,7 +4567,7 @@ test "FrozenError names the receiver where that costs no dispatch" {
         "can't modify frozen NilClass: nil",
         "can't modify frozen TrueClass: true",
         "can't modify frozen FalseClass: false",
-        "can't modify frozen Integer",
+        "can't modify frozen Integer: 1",
     };
     try testing.expectEqual(expected.len * 2, out.len());
     for (expected, 0..) |want, i| {

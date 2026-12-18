@@ -314,7 +314,7 @@ pub const FrameKind = enum { ruby, native };
 pub const FrameInfo = struct {
     name: SymbolId,
     path: ?SymbolId,
-    line: ?u32,
+    line: ?i32,
 };
 
 pub fn frameInfo(f: StackFrame) FrameInfo {
@@ -348,7 +348,7 @@ pub fn resolveStack(mem: std.mem.Allocator, ec: *const ExecutionContext) ![]Fram
 
 pub const BacktraceFrame = struct {
     path: ?SymbolId,
-    line: ?u32,
+    line: ?i32,
     label: []const u8,
     base_label: []const u8,
 };
@@ -2111,7 +2111,7 @@ pub const VM = struct {
         code: Value,
         block: Value,
         env: Value,
-        line: ?u32,
+        line: ?i32,
         site: ?CallInfo = null,
     };
 
@@ -2851,7 +2851,7 @@ pub const VM = struct {
             },
             .ldrcbase => {
                 const x: CbaseGet = @bitCast(v.words[pc]);
-                regs[x.dst] = regs[x.cref].cast(RCRef).lexical().crefClass();
+                regs[x.dst] = regs[x.cref].cast(RCRef).cvarClass();
                 pc += 1;
                 continue :vm v.step(publish, pc);
             },
@@ -7385,7 +7385,7 @@ test "an encoded sequence reports the line of each call it contains" {
 
     // Walk the words rather than the LIR: the point is that the *encoded* form can
     // answer for a pc, with nothing from the compile still alive.
-    var lines: std.ArrayList(u32) = .empty;
+    var lines: std.ArrayList(i32) = .empty;
     defer lines.deinit(mem);
     for (iseq.insns(), 0..) |word, pc| {
         switch (try decode(word)) {
@@ -7398,7 +7398,7 @@ test "an encoded sequence reports the line of each call it contains" {
     }
 
     // `x + 2` on line 2, `puts y` on line 3, in that order.
-    try testing.expectEqualSlices(u32, &.{ 2, 3 }, lines.items);
+    try testing.expectEqualSlices(i32, &.{ 2, 3 }, lines.items);
 }
 
 test "an encoded sequence has a position for every one of its pcs" {

@@ -1,1 +1,0 @@
-fails:BasicObject#equal? is an alias of BasicObject#==

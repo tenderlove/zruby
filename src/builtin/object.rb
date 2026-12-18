@@ -5,6 +5,16 @@ class BasicObject
   end
 
   # @frozen
+  #: () -> bool
+  def !
+    if self
+      false
+    else
+      true
+    end
+  end
+
+  # @frozen
   #: (untyped) -> bool
   def != other
     !Primitive.send(self, :==, other)
@@ -14,7 +24,7 @@ class BasicObject
   #: (*untyped, **untyped) { (*untyped) -> untyped } -> untyped
   def instance_exec *args, **kwargs, &blk
     # A BasicObject has no Kernel of its own.
-    ::Kernel.raise LocalJumpError, "no block given" if blk.nil?
+    ::Kernel.raise ::LocalJumpError, "no block given" if blk.nil?
     run = Primitive.rb_instance_exec(self, blk)
     if kwargs.empty?
       run.call(*args)
@@ -24,29 +34,37 @@ class BasicObject
   end
 
   # @frozen
-  #: (?String, ?String?, ?Integer?) ?{ (untyped) -> untyped } -> untyped
+  #: (*untyped) ?{ (untyped) -> untyped } -> untyped
   def instance_eval *args, &blk
     if blk.nil?
       if args.empty? || args.size > 3
-        ::Kernel.raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 1..3)"
+        ::Kernel.raise ::ArgumentError, "wrong number of arguments (given #{args.size}, expected 1..3)"
       end
-      return Primitive.rb_eval_under(self, args[0], args[1], args[2], false).call
+      code = Primitive.coerce_to(args[0], :str)
+      file = args.size >= 2 && !nil.equal?(args[1]) ? Primitive.coerce_to(args[1], :str) : nil
+      line = args.size >= 3 ? Primitive.coerce_to(args[2], :long) : nil
+      return Primitive.rb_eval_under(self, code, file, line, false).call
     end
-    ::Kernel.raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0)" unless args.empty?
+    ::Kernel.raise ::ArgumentError, "wrong number of arguments (given #{args.size}, expected 0)" unless args.empty?
     Primitive.rb_instance_exec(self, blk).call(self)
   end
-end
 
-class Object
-  # @frozen
-  #: () -> bool
-  def !
-    if self
-      false
-    else
-      true
-    end
+  #: (untyped) -> nil
+  def singleton_method_added _name
+    nil
   end
+
+  #: (untyped) -> nil
+  def singleton_method_removed _name
+    nil
+  end
+
+  #: (untyped) -> nil
+  def singleton_method_undefined _name
+    nil
+  end
+
+  private :singleton_method_added, :singleton_method_removed, :singleton_method_undefined
 end
 
 module Kernel

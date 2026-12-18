@@ -4,8 +4,9 @@ const std = @import("std");
 
 pub const Row = struct {
     pc: u32,
-    /// 1-based, matching `source.LineColumn`.
-    line: u32,
+    /// 1-based by default (may be negative for `eval` with a negative starting line),
+    /// matching `source.LineColumn`.
+    line: i32,
     /// 0-based byte column.
     column: u32,
 };
@@ -30,7 +31,7 @@ pub const Encoder = struct {
     // The state a decoder starts from, mirrored here so each row can be written as
     // the difference from the one before it.
     pc: u32 = 0,
-    line: u32 = 1,
+    line: i32 = 1,
     column: u32 = 0,
 
     pub fn deinit(self: *Encoder, mem: std.mem.Allocator) void {
@@ -111,7 +112,7 @@ pub const Iterator = struct {
     at: usize = 0,
 
     pc: u32 = 0,
-    line: u32 = 1,
+    line: i32 = 1,
     column: u32 = 0,
 
     pub fn next(self: *Iterator) ?Row {
@@ -169,13 +170,12 @@ pub const Iterator = struct {
         return null;
     }
 
-    /// Line deltas are relative and a malformed program could take one below the
-    /// first line; clamping keeps a nonsense position from becoming a nonsense
-    /// `@intCast`.
-    fn applyLine(line: u32, delta: i64) u32 {
+    /// Line deltas are relative and a malformed program could push past `i32`
+    /// bounds; clamping keeps a nonsense position from becoming a nonsense `@intCast`.
+    fn applyLine(line: i32, delta: i64) i32 {
         const next_line = @as(i64, line) + delta;
-        if (next_line < 1) return 1;
-        if (next_line > std.math.maxInt(u32)) return std.math.maxInt(u32);
+        if (next_line < std.math.minInt(i32)) return std.math.minInt(i32);
+        if (next_line > std.math.maxInt(i32)) return std.math.maxInt(i32);
         return @intCast(next_line);
     }
 };
