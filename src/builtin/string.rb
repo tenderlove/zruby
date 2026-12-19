@@ -83,14 +83,14 @@ class String
   #: (Regexp | string, ?(string | Hash[untyped, untyped])) ?{ (String) -> _ToS } -> String
   def sub pattern, replacement = no_repl = true, &blk
     raise ArgumentError, "wrong number of arguments (given 1, expected 2)" if no_repl && blk.nil?
-    subst pattern, replacement, no_repl, blk, false, false
+    subst(pattern, replacement, no_repl, blk, false, false) || String.new(self)
   end
 
   # @frozen
   #: (Regexp | string, ?(string | Hash[untyped, untyped])) ?{ (String) -> _ToS } -> (String | Enumerator)
   def gsub pattern, replacement = no_repl = true, &blk
     return to_enum(:gsub, pattern) if no_repl && blk.nil?
-    subst pattern, replacement, no_repl, blk, true, false
+    subst(pattern, replacement, no_repl, blk, true, false) || String.new(self)
   end
 
   # @frozen
@@ -99,7 +99,7 @@ class String
     raise ArgumentError, "wrong number of arguments (given 1, expected 2)" if no_repl && blk.nil?
     raise FrozenError, "can't modify frozen String: #{inspect}" if frozen?
     out = subst(pattern, replacement, no_repl, blk, false, true)
-    Primitive.rb_backref_get.nil? ? nil : replace(out)
+    out && replace(out)
   end
 
   # @frozen
@@ -108,7 +108,7 @@ class String
     return to_enum(:gsub!, pattern) if no_repl && blk.nil?
     raise FrozenError, "can't modify frozen String: #{inspect}" if frozen?
     out = subst(pattern, replacement, no_repl, blk, true, true)
-    Primitive.rb_backref_get.nil? ? nil : replace(out)
+    out && replace(out)
   end
 
   # @frozen
@@ -679,11 +679,8 @@ class String
   #: (String | Regexp) -> [String, String, String]
   def partition sep
     if sep.is_a?(Regexp)
-      idx = index(sep)
-      if idx
-        m = $~
-        return [m.pre_match, m[0], m.post_match]
-      end
+      m = sep.match(self)
+      return [m.pre_match, m[0], m.post_match] if m
       return [String.new(self), "", ""]
     end
     sep = Primitive.coerce_to(sep, :str)
@@ -696,11 +693,8 @@ class String
   #: (String | Regexp) -> [String, String, String]
   def rpartition sep
     if sep.is_a?(Regexp)
-      idx = rindex(sep)
-      if idx
-        m = $~
-        return [m.pre_match, m[0], m.post_match]
-      end
+      m = Primitive.rb_reg_rindex_match(sep, self, length)
+      return [m.pre_match, m[0], m.post_match] if m
       return ["", "", String.new(self)]
     end
     sep = Primitive.coerce_to(sep, :str)
@@ -1420,7 +1414,7 @@ class String
   end
 
   # Plain `sub` works on a copy, so a block may change self.
-  #: (Regexp | string, untyped, bool, Proc?, bool, bool) -> String
+  #: (Regexp | string, untyped, bool, Proc?, bool, bool) -> String?
   def subst pattern, replacement, no_repl, blk, global, bang
     unless no_repl || replacement.is_a?(Hash)
       replacement = Primitive.coerce_to(replacement, :str)
@@ -1440,21 +1434,21 @@ class String
     Primitive.coerce_to(pattern, :str)
   end
 
-  # `sub`/`gsub` with a Hash or a block, which run Ruby for every match.
-  #: (Regexp, Hash[untyped, untyped]?, Proc?, bool) -> String
+  # `sub`/`gsub` with a Hash or a block, which run Ruby for every match. Nil when
+  # nothing matched.
+  #: (Regexp, Hash[untyped, untyped]?, Proc?, bool) -> String?
   def subst_each pat, hash, blk, global
     len = bytesize
     out = String.new(encoding: encoding)
     offset = 0
-    last = 0
+    last = nil
     src = match_subject
-    while Primitive.rb_reg_byteindex(pat, src, offset)
-      m = Primitive.rb_backref_get
+    while (m = Primitive.rb_reg_match_at(pat, src, offset, 0, false, true))
+      last = m
       b, e = m.byteoffset(0)
       val = (hash.nil? ? blk.call(m[0]) : hash[m[0]]).to_s
       raise RuntimeError, "string modified" if bytesize != len
       out << src.byteslice(offset, b - offset) << val
-      last = offset
       offset = e
       if b == e
         break if e >= len
@@ -1466,8 +1460,8 @@ class String
     end
     raise RuntimeError, "string modified" unless src.equal?(self) || src == self
     out << src.byteslice(offset, len - offset) if len > offset
-    Primitive.rb_reg_byteindex(pat, src, last)
-    out
+    Primitive.rb_backref_set(last)
+    last && out
   end
 
   # What to match against when a block runs for every match. A MatchData keeps a

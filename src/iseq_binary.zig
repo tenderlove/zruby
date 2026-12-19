@@ -35,7 +35,7 @@ const RRegexp = regexp.RRegexp;
 const primitive = @import("primitive.zig");
 
 pub const Magic = [4]u8{ 'Z', 'R', 'B', 1 };
-pub const CurrentVersion = 6;
+pub const CurrentVersion = 7;
 
 /// High bit set on an encoded symbol ref means the low 31 bits are a direct
 /// `symbol.builtin_preset` `SymbolId` (no string bytes stored, no `rt.intern` at load).
@@ -93,7 +93,8 @@ pub const SerializedMeta = extern struct {
     self_types_bits: u32,
     self_types_class_str: u32 = 0,
     self_types_exact: bool = false,
-    pad2: [3]u8 = .{ 0, 0, 0 },
+    backref_depth: u8 = 0,
+    backref_slot: u16 = 0,
     leaf_val: u64 = 0,
 };
 
@@ -413,6 +414,8 @@ pub fn dumpWithTargetHash(alloc: std.mem.Allocator, roots: []const EncodedISeq, 
                 .sealed = iseq.meta.sealed,
                 .lock = @intFromEnum(iseq.meta.lock),
                 .locals_escape = iseq.meta.locals_escape,
+                .backref_slot = iseq.meta.backref_slot,
+                .backref_depth = iseq.meta.backref_depth,
                 .is_method = iseq.meta.is_method,
                 .qualify_owner = iseq.meta.qualify_owner,
                 .block_level = iseq.meta.block_level,
@@ -741,6 +744,8 @@ pub fn deserialize(alloc: std.mem.Allocator, raw_bytes: []const u8) DeserializeE
                 .sealed = m.sealed,
                 .lock = @enumFromInt(m.lock),
                 .locals_escape = m.locals_escape,
+                .backref_slot = m.backref_slot,
+                .backref_depth = m.backref_depth,
                 .is_method = m.is_method,
                 .qualify_owner = m.qualify_owner,
                 .block_level = m.block_level,

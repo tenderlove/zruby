@@ -8,4 +8,5 @@ test_flip.rb:a29d5f3dd6940e59 test_flip.rb:1
 test_insns.rb:e447977b8e2b60ef test_insns.rb:473
 test_literal.rb:eb479b1a6a9348dd test_literal.rb:178
 test_massign.rb:4fa73d7598b846e5 test_massign.rb:8
+test_thread.rb:18078cbe8af54c88 test_thread.rb:198
 test_thread.rb:0fdcc5705829a266 test_thread.rb:578

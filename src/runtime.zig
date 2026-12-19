@@ -1431,9 +1431,15 @@ pub const Runtime = struct {
 
     /// Set the calling frame's `$~` and hand the match back, so a match method can
     /// `return rt.setBackref(...)`.
-    pub fn setBackref(self: *Runtime, m: Value) Error!Value {
-        try self.vm.setBackref(m);
+    pub fn setBackref(self: *Runtime, m: Value) Value {
+        self.vm.setBackref(m);
         return m;
+    }
+
+    /// Whether a match should build a `MatchData` for `$~`. One that is only for
+    /// `$~` can skip it when this is false.
+    pub fn wantsBackref(self: *const Runtime) bool {
+        return self.vm.wantsBackref();
     }
 
     pub fn backref(self: *const Runtime) Value {

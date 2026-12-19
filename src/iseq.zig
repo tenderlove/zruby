@@ -143,6 +143,9 @@ pub const Meta = struct {
     locals_in_env: bool = false,
     /// An `eval` or `binding` call site is here
     locals_escape: bool = false,
+    /// See `Function.backref_slot`.
+    backref_slot: u16 = @import("frontend/function.zig").no_backref,
+    backref_depth: u8 = 0,
     /// A `def` body, where an eval'd `yield` or `super` is valid.
     is_method: bool = false,
     /// True when the label should be qualified with the method owner (`K#foo`, `K.go`, `block in K#foo`).
@@ -188,6 +191,8 @@ pub const RISeq = extern struct {
     self_types: u32,
     locals_in_env: bool,
     locals_escape: bool,
+    backref_slot: u16,
+    backref_depth: u8,
     is_method: bool,
     qualify_owner: bool,
     block_level: u8,
@@ -319,6 +324,8 @@ pub const RISeq = extern struct {
             .reassigned_len = @intCast(counts.reassigned_len),
             .locals_in_env = meta.locals_in_env,
             .locals_escape = meta.locals_escape,
+            .backref_slot = meta.backref_slot,
+            .backref_depth = meta.backref_depth,
             .is_method = meta.is_method,
             .qualify_owner = meta.qualify_owner,
             .block_level = meta.block_level,

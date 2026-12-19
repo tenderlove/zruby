@@ -460,7 +460,6 @@ fn storeTarget(insn: *Insn) ?StoreTarget {
         .loadencoding,
         .loadregexp,
         .toregexp,
-        .getbackref,
         .anytostring,
         .concatstring,
         .loadsym,

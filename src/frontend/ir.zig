@@ -114,7 +114,6 @@ pub const InstructionName = enum {
     loadencoding,
     loadregexp,
     toregexp,
-    getbackref,
     dup,
     anytostring,
     concatstring,
@@ -558,12 +557,6 @@ pub const Instruction = union(InstructionName) {
         enc: ?encoding.Enc = null,
     },
 
-    /// `$1`, `$&`, `` $` ``, `$'`, `$+` — a piece of the last match. Reads `$~`,
-    /// so it is not a constant even though it takes no operand.
-    getbackref: struct {
-        which: regexp.Backref,
-    },
-
     dup: struct {
         in: *Insn,
         layout: Layout,
@@ -792,7 +785,6 @@ pub const Instruction = union(InstructionName) {
             .loadencoding => "encconst",
             .loadregexp => "reconst",
             .toregexp => "toregexp",
-            .getbackref => "getbackref",
             .anytostring => "anytostring",
             .concatstring => "concatstring",
             .loadsym => "symconst",
@@ -881,8 +873,6 @@ pub const Instruction = union(InstructionName) {
             .escape_env, .escape_block => Effect.readWrite(.Locals, effect.AbstractHeap.Allocator),
 
             // Allocates, and raises `RegexpError` on a pattern Onigmo rejects.
-            // Allocates the substring, and reads the `$~` global.
-            .getbackref => Effect.readWrite(.Heap, effect.AbstractHeap.Allocator),
             .toregexp => Effect.readWrite(.Empty, effect.AbstractHeap.Allocator.unionWith(.Control)),
 
             // Env frame slots.

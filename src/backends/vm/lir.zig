@@ -140,7 +140,6 @@ pub const LirInsn = union(enum) {
     ldrimm: struct { dst: Reg, val: Immediate },
     dup: struct { dst: Reg, src: Reg, layout: object.Layout },
     toregexp: struct { dst: Reg, src: Reg, options: regexp.Options, enc: ?encoding.Enc = null },
-    getbackref: struct { dst: Reg, which: regexp.Backref },
     anytostring: struct { dst: Reg, recv: Reg, str: Reg },
     concatstring: struct { dst: Reg, lhs: Reg, rhs: Reg },
     ldrsym: struct { dst: Reg, name: []const u8 },
@@ -480,7 +479,6 @@ pub const LirInsn = union(enum) {
             },
 
             inline .ldrimm,
-            .getbackref,
             .ldrsym,
             .ldrcref,
             .ldrself,
@@ -1031,10 +1029,6 @@ const LirAssembler = struct {
                 .src = try site.read(x.val),
                 .options = x.options,
                 .enc = x.enc,
-            } }),
-            .getbackref => |x| try self.append(mem, insn, .{ .getbackref = .{
-                .dst = site.write(insn),
-                .which = x.which,
             } }),
             .anytostring => |x| try self.append(mem, insn, .{ .anytostring = .{
                 .dst = site.write(insn),
@@ -2715,11 +2709,6 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try w.print(", ", .{});
             try writeReg(x.src, w);
             try w.print(", {d}", .{@as(u8, @bitCast(x.options))});
-        },
-        .getbackref => |x| {
-            try writeReg(x.dst, w);
-            try w.print(", {s}", .{@tagName(x.which.kind)});
-            if (x.which.kind == .group) try w.print(" {d}", .{x.which.n});
         },
         .anytostring => |x| {
             try writeReg(x.dst, w);

@@ -253,6 +253,8 @@ pub const Arity = extern struct {
     }
 };
 
+pub const no_backref = std.math.maxInt(u16);
+
 pub const Function = struct {
     mem: std.mem.Allocator,
     arena: std.heap.ArenaAllocator, // Owns insns
@@ -271,6 +273,9 @@ pub const Function = struct {
     /// Whether those locals live in the frame's env. See `Scope.locals_in_env`.
     locals_in_env: bool = false,
     locals_escape: bool = false,
+    /// Where `$~` lives: a slot `backref_depth` envs out, or `no_backref`.
+    backref_slot: u16 = no_backref,
+    backref_depth: u8 = 0,
     is_method: bool = false,
     qualify_owner: bool = false,
     block_level: u8 = 0,
@@ -1212,9 +1217,11 @@ pub const Function = struct {
 
     /// Turn the frame's own env slots into SSA values once nothing else can see the env:
     /// every `get_ep depth=0` feeds only `getlocal` and `setlocal`. A handler reads the
-    /// env as it was at the raise, so a function with one keeps its env.
+    /// env as it was at the raise, so a function with one keeps its env, and so does
+    /// one with a `$~`, which matches store into from outside.
     fn promoteEnv(self: *Function) !bool {
         if (!self.locals_in_env or self.head.predecessors.items.len != 0) return false;
+        if (self.backref_slot != no_backref and self.backref_depth == 0) return false;
         for (self.blocks) |bb| {
             if (bb.handler != null or (bb != self.head and bb.predecessors.items.len == 0)) return false;
             var it = bb.instructionIter(.{});
@@ -1560,7 +1567,6 @@ pub const Function = struct {
                     .param_given,
                     .gather_rest,
                     .get_cbase,
-                    .getbackref,
                     .getexception,
                     .setexception,
                     .defined,

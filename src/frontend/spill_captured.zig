@@ -179,6 +179,7 @@ fn syncOnce(scope: *Scope, order: Numbered) error{OutOfMemory}!bool {
     if (fixes.items.len == 0) return false;
 
     for (fixes.items) |fx| {
+        if (scope.own_backref == @as(u16, @intCast(fx.slot))) continue;
         const v = scope.local_vars[fx.slot];
         const value = if (scope.hasDef(v))
             try scope.readVariable(v, fx.block)

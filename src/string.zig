@@ -1343,6 +1343,8 @@ pub const RString = extern struct {
         return regexp.subst(rt, recv, args[0], args[1], global);
     }
 
+    /// `Primitive.rb_str_sub(str, pat, repl)`: the substituted copy, or nil when
+    /// nothing matched.
     pub fn builtinStrSub(rt: *Runtime, recv: Value, pat: Value, repl: Value) Error!Value {
         return regexp.subst(rt, recv, pat, repl, false);
     }

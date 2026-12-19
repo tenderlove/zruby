@@ -665,7 +665,6 @@ const Lifter = struct {
                 try scope.pushSetGlobalVariable(x.name, args[0]);
                 break :blk null;
             },
-            .getbackref => |x| try scope.pushGetBackref(x.which),
             .toregexp => |x| try scope.pushToRegexp(args[0], x.options, x.enc),
             .anytostring => try scope.pushAnyToString(args[0], args[1]),
             .concatstring => try scope.pushConcatString(args[0], args[1]),
@@ -948,6 +947,8 @@ fn restoreLocals(scope: *Scope, rt: *Runtime, iseq: *RISeq) !void {
     try scope.appendLocals(locals);
     scope.locals_in_env = iseq.locals_in_env;
     scope.locals_escape = iseq.locals_escape;
+    if (iseq.backref_slot != @import("../../frontend/function.zig").no_backref)
+        scope.lifted_backref = .{ .slot = iseq.backref_slot, .depth = iseq.backref_depth };
     for (iseq.outerIds()) |id| try scope.outer_vars.append(arena, rt.id2name(id));
     for (iseq.outerWriteIds()) |id| try scope.outer_writes.append(arena, rt.id2name(id));
     const reassigned = try arena.alloc([]const u8, iseq.reassigned_len);

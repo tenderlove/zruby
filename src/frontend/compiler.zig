@@ -1307,6 +1307,51 @@ pub const Compiler = struct {
         return self.emitSuper(scope, params, node.*.block, flags);
     }
 
+    /// Whether `body` or a block in it can read its frame's `$~`: the match globals,
+    /// a named-capture match, `Regexp.last_match`, or an `eval` or `binding` that
+    /// might. A nested `def` or class body has its own.
+    fn readsBackref(cc: *Compiler, body: *const c.pm_node_t) bool {
+        const Scan = struct {
+            cc: *Compiler,
+            found: bool = false,
+
+            fn visit(n: ?*const c.pm_node_t, data: ?*anyopaque) callconv(.c) c.pm_visit_result_t {
+                const s: *@This() = @ptrCast(@alignCast(data));
+                const node = n.?;
+                const hit = switch (c.PM_NODE_TYPE(node)) {
+                    c.PM_DEF_NODE, c.PM_CLASS_NODE, c.PM_MODULE_NODE, c.PM_SINGLETON_CLASS_NODE => return c.PM_VISIT_SKIP,
+                    c.PM_NUMBERED_REFERENCE_READ_NODE, c.PM_BACK_REFERENCE_READ_NODE, c.PM_MATCH_WRITE_NODE => true,
+                    c.PM_GLOBAL_VARIABLE_READ_NODE => s.isBackref(@as(*const c.pm_global_variable_read_node_t, @ptrCast(@alignCast(node))).*.name),
+                    c.PM_GLOBAL_VARIABLE_WRITE_NODE => s.isBackref(@as(*const c.pm_global_variable_write_node_t, @ptrCast(@alignCast(node))).*.name),
+                    c.PM_GLOBAL_VARIABLE_AND_WRITE_NODE => s.isBackref(@as(*const c.pm_global_variable_and_write_node_t, @ptrCast(@alignCast(node))).*.name),
+                    c.PM_GLOBAL_VARIABLE_OR_WRITE_NODE => s.isBackref(@as(*const c.pm_global_variable_or_write_node_t, @ptrCast(@alignCast(node))).*.name),
+                    c.PM_GLOBAL_VARIABLE_OPERATOR_WRITE_NODE => s.isBackref(@as(*const c.pm_global_variable_operator_write_node_t, @ptrCast(@alignCast(node))).*.name),
+                    c.PM_GLOBAL_VARIABLE_TARGET_NODE => s.isBackref(@as(*const c.pm_global_variable_target_node_t, @ptrCast(@alignCast(node))).*.name),
+                    c.PM_CALL_NODE => blk: {
+                        const name = s.cc.stringFromId(@as(*const c.pm_call_node_t, @ptrCast(@alignCast(node))).*.name);
+                        break :blk std.mem.eql(u8, name, "last_match") or escapesEnvironment(name);
+                    },
+                    else => false,
+                };
+                if (!hit) return c.PM_VISIT_DESCEND;
+                s.found = true;
+                return c.PM_VISIT_STOP;
+            }
+
+            /// `$~`, or one of the names `English` gives it and its pieces.
+            fn isBackref(s: *@This(), id: c.pm_constant_id_t) bool {
+                const name = s.cc.stringFromId(id);
+                for ([_][]const u8{ "$~", "$LAST_MATCH_INFO", "$MATCH", "$PREMATCH", "$POSTMATCH", "$LAST_PAREN_MATCH" }) |n| {
+                    if (std.mem.eql(u8, name, n)) return true;
+                }
+                return false;
+            }
+        };
+        var scan: Scan = .{ .cc = cc };
+        _ = c.pm_visit_node(body, Scan.visit, &scan);
+        return scan.found;
+    }
+
     /// Whether a block or lambda in `body` passes on its method's `...`, by name or
     /// with a bare `super`. A nested `def` or class body has its own.
     fn forwardsFromBlock(body: *const c.pm_node_t) bool {
@@ -2373,6 +2418,7 @@ pub const Compiler = struct {
         var ep: ?*Insn = null;
         const dirty = &scope.currentBlock().dirty_locals;
         for (scope.local_vars, 0..) |lv, i| {
+            if (scope.own_backref == @as(u16, @intCast(i))) continue;
             // Once a spill has stored a captured local, it is read and written through
             // the env, where a closure may have changed it since its last SSA
             // definition; storing that again would undo the change. Only a write this
@@ -3001,11 +3047,16 @@ pub const Compiler = struct {
                 try local_list.append(cc.allocator, .{ .name = cc.stringFromId(id), .id = id });
             }
         }
-        if (cc.command_line_loop) switch (c.PM_NODE_TYPE(ast_node)) {
-            c.PM_PROGRAM_NODE => if (!eval_body) try local_list.append(cc.allocator, .{ .name = last_line_local }),
-            c.PM_DEF_NODE, c.PM_CLASS_NODE, c.PM_MODULE_NODE, c.PM_SINGLETON_CLASS_NODE => try local_list.append(cc.allocator, .{ .name = last_line_local }),
-            else => {},
+        // A frame's own hidden locals: `$_` under `-n`/`-p`, and `$~` when the
+        // frame reads it. Its blocks reach them through the env.
+        const owns_frame = switch (c.PM_NODE_TYPE(ast_node)) {
+            c.PM_PROGRAM_NODE => !eval_body,
+            c.PM_DEF_NODE, c.PM_CLASS_NODE, c.PM_MODULE_NODE, c.PM_SINGLETON_CLASS_NODE => true,
+            else => false,
         };
+        if (owns_frame and cc.command_line_loop) try local_list.append(cc.allocator, .{ .name = last_line_local });
+        if (owns_frame and cc.builtin_table == null) if (node.*.body) |body| if (cc.readsBackref(body))
+            try local_list.append(cc.allocator, .{ .name = Scope.backref_local });
         const locals: []const Local = local_list.items;
 
         const scope = try Scope.init(cc.allocator, cc.scope_ids, scope_name, parent, locals);
@@ -3400,6 +3451,15 @@ pub const Compiler = struct {
             if (scope.hasDef(v)) continue;
             try scope.writeVariable(v, scope.currentBlock(), try scope.pushLoadNil());
         }
+
+        // `$~` starts out nil, and lives in the env, where a match made for this
+        // frame stores its `MatchData`.
+        if (!scope.is_block) if (scope.localSlotNamed(Scope.backref_local)) |slot| {
+            scope.own_backref = slot;
+            scope.locals_in_env = true;
+            scope.markCaptured(slot);
+            try scope.pushSetLocal(try scope.readVariable(.ep, scope.currentBlock()), slot, try scope.pushLoadNil());
+        };
 
         if (for_value) |v| {
             const index = @as(*const c.pm_for_node_t, @ptrCast(@alignCast(ast_node))).*.index;
@@ -4042,16 +4102,44 @@ pub const Compiler = struct {
     fn compileBackReferenceReadNode(cc: *Compiler, scope: *Scope, node: *const c.pm_back_reference_read_node_t) !*Insn {
         const name = cc.stringFromId(node.*.name);
         const which = runtime.globalBackrefNamed(name) orelse return cc.notImplemented(@ptrCast(node), "this back reference");
-        return try scope.pushGetBackref(which);
+        return try cc.readBackrefPart(scope, @ptrCast(node), which);
     }
 
     /// `$1`..`$9` and beyond. Prism reports a number too large for a capture
     /// group as zero, which reads as nil.
     fn compileNumberedReferenceReadNode(cc: *Compiler, scope: *Scope, node: *const c.pm_numbered_reference_read_node_t) !*Insn {
-        _ = cc;
         const n = node.*.number;
         if (n == 0 or n > std.math.maxInt(u8)) return try scope.pushLoadNil();
-        return try scope.pushGetBackref(.{ .kind = .group, .n = @intCast(n) });
+        return try cc.readBackrefPart(scope, @ptrCast(node), .{ .kind = .group, .n = @intCast(n) });
+    }
+
+    /// This frame's `$~`. A builtin never reads it, and uses the `MatchData` its
+    /// match returns instead.
+    fn readBackref(cc: *Compiler, scope: *Scope, node: *const c.pm_node_t) !*Insn {
+        if (scope.backrefAt()) |at| return try cc.readSlotAt(scope, at.slot, at.depth);
+        if (cc.builtin_table != null) return cc.syntaxError(node, "a builtin can't use $~; use the MatchData");
+        // An `eval` over a frame that doesn't read `$~` itself, which has none.
+        const index = comptime primitive.indexOf(&primitive.table, "rb_backref_get").?;
+        return try scope.pushInvokeBuiltin(index, "rb_backref_get", &.{});
+    }
+
+    fn writeBackref(cc: *Compiler, scope: *Scope, node: *const c.pm_node_t, value: *Insn) !void {
+        const at = scope.backrefAt() orelse {
+            if (cc.builtin_table != null) return cc.syntaxError(node, "a builtin can't use $~; use the MatchData");
+            const index = comptime primitive.indexOf(&primitive.table, "rb_backref_set").?;
+            _ = try scope.pushInvokeBuiltin(index, "rb_backref_set", &.{value});
+            return;
+        };
+        const index = comptime primitive.indexOf(&primitive.table, "rb_backref_check").?;
+        const checked = try scope.pushInvokeBuiltin(index, "rb_backref_check", &.{value});
+        try cc.writeSlotAt(scope, at.slot, at.depth, checked);
+    }
+
+    /// `$1`, `$&` and the rest, read out of `$~`.
+    fn readBackrefPart(cc: *Compiler, scope: *Scope, node: *const c.pm_node_t, which: regexp.Backref) !*Insn {
+        const md = try cc.readBackref(scope, node);
+        const index = comptime primitive.indexOf(&primitive.table, "rb_backref_part").?;
+        return try scope.pushInvokeBuiltin(index, "rb_backref_part", &.{ md, try scope.pushLoadi(@as(u16, @bitCast(which))) });
     }
 
     /// `$_`, the line `gets` read. Only `-n` and `-p` have it: there it's a hidden
@@ -4090,14 +4178,16 @@ pub const Compiler = struct {
         try cc.writeSlotAt(scope, at.slot, at.depth, value);
     }
 
-    /// A global the source names, where `$_` is the frame's local.
+    /// A global the source names, where `$_` and `$~` are the frame's locals.
     fn readGlobalNode(cc: *Compiler, scope: *Scope, node: *const c.pm_node_t, name: []const u8) !*Insn {
         if (std.mem.eql(u8, name, last_line_local)) return cc.readLastLine(scope, node);
+        if (std.mem.eql(u8, name, Scope.backref_local)) return cc.readBackref(scope, node);
         return readGlobalVariable(scope, name);
     }
 
     fn writeGlobalNode(cc: *Compiler, scope: *Scope, node: *const c.pm_node_t, name: []const u8, value: *Insn) !void {
         if (std.mem.eql(u8, name, last_line_local)) return cc.writeLastLine(scope, node, value);
+        if (std.mem.eql(u8, name, Scope.backref_local)) return cc.writeBackref(scope, node, value);
         try writeGlobalVariable(scope, name, value);
     }
 
@@ -4107,11 +4197,6 @@ pub const Compiler = struct {
             const index = comptime primitive.indexOf(&primitive.table, "rb_errinfo_visible").?;
             return try scope.pushInvokeBuiltin(index, "rb_errinfo_visible", &.{try scope.pushGetException()});
         }
-        // `$~` belongs to the method frame, not the global table.
-        if (std.mem.eql(u8, name, "$~")) {
-            const index = comptime primitive.indexOf(&primitive.table, "rb_backref_get").?;
-            return try scope.pushInvokeBuiltin(index, "rb_backref_get", &.{});
-        }
         if (std.mem.eql(u8, name, "$@")) {
             const index = comptime primitive.indexOf(&primitive.table, "rb_errat_get").?;
             return try scope.pushInvokeBuiltin(index, "rb_errat_get", &.{try readGlobalVariable(scope, "$!")});
@@ -4120,11 +4205,6 @@ pub const Compiler = struct {
     }
 
     fn writeGlobalVariable(scope: *Scope, name: []const u8, value: *Insn) !void {
-        if (std.mem.eql(u8, name, "$~")) {
-            const index = comptime primitive.indexOf(&primitive.table, "rb_backref_set").?;
-            _ = try scope.pushInvokeBuiltin(index, "rb_backref_set", &.{value});
-            return;
-        }
         if (std.mem.eql(u8, name, "$@")) {
             const index = comptime primitive.indexOf(&primitive.table, "rb_errat_set").?;
             _ = try scope.pushInvokeBuiltin(index, "rb_errat_set", &.{ try readGlobalVariable(scope, "$!"), value });
@@ -6173,7 +6253,7 @@ pub const Compiler = struct {
     /// that name, all nil when it failed.
     fn compileMatchWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_match_write_node_t) !*Insn {
         const result = try cc.compileNode(scope, @ptrCast(node.*.call));
-        const md = try readGlobalVariable(scope, "$~");
+        const md = try cc.readBackref(scope, @ptrCast(node));
         const fcore = try scope.pushLoadFrozenCore();
         for (node.*.targets.nodes[0..node.*.targets.size]) |t| {
             const target: *const c.pm_local_variable_target_node_t = @ptrCast(@alignCast(t));

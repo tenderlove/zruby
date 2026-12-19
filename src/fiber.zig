@@ -89,18 +89,15 @@ pub const FiberState = struct {
     /// keep their capacity.
     fn reset(self: *FiberState, entry: coroutine.EntryFn) void {
         var recursion_guard = self.ec.recursion_guard;
-        var svars = self.ec.svars;
         var catch_tags = self.ec.catch_tags;
         var c_dirty_strings = self.ec.c_dirty_strings;
         recursion_guard.clearRetainingCapacity();
-        svars.clearRetainingCapacity();
         catch_tags.clearRetainingCapacity();
         c_dirty_strings.clearRetainingCapacity();
         self.ec = .{
             .stack = self.value_stack,
             .cstack_limit = cstackLimit(self.cstack),
             .recursion_guard = recursion_guard,
-            .svars = svars,
             .catch_tags = catch_tags,
             .c_dirty_strings = c_dirty_strings,
         };

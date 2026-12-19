@@ -2000,7 +2000,7 @@ pub export fn rb_backref_get() callconv(.c) usize {
 
 pub export fn rb_backref_set(c_val: usize) callconv(.c) void {
     const rt = getActiveRuntime();
-    _ = unwrap(rt, rt.setBackref(toVal(rt, c_val)));
+    _ = rt.setBackref(toVal(rt, c_val));
 }
 
 // ============================================================================

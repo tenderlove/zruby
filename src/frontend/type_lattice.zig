@@ -308,7 +308,7 @@ fn transfer(insn: *Insn, types: []const TypeSet, returns: ReturnTable, bind: Bin
         .anytostring => .initOne(.string),
         .loadsym => .initOne(.symbol),
         .loadregexp, .toregexp => TypeSet.top.withExactClass("Regexp"),
-        .loadencoding, .getbackref => .top,
+        .loadencoding => .top,
         .loadnil => .initOne(.nil),
         .loadtrue => .initOne(.true_),
         .loadfalse => .initOne(.false_),

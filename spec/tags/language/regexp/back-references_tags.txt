@@ -1,1 +1,2 @@
 fails:Regexps with back-references returns nil for numbered variable with too large index
+incompatible(backref-is-a-local):Regexps with back-references will not clobber capture variables across threads

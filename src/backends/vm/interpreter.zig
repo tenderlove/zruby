@@ -156,11 +156,6 @@ pub const ExecutionContext = struct {
     private_const_ref: Value = .qnil,
     handle_stack: HandleStack = .{},
     recursion_guard: std.ArrayList(RecursionEntry) = .empty,
-    /// `$~` for the frames that have set it, by frame pointer, lowest first. Only an
-    /// entry whose frame has `FrameCall.flags.has_svar` is live: an entry above the
-    /// stack top, or under a frame that never set the bit, belongs to a frame that
-    /// is gone.
-    svars: std.ArrayList(Svar) = .empty,
     catch_tags: std.ArrayList(CatchTag) = .empty,
     /// Handles whose `RSTRING_PTR` buffers C code in this fiber may still write
     /// to, oldest first. Each C frame flushes and drops the ones it added.
@@ -204,17 +199,14 @@ pub const ExecutionContext = struct {
         std.debug.assert(top.matches(mid, obj, pair));
     }
 
-    pub const Svar = struct { fp: usize, backref: Value };
-
     pub fn deinit(self: *ExecutionContext, mem: std.mem.Allocator) void {
         self.recursion_guard.deinit(mem);
-        self.svars.deinit(mem);
         self.catch_tags.deinit(mem);
         self.c_dirty_strings.deinit(mem);
     }
 
     /// Visit every slot holding a `Value`: registers, the live value stack, pending
-    /// rest/block, held handles, `$~`, recursion guards and catch tags.
+    /// rest/block, held handles, recursion guards and catch tags.
     pub fn scanRoots(self: *ExecutionContext, ctx: anytype, comptime visit: fn (@TypeOf(ctx), *Value) void) void {
         for (&self.regs) |*slot| {
             if (slot.isHeapObject()) visit(ctx, slot);
@@ -231,10 +223,6 @@ pub const ExecutionContext = struct {
         for (hs.handles[0..hs.len]) |*slot| {
             if (slot.isHeapObject()) visit(ctx, slot);
         }
-        self.trimSvars();
-        for (self.svars.items) |*e| {
-            if (e.backref.isHeapObject()) visit(ctx, &e.backref);
-        }
         for (self.recursion_guard.items) |*e| {
             inline for (.{ &e.obj, &e.pair }) |slot| {
                 if (slot.isHeapObject()) visit(ctx, slot);
@@ -242,13 +230,6 @@ pub const ExecutionContext = struct {
         }
         for (self.catch_tags.items) |*e| {
             if (e.tag.isHeapObject()) visit(ctx, &e.tag);
-        }
-    }
-
-    /// Drop the entries of frames that have returned.
-    pub fn trimSvars(self: *ExecutionContext) void {
-        while (self.svars.items.len > 0 and self.svars.items[self.svars.items.len - 1].fp >= self.sp) {
-            _ = self.svars.pop();
         }
     }
 
@@ -608,73 +589,47 @@ pub const VM = struct {
         return false;
     }
 
-    /// The frame whose `$~` code running at `fp` sees: its outermost still-live
-    /// lexically enclosing frame (normally its method, or an escaped outer block
-    /// that is still running on this stack).
-    fn svarFrame(self: *VM, fp: usize) usize {
-        var cur_fp = fp;
-        var code = self.ec.stack[fp + frame_method];
-        while (code.isLayout(.block)) {
-            const ep = code.cast(RBlock).ep;
-            const base = if (ep.isFixnum()) @as(usize, @intCast(ep.toInt())) else self.liveEnvBase(ep, cur_fp) orelse break;
-            cur_fp = base - frame_header_len;
-            code = self.ec.stack[cur_fp + frame_method];
-        }
-        return cur_fp;
+    fn frameIseq(self: *VM, fp: usize) *RISeq {
+        return method_mod.codeIseq(self.ec.stack[fp + frame_method]).cast(RISeq);
     }
 
-    fn svarEntry(self: *VM, home: usize) ?*ExecutionContext.Svar {
-        self.ec.trimSvars();
-        if (!self.frameCall(home).flags.has_svar) return null;
-        var i = self.ec.svars.items.len;
-        while (i > 0) {
-            i -= 1;
-            const e = &self.ec.svars.items[i];
-            if (e.fp == home) return e;
-            if (e.fp < home) break;
-        }
-        return null;
-    }
+    const BackrefSlot = struct { env: Value, slot: u16 };
 
-    /// The user frame a backref read or write is for: a builtin written in Ruby, like
-    /// `start_with?`, sets its caller's `$~`, as the C one does in CRuby.
-    fn svarCaller(self: *VM) ?usize {
+    /// Where the frame a match is for keeps `$~`: a local in its method's env. Null
+    /// when the method never reads `$~`, so the match keeps nothing. A builtin
+    /// written in Ruby, like `start_with?`, matches for its caller.
+    fn backrefSlot(self: *VM) ?BackrefSlot {
         var fp = self.rubyFrameAt(self.ec.fp orelse return null) orelse return null;
-        while (method_mod.codeIseq(self.ec.stack[fp + frame_method]).cast(RISeq).trusted) {
+        while (self.frameIseq(fp).trusted) {
             const prev = self.ec.stack[fp + frame_prev_fp];
             if (prev.isNil()) return null;
             fp = self.rubyFrameAt(@intCast(prev.toInt())) orelse return null;
         }
-        return fp;
+        const iseq = self.frameIseq(fp);
+        if (iseq.backref_slot == @import("../../frontend/function.zig").no_backref) return null;
+        var code = self.ec.stack[fp + frame_method];
+        var env = self.ec.stack[fp + frame_env];
+        for (0..iseq.backref_depth) |_| {
+            const level = self.outerLevel(code) orelse return null;
+            code = level.code;
+            env = level.env;
+        }
+        return .{ .env = env, .slot = iseq.backref_slot };
     }
 
     pub fn backref(self: *VM) Value {
-        const fp = self.svarCaller() orelse return .qnil;
-        const e = self.svarEntry(self.svarFrame(fp)) orelse return .qnil;
-        return e.backref;
+        const at = self.backrefSlot() orelse return .qnil;
+        return self.envGet(at.env, at.slot);
     }
 
-    pub fn setBackref(self: *VM, m: Value) !void {
-        const fp = self.svarCaller() orelse return;
-        const home = self.svarFrame(fp);
-        if (self.svarEntry(home)) |e| {
-            e.backref = m;
-            return;
-        }
-        if (m.isNil()) return;
-        // Live frames between `home` and the top keep their entries; one already at
-        // `home` is a returned frame's.
-        const svars = &self.ec.svars;
-        var i = svars.items.len;
-        while (i > 0 and svars.items[i - 1].fp > home) : (i -= 1) {}
-        if (i > 0 and svars.items[i - 1].fp == home) {
-            svars.items[i - 1].backref = m;
-        } else {
-            try svars.insert(self.rt.mem, i, .{ .fp = home, .backref = m });
-        }
-        var call = self.frameCall(home);
-        call.flags.has_svar = true;
-        self.ec.stack[home + frame_ret_pc] = call.toValue();
+    /// Whether a match should build a `MatchData` for `$~`.
+    pub fn wantsBackref(self: *VM) bool {
+        return self.backrefSlot() != null;
+    }
+
+    pub fn setBackref(self: *VM, m: Value) void {
+        const at = self.backrefSlot() orelse return;
+        self.envSet(at.env, at.slot, m);
     }
 
     /// The frame a block's outermost level runs in, if it is still running.
@@ -2834,15 +2789,6 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.step(publish, pc);
             },
-            .getbackref => {
-                const x: GetBackref = @bitCast(v.words[pc]);
-                self.ec.sp = sp;
-                // Allocates the substring, so the views are stale afterwards.
-                regs[x.dst] = try regexp.readBackref(self.rt, x.which);
-                v.reload();
-                pc += 1;
-                continue :vm v.step(publish, pc);
-            },
             .anytostring => {
                 const x: AnyToString = @bitCast(v.words[pc]);
                 if (regs[x.str].isString()) {
@@ -4648,8 +4594,6 @@ const FrameCall = bitpack struct(u64) {
         /// The `*rest` Array was built at the call boundary and left in
         /// `ec.pending_rest`. What the dispatch did, not what the site says.
         rest_prebuilt: bool = false,
-        /// This frame has an entry in `ec.svars`.
-        has_svar: bool = false,
         caller_has_dropargs: bool = false,
         /// A `define_method` body: `yield` and `block_given?` mean the block it
         /// closed over, kept on its def, not the one passed to the call.
@@ -4660,7 +4604,7 @@ const FrameCall = bitpack struct(u64) {
         /// A re-entry from inside an instruction that published its pc: backtraces
         /// walk on through `pc`, but nothing resumes there or decodes a call at it.
         reentry: bool = false,
-        _pad: u2 = 0,
+        _pad: u3 = 0,
     };
 
     /// Where the caller resumes, plus one, or `0` at an entry boundary.
@@ -4944,7 +4888,6 @@ pub const LoadImm = bitpack struct(u64) {
 pub const AnyToString = bitpack struct(u64) { op: Op, dst: u8, recv: u8, str: u8, _pad: u32 = 0 };
 pub const ConcatString = bitpack struct(u64) { op: Op, dst: u8, lhs: u8, rhs: u8, _pad: u32 = 0 };
 pub const Eql = bitpack struct(u64) { op: Op, dst: u8, lhs: u8, rhs: u8, _pad: u32 = 0 };
-pub const GetBackref = bitpack struct(u64) { op: Op, dst: u8, which: regexp.Backref, _pad: u32 = 0 };
 
 pub const ToRegexp = bitpack struct(u64) { op: Op, dst: u8, src: u8, options: regexp.Options, enc: u8 = 0, _pad: u24 = 0 };
 /// Same widths as `Str` and deliberately a different type: `sym` indexes the *symbol*
@@ -5032,7 +4975,6 @@ pub const Encoded = union(Op) {
     ldrimm: Const,
     dup: Dup,
     toregexp: ToRegexp,
-    getbackref: GetBackref,
     anytostring: AnyToString,
     concatstring: ConcatString,
     ldrsym: Sym,
@@ -5152,7 +5094,6 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .ldrimm => .{ .ldrimm = @bitCast(word) },
         .dup => .{ .dup = @bitCast(word) },
         .toregexp => .{ .toregexp = @bitCast(word) },
-        .getbackref => .{ .getbackref = @bitCast(word) },
         .anytostring => .{ .anytostring = @bitCast(word) },
         .concatstring => .{ .concatstring = @bitCast(word) },
         .ldrsym => .{ .ldrsym = @bitCast(word) },
@@ -5527,7 +5468,6 @@ const Pools = struct {
             }),
             .dup => |x| @bitCast(Dup{ .op = .dup, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .layout = x.layout }),
             .toregexp => |x| @bitCast(ToRegexp{ .op = .toregexp, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .options = x.options, .enc = if (x.enc) |e| @as(u8, @intFromEnum(e)) + 1 else 0 }),
-            .getbackref => |x| @bitCast(GetBackref{ .op = .getbackref, .dst = try p.reg(x.dst), .which = x.which }),
             .ldrsym => |x| @bitCast(Sym{
                 .op = .ldrsym,
                 .dst = try p.reg(x.dst),
@@ -6026,6 +5966,8 @@ pub fn compileISeq(alloc: std.mem.Allocator, func: *Function, regs: usize) !Enco
             .lock = func.lock,
             .self_types = func.self_types,
             .locals_escape = func.locals_escape,
+            .backref_slot = func.backref_slot,
+            .backref_depth = func.backref_depth,
             .is_method = func.is_method,
             .qualify_owner = func.qualify_owner,
             .block_level = func.block_level,
@@ -6228,6 +6170,8 @@ fn loadISeqOnce(mem: std.mem.Allocator, rt: *Runtime, encoded: EncodedISeq) !Val
             .reassigned = reassigned_ids,
             .locals_in_env = encoded.locals_in_env,
             .locals_escape = encoded.meta.locals_escape,
+            .backref_slot = encoded.meta.backref_slot,
+            .backref_depth = encoded.meta.backref_depth,
             .is_method = encoded.meta.is_method,
             .qualify_owner = encoded.meta.qualify_owner,
             .block_level = encoded.meta.block_level,
@@ -6471,7 +6415,6 @@ pub fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir
         .ldri => |x| .{ .ldrimm = .{ .dst = x.dst, .val = .{ .imm = x.value() } } },
         .dup => |x| .{ .dup = .{ .dst = x.dst, .src = x.src, .layout = x.layout } },
         .toregexp => |x| .{ .toregexp = .{ .dst = x.dst, .src = x.src, .options = x.options, .enc = if (x.enc == 0) null else @enumFromInt(x.enc - 1) } },
-        .getbackref => |x| .{ .getbackref = .{ .dst = x.dst, .which = x.which } },
         .anytostring => |x| .{ .anytostring = .{ .dst = x.dst, .recv = x.recv, .str = x.str } },
         .concatstring => |x| .{ .concatstring = .{ .dst = x.dst, .lhs = x.lhs, .rhs = x.rhs } },
         .ldrsym => |x| .{ .ldrsym = .{ .dst = x.dst, .name = try symbolAt(rt, iseq, x.sym) } },
@@ -7126,7 +7069,6 @@ test "every instruction survives a trip through the ISeq" {
         } } } },
         .{ .dup = .{ .dst = 1, .src = 2, .layout = .array } },
         .{ .toregexp = .{ .dst = 1, .src = 2, .options = .{ .extended = true } } },
-        .{ .getbackref = .{ .dst = 1, .which = .{ .kind = .group, .n = 3 } } },
         .{ .anytostring = .{ .dst = 1, .recv = 2, .str = 3 } },
         .{ .concatstring = .{ .dst = 1, .lhs = 2, .rhs = 3 } },
         .{ .ldrsym = .{ .dst = 1, .name = "sym_name" } },
@@ -13431,7 +13373,7 @@ test "a regexp literal is one shared object; an interpolated one is fresh each t
 test "the backref globals read the last match" {
     const mem = testing.allocator;
 
-    // `$~` is a plain global; the rest are `getbackref`, which reads it.
+    // `$~` is a local of the frame, and the rest are read out of it.
     try expectStringEval(mem, "\"hello world\" =~ /(\\w+)\\s(\\w+)/\n$2", "world");
     try expectStringEval(mem, "\"hello\" =~ /e(l+)/\n$&", "ell");
     try expectStringEval(mem, "\"hello\" =~ /e(l+)/\n$`", "h");
