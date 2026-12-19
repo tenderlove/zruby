@@ -48,7 +48,7 @@ pub const RString = extern struct {
     /// `need`, doubling up from `from` (the current capacity).
     fn grownCapacity(from: usize, need: usize) usize {
         var cap = @max(from, 1);
-        while (cap < need) cap *= 2;
+        while (cap < need) cap = std.math.mul(usize, cap, 2) catch return need;
         return cap;
     }
 
@@ -230,29 +230,29 @@ pub const RString = extern struct {
         const held = scope.hold(RString, recv);
         const rhs = scope.hold(RString, other);
 
-        if (!held.ptr().isEvacuated()) try RString.evacuate(rt, held.get());
-
-        const buf = held.ptr().ext();
-        const used = buf.len;
+        const target: *RString = if (held.ptr().isEvacuated()) held.ptr().ext() else held.ptr();
+        const used = target.len;
         const add = rhs.ptr().byteLen();
-        const need = used + add;
+        const need = std.math.add(usize, used, add) catch
+            return rt.raiseWith(rt.eArgumentError, "string size too big");
 
-        if (buf.capa >= need) {
+        if (target.capa >= need) {
             // Room to spare: append in place. No allocation, so nothing moves.
-            const dst: [*]u8 = @ptrFromInt(@intFromPtr(buf) + @sizeOf(RString) + used);
+            const dst: [*]u8 = @ptrFromInt(@intFromPtr(target) + @sizeOf(RString) + used);
             @memcpy(dst[0..add], rhs.ptr().slice());
-            buf.len = need;
+            target.len = need;
         } else {
             // Grow the buffer by doubling, copy both halves, and repoint the handle;
             // the old buffer is now unreachable.
-            const fresh = scope.holdRef(try RString.initSizedBuffer(rt, grownCapacity(buf.capa, need), Value.absent));
-            const a = held.ptr().ext().slice(); // re-derived after the allocation
+            const fresh = scope.holdRef(try RString.initSizedBuffer(rt, grownCapacity(target.capa, need), Value.absent));
+            const a = held.ptr().slice(); // re-derived after the allocation
             const b = rhs.ptr().slice();
             const dst: [*]u8 = @ptrFromInt(fresh.get().raw() + @sizeOf(RString));
             @memcpy(dst[0..a.len], a);
             @memcpy(dst[a.len..][0..b.len], b);
             fresh.get().cast(RString).len = need;
             rt.heap.writeRef(held.get(), @ptrCast(&held.ptr().len), fresh.get());
+            held.ptr().header.bits.payload.string.evacuated = 1;
         }
 
         // Encoding/coderange live on the handle, not the buffer.
@@ -353,22 +353,23 @@ pub const RString = extern struct {
         defer scope.release();
         const held = scope.hold(RString, recv);
 
-        if (!held.ptr().isEvacuated()) try RString.evacuate(rt, held.get());
-        const buf = held.ptr().ext();
-        const used = buf.len;
-        const need = used + bytes.len;
-        if (buf.capa >= need) {
-            const dst: [*]u8 = @ptrFromInt(@intFromPtr(buf) + @sizeOf(RString) + used);
+        const target: *RString = if (held.ptr().isEvacuated()) held.ptr().ext() else held.ptr();
+        const used = target.len;
+        const need = std.math.add(usize, used, bytes.len) catch
+            return rt.raiseWith(rt.eArgumentError, "string size too big");
+        if (target.capa >= need) {
+            const dst: [*]u8 = @ptrFromInt(@intFromPtr(target) + @sizeOf(RString) + used);
             @memcpy(dst[0..bytes.len], bytes);
-            buf.len = need;
+            target.len = need;
         } else {
-            const fresh = scope.holdRef(try RString.initSizedBuffer(rt, grownCapacity(buf.capa, need), Value.absent));
-            const old = held.ptr().ext().slice();
+            const fresh = scope.holdRef(try RString.initSizedBuffer(rt, grownCapacity(target.capa, need), Value.absent));
+            const old = held.ptr().slice();
             const dst: [*]u8 = @ptrFromInt(fresh.get().raw() + @sizeOf(RString));
             @memcpy(dst[0..old.len], old);
             @memcpy(dst[old.len..][0..bytes.len], bytes);
             fresh.get().cast(RString).len = need;
             rt.heap.writeRef(held.get(), @ptrCast(&held.ptr().len), fresh.get());
+            held.ptr().header.bits.payload.string.evacuated = 1;
         }
         held.get().setCoderange(.unknown);
     }
@@ -892,6 +893,17 @@ pub const RString = extern struct {
             i = if (w.single) i - 1 else (prevCharHead(w.enc, s, i) orelse break);
         }
         return .qnil;
+    }
+
+    const max_capa: usize = 1 << 30;
+
+    /// `Primitive.rb_str_new_capa(cap)`: an empty `String` whose inline buffer
+    /// already has room for `cap` bytes.
+    pub fn builtinStrNewCapa(rt: *Runtime, cap_v: Value) Error!Value {
+        const cap = try RNumeric.toLong(rt, cap_v);
+        if (cap < 0) return rt.raiseWith(rt.eArgumentError, "negative string size");
+        if (cap > max_capa) return rt.raiseWith(rt.eArgumentError, "string size too big");
+        return RString.initSizedBuffer(rt, @intCast(cap), rt.cString);
     }
 
     /// `Primitive.rb_str_set_len(str, len)` — cut `str` to its first `len` bytes in
@@ -2779,4 +2791,52 @@ test "String#grapheme_clusters and each_grapheme_cluster split extended grapheme
         "[true, true, true, 4, [\"a\", \"\\r\\n\", \"b\"], [\"a\", \"\\r\", \"\\n\", \"b\"], \"foo\"]",
         out.cast(RString).slice(),
     );
+}
+
+test "builtinStrNewCapa returns an empty embedded string with exact capacity and validates bounds" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const rt = vm.runtime();
+    const scope = rt.newScope();
+    defer scope.release();
+
+    const presized = scope.hold(RString, try RString.builtinStrNewCapa(rt, Value.fromInt(64)));
+    try testing.expectEqual(@as(usize, 0), presized.ptr().byteLen());
+    try testing.expectEqual(@as(usize, 64), presized.ptr().capacity());
+    try testing.expect(!presized.ptr().isEvacuated());
+
+    const chunk = scope.holdRef(try rt.newString("abcd"));
+    for (0..16) |_| {
+        _ = try RString.concatBang(rt, presized.get(), chunk.get());
+    }
+    try testing.expectEqual(@as(usize, 64), presized.ptr().byteLen());
+    try testing.expectEqual(@as(usize, 64), presized.ptr().capacity());
+    try testing.expect(!presized.ptr().isEvacuated());
+
+    // Appending past capacity evacuates and grows.
+    _ = try RString.concatBang(rt, presized.get(), chunk.get());
+    try testing.expectEqual(@as(usize, 68), presized.ptr().byteLen());
+    try testing.expect(presized.ptr().isEvacuated());
+    try testing.expect(presized.ptr().capacity() >= 68);
+
+    const empty = scope.hold(RString, try RString.builtinStrNewCapa(rt, Value.fromInt(0)));
+    try testing.expectEqual(@as(usize, 0), empty.ptr().byteLen());
+    try testing.expectEqual(@as(usize, 0), empty.ptr().capacity());
+    _ = try RString.concatBang(rt, empty.get(), chunk.get());
+    try testing.expectEqualStrings("abcd", empty.ptr().slice());
+
+    try testing.expectError(error.RubyException, RString.builtinStrNewCapa(rt, Value.fromInt(-1)));
+    try testing.expectError(error.RubyException, RString.builtinStrNewCapa(rt, Value.fromInt((1 << 30) + 1)));
+
+    const repeated = try vm.evalString(mem, "\"abc\" * 100");
+    try testing.expectEqual(@as(usize, 300), repeated.cast(RString).byteLen());
+    try testing.expectEqual(@as(usize, 300), repeated.cast(RString).capacity());
+    try testing.expect(!repeated.cast(RString).isEvacuated());
+
+    const reversed = try vm.evalString(mem, "\"héllo\".reverse");
+    try testing.expectEqualStrings("olléh", reversed.cast(RString).slice());
+    try testing.expectEqual(@as(usize, 6), reversed.cast(RString).capacity());
+    try testing.expect(!reversed.cast(RString).isEvacuated());
 }

@@ -64,8 +64,8 @@ class String
   # @frozen
   #: () -> String
   def b
-    out = +""
-    out << self
+    out = Primitive.rb_str_new_capa(bytesize)
+    Primitive.rb_str_buf_append(out, self)
     out.force_encoding(Encoding::BINARY)
   end
 
@@ -277,14 +277,17 @@ class String
       Primitive.coerce_to(times, :long)
     end
     raise ArgumentError, "negative argument" if n < 0
-    raise ArgumentError, "argument too big" if n > 0 && bytesize > 0x7fff_ffff_ffff_ffff / n
-    # Sliced rather than `+""`, so the copies keep this string's encoding.
-    out = byteslice(0, 0)
-    return out if empty?
-    i = 0
-    while i < n
-      out << self
-      i = i.saturating_succ
+    len = bytesize
+    raise ArgumentError, "argument too big" if n > 0 && len > 0x7fff_ffff_ffff_ffff / n
+    total = len * n
+    out = Primitive.rb_str_new_capa(total)
+    out.force_encoding(encoding)
+    return out if total == 0
+    Primitive.rb_str_buf_append(out, self)
+    bit = 1 << (n.bit_length - 1)
+    while (bit >>= 1) > 0
+      Primitive.rb_str_buf_append(out, out)
+      Primitive.rb_str_buf_append(out, self) if (n & bit) != 0
     end
     out
   end
@@ -295,14 +298,18 @@ class String
     width = Primitive.coerce_to(width, :long)
     padstr = Primitive.coerce_to(padstr, :str)
     raise ArgumentError, "zero width padding" if padstr.empty?
-    out = String.new(self)
     need = width - length
+    return String.new(self) if need <= 0
     plen = padstr.length
-    while need >= plen
-      out << padstr
-      need -= plen
-    end
-    out << padstr[0...need] if need > 0
+    reps = need / plen
+    rem = need % plen
+    tail = rem > 0 ? padstr[0...rem] : nil
+    cap = bytesize + reps * padstr.bytesize + (tail ? tail.bytesize : 0)
+    out = Primitive.rb_str_new_capa(cap)
+    out.force_encoding(encoding)
+    Primitive.rb_str_buf_append(out, self)
+    Primitive.rb_str_buf_append(out, padstr * reps) if reps > 0
+    Primitive.rb_str_buf_append(out, tail) if tail
     out
   end
 
@@ -314,14 +321,16 @@ class String
     raise ArgumentError, "zero width padding" if padstr.empty?
     need = width - length
     return String.new(self) if need <= 0
-    out = String.new(encoding: encoding)
     plen = padstr.length
-    while need >= plen
-      out << padstr
-      need -= plen
-    end
-    out << padstr[0...need] if need > 0
-    out << self
+    reps = need / plen
+    rem = need % plen
+    tail = rem > 0 ? padstr[0...rem] : nil
+    cap = bytesize + reps * padstr.bytesize + (tail ? tail.bytesize : 0)
+    out = Primitive.rb_str_new_capa(cap)
+    out.force_encoding(encoding)
+    Primitive.rb_str_buf_append(out, padstr * reps) if reps > 0
+    Primitive.rb_str_buf_append(out, tail) if tail
+    Primitive.rb_str_buf_append(out, self)
   end
 
   #: (*untyped) -> String
@@ -599,11 +608,12 @@ class String
   #: () -> String
   def reverse
     return String.new(self) if bytesize <= 1
-    out = byteslice(0, 0)
+    out = Primitive.rb_str_new_capa(bytesize)
+    out.force_encoding(encoding)
     cs = chars
     i = cs.length - 1
     while i >= 0
-      out << cs[i]
+      Primitive.rb_str_buf_append(out, cs[i])
       i -= 1
     end
     out
@@ -650,18 +660,20 @@ class String
     left = total / 2
     right = total - left
     pad_len = padstr.length
-    out = byteslice(0, 0)
-    if left > 0
-      out << (padstr * (left / pad_len))
-      rem = left % pad_len
-      out << padstr[0, rem] if rem > 0
-    end
-    out << self
-    if right > 0
-      out << (padstr * (right / pad_len))
-      rem = right % pad_len
-      out << padstr[0, rem] if rem > 0
-    end
+    lreps = left / pad_len
+    lrem = left % pad_len
+    ltail = lrem > 0 ? padstr[0, lrem] : nil
+    rreps = right / pad_len
+    rrem = right % pad_len
+    rtail = rrem > 0 ? padstr[0, rrem] : nil
+    cap = bytesize + (lreps + rreps) * padstr.bytesize + (ltail ? ltail.bytesize : 0) + (rtail ? rtail.bytesize : 0)
+    out = Primitive.rb_str_new_capa(cap)
+    out.force_encoding(encoding)
+    Primitive.rb_str_buf_append(out, padstr * lreps) if lreps > 0
+    Primitive.rb_str_buf_append(out, ltail) if ltail
+    Primitive.rb_str_buf_append(out, self)
+    Primitive.rb_str_buf_append(out, padstr * rreps) if rreps > 0
+    Primitive.rb_str_buf_append(out, rtail) if rtail
     out
   end
 
