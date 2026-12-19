@@ -1,2 +1,0 @@
-fails:Warning.[] returns default values for categories :deprecated and :experimental
-fails:Warning.[] returns default values for :performance category

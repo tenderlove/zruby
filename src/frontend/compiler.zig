@@ -39,6 +39,7 @@ pub const Warning = struct {
     path: []const u8,
     line: i32,
     message: []const u8,
+    verbose_only: bool = false,
 };
 
 pub const Compiler = struct {
@@ -143,6 +144,7 @@ pub const Compiler = struct {
         };
 
         for (warnings.items) |w| {
+            if (w.verbose_only and rt.globalGet(.@"$VERBOSE") != Value.qtrue) continue;
             try rt.warn(w.path, w.line, w.message);
         }
 
@@ -229,6 +231,7 @@ pub const Compiler = struct {
             return err;
         };
         if (warnings_out) |out| {
+            try cc.collectParserWarnings();
             try out.appendSlice(alloc, cc.warnings.items);
             cc.warnings.clearRetainingCapacity();
         }
@@ -307,7 +310,9 @@ pub const Compiler = struct {
         };
         defer cfg.deinit();
 
+        try cc.collectParserWarnings();
         for (cc.warnings.items) |w| {
+            if (w.verbose_only and rt.globalGet(.@"$VERBOSE") != Value.qtrue) continue;
             try rt.warn(w.path, w.line, w.message);
         }
 
@@ -1592,6 +1597,9 @@ pub const Compiler = struct {
             defer cc.allocator.free(msg);
             return try raiseSyntaxError(scope, msg);
         }
+        // Leave evals with parser warnings to runtime `compileEval` so they fire
+        // through `Warning.warn` when the eval runs under the caller's `$VERBOSE`.
+        if (parser.hasWarnings()) return null;
 
         // The string's nodes name things through its own parser and sit in its own
         // source, so compile it with those in place of the file's.
@@ -2192,7 +2200,7 @@ pub const Compiler = struct {
 
         const names = try scope.arena.allocator().alloc([]const u8, pairs.len);
         for (pairs, names) |pair, *slot| {
-            slot.* = pair.name;
+            slot.* = try scope.arena.allocator().dupe(u8, pair.name);
             try params.append(cc.allocator, pair.value);
         }
         return names;
@@ -3899,11 +3907,31 @@ pub const Compiler = struct {
     fn addWarning(cc: *Compiler, line: i32, message: []const u8) !void {
         // A def inside an overloaded method compiles once per copy of the body.
         for (cc.warnings.items) |w| if (w.line == line and std.mem.eql(u8, w.message, message)) return;
+        try cc.appendWarning(line, message, false);
+    }
+
+    fn appendWarning(cc: *Compiler, line: i32, message: []const u8, verbose_only: bool) !void {
+        const path = try cc.allocator.dupe(u8, cc.origins.sources.file(cc.file).path);
+        errdefer cc.allocator.free(path);
+        const msg = try cc.allocator.dupe(u8, message);
+        errdefer cc.allocator.free(msg);
         try cc.warnings.append(cc.allocator, .{
-            .path = try cc.allocator.dupe(u8, cc.origins.sources.file(cc.file).path),
+            .path = path,
             .line = line,
-            .message = try cc.allocator.dupe(u8, message),
+            .message = msg,
+            .verbose_only = verbose_only,
         });
+    }
+
+    fn collectParserWarnings(cc: *Compiler) !void {
+        var diag = c.pm_parser_warnings_first(cc.parser);
+        while (diag) |d| : (diag = c.pm_diagnostic_next(d)) {
+            const loc = c.pm_diagnostic_location(d);
+            const line = prism.lineAt(cc.parser, loc.start);
+            const msg = std.mem.span(c.pm_diagnostic_message(d));
+            const verbose_only = c.pm_diagnostic_warning_level(d) == c.PM_WARNING_LEVEL_VERBOSE;
+            try cc.appendWarning(line, msg, verbose_only);
+        }
     }
 
     fn declaredIvarCheck(cc: *Compiler, name: []const u8) ?rbs.Check {

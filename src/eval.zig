@@ -427,3 +427,18 @@ pub fn primitiveImplicitParameterDefined(rt: *Runtime, b: Value, name: Value) Er
     const id = try implicitParamName(rt, name);
     return if (try findImplicitLocal(rt, held_b.get(), id) != null) .qtrue else .qfalse;
 }
+
+const testing = std.testing;
+const Process = @import("process.zig").Process;
+
+test "inline eval preserves keyword argument names after the eval string is freed" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\def kw_pair(a: 1, b: 2) = [a, b]
+        \\eval('kw_pair(a: 10, b: 20)').inspect
+    );
+    try testing.expectEqualStrings("[10, 20]", out.cast(RString).slice());
+}

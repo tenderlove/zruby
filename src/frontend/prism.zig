@@ -147,6 +147,10 @@ pub const Prism = struct {
         return c.pm_parser_errors_size(self.parser) > 0;
     }
 
+    pub fn hasWarnings(self: *const Prism) bool {
+        return c.pm_parser_warnings_size(self.parser) > 0;
+    }
+
     pub fn encodingIndex(self: *Prism) encoding.Index {
         return encodingIndexOf(self.parser);
     }

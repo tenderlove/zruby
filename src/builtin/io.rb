@@ -1445,7 +1445,7 @@ end
 module Warning
   @categories = { deprecated: false, experimental: true, performance: false, strict_unused_block: false }
 
-  #: (String, ?category: Symbol?) -> nil
+  #: (untyped, ?category: untyped) -> nil
   def warn message, category: nil
     return nil unless category.nil? || ::Warning[category]
     $stderr.write message
@@ -1461,13 +1461,13 @@ module Warning
   end
 
   # @frozen
-  #: (Symbol) -> bool
+  #: (untyped) -> bool
   def self.[] category
     @categories[check_category(category)]
   end
 
   # @frozen
-  #: (Symbol, untyped) -> untyped
+  #: (untyped, untyped) -> untyped
   def self.[]= category, enabled
     @categories[check_category(category)] = enabled ? true : false
     enabled
@@ -1485,18 +1485,25 @@ module Warning
   def self.deprecated_constant owner, name, path, line
     return nil if $VERBOSE.nil? || !@categories[:deprecated]
     prefix = owner.equal?(Object) ? "" : owner.to_s
+    emit_category :deprecated, "constant #{prefix}::#{name} is deprecated", path, line
+  end
+  private_class_method :deprecated_constant
+
+  #: (Symbol, String, String?, Integer?) -> nil
+  def self.emit_category category, message, path, line
     loc = if path
       line ? "#{path}:#{line}: " : "#{path}: "
     else
       ""
     end
-    ::Warning.warn("#{loc}warning: constant #{prefix}::#{name} is deprecated\n", category: :deprecated)
+    ::Warning.warn "#{loc}warning: #{message}\n", category: category
+    nil
   end
-  private_class_method :deprecated_constant
+  private_class_method :emit_category
 end
 
 module Kernel
-  #: (*untyped, ?uplevel: Integer?, ?category: Symbol?) -> nil
+  #: (*untyped, ?uplevel: untyped, ?category: untyped) -> nil
   def warn *msgs, uplevel: nil, category: nil
     return nil if $VERBOSE.nil?
     return nil if msgs.empty?
@@ -1520,6 +1527,7 @@ module Kernel
       str += "\n" unless Primitive.rb_builtin_str_ends_with_nl(s)
     end
     ::Warning.warn str, category: category
+    nil
   end
 
   module_function :warn

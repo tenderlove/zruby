@@ -1496,7 +1496,7 @@ pub const Runtime = struct {
         };
     }
 
-    pub fn rubyGlobalSet(self: *Runtime, id: SymbolId, val: Value) Error!void {
+    pub fn rubyGlobalSet(self: *Runtime, id: SymbolId, val: Value, caller_pc: ?usize) Error!void {
         const scope = self.newScope();
         defer scope.release();
         const held = scope.holdRef(val);
@@ -1522,11 +1522,14 @@ pub const Runtime = struct {
             // `Primitive.rb_gvar_check` for this store; do not run the setter twice.
             if (globalSetter(id) == null) {
                 if (globalSetter(target)) |setter| {
-                    const checked = try self.applyGlobalSetter(self.shared.symbols.nameOf(id), setter, held.get());
-                    try self.globalSet(target, checked);
-                    return;
+                    held.set(try self.applyGlobalSetter(self.shared.symbols.nameOf(id), setter, held.get()));
                 }
             }
+        }
+        if (target == .@"$;" and !held.get().isNil()) {
+            const msg = try std.fmt.allocPrint(self.mem, "non-nil '{s}' is deprecated", .{self.shared.symbols.nameOf(id)});
+            defer self.mem.free(msg);
+            try self.warnCategory("deprecated", msg, caller_pc);
         }
         try self.globalSet(target, held.get());
     }
@@ -2051,6 +2054,10 @@ pub const Runtime = struct {
     /// class, the entry allocation can move the def, and the table insert can move
     /// the entry.
     pub fn defineEntry(self: *Runtime, class: Value, id: SymbolId, spec: DefSpec, visibility: RMethod.Visibility) !void {
+        return self.defineEntryAt(class, id, spec, visibility, null);
+    }
+
+    pub fn defineEntryAt(self: *Runtime, class: Value, id: SymbolId, spec: DefSpec, visibility: RMethod.Visibility, caller_pc: ?usize) !void {
         // A visibility change keeps the body, and natives are only defined from Zig.
         switch (spec) {
             .zsuper, .native, .cext, .frame_special => {},
@@ -2087,7 +2094,24 @@ pub const Runtime = struct {
         // change's entry only points at the method above.
         if (cls.get().cast(RClass).final and spec != .zsuper and !self.relaxed) entry.get().cast(RMethod).lock = .final;
 
+        const warn_perf_redef = !self.booting and self.relaxed and switch (spec) {
+            .zsuper, .native, .cext, .frame_special => false,
+            else => if (self.findInstanceMethod(cls.get(), id)) |existing| blk: {
+                const m = existing.cast(RMethod);
+                break :blk m.owner == cls.get() and m.lock != .none;
+            } else false,
+        };
+
         try self.methodTableSet(cls.get(), id, entry.get());
+
+        if (warn_perf_redef) {
+            var obuf: [128]u8 = undefined;
+            const owner_name = cls.get().cast(RClass).class2name(&obuf);
+            const method_name = self.id2name(id);
+            const msg = try std.fmt.allocPrint(self.mem, "Redefining '{s}#{s}' disables interpreter and JIT optimizations", .{ owner_name, method_name });
+            defer self.mem.free(msg);
+            try self.warnCategory("performance", msg, caller_pc);
+        }
 
         // A final method can't land above something that already overrides it.
         const made = entry.get().cast(RMethod);
@@ -2301,10 +2325,10 @@ pub const Runtime = struct {
     }
 
     pub fn aliasMethod(self: *Runtime, class: Value, alias_id: SymbolId, original_id: SymbolId) !void {
-        return self.aliasMethodWithLock(class, alias_id, original_id, .none);
+        return self.aliasMethodWithLock(class, alias_id, original_id, .none, null);
     }
 
-    pub fn aliasMethodWithLock(self: *Runtime, class: Value, alias_id: SymbolId, original_id: SymbolId, lock: Lock) !void {
+    pub fn aliasMethodWithLock(self: *Runtime, class: Value, alias_id: SymbolId, original_id: SymbolId, lock: Lock, caller_pc: ?usize) !void {
         if (class.isFrozen()) return self.raiseFrozen(class);
 
         var chain = class;
@@ -2324,15 +2348,16 @@ pub const Runtime = struct {
         const inherited: Lock = if (self.booting) orig.cast(RMethod).lock else .none;
         const effective = lock.merge(inherited);
 
-        return self.defineEntry(
+        return self.defineEntryAt(
             class,
             alias_id,
             .{ .existing = .{ .def = orig.cast(RMethod).def, .lock = effective } },
             visi orelse orig.cast(RMethod).visibility,
+            caller_pc,
         );
     }
 
-    pub fn defineISeqMethod(self: *Runtime, cref: Value, id: SymbolId, is: Value) !void {
+    pub fn defineISeqMethod(self: *Runtime, cref: Value, id: SymbolId, is: Value, caller_pc: ?usize) !void {
         const target = try cref.cast(RCRef).definitionTarget(self);
 
         if (target.isFrozen()) return self.raiseFrozen(target);
@@ -2350,30 +2375,33 @@ pub const Runtime = struct {
             const cr = scope.holdRef(cref);
             const seq = scope.holdRef(is);
 
-            try self.defineEntry(
+            try self.defineEntryAt(
                 tgt.get(),
                 id,
                 .{ .iseq = .{ .iseq = seq.get(), .cref = cr.get() } },
                 visibility,
+                caller_pc,
             );
             const sclass = scope.holdRef(try self.singletonClassOf(tgt.get()));
-            try self.defineEntry(
+            try self.defineEntryAt(
                 sclass.get(),
                 id,
                 .{ .iseq = .{ .iseq = seq.get(), .cref = cr.get() } },
                 .public,
+                caller_pc,
             );
         } else {
-            return self.defineEntry(
+            return self.defineEntryAt(
                 target,
                 id,
                 .{ .iseq = .{ .iseq = is, .cref = cref } },
                 visibility,
+                caller_pc,
             );
         }
     }
 
-    pub fn defineSingletonISeqMethod(self: *Runtime, recv: Value, id: SymbolId, cref: Value, is: Value) !void {
+    pub fn defineSingletonISeqMethod(self: *Runtime, recv: Value, id: SymbolId, cref: Value, is: Value, caller_pc: ?usize) !void {
         if (recv.isHeapObject() and recv.isFrozen()) return self.raiseFrozen(recv);
 
         const scope = self.newScope();
@@ -2383,11 +2411,12 @@ pub const Runtime = struct {
         const seq = scope.holdRef(is);
         const meta = scope.holdRef(try self.singletonClassOf(rec.get()));
         // `def obj.name` is public whatever the scope's default visibility.
-        return self.defineEntry(
+        return self.defineEntryAt(
             meta.get(),
             id,
             .{ .iseq = .{ .iseq = seq.get(), .cref = cr.get() } },
             .public,
+            caller_pc,
         );
     }
 
@@ -3854,11 +3883,7 @@ pub const Runtime = struct {
         defer scope.release();
         const owner = scope.holdRef(owner_in);
 
-        const saved_pc = self.ec().pc;
-        if (caller_pc) |pc| self.ec().pc = pc;
-        defer self.ec().pc = saved_pc;
-
-        const infos = try interp.resolveStack(self.mem, self.ec());
+        const infos = try interp.resolveStackAt(self.mem, self.ec(), caller_pc);
         defer self.mem.free(infos);
         const at: ?interp.FrameInfo = for (infos) |info| {
             const p = info.path orelse continue;
@@ -3873,6 +3898,32 @@ pub const Runtime = struct {
             error.OutOfMemory => return error.OutOfMemory,
             error.NotImplemented => {},
         };
+    }
+
+    /// Emits a categorized warning through `Warning.emit_category` with the first
+    /// non-internal Ruby caller frame's location, honoring `$VERBOSE` and `Warning[category]`.
+    pub fn warnCategory(self: *Runtime, category: []const u8, message: []const u8, caller_pc: ?usize) Error!void {
+        if (self.booting or self.mWarning == Value.absent) return;
+        if (self.globalGet(.@"$VERBOSE") == Value.qnil) return;
+
+        const scope = self.newScope();
+        defer scope.release();
+
+        const cat_sym = Value.fromSymbolId(try self.intern(category));
+        if (!(try self.callRuby(self.mWarning, "[]", &.{cat_sym})).isTruthy()) return;
+
+        const infos = try interp.resolveStackAt(self.mem, self.ec(), caller_pc);
+        defer self.mem.free(infos);
+        const at: ?interp.FrameInfo = for (infos) |info| {
+            const p = info.path orelse continue;
+            if (!std.mem.startsWith(u8, self.id2name(p), "<internal:")) break info;
+        } else null;
+
+        const msg_val = scope.holdRef(try self.newString(message));
+        const path_val = scope.holdRef(if (at) |a| try self.newString(self.id2name(a.path.?)) else Value.qnil);
+        const line_val = if (at) |a| if (a.line) |l| Value.fromInt(@intCast(l)) else Value.qnil else Value.qnil;
+        const method_id = try self.intern("emit_category");
+        _ = try self.dispatch(method_id, self.mWarning, &.{ cat_sym, msg_val.get(), path_val.get(), line_val });
     }
 
     pub fn warn(self: *Runtime, path: ?[]const u8, line: ?i32, message: []const u8) Error!void {

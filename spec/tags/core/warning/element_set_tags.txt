@@ -1,2 +1,0 @@
-fails:Warning.[]= emits and suppresses warnings for :deprecated
-fails:Warning.[]= :experimental emits and suppresses warnings for :experimental

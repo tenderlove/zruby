@@ -476,22 +476,11 @@ fn applyFeatureList(rt: *Runtime, list: []const u8, enabled: bool) void {
     }
 }
 
-fn takesSeparateValue(arg: []const u8, comptime profile: bool) bool {
-    if (std.mem.startsWith(u8, arg, "--")) {
-        if (std.mem.eql(u8, arg, "--eval")) return true;
-        return profile and (std.mem.eql(u8, arg, "--out") or
-            std.mem.eql(u8, arg, "--interval") or
-            std.mem.eql(u8, arg, "--top"));
-    }
-    for (arg[1..], 1..) |ch, i| {
-        const takes = switch (ch) {
-            'e', 'r', 'I', 'W' => true,
-            'o', 'i', 'n' => profile,
-            else => false,
-        };
-        if (takes) return i == arg.len - 1;
-    }
-    return false;
+fn longTakesSeparateValue(arg: []const u8, comptime profile: bool) bool {
+    if (std.mem.eql(u8, arg, "--eval")) return true;
+    return profile and (std.mem.eql(u8, arg, "--out") or
+        std.mem.eql(u8, arg, "--interval") or
+        std.mem.eql(u8, arg, "--top"));
 }
 
 /// `run`, or with `profile` set, `profile`: the same program run under the sampling
@@ -504,7 +493,8 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
         \\-e, --eval <str>... Execute the given Ruby code instead of a file; may be repeated.
         \\-r <str>...      Require the library before executing your script; may be repeated.
         \\-I <str>...      Add directories to $LOAD_PATH; colon-delimited, may be repeated.
-        \\-W <str>         Warning level, as in CRuby's -W0/-W1/-W2 ($VERBOSE nil/false/true). A -W:category is accepted and ignored.
+        \\-W <str>...      Warning level, as in CRuby's -W0/-W1/-W2 ($VERBOSE nil/false/true). A -W:category is accepted and ignored.
+        \\-w               Turn warnings on (same as -W2).
         \\-c, --check      Check syntax only: compile the program, print "Syntax OK", and exit.
         \\--enable-frozen-string-literal   String literals are frozen where no magic comment says.
         \\--disable-frozen-string-literal  String literals are mutable where no magic comment says.
@@ -560,17 +550,15 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
     // Checked before the VM exists, so a typo is a usage error rather than a boot.
     // A bare `-W` would need a value clap cannot leave off, so only the attached
     // forms are accepted.
-    const warn_level: ?Value = if (res.args.W) |level| blk: {
-        if (level.len > 0 and level[0] == ':') break :blk null;
-        if (std.mem.eql(u8, level, "0")) break :blk Value.qnil;
-        if (std.mem.eql(u8, level, "1")) break :blk Value.qfalse;
-        if (std.mem.eql(u8, level, "2")) break :blk Value.qtrue;
+    for (res.args.W) |level| {
+        if (level.len > 0 and level[0] == ':') continue;
+        if (std.mem.eql(u8, level, "0") or std.mem.eql(u8, level, "1") or std.mem.eql(u8, level, "2")) continue;
         var ebuf: [256]u8 = undefined;
         var efw = std.Io.File.stderr().writerStreaming(io, &ebuf);
         try efw.interface.print("zruby: invalid warning level -W{s} (expected -W0, -W1 or -W2)\n", .{level});
         try efw.interface.flush();
         std.process.exit(1);
-    } else null;
+    }
 
     // `label` stands in for the filename in error reports — "-e" for eval, matching
     // how `ruby -e` names its own frames.
@@ -586,7 +574,8 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
     defer vm.deinit(gpa);
     signal.installDefaults(vm.runtime());
 
-    // Apply `--enable`/`--disable` frozen-string-literal flags in CLI order so the last flag wins.
+    // Apply `--enable`/`--disable` and warning-level flags (`-v`/`-w`/`-W`) in CLI order so the last flag wins.
+    var verbose_val: ?Value = null;
     while (flag_iter.next()) |arg| {
         if (std.mem.eql(u8, arg, "--") or arg.len <= 1 or arg[0] != '-') break;
         if (std.mem.eql(u8, arg, "--enable-frozen-string-literal")) {
@@ -601,8 +590,39 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
             if (flag_iter.next()) |list| applyFeatureList(vm.runtime(), list, true);
         } else if (std.mem.eql(u8, arg, "--disable")) {
             if (flag_iter.next()) |list| applyFeatureList(vm.runtime(), list, false);
-        } else if (takesSeparateValue(arg, profile)) {
-            _ = flag_iter.next();
+        } else if (std.mem.eql(u8, arg, "--verbose")) {
+            verbose_val = Value.qtrue;
+        } else if (std.mem.startsWith(u8, arg, "--")) {
+            if (longTakesSeparateValue(arg, profile)) _ = flag_iter.next();
+        } else {
+            for (arg[1..], 1..) |ch, i| {
+                switch (ch) {
+                    'v', 'w' => verbose_val = Value.qtrue,
+                    'W' => {
+                        const level = if (i + 1 < arg.len) blk: {
+                            const raw = arg[i + 1 ..];
+                            break :blk if (raw[0] == '=') raw[1..] else raw;
+                        } else (flag_iter.next() orelse "");
+                        if (std.mem.eql(u8, level, "0")) {
+                            verbose_val = Value.qnil;
+                        } else if (std.mem.eql(u8, level, "1")) {
+                            verbose_val = Value.qfalse;
+                        } else if (std.mem.eql(u8, level, "2")) {
+                            verbose_val = Value.qtrue;
+                        }
+                        break;
+                    },
+                    'e', 'r', 'I' => {
+                        if (i + 1 == arg.len) _ = flag_iter.next();
+                        break;
+                    },
+                    'o', 'i', 'n' => if (profile) {
+                        if (i + 1 == arg.len) _ = flag_iter.next();
+                        break;
+                    },
+                    else => {},
+                }
+            }
         }
     }
 
@@ -628,11 +648,15 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
     // `-v` with a program, like `ruby -v file.rb`: print the banner first, then run
     // with `$VERBOSE` true (its boot default is false). Ordered before `eval` so the
     // banner precedes any output the program itself produces.
-    if (res.args.verbose != 0) {
-        try printVersion(io);
-        try vm.globalSet(try vm.intern("$VERBOSE"), Value.qtrue);
+    if (res.args.verbose != 0) try printVersion(io);
+    if (verbose_val) |level| {
+        try vm.globalSet(.@"$VERBOSE", level);
+        if (level == Value.qtrue) {
+            const rt = vm.runtime();
+            const dep = Value.fromSymbolId(try vm.intern("deprecated"));
+            _ = try rt.callRuby(rt.mWarning, "[]=", &.{ dep, Value.qtrue });
+        }
     }
-    if (warn_level) |level| try vm.globalSet(try vm.intern("$VERBOSE"), level);
 
     const E = struct {
         io: std.Io,
