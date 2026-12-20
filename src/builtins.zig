@@ -82,6 +82,7 @@ pub const core_features = [_]Feature{
     .{ .name = "zruby/prism", .file = "<internal:zruby>", .source = @embedFile("builtin/zruby/prism.rb") },
     .{ .name = "zruby/io_console", .file = "<internal:zruby>", .source = @embedFile("builtin/zruby/io_console.rb") },
     .{ .name = "zruby/etc", .file = "<internal:zruby>", .source = @embedFile("builtin/zruby/etc.rb") },
+    .{ .name = "zruby/ffi", .file = "<internal:zruby>", .source = @embedFile("builtin/zruby/ffi.rb") },
 };
 
 /// Loaded only where the primitives behind it exist. See `primitive.test_builtins`.

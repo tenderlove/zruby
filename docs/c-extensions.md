@@ -103,4 +103,4 @@ On macOS (Darwin), dynamically loaded `.bundle` libraries resolve symbols agains
 
 - **Source compatibility only**: Extensions must be compiled against ZRuby's `ruby.h`; `.bundle`/`.so` binaries built for CRuby will not load, and extensions that reach directly into CRuby's internal struct layouts rather than using macros/functions are not supported.
 - **Incremental C-API coverage**: The C API is curated rather than exhaustive; less common CRuby C functions are added on demand as real extensions need them.
-- **FFI**: For calling plain C libraries without writing a C extension, native compiler-aware FFI (`ZRuby::FFI`) is planned separately ([#23](https://github.com/tenderlove/zruby/issues/23)).
+- **FFI**: For calling plain C libraries without writing a C extension, use `ZRuby::FFI` (`include ZRuby::FFI`, `dlopen`, `bind`; see `src/builtin/zruby/ffi.rb`). Teaching the compiler to emit those calls directly is tracked in [#23](https://github.com/tenderlove/zruby/issues/23).
