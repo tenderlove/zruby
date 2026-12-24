@@ -135,6 +135,12 @@ class TestZRubyTypes < ZRuby::TestCase
     refute union === "x"
     assert Types::Frozen.new(String) === "x".freeze
     refute Types::Frozen.new(String) === +"x"
+    liar = Class.new { def frozen? = true }.new
+    refute Types::Frozen.new(:untyped) === liar
+    refute Types::Frozen.new(:untyped) === BasicObject.new
+    members = [Integer]
+    Types::Union.new(members)
+    refute members.frozen?
     assert Types::Generic.new(Array, [Integer]) === []
     assert_equal "#<ZRuby::Types::Union Integer | nil>", union.inspect
     assert_equal "true | false", Types::Union.new([TrueClass, FalseClass]).to_s

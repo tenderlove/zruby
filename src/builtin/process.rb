@@ -2,8 +2,8 @@ module Process
   # @rbs!
   #   def self.pid: () -> Integer
   #   def self.ppid: () -> Integer
-  #   def self.clock_gettime: (untyped, ?Symbol) -> (Float | Integer)
-  #   def self.clock_getres: (untyped, ?Symbol) -> (Float | Integer)
+  #   def self.clock_gettime: (untyped, ?Symbol?) -> (Float | Integer)
+  #   def self.clock_getres: (untyped, ?Symbol?) -> (Float | Integer)
 
   class Status
     # @rbs!

@@ -337,7 +337,7 @@ end
 
 class RubyVM::InstructionSequence
   # @rbs!
-  #   def self.of: (untyped) -> untyped
+  #   def self.of: (untyped) -> InstructionSequence?
   #   def path: () -> String
   #   def absolute_path: () -> String?
   #   def disasm: () -> String

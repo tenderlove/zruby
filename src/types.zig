@@ -150,10 +150,11 @@ pub fn primitiveIvars(rt: *Runtime, obj: Value) Error!Value {
     var arena: std.heap.ArenaAllocator = .init(rt.mem);
     defer arena.deinit();
     const gpa = arena.allocator();
+    const tgt = scope.holdRef(obj);
 
     // Copied out first: nothing may allocate while a table is walked.
     var count: usize = 0;
-    var c = rt.classOf(obj);
+    var c = rt.classOf(tgt.get());
     while (c.isHeapObject()) : (c = c.cast(RClass).getSuper()) {
         const tbl = c.resolveIClass().cast(RClass).ivar_types;
         if (!tbl.isHeapObject()) continue;
@@ -161,7 +162,7 @@ pub fn primitiveIvars(rt: *Runtime, obj: Value) Error!Value {
         while (it.next()) |_| count += 2;
     }
     const held = scope.holdRef(try newArray(rt, count));
-    c = rt.classOf(obj);
+    c = rt.classOf(tgt.get());
     while (c.isHeapObject()) : (c = c.cast(RClass).getSuper()) {
         const tbl = c.resolveIClass().cast(RClass).ivar_types;
         if (!tbl.isHeapObject()) continue;

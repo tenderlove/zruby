@@ -55,7 +55,7 @@ module ZRuby
 
       #: (Array[untyped]) -> void
       def initialize types
-        @types = types.freeze
+        @types = types.dup.freeze
         freeze
       end
 
@@ -94,7 +94,7 @@ module ZRuby
       #: (untyped, Array[untyped]) -> void
       def initialize klass, args
         @klass = klass
-        @args = args.freeze
+        @args = args.dup.freeze
         freeze
       end
 
@@ -124,6 +124,9 @@ module ZRuby
     class Frozen
       include Type
 
+      # Not the value's own `frozen?`, which it can override.
+      FROZEN_P = Kernel.instance_method(:frozen?)
+
       # @rbs!
       #   def type: () -> untyped
 
@@ -137,7 +140,7 @@ module ZRuby
 
       #: (untyped) -> bool
       def === value
-        value.frozen? && match(@type, value)
+        FROZEN_P.bind_call(value) && match(@type, value)
       end
 
       #: (untyped) -> bool

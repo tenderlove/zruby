@@ -30,20 +30,6 @@ pub const Signature = struct {
     pub fn key(self: Signature) Key {
         return .{ .class = self.class, .method = self.method, .singleton = self.singleton };
     }
-
-    /// As an RBS method type.
-    pub fn format(self: Signature, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        try self.params.format(w);
-        if (self.block) |b| {
-            try w.writeAll(if (b.required) " { " else " ?{ ");
-            try b.params.format(w);
-            try w.writeAll(" -> ");
-            try formatLeaves(b.returns, w);
-            try w.writeAll(" }");
-        }
-        try w.writeAll(" -> ");
-        try formatLeaves(self.returns, w);
-    }
 };
 
 /// Which method a row is for. The builtin table is sorted by key, so a method's
@@ -65,23 +51,6 @@ pub const Key = struct {
     }
 };
 
-fn formatLeaves(leaves: Leaves, w: *std.Io.Writer) std.Io.Writer.Error!void {
-    for (leaves, 0..) |leaf, i| {
-        if (i != 0) try w.writeAll(" | ");
-        if (leaf.frozen) try w.writeAll("frozen[");
-        try w.writeAll(leaf.name);
-        if (leaf.args.len != 0) {
-            try w.writeByte('[');
-            for (leaf.args, 0..) |a, j| {
-                if (j != 0) try w.writeAll(", ");
-                try w.writeAll(a);
-            }
-            try w.writeByte(']');
-        }
-        if (leaf.frozen) try w.writeByte(']');
-    }
-}
-
 pub const Params = struct {
     /// `(?)`, which says nothing about the parameters.
     untyped: bool = false,
@@ -92,42 +61,12 @@ pub const Params = struct {
     required_keywords: []const Keyword = &.{},
     optional_keywords: []const Keyword = &.{},
     rest_keywords: ?Param = null,
-
-    fn format(self: Params, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        if (self.untyped) return w.writeAll("(?)");
-        try w.writeByte('(');
-        var first = true;
-        const positionals = [_]struct { []const Param, []const u8 }{ .{ self.required, "" }, .{ self.optional, "?" }, .{ if (self.rest) |r| &.{r} else &.{}, "*" }, .{ self.trailing, "" } };
-        for (positionals) |group| for (group[0]) |p| {
-            if (!first) try w.writeAll(", ");
-            first = false;
-            try w.writeAll(group[1]);
-            try p.format(w);
-        };
-        for ([_]struct { []const Keyword, []const u8 }{ .{ self.required_keywords, "" }, .{ self.optional_keywords, "?" } }) |group| for (group[0]) |k| {
-            if (!first) try w.writeAll(", ");
-            first = false;
-            try w.print("{s}{s}: ", .{ group[1], k.name });
-            try formatLeaves(k.type, w);
-        };
-        if (self.rest_keywords) |r| {
-            if (!first) try w.writeAll(", ");
-            try w.writeAll("**");
-            try r.format(w);
-        }
-        try w.writeByte(')');
-    }
 };
 
 pub const Param = struct {
     /// `(Integer count)`'s `count`, which RBS leaves optional.
     name: ?[]const u8 = null,
     type: Leaves,
-
-    fn format(self: Param, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        try formatLeaves(self.type, w);
-        if (self.name) |n| try w.print(" {s}", .{n});
-    }
 };
 
 pub const Keyword = struct {

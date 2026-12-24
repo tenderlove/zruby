@@ -1759,7 +1759,8 @@ pub fn builtinRegSetTimeout(rt: *Runtime, re: Value, seconds: Value) Error!Value
 }
 
 fn reQuote(rt: *Runtime, _: Value, str: Value) Error!Value {
-    return builtinRegQuote(rt, str);
+    const s = if (str.isSymbol()) try rt.symbolString(str.toSymbolId()) else try encoding.REncoding.coerceToStr(rt, str);
+    return builtinRegQuote(rt, s);
 }
 
 pub fn builtinRegNew(rt: *Runtime, pattern: Value, options: Value, kcode: Value, cls_in: Value) Error!Value {

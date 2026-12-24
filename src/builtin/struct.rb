@@ -421,6 +421,7 @@ Process::Tms = Struct.new(:utime, :stime, :cutime, :cstime)
 class Process::Tms
   # @rbs!
   #   def self.new: (*untyped, **untyped) -> instance
+  #   def self.[]: (*untyped, **untyped) -> instance
   #   def self.members: () -> Array
   #   def self.keyword_init?: () -> bool?
   #   def self.inspect: () -> String

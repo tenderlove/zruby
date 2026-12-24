@@ -42,7 +42,7 @@ end
 class Encoding::Converter
   # @rbs!
   #   def self.asciicompat_encoding: (encoding) -> Encoding?
-  #   def self.search_convpath: (encoding, encoding, **untyped) -> Array
+  #   def self.search_convpath: (encoding, encoding, ?Integer?, **untyped) -> Array
   #   def initialize: (*untyped, **untyped) -> void
   #   def inspect: () -> String
   #   def convpath: () -> Array
