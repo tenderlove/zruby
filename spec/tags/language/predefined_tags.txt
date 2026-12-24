@@ -21,9 +21,7 @@ incompatible(no-dollar-underscore):Predefined global $_ is Thread-local
 incompatible(no-dollar-underscore):Predefined global $_ can be assigned any value
 fails:Execution variable $: default $LOAD_PATH entries until sitelibdir included have @gem_prelude_index set
 fails:Global variable $0 actually sets the program name
-fails:$LOAD_PATH.resolve_feature_path returns what will be loaded without actual loading, .rb file
-fails:$LOAD_PATH.resolve_feature_path returns what will be loaded without actual loading, .so file
-fails:$LOAD_PATH.resolve_feature_path return nil if feature cannot be found
+incompatible(etc-in-ruby):$LOAD_PATH.resolve_feature_path returns what will be loaded without actual loading, .so file
 incompatible(no-separator-globals):Predefined global $= warns when accessed
 incompatible(no-separator-globals):Predefined global $= warns when assigned
 incompatible(no-separator-globals):Predefined global $/ assigns the given String if it's frozen and has no instance variables

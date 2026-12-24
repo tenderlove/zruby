@@ -163,10 +163,11 @@ const Builtin = struct {
                 const expr = @as(*const pm.pm_singleton_class_node_t, @ptrCast(@alignCast(node))).expression;
                 // The top level's `class << self` is `main`'s, and `class << ENV` is the
                 // singleton of the object a constant holds. Both are named as the
-                // runtime names them.
+                // runtime names them. A global's name loses its `$`, which RBS can't parse.
                 const named: ?[]const u8 = switch (expr.*.type) {
                     pm.PM_SELF_NODE => if (path.len == 0) "main" else null,
                     pm.PM_CONSTANT_READ_NODE, pm.PM_CONSTANT_PATH_NODE => self.slice(expr.*.location),
+                    pm.PM_GLOBAL_VARIABLE_READ_NODE => self.slice(expr.*.location)[1..],
                     else => {
                         self.untyped_depth += 1;
                         defer self.untyped_depth -= 1;

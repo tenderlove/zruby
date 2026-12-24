@@ -167,6 +167,16 @@ module RubyVM
   end
 end
 
+class << $LOAD_PATH
+  # @frozen
+  #: (untyped) -> [Symbol, String]?
+  def resolve_feature_path feature
+    path = RubyVM::FeatureLoader.find_feature_or_file(File.path(feature))
+    return if path.nil?
+    [path.end_with?(".rb") ? :rb : :so, path]
+  end
+end
+
 module Kernel
   #: (String) -> bool
   def require feature

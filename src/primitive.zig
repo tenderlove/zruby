@@ -504,6 +504,7 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_define_method", method.primitiveDefineMethod, .top),
     Builtin.of("rb_set_end_proc", method.primitiveSetEndProc, .initOne(.block)),
     Builtin.of("rb_caller_cref", method.primitiveCallerCref, .top),
+    Builtin.of("rb_cvar_base", method.primitiveCvarBase, .top).leaf(),
     Builtin.of("rb_cref_has_refinements", @import("refinement.zig").primitiveCrefHasRefinements, .top),
     Builtin.of("rb_block_inherit_refinements", @import("refinement.zig").primitiveBlockInheritRefinements, .top),
     Builtin.of("rb_respond_to_with_cref", @import("refinement.zig").primitiveRespondToWithCref, .top),

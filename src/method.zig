@@ -1026,12 +1026,11 @@ pub fn primitiveSetEndProc(rt: *Runtime, blk: Value, once: Value) Error!Value {
         return rt.raisef(rt.eTypeError, "wrong argument type {s} (expected Proc)", .{rt.nameOfClassOf(blk)});
     }
     // An `END` block registers once, however many times its site runs.
-    if (once.isTruthy()) {
-        const seq = blk.cast(RBlock).iseq.cast(RISeq);
-        if (seq.end_registered) return blk;
-        seq.end_registered = true;
-    }
-    return rt.setEndProc(blk);
+    if (once.isTruthy() and blk.cast(RBlock).iseq.cast(RISeq).end_registered) return blk;
+    const registered = try rt.setEndProc(blk);
+    // Read from the returned block: registering can move the ISeq.
+    if (once.isTruthy()) registered.cast(RBlock).iseq.cast(RISeq).end_registered = true;
+    return registered;
 }
 
 /// `Primitive.rb_block_lambda(strict)`: the method's block as a lambda. A Proc
@@ -1106,6 +1105,21 @@ pub fn primitiveProcNew(rt: *Runtime, klass: Value, blk: Value) Error!Value {
 /// `Primitive.rb_module_exec(mod, blk)`: `blk` rebound to run as if in `mod`'s body.
 pub fn primitiveModuleExec(rt: *Runtime, mod: Value, blk: Value) Error!Value {
     return execUnder(rt, mod, blk, true);
+}
+
+/// `Primitive.rb_cvar_base(cref, strict)`: the class a bare `@@x` belongs to, looking
+/// out past singleton classes and eval'd blocks. Reaching the top level raises when
+/// `strict`.
+pub fn primitiveCvarBase(rt: *Runtime, cref: Value, strict: Value) Error!Value {
+    var c = cref.cast(RCRef);
+    while (c.outer()) |out| {
+        const k = c.crefClass();
+        const singleton = k.isClass() and k.cast(RClass).attached != Value.absent;
+        if (!singleton and !c.pushed_by_eval and !c.no_singleton) return k;
+        c = out;
+    }
+    if (strict.isTruthy()) return rt.raiseWith(rt.eRuntimeError, "class variable access from toplevel");
+    return c.crefClass();
 }
 
 pub fn primitiveCallerCref(rt: *Runtime) Error!Value {

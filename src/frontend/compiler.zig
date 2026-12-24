@@ -2816,7 +2816,7 @@ pub const Compiler = struct {
             c.PM_CLASS_VARIABLE_READ_NODE => blk: {
                 const read: *const c.pm_class_variable_read_node_t = @ptrCast(@alignCast(value));
                 const cref = try scope.readVariable(.cref, scope.currentBlock());
-                const target = try scope.pushGetCbase(cref);
+                const target = try pushCvarBase(scope, cref, .if_defined);
                 break :blk try scope.pushDefinedNode(target, target, cc.stringFromId(read.*.name), .cvar);
             },
             c.PM_GLOBAL_VARIABLE_READ_NODE => blk: {
@@ -4519,11 +4519,21 @@ pub const Compiler = struct {
 
     fn compileGlobalVariableOrWriteNode(self: *Compiler, scope: *Scope, node: *const c.pm_global_variable_or_write_node_t) !*Insn {
         const name = self.stringFromId(node.*.name);
-        const current = try self.readGlobalNode(scope, @ptrCast(node), name);
-
         const on_true = try scope.newBlock();
         const on_false = try scope.newBlock();
         const merge = try scope.newBlock();
+
+        // Tested first because reading an unset global warns.
+        const is_plain = !std.mem.eql(u8, name, last_line_local) and !std.mem.eql(u8, name, Scope.backref_local);
+        if (is_plain) {
+            const on_defined = try scope.newBlock();
+            const self_op = try scope.readSelf();
+            const is_def = try scope.pushTest(try scope.pushDefinedNode(self_op, self_op, name, .gvar));
+            try scope.pushCond(is_def, on_defined, on_false);
+            try scope.sealBlock(on_defined);
+            scope.setCurrentBlock(on_defined);
+        }
+        const current = try self.readGlobalNode(scope, @ptrCast(node), name);
 
         const cmp = try scope.pushTest(current);
         try scope.pushCond(cmp, on_true, on_false);
@@ -6787,15 +6797,22 @@ pub const Compiler = struct {
         return try scope.pushGetConstant(cref, constant_name);
     }
 
+    /// The class whose `@@x` this scope sees. `.access` raises at the top level.
+    fn pushCvarBase(scope: *Scope, cref: *Insn, use: enum { access, if_defined }) !*Insn {
+        const index = comptime primitive.indexOf(&primitive.table, "rb_cvar_base").?;
+        const strict = if (use == .access) try scope.pushLoadTrue() else try scope.pushLoadFalse();
+        return try scope.pushInvokeBuiltin(index, "rb_cvar_base", &.{ cref, strict });
+    }
+
     fn compileClassVariableReadNode(self: *Compiler, scope: *Scope, node: *const c.pm_class_variable_read_node_t) !*Insn {
         const cref = try scope.readVariable(.cref, scope.currentBlock());
-        const target = try scope.pushGetCbase(cref);
+        const target = try pushCvarBase(scope, cref, .access);
         return try scope.pushClassVariableRead(target, self.stringFromId(node.*.name));
     }
 
     fn compileClassVariableWriteNode(self: *Compiler, scope: *Scope, node: *const c.pm_class_variable_write_node_t) !*Insn {
         const cref = try scope.readVariable(.cref, scope.currentBlock());
-        const target = try scope.pushGetCbase(cref);
+        const target = try pushCvarBase(scope, cref, .access);
         const value = try self.compileNode(scope, @ptrCast(node.*.value));
         _ = try scope.pushClassVariableWrite(target, self.stringFromId(node.*.name), value);
         return value;
@@ -6803,7 +6820,7 @@ pub const Compiler = struct {
 
     fn compileClassVariableOperatorWriteNode(self: *Compiler, scope: *Scope, node: *const c.pm_class_variable_operator_write_node_t) !*Insn {
         const cref = try scope.readVariable(.cref, scope.currentBlock());
-        const target = try scope.pushGetCbase(cref);
+        const target = try pushCvarBase(scope, cref, .access);
         const name = self.stringFromId(node.*.name);
         const current_value = try scope.pushClassVariableRead(target, name);
         const op = self.stringFromId(node.*.binary_operator);
@@ -6816,7 +6833,7 @@ pub const Compiler = struct {
     fn compileClassVariableOrWriteNode(self: *Compiler, scope: *Scope, node: *const c.pm_class_variable_or_write_node_t) !*Insn {
         const name = self.stringFromId(node.*.name);
         const cref = try scope.readVariable(.cref, scope.currentBlock());
-        const target = try scope.pushGetCbase(cref);
+        const target = try pushCvarBase(scope, cref, .access);
 
         const is_def = try scope.pushDefinedNode(target, target, name, .cvar);
         const on_defined = try scope.newBlock();
@@ -6854,7 +6871,7 @@ pub const Compiler = struct {
     fn compileClassVariableAndWriteNode(self: *Compiler, scope: *Scope, node: *const c.pm_class_variable_and_write_node_t) !*Insn {
         const name = self.stringFromId(node.*.name);
         const cref = try scope.readVariable(.cref, scope.currentBlock());
-        const target = try scope.pushGetCbase(cref);
+        const target = try pushCvarBase(scope, cref, .access);
         const current = try scope.pushClassVariableRead(target, name);
 
         const on_true = try scope.newBlock();
@@ -7282,7 +7299,7 @@ pub const Compiler = struct {
                 const t: *const c.pm_class_variable_target_node_t = @ptrCast(@alignCast(target));
                 const name = self.stringFromId(t.*.name);
                 const cref = try scope.readVariable(.cref, scope.currentBlock());
-                const target_cls = try scope.pushGetCbase(cref);
+                const target_cls = try pushCvarBase(scope, cref, .access);
                 _ = try scope.pushClassVariableWrite(target_cls, name, value);
             },
             c.PM_GLOBAL_VARIABLE_TARGET_NODE => {
