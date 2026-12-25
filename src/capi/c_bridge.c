@@ -802,6 +802,7 @@ extern void rb_filesystem_str_new_cstr(void);
 extern void rb_io_fmode_oflags(void);
 extern VALUE rb_eFloatDomainError;
 extern VALUE rb_cRational;
+extern VALUE rb_cComplex;
 extern VALUE rb_cRandom;
 
 /* ruby/util.h, after CRuby's util.c. `ruby_xmalloc` is declared above only to be
@@ -1026,6 +1027,7 @@ __attribute__((used)) void * const zruby_keep_symbols[] = {
     (void *)rb_io_fmode_oflags,
     (void *)&rb_eFloatDomainError,
     (void *)&rb_cRational,
+    (void *)&rb_cComplex,
     (void *)&rb_cRandom,
     (void *)ruby_scan_digits,
     (void *)ruby_scan_oct,

@@ -137,6 +137,17 @@ inline fn toVal(rt: *Runtime, c_val: usize) Value {
     return rt.shared.c_handles.toValue(c_val);
 }
 
+/// `toVal` for functions that only look at the object, so they work on a thread with
+/// no runtime, like an MMTk worker running a `dmark`.
+fn readVal(c_val: usize) Value {
+    return handlePool().toValue(c_val);
+}
+
+fn handlePool() *HandlePool {
+    if (active_rt) |rt| return &rt.shared.c_handles;
+    return mark_pool.load(.acquire) orelse @panic("C-API function called outside of active ZRuby runtime");
+}
+
 inline fn toC(rt: *Runtime, val: Value) usize {
     return rt.shared.c_handles.toCValue(rt, val) catch raiseErr(rt, error.OutOfMemory);
 }
@@ -186,6 +197,7 @@ pub export var rb_cStruct: usize = 0;
 pub export var rb_cIO: usize = 0;
 pub export var rb_cTime: usize = 0;
 pub export var rb_cRational: usize = 0;
+pub export var rb_cComplex: usize = 0;
 pub export var rb_cRandom: usize = 0;
 pub export var rb_cEncoding: usize = 0;
 
@@ -283,6 +295,7 @@ pub fn initGlobals(rt: *Runtime) !void {
     rb_eRangeError = try makeGlobal(rt, rt.eRangeError);
     rb_eFloatDomainError = try makeGlobal(rt, rt.eFloatDomainError);
     rb_cRational = try makeGlobal(rt, rt.cRational);
+    rb_cComplex = try makeGlobal(rt, rt.cComplex);
     rb_cRandom = try makeGlobal(rt, rt.cRandom);
     rb_eNameError = try makeGlobal(rt, rt.eNameError);
     rb_eNoMethodError = try makeGlobal(rt, rt.eNoMethodError);
@@ -515,8 +528,7 @@ pub export fn rb_typeddata_inherited_p(child: ?*const CRbDataType, parent: ?*con
 }
 
 pub export fn rb_typeddata_is_kind_of(c_obj: usize, data_type: ?*const CRbDataType) callconv(.c) c_int {
-    const rt = getActiveRuntime();
-    const obj = toVal(rt, c_obj);
+    const obj = readVal(c_obj);
     if (!obj.isData()) return 0;
     const d = obj.cast(RData);
     if (!d.isCExt()) return 0;
@@ -524,14 +536,15 @@ pub export fn rb_typeddata_is_kind_of(c_obj: usize, data_type: ?*const CRbDataTy
 }
 
 pub export fn rb_check_typeddata(c_obj: usize, data_type: ?*const CRbDataType) callconv(.c) ?*anyopaque {
-    const rt = getActiveRuntime();
-    const obj = toVal(rt, c_obj);
+    const obj = readVal(c_obj);
     const expected = if (data_type) |dt| std.mem.span(dt.wrap_struct_name) else "Data";
     if (!obj.isData()) {
+        const rt = getActiveRuntime();
         raiseErr(rt, rt.raisef(rt.eTypeError, "wrong argument type {s} (expected {s})", .{ rt.nameOfClassOf(obj), expected }));
     }
     const d = obj.cast(RData);
     if (!d.isCExt() or rb_typeddata_inherited_p(d.cDataType(), data_type) == 0) {
+        const rt = getActiveRuntime();
         const actual = if (d.isCExt()) std.mem.span(d.cDataType().wrap_struct_name) else rt.nameOfClassOf(obj);
         raiseErr(rt, rt.raisef(rt.eTypeError, "wrong argument type {s} (expected {s})", .{ actual, expected }));
     }
@@ -539,17 +552,16 @@ pub export fn rb_check_typeddata(c_obj: usize, data_type: ?*const CRbDataType) c
 }
 
 pub export fn rb_data_object_ptr_ref(c_obj: usize) callconv(.c) *?*anyopaque {
-    const rt = getActiveRuntime();
-    const obj = toVal(rt, c_obj);
+    const obj = readVal(c_obj);
     if (!obj.isData()) {
+        const rt = getActiveRuntime();
         raiseErr(rt, rt.raisef(rt.eTypeError, "wrong argument type {s} (expected Data)", .{rt.nameOfClassOf(obj)}));
     }
     return &obj.cast(RData).data;
 }
 
 pub export fn rb_fl_test_raw(c_obj: usize, flags: usize) callconv(.c) usize {
-    const rt = getActiveRuntime();
-    const obj = toVal(rt, c_obj);
+    const obj = readVal(c_obj);
     if (!obj.isHeapObject()) return 0;
     const hdr = obj.header();
     const shifted = flags >> 12;
@@ -588,8 +600,7 @@ pub export fn rb_fl_unset_raw(c_obj: usize, flags: usize) callconv(.c) void {
 }
 
 pub export fn rb_obj_frozen_p(c_obj: usize) callconv(.c) c_int {
-    const rt = getActiveRuntime();
-    return if (toVal(rt, c_obj).isFrozen()) 1 else 0;
+    return if (readVal(c_obj).isFrozen()) 1 else 0;
 }
 
 pub export fn rb_str_freeze(c_str: usize) callconv(.c) usize {
@@ -604,9 +615,10 @@ pub export fn rb_obj_freeze(c_obj: usize) callconv(.c) usize {
 }
 
 pub export fn rb_check_frozen(c_obj: usize) callconv(.c) void {
+    const v = readVal(c_obj);
+    if (!v.isFrozen()) return;
     const rt = getActiveRuntime();
-    const v = toVal(rt, c_obj);
-    if (v.isFrozen()) raiseErr(rt, rt.raiseFrozen(v));
+    raiseErr(rt, rt.raiseFrozen(v));
 }
 
 pub export fn rb_error_frozen_object(c_obj: usize) callconv(.c) void {
@@ -1759,8 +1771,7 @@ pub export fn rb_str_set_len(c_str: usize, len: c_long) callconv(.c) void {
 }
 
 pub export fn rb_str_capacity(c_str: usize) callconv(.c) usize {
-    const rt = getActiveRuntime();
-    return toVal(rt, c_str).cast(RString).capacity();
+    return readVal(c_str).cast(RString).capacity();
 }
 
 pub export fn rb_str_equal(c_str1: usize, c_str2: usize) callconv(.c) usize {
@@ -1798,15 +1809,13 @@ pub export fn rb_rstring_ptr(c_val: usize) callconv(.c) ?[*]u8 {
 }
 
 pub export fn rb_rstring_len(c_val: usize) callconv(.c) c_long {
-    const rt = getActiveRuntime();
-    const val = toVal(rt, c_val);
+    const val = readVal(c_val);
     if (!val.isString()) return 0;
     return @intCast(val.cast(RString).byteLen());
 }
 
 pub export fn rb_string_value(ptr: *usize) callconv(.c) usize {
-    const rt = getActiveRuntime();
-    const val = toVal(rt, ptr.*);
+    const val = readVal(ptr.*);
     if (val.isString()) return ptr.*;
     const converted = rb_convert_type(ptr.*, @intCast(hp.RUBY_T_STRING), "String", "to_str");
     ptr.* = converted;
@@ -1832,8 +1841,7 @@ pub export fn rb_string_value_cstr(ptr: *usize) callconv(.c) ?[*:0]u8 {
 }
 
 pub export fn rb_String(c_val: usize) callconv(.c) usize {
-    const rt = getActiveRuntime();
-    const val = toVal(rt, c_val);
+    const val = readVal(c_val);
     if (val.isString()) return c_val;
     return rb_convert_type(c_val, @intCast(hp.RUBY_T_STRING), "String", "to_s");
 }
@@ -1916,8 +1924,7 @@ pub export fn rb_check_convert_type(c_val: usize, t: c_int, tname: [*:0]const u8
 // ============================================================================
 
 pub export fn rb_type(c_val: usize) callconv(.c) c_int {
-    const rt = getActiveRuntime();
-    const val = toVal(rt, c_val);
+    const val = readVal(c_val);
     if (val.isFixnum()) return @intCast(hp.RUBY_T_FIXNUM);
     if (val.isFlonum()) return @intCast(hp.RUBY_T_FLOAT);
     if (val.isSymbol()) return @intCast(hp.RUBY_T_SYMBOL);
@@ -1940,9 +1947,9 @@ pub export fn rb_type(c_val: usize) callconv(.c) c_int {
             .io => @intCast(hp.RUBY_T_FILE),
             .data => @intCast(hp.RUBY_T_DATA),
             // Plain objects here, but extensions test for them by type.
-            .object => if (rt.realClassOf(val) == rt.cRational)
+            .object => if (val.realClassOf() == readVal(rb_cRational))
                 @intCast(hp.RUBY_T_RATIONAL)
-            else if (rt.realClassOf(val) == rt.cComplex)
+            else if (val.realClassOf() == readVal(rb_cComplex))
                 @intCast(hp.RUBY_T_COMPLEX)
             else
                 @intCast(hp.RUBY_T_OBJECT),
@@ -1953,11 +1960,9 @@ pub export fn rb_type(c_val: usize) callconv(.c) c_int {
 }
 
 pub export fn rb_check_type(c_val: usize, expected_type: c_int) callconv(.c) void {
+    if (rb_type(c_val) == expected_type) return;
     const rt = getActiveRuntime();
-    if (rb_type(c_val) != expected_type) {
-        const val = toVal(rt, c_val);
-        raiseErr(rt, rt.raisef(rt.eTypeError, "wrong argument type {s}", .{rt.nameOfClassOf(val)}));
-    }
+    raiseErr(rt, rt.raisef(rt.eTypeError, "wrong argument type {s}", .{rt.nameOfClassOf(readVal(c_val))}));
 }
 
 pub export fn rb_unexpected_type(c_val: usize, expected_type: c_int) callconv(.c) void {
@@ -1995,8 +2000,7 @@ pub export fn rb_obj_is_kind_of(c_obj: usize, c_klass: usize) callconv(.c) usize
 
 /// Whether `obj` is a Proc object, by its layout as CRuby checks its data type.
 pub export fn rb_obj_is_proc(c_obj: usize) callconv(.c) usize {
-    const rt = getActiveRuntime();
-    return cBool(toVal(rt, c_obj).isLayout(.block));
+    return cBool(readVal(c_obj).isLayout(.block));
 }
 
 fn checkProc(rt: *Runtime, obj: Value) void {
@@ -2466,8 +2470,7 @@ pub export fn rb_ary_clear(c_ary: usize) callconv(.c) usize {
 }
 
 pub export fn rb_rarray_len(c_ary: usize) callconv(.c) c_long {
-    const rt = getActiveRuntime();
-    const ary = toVal(rt, c_ary);
+    const ary = readVal(c_ary);
     if (!ary.isArray()) return 0;
     return @intCast(ary.cast(RArray).len());
 }
@@ -2610,8 +2613,7 @@ pub export fn rb_hash_lookup(c_hash: usize, c_key: usize) callconv(.c) usize {
 }
 
 pub export fn rb_hash_size_num(c_hash: usize) callconv(.c) usize {
-    const rt = getActiveRuntime();
-    const h = toVal(rt, c_hash);
+    const h = readVal(c_hash);
     if (!h.isHash()) return 0;
     return h.cast(RHash).size();
 }
@@ -2747,15 +2749,16 @@ pub export fn rb_big2str(c_val: usize, base: c_int) callconv(.c) usize {
 
 /// `RBIGNUM_SIGN`: 1 for a positive bignum, 0 for a negative one.
 pub export fn rb_big_sign(c_val: usize) callconv(.c) c_int {
-    const rt = getActiveRuntime();
-    const v = toVal(rt, c_val);
-    if (!v.isBignum()) raiseErr(rt, rt.raisef(rt.eTypeError, "wrong argument type {s} (expected Bignum)", .{rt.nameOfClassOf(v)}));
+    const v = readVal(c_val);
+    if (!v.isBignum()) {
+        const rt = getActiveRuntime();
+        raiseErr(rt, rt.raisef(rt.eTypeError, "wrong argument type {s} (expected Bignum)", .{rt.nameOfClassOf(v)}));
+    }
     return @intFromBool(!v.cast(RBignum).isNegative());
 }
 
 pub export fn rb_float_value(c_val: usize) callconv(.c) f64 {
-    const rt = getActiveRuntime();
-    return toVal(rt, c_val).floatValue();
+    return readVal(c_val).floatValue();
 }
 
 pub export fn rb_num2short(c_val: usize) callconv(.c) c_short {
@@ -2914,10 +2917,9 @@ pub export fn rb_enc_str_asciionly_p(c_str: usize) callconv(.c) c_int {
 }
 
 pub export fn rb_enc_get(c_obj: usize) callconv(.c) *const anyopaque {
-    const rt = getActiveRuntime();
-    const obj = toVal(rt, c_obj);
+    const obj = readVal(c_obj);
     if (obj.isString()) return encPtrOf(obj.encodingIndex().index());
-    if (obj.isSymbol()) return encPtrOf(rt.symbolEncoding(obj.toSymbolId()).index());
+    if (obj.isSymbol()) return encPtrOf(getActiveRuntime().symbolEncoding(obj.toSymbolId()).index());
     if (REncoding.indexOf(obj)) |idx| return encPtrOf(idx);
     return encPtrOf(.ascii_8bit);
 }
@@ -4100,9 +4102,11 @@ fn intBitLen(v: Value, negative: *bool) usize {
 }
 
 pub export fn rb_absint_size(c_val: usize, nlz_bits_ret: ?*c_int) callconv(.c) usize {
-    const rt = getActiveRuntime();
-    const v = toVal(rt, c_val);
-    if (!v.isInteger()) raiseErr(rt, rt.raiseWith(rt.eTypeError, "expected Integer"));
+    const v = readVal(c_val);
+    if (!v.isInteger()) {
+        const rt = getActiveRuntime();
+        raiseErr(rt, rt.raiseWith(rt.eTypeError, "expected Integer"));
+    }
     var neg = false;
     const bits = intBitLen(v, &neg);
     if (nlz_bits_ret) |p| {
