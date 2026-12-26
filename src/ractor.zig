@@ -14,6 +14,7 @@ const RMatchData = @import("regexp.zig").RMatchData;
 const RRegexp = @import("regexp.zig").RRegexp;
 const RMethod = @import("method.zig").RMethod;
 const RBlock = @import("method.zig").RBlock;
+const RMethodObj = @import("method.zig").RMethodObj;
 const RISeq = @import("iseq.zig").RISeq;
 const symbol = @import("symbol.zig");
 const SymbolId = symbol.SymbolId;
@@ -896,6 +897,10 @@ fn walk(rt: *Runtime, root: Value, mode: Mode) !Outcome {
             .always => continue,
             .never => return .{ .unshareable = v },
             .proc => if (!v.cast(RBlock).isIsolated()) return if (mode == .make) .{ .proc = v } else .{ .unshareable = v },
+            // As in CRuby, a Method's receiver must already be shareable; it is
+            // never frozen here. The method entry needs no check: one defined with
+            // an unshareable Proc raises when called from another Ractor.
+            .method => if (!isShareable(rt, v.cast(RMethodObj).recv)) return .{ .unshareable = v },
             .frozen => {},
         }
         if ((try seen.getOrPut(rt.mem, v)).found_existing) continue;
@@ -914,7 +919,7 @@ fn walk(rt: *Runtime, root: Value, mode: Mode) !Outcome {
     return .done;
 }
 
-const Kind = enum { always, never, frozen, proc };
+const Kind = enum { always, never, frozen, proc, method };
 
 fn kind(rt: *Runtime, v: Value) Kind {
     return switch (v.header().bits.layout) {
@@ -922,10 +927,11 @@ fn kind(rt: *Runtime, v: Value) Kind {
         .block => .proc,
         // A WeakMap changes even when frozen: collection drops entries whose key or
         // value died.
-        .io, .data, .thread, .fiber, .bound_method, .weak_map => .never,
+        .io, .data, .thread, .fiber, .weak_map => .never,
         // Never a Ruby-visible object, so never reached from one by `pushChildren`.
         .array_buffer, .id_table, .st_hash, .fields, .weak_list, .fstring_table, .weak_map_table, .method, .method_def, .iseq, .call_info, .cref, .ivar_type, .method_type => .never,
         .object => if (rt.realClassOf(v) == rt.cBinding) .never else .frozen,
+        .bound_method => .method,
         .string, .array, .hash, .set, .exception, .range, .regexp, .match_data, .bignum, .float, .struct_ => .frozen,
     };
 }
