@@ -4199,6 +4199,23 @@ pub export fn rb_memhash(ptr: ?[*]const u8, len: c_long) callconv(.c) usize {
     return @truncate(std.hash.Wyhash.hash(0, ptr.?[0..@intCast(len)]));
 }
 
+pub export fn rb_hash_start(h: usize) callconv(.c) usize {
+    return object.hashStart(h);
+}
+
+pub export fn rb_hash_uint(h: usize, i: usize) callconv(.c) usize {
+    return object.hashUint(h, i);
+}
+
+pub export fn rb_hash_uint32(h: usize, i: u32) callconv(.c) usize {
+    return object.hashUint(h, i);
+}
+
+/// `hashUint` already leaves a well-mixed word behind, so there is no finalizer to run.
+pub export fn rb_hash_end(h: usize) callconv(.c) usize {
+    return h;
+}
+
 var ractor_local_slots: std.ArrayList(?*anyopaque) = .empty;
 
 pub export fn rb_ractor_local_storage_ptr_newkey(_: ?*const anyopaque) callconv(.c) c_uint {
