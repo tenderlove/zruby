@@ -3300,6 +3300,19 @@ pub const Runtime = struct {
             const found = mt.cast(IdTable).get(id) orelse continue;
             if (found != .qundef and found.cast(RMethod).def == e.def) return k.cast(RClass).getSuper();
         }
+        // An alias whose original name has since been redefined everywhere in the
+        // chain: the alias's own entry still marks where the aliasing class or module
+        // sits. Only after the walk above, which must win when the definition is
+        // still found under its original name further up.
+        if (e.name != id) {
+            k = chain;
+            while (k.isHeapObject()) : (k = k.cast(RClass).getSuper()) {
+                const mt = RClass.chainMethodTable(k);
+                if (!mt.isHeapObject()) continue;
+                const found = mt.cast(IdTable).get(e.name) orelse continue;
+                if (found != .qundef and found.cast(RMethod).def == e.def) return k.cast(RClass).getSuper();
+            }
+        }
         // Only reachable if the definition left the chain since the lookup — a frame
         // whose method was redefined out from under it. Degrade rather than crash.
         return e.owner.cast(RClass).getSuper();
