@@ -576,6 +576,7 @@ pub const Gc = struct {
         if (owes_hash) object.installIdentityHash(new, old.raw());
         space.words[i] = new.raw();
         space.forwarded.set(i);
+        @import("../capi/bridge.zig").objectMoved(old.raw(), new.raw());
         self.relocations += 1;
         self.live_cells += 1;
         return new;
@@ -600,6 +601,15 @@ pub const Gc = struct {
         const i = space.indexOf(v.raw());
         if (space.forwarded.isSet(i)) return Value.fromRaw(space.words[i]);
         return null;
+    }
+
+    /// The collector running on this thread, for `forwarded`.
+    threadlocal var collecting: ?*const Gc = null;
+
+    /// Where `v` is now, during a collection that may have moved it already.
+    pub fn forwarded(v: Value) Value {
+        const gc = collecting orelse return v;
+        return gc.survivorOf(v) orelse v;
     }
 
     /// Called on a cell's old copy, before it is forwarded: `sanctioned` is keyed on
@@ -666,6 +676,8 @@ pub const Gc = struct {
         std.debug.assert(!self.in_collection);
         self.in_collection = true;
         defer self.in_collection = false;
+        collecting = self;
+        defer collecting = null;
         // Collecting on the interpreter thread means a paused interpreter is a frozen
         // heap anyway; this only labels the samples that land here.
         sampler.gcBegin();

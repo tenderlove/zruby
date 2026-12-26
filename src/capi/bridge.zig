@@ -30,6 +30,7 @@ const errno_mod = @import("../errno.zig");
 const VM = @import("../backends/vm/interpreter.zig").VM;
 const hp = @import("handle_pool.zig");
 const HandlePool = hp.HandlePool;
+const Gc = @import("../gc.zig").Gc;
 const HandleSlot = hp.HandleSlot;
 const io_mod = @import("../io.zig");
 const RIO = io_mod.RIO;
@@ -55,6 +56,11 @@ var mark_pool: std.atomic.Value(?*HandlePool) = .init(null);
 
 pub fn setMarkPool(pool: ?*HandlePool) void {
     mark_pool.store(pool, .release);
+}
+
+/// Called by the collectors for each object they move.
+pub fn objectMoved(from: usize, to: usize) void {
+    if (mark_pool.load(.monotonic)) |pool| pool.objectMoved(from, to);
 }
 
 pub fn detachShared(shared: *@import("../shared.zig").Shared) void {
@@ -138,9 +144,19 @@ inline fn toVal(rt: *Runtime, c_val: usize) Value {
 }
 
 /// `toVal` for functions that only look at the object, so they work on a thread with
-/// no runtime, like an MMTk worker running a `dmark`.
+/// no runtime, like an MMTk worker running a `dmark`. A `dmark` can also find objects
+/// that already moved, so this follows them.
 fn readVal(c_val: usize) Value {
-    return handlePool().toValue(c_val);
+    const val = handlePool().toValue(c_val);
+    return if (current_mark_visit != null and val.isHeapObject()) Gc.forwarded(val) else val;
+}
+
+/// `val.realClassOf()` for a `val` from `readVal`.
+fn readRealClass(val: Value) Value {
+    if (current_mark_visit == null) return val.realClassOf();
+    var cls = Gc.forwarded(val.classOf());
+    while (cls.isFakeClass()) cls = Gc.forwarded(cls.cast(RClass).getSuper());
+    return cls;
 }
 
 fn handlePool() *HandlePool {
@@ -383,7 +399,10 @@ pub fn callCExt(vm: *VM, def: *RMethodDef, recv: Value, args: []const Value) Err
     var actual_argv: ?[*]const usize = if (c_args.len > 0) c_args.ptr else null;
     var single_arg_buf: [1]usize = undefined;
 
-    if (def._arity == -2) {
+    // The Array below can move `def`.
+    const func = def.code.func;
+    const arity = def._arity;
+    if (arity == -2) {
         const ary = try RArray.init(rt, args.len, rt.cArray);
         for (args) |arg| {
             try ary.cast(RArray).push(rt, arg);
@@ -395,8 +414,8 @@ pub fn callCExt(vm: *VM, def: *RMethodDef, recv: Value, args: []const Value) Err
 
     var out_c_val: usize = 0;
     const raised = zruby_call_c_func(
-        @ptrFromInt(def.code.func),
-        def._arity,
+        @ptrFromInt(func),
+        arity,
         actual_argc,
         c_recv,
         actual_argv,
@@ -1981,9 +2000,9 @@ pub export fn rb_type(c_val: usize) callconv(.c) c_int {
             .io => @intCast(hp.RUBY_T_FILE),
             .data => @intCast(hp.RUBY_T_DATA),
             // Plain objects here, but extensions test for them by type.
-            .object => if (val.realClassOf() == readVal(rb_cRational))
+            .object => if (readRealClass(val) == readVal(rb_cRational))
                 @intCast(hp.RUBY_T_RATIONAL)
-            else if (val.realClassOf() == readVal(rb_cComplex))
+            else if (readRealClass(val) == readVal(rb_cComplex))
                 @intCast(hp.RUBY_T_COMPLEX)
             else
                 @intCast(hp.RUBY_T_OBJECT),
@@ -2472,10 +2491,13 @@ pub export fn rb_ary_unshift(c_ary: usize, c_item: usize) callconv(.c) usize {
 }
 
 pub export fn rb_ary_entry(c_ary: usize, offset: c_long) callconv(.c) usize {
-    const rt = getActiveRuntime();
-    const ary = toVal(rt, c_ary);
-    const val = ary.cast(RArray).get(offset) catch Value.qnil;
-    return toC(rt, val);
+    const val = readVal(c_ary).cast(RArray).get(offset) catch Value.qnil;
+    if (current_mark_visit != null) {
+        const c_val = handlePool().toCValueWhileMarking(val);
+        rb_gc_mark(c_val); // A handle made here was not in the roots.
+        return c_val;
+    }
+    return toC(getActiveRuntime(), val);
 }
 
 pub export fn rb_ary_store(c_ary: usize, idx: c_long, c_val: usize) callconv(.c) void {

@@ -44,6 +44,7 @@ extern fn mmtk_zruby_disable_gc() bool;
 extern fn mmtk_zruby_gc_count() u64;
 extern fn mmtk_zruby_write_barrier(m: *Mutator, src: usize, slot: usize, target: usize) void;
 extern fn mmtk_zruby_register_finalizer(object: usize) void;
+extern fn mmtk_zruby_forwarded(object: usize) usize;
 extern fn mmtk_zruby_before_fork() void;
 extern fn mmtk_zruby_after_fork() void;
 
@@ -136,6 +137,10 @@ pub fn forceGc(m: *Mutator) void {
 /// is impossible — there is no object to store into.
 pub fn writeBarrier(m: *Mutator, src: usize, slot: usize, target: usize) void {
     mmtk_zruby_write_barrier(m, src, slot, target);
+}
+
+pub fn forwarded(object: usize) usize {
+    return mmtk_zruby_forwarded(object);
 }
 
 /// Register `object` so `zruby_finalize_object` runs for it in the collection

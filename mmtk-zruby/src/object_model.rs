@@ -1,5 +1,6 @@
 use crate::{
-    zruby_install_identity_hash, zruby_object_size, zruby_object_size_when_copied, ZRubyVM,
+    zruby_install_identity_hash, zruby_object_moved, zruby_object_size,
+    zruby_object_size_when_copied, ZRubyVM,
 };
 use mmtk::util::copy::{CopySemantics, GCWorkerCopyContext};
 use mmtk::util::{Address, ObjectReference};
@@ -102,6 +103,7 @@ impl ObjectModel<ZRubyVM> for VMObjectModel {
         }
         let to = Self::get_reference_when_copied_to(from, dst);
         copy_context.post_copy(to, copy_bytes, semantics);
+        unsafe { zruby_object_moved(from.to_raw_address().as_usize(), to.to_raw_address().as_usize()) };
         to
     }
 
