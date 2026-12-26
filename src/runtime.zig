@@ -2964,7 +2964,7 @@ pub const Runtime = struct {
         insns: for (seq.insns()) |word| {
             const op: interp.Op = @fromBackingInt(@intCast(@as(u8, @truncate(word))));
             if (op != .strselfivar) continue;
-            const name = syms[@as(interp.SetGlobal, @bitCast(word)).sym];
+            const name = syms[@as(interp.SetSelfIvar, @bitCast(word)).sym];
             // Linear, because `n` is bounded by the ivars one method assigns.
             for (seen[0..n]) |s| if (s == name) continue :insns;
             if (n == seen.len) break;

@@ -15,6 +15,7 @@ const node_program = @import("node_program.zig");
 
 const symbol = @import("symbol.zig");
 const SymbolId = symbol.SymbolId;
+const ShapeId = @import("shape.zig").ShapeId;
 
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
@@ -132,6 +133,115 @@ pub const RCallInfo = struct {
     }
 };
 
+pub const IvarCache = struct {
+    pub const width = 4;
+
+    pub const Kind = enum(u2) {
+        empty = 0,
+        present = 1,
+        absent = 2,
+        transition = 3,
+    };
+
+    pub const EntryMeta = bitpack struct(u64) {
+        shape_id: ShapeId = .root,
+        dest_shape_id: ShapeId = .root,
+        index: u8 = 0,
+        kind: Kind = .empty,
+        _pad: u16 = 0,
+    };
+
+    meta: [width]u64 = @splat(0),
+    hits: [width]u32 = @splat(0),
+    overflow_hits: u32 = 0,
+    _pad: u32 = 0,
+
+    comptime {
+        std.debug.assert(@alignOf(IvarCache) == 8);
+    }
+
+    pub inline fn lookup(self: *IvarCache, guard: u32) ?EntryMeta {
+        inline for (0..width) |i| {
+            const entry = self.loadMeta(i);
+            if (entry.kind == .empty) return null;
+            if (@backingInt(entry.shape_id) == guard) {
+                self.recordHit(i);
+                return entry;
+            }
+        }
+        return null;
+    }
+
+    inline fn loadMeta(self: *const IvarCache, i: usize) EntryMeta {
+        return @bitCast(@atomicLoad(u64, &self.meta[i], .acquire));
+    }
+
+    inline fn recordHit(self: *IvarCache, i: usize) void {
+        const cur = @atomicLoad(u32, &self.hits[i], .monotonic);
+        @atomicStore(u32, &self.hits[i], cur +% 1, .monotonic);
+    }
+
+    inline fn recordOverflow(self: *IvarCache) void {
+        const cur = @atomicLoad(u32, &self.overflow_hits, .monotonic);
+        @atomicStore(u32, &self.overflow_hits, cur +% 1, .monotonic);
+    }
+
+    pub fn install(self: *IvarCache, entry: EntryMeta) void {
+        const raw: u64 = @bitCast(entry);
+        std.debug.assert(raw != 0);
+        for (0..width) |i| {
+            const cur = @atomicLoad(u64, &self.meta[i], .acquire);
+            if (cur == 0) {
+                if (@cmpxchgStrong(u64, &self.meta[i], 0, raw, .release, .acquire)) |existing| {
+                    const ex: EntryMeta = @bitCast(existing);
+                    if (ex.shape_id == entry.shape_id) return;
+                } else {
+                    return;
+                }
+            } else {
+                const ex: EntryMeta = @bitCast(cur);
+                if (ex.shape_id == entry.shape_id) return;
+            }
+        }
+        self.recordOverflow();
+    }
+};
+
+pub const RIvarCacheTable = struct {
+    header: ObjectHeader,
+    len: u32,
+    _pad: u32 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(RIvarCacheTable) % @alignOf(IvarCache) == 0);
+    }
+
+    pub fn init(mem: *Heap, len: usize) !Value {
+        const cell = try mem.allocCell(RIvarCacheTable.cellSize(len));
+        const obj: *RIvarCacheTable = @ptrCast(cell.ptr);
+        obj.* = .{
+            .header = .{ .bits = .{ .layout = .ivar_cache_table } },
+            .len = @intCast(len),
+        };
+        @memset(obj.slots(), .{});
+        return Value.fromHeapPtr(obj);
+    }
+
+    pub fn cellSize(len: usize) usize {
+        return std.mem.alignForward(
+            usize,
+            @sizeOf(RIvarCacheTable) + len * @sizeOf(IvarCache),
+            @alignOf(RIvarCacheTable),
+        );
+    }
+
+    pub fn slots(self: *RIvarCacheTable) []IvarCache {
+        const bytes: [*]u8 = @ptrCast(self);
+        const items: [*]IvarCache = @ptrCast(@alignCast(bytes + @sizeOf(RIvarCacheTable)));
+        return items[0..self.len];
+    }
+};
+
 // Function metadata.  Insns don't tell us any of this stuff, so we'll
 // store it in here.
 pub const Meta = struct {
@@ -163,6 +273,7 @@ pub const Meta = struct {
     /// What `self` is known to be on entry, which the code no longer says once its
     /// guards are gone. `bottom` when nothing is.
     self_types: object.TypeSet = .bottom,
+    ivar_cache_len: u32 = 0,
 };
 
 /// A compiled instruction sequence.
@@ -175,6 +286,7 @@ pub const RISeq = extern struct {
     children: Value = Value.absent,
     call_infos: Value = Value.absent,
     kw_names: Value = Value.absent,
+    ivar_caches: Value = Value.absent,
     /// Immediate return value for `.imm` leaf bodies (never a heap reference).
     leaf_val: Value = Value.absent,
     insn_len: usize,
@@ -302,6 +414,10 @@ pub const RISeq = extern struct {
         const ci = scope.holdRef(call_infos);
         const kw = scope.holdRef(kw_names);
         const cls = scope.holdRef(class);
+        const ic_table = scope.holdRef(if (meta.ivar_cache_len == 0)
+            Value.absent
+        else
+            try RIvarCacheTable.init(rt.heap, meta.ivar_cache_len));
 
         const cell = try rt.heap.allocCell(RISeq.cellSize(
             words.len,
@@ -350,6 +466,7 @@ pub const RISeq = extern struct {
         rt.heap.writeRef(Value.fromHeapPtr(obj), &obj.children, c.get());
         rt.heap.writeRef(Value.fromHeapPtr(obj), &obj.call_infos, ci.get());
         rt.heap.writeRef(Value.fromHeapPtr(obj), &obj.kw_names, kw.get());
+        rt.heap.writeRef(Value.fromHeapPtr(obj), &obj.ivar_caches, ic_table.get());
         return obj;
     }
 
@@ -500,6 +617,11 @@ pub const RISeq = extern struct {
 
     pub fn callInfoSlice(self: *RISeq) []Value {
         return bufferSlice(self.call_infos);
+    }
+
+    pub inline fn ivarCaches(self: *RISeq) []IvarCache {
+        if (!self.ivar_caches.isHeapObject()) return &.{};
+        return self.ivar_caches.cast(RIvarCacheTable).slots();
     }
 
     pub fn toValue(self: *RISeq) Value {

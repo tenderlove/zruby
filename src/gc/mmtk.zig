@@ -123,6 +123,7 @@ pub const Gc = struct {
     }
 
     fn barrier(heap: *Heap, obj: Value, slot: *Value, value: Value) void {
+        if (!value.isHeapObject()) return;
         // `src` has to be a real cell: MMTk reads the log bit out of `obj`'s side
         // metadata, and an immediate would index that table with a tagged word. Every
         // call site passes a `Value.fromHeapPtr` or a heap-valued local, and this is
@@ -132,9 +133,7 @@ pub const Gc = struct {
             mutatorOf(heap),
             obj.raw(),
             @intFromPtr(slot),
-            // 0 means "not a reference". A `Value` can hold an integer, `nil` or
-            // `true` just as well as a pointer, and MMTk wants `None` for those.
-            if (value.isHeapObject()) value.raw() else 0,
+            value.raw(),
         );
     }
 
