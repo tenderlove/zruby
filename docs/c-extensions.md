@@ -59,6 +59,7 @@ Handles can escape the C stack in four ways:
 3. **C structs (`Data_Wrap_Struct` / `TypedData`)**:
    - During GC tracing, the wrapper `T_DATA` object calls the extension's `dmark` callback, which calls `rb_gc_mark(val)`.
    - `rb_gc_mark` marks the handle slot. Once the parent `T_DATA` object is collected, the callback is no longer called, and the slot becomes weak.
+   - A `dmark` can read objects with `RB_TYPE_P`, `RARRAY_LEN` and `RARRAY_AREF` to find what to mark. These need no runtime, since MMTk marks on its own thread, and they follow objects that already moved. `RARRAY_CONST_PTR`, `RSTRING_PTR` and anything that allocates or calls Ruby aren't safe there.
 4. **Memory no collector sees**: a library can keep a `VALUE` somewhere ZRuby never scans, while the object stays alive through Ruby. Nokogiri stores each node's Ruby object in libxml2's `node->_private` and keeps the object alive through a Ruby Array on the document. The handle must not be freed while that object lives, since C may read it back later.
 
 ### 4. Weak Handles

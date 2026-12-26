@@ -61,4 +61,37 @@ class TestCManyArguments < ZRuby::TestCase
     digits = [0, 1, 7, 8, 15, 16, 17, 40].map { |n| Array.new(n) { |i| i % 10 }.join + "\n" }.join
     assert_equal digits + "[1, 7, 8, 10]\n", res
   end
+
+  # Only C holds these arguments, and binding them allocates.
+  def test_arguments_from_c_survive_a_collection
+    res = run_with_extension("fresh", <<~C, <<~'RUBY')
+      #include <ruby.h>
+      static void fill(VALUE *args, int n) { for (int i = 0; i < n; i++) args[i] = rb_sprintf("arg %d", i); }
+      static VALUE fresh_each(VALUE self, VALUE n) {
+        VALUE args[40];
+        fill(args, NUM2INT(n));
+        return rb_yield_values2(NUM2INT(n), args);
+      }
+      static VALUE fresh_call(VALUE self, VALUE n) {
+        VALUE args[40];
+        fill(args, NUM2INT(n));
+        return rb_funcallv(self, rb_intern("as_array"), NUM2INT(n), args);
+      }
+      static VALUE fresh_as_array(VALUE self, VALUE args) { return args; }
+      void Init_fresh(void) {
+        VALUE klass = rb_define_class("Fresh", rb_cObject);
+        rb_include_module(klass, rb_mEnumerable);
+        rb_define_method(klass, "each", fresh_each, 1);
+        rb_define_method(klass, "call", fresh_call, 1);
+        rb_define_method(klass, "as_array", fresh_as_array, -2);
+      }
+    C
+      fresh = Fresh.new
+      [5, 40].each do |n|
+        args = Array.new(n) { |i| "arg #{i}" }
+        p [fresh.to_a(n) == [args], fresh.call(n) == args]
+      end
+    RUBY
+    assert_equal "[true, true]\n[true, true]\n", res
+  end
 end

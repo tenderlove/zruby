@@ -217,6 +217,8 @@ extern "C" {
     /// `from`, and mark it stored. Only valid when the copy was allocated at
     /// `zruby_object_size_when_copied` bytes.
     pub(crate) fn zruby_install_identity_hash(dst: usize, from: usize);
+    /// The object at `from` was copied to `to`.
+    pub(crate) fn zruby_object_moved(from: usize, to: usize);
     /// Run the VM-side finalizer for `object` (`object.finalize` in Zig — a data
     /// object's `DataType.free`). Called from `process_weak_refs` once tracing has
     /// found the object dead, before anything is swept.

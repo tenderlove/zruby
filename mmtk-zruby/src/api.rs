@@ -209,6 +209,14 @@ pub extern "C" fn mmtk_zruby_register_finalizer(object: usize) {
     crate::FINALIZABLE.lock().unwrap().push(object);
 }
 
+/// The address `object` moved to in this collection, or its own if it hasn't moved.
+/// Only for the GC worker, while tracing.
+#[no_mangle]
+pub extern "C" fn mmtk_zruby_forwarded(object: usize) -> usize {
+    let object = unsafe { ObjectReference::from_raw_address_unchecked(Address::from_usize(object)) };
+    object.get_forwarded_object().map_or(object, |moved| moved).to_raw_address().as_usize()
+}
+
 /// Bytes currently in use by live objects (page-granular). Lets tests observe
 /// that a collection reclaimed unreachable objects.
 #[no_mangle]

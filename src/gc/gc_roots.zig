@@ -130,6 +130,11 @@ export fn zruby_install_identity_hash(dst_addr: usize, from_addr: usize) callcon
     object.installIdentityHash(Value.fromRaw(dst_addr), from_addr);
 }
 
+/// Called from `VMObjectModel::copy` once the object at `from_addr` is at `to_addr`.
+export fn zruby_object_moved(from_addr: usize, to_addr: usize) callconv(.c) void {
+    @import("../capi/bridge.zig").objectMoved(from_addr, to_addr);
+}
+
 /// Run `v`'s finalizer — `object.finalize`, i.e. a data object's `DataType.free`.
 ///
 /// Called from the binding's `process_weak_refs` on the GC worker, once tracing

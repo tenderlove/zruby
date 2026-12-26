@@ -222,6 +222,11 @@ pub const Gc = struct {
         std.debug.assert(obj.isHeapObject());
         mmtk.registerFinalizer(obj.raw());
     }
+
+    /// Where `v` is now, during a collection that may have moved it already.
+    pub fn forwarded(v: Value) Value {
+        return Value.fromRaw(mmtk.forwarded(v.raw()));
+    }
 };
 
 /// MMTk root registration. The collector runs on a GC worker thread and asks the

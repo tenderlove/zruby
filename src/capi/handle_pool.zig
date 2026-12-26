@@ -342,9 +342,9 @@ pub const HandlePool = struct {
         return slot.value == v;
     }
 
-    fn toCValueUnlocked(self: *HandlePool, rt: *Runtime, val: Value) !usize {
+    fn toCValueUnlocked(self: *HandlePool, val: Value) !usize {
         if (!val.isHeapObject()) return immediateToC(val);
-        const idx = try self.acquireIndexUnlocked(rt, val);
+        const idx = try self.acquireIndexUnlocked(val);
         return encodeHandle(idx);
     }
 
@@ -352,7 +352,7 @@ pub const HandlePool = struct {
     /// Element handles stored in the buffer are kept rooted while `c_val` is marked.
     pub fn rarrayConstPtr(
         self: *HandlePool,
-        rt: *Runtime,
+        _: *Runtime,
         c_val: usize,
         items: []const Value,
         is_frozen: bool,
@@ -373,7 +373,7 @@ pub const HandlePool = struct {
             const out: [*]usize = @ptrFromInt(slot.cstr_buf);
             for (items, 0..) |v, i| {
                 if (!self.entryMatchesUnlocked(out[i], v)) {
-                    out[i] = try self.toCValueUnlocked(rt, v);
+                    out[i] = try self.toCValueUnlocked(v);
                 }
             }
             if (is_frozen) slot.slot_flags |= FLAG_FROZEN_VALUE_BUF;
@@ -383,7 +383,7 @@ pub const HandlePool = struct {
         const buf = try self.allocator.alloc(usize, items.len);
         errdefer self.allocator.free(buf);
         for (items, 0..) |v, i| {
-            buf[i] = try self.toCValueUnlocked(rt, v);
+            buf[i] = try self.toCValueUnlocked(v);
         }
         self.freeOwnedBuf(slot);
         slot.cstr_buf = @intFromPtr(buf.ptr);
@@ -424,21 +424,21 @@ pub const HandlePool = struct {
         self.freelist_head = base_idx;
     }
 
-    pub fn acquireIndex(self: *HandlePool, rt: *Runtime, val: Value) !u32 {
+    pub fn acquireIndex(self: *HandlePool, _: *Runtime, val: Value) !u32 {
         self.acquireLock();
         defer self.releaseLock();
-        return self.acquireIndexUnlocked(rt, val);
+        return self.acquireIndexUnlocked(val);
     }
 
-    pub fn acquireGlobalIndex(self: *HandlePool, rt: *Runtime, val: Value) !u32 {
+    pub fn acquireGlobalIndex(self: *HandlePool, _: *Runtime, val: Value) !u32 {
         self.acquireLock();
         defer self.releaseLock();
-        const idx = try self.acquireIndexUnlocked(rt, val);
+        const idx = try self.acquireIndexUnlocked(val);
         self.slotAt(idx).slot_flags |= FLAG_GLOBAL | FLAG_MARKED;
         return idx;
     }
 
-    fn acquireIndexUnlocked(self: *HandlePool, rt: *Runtime, val: Value) !u32 {
+    fn acquireIndexUnlocked(self: *HandlePool, val: Value) !u32 {
         std.debug.assert(val.isHeapObject());
         if (self.by_value.get(val.raw())) |existing_idx| {
             const slot = self.slotAt(existing_idx);
@@ -459,16 +459,15 @@ pub const HandlePool = struct {
             .cstr_len = 0,
             .slot_flags = gen | FLAG_IN_USE | FLAG_MARKED,
         };
-        _ = rt;
         try self.by_value.put(self.allocator, val.raw(), idx);
         self.active_count += 1;
         return idx;
     }
 
-    pub fn acquire(self: *HandlePool, rt: *Runtime, val: Value) !*HandleSlot {
+    pub fn acquire(self: *HandlePool, _: *Runtime, val: Value) !*HandleSlot {
         self.acquireLock();
         defer self.releaseLock();
-        const idx = try self.acquireIndexUnlocked(rt, val);
+        const idx = try self.acquireIndexUnlocked(val);
         return self.slotAt(idx);
     }
 
@@ -501,19 +500,38 @@ pub const HandlePool = struct {
         return slot.value;
     }
 
-    pub fn toCValue(self: *HandlePool, rt: *Runtime, val: Value) !usize {
+    pub fn toCValue(self: *HandlePool, _: *Runtime, val: Value) !usize {
         if (!val.isHeapObject()) return immediateToC(val);
         self.acquireLock();
         defer self.releaseLock();
-        const idx = try self.acquireIndexUnlocked(rt, val);
+        const idx = try self.acquireIndexUnlocked(val);
         return encodeHandle(idx);
     }
 
-    pub fn toGlobalCValue(self: *HandlePool, rt: *Runtime, val: Value) !usize {
+    /// `toCValue` during a collection. `val` can be an object's old address or its new
+    /// one, and `by_value` has both (`objectMoved`).
+    pub fn toCValueWhileMarking(self: *HandlePool, val: Value) usize {
         if (!val.isHeapObject()) return immediateToC(val);
         self.acquireLock();
         defer self.releaseLock();
-        const idx = try self.acquireIndexUnlocked(rt, val);
+        const idx = self.by_value.get(val.raw()) orelse
+            (self.acquireIndexUnlocked(Gc.forwarded(val)) catch @panic("GC OOM"));
+        return encodeHandle(idx);
+    }
+
+    /// The collector moved an object. Keeps `by_value` finding its handle at either
+    /// address until `afterCollect` rebuilds it.
+    pub fn objectMoved(self: *HandlePool, from: usize, to: usize) void {
+        if (self.active_count == 0) return;
+        const idx = self.by_value.get(from) orelse return;
+        self.by_value.put(self.allocator, to, idx) catch @panic("GC OOM");
+    }
+
+    pub fn toGlobalCValue(self: *HandlePool, _: *Runtime, val: Value) !usize {
+        if (!val.isHeapObject()) return immediateToC(val);
+        self.acquireLock();
+        defer self.releaseLock();
+        const idx = try self.acquireIndexUnlocked(val);
         self.slotAt(idx).slot_flags |= FLAG_GLOBAL | FLAG_MARKED;
         return encodeHandle(idx);
     }
