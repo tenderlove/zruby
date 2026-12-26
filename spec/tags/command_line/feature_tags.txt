@@ -1,4 +1,3 @@
 fails:The --enable and --disable flags can be used with did_you_mean
-fails:The --enable and --disable flags can be used with rubyopt
 fails:The --enable and --disable flags prints a warning for unknown features
 fails:The --enable and --disable flags can be used with all for enable
