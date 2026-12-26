@@ -25,6 +25,29 @@ class TestCoverage < ZRuby::TestCase
     Coverage.result.fetch(@path).fetch(:lines)
   end
 
+  # A literal in a predicate warns.
+  def silently
+    verbose, $VERBOSE = $VERBOSE, nil
+    yield
+  ensure
+    $VERBOSE = verbose
+  end
+
+  # What branches in `source`, without the ids: each is numbered before its arms, in the
+  # order they are listed.
+  def branches(source, **options)
+    Coverage.start(branches: true, **options)
+    run_source(source)
+    without_ids(Coverage.result.fetch(@path).fetch(:branches))
+  end
+
+  def without_ids(result)
+    ids = result.flat_map { |key, arms| [key, *arms.keys] }.map { |key| key[1] }
+    assert_equal [*0...ids.size], ids
+    place = ->(key) { [key[0], *key[2..]] }
+    result.to_h { |key, arms| [place[key], arms.transform_keys(&place)] }
+  end
+
   def test_counts_each_time_a_line_runs
     assert_equal [1, 1, 3, nil, 1, 0, nil, 1], lines(<<~RUBY)
       i = 0
@@ -236,6 +259,242 @@ class TestCoverage < ZRuby::TestCase
     assert_equal [1, 4, 4, 4000, nil, nil, nil], Coverage.result[@path]
   end
 
+  def test_an_array_or_string_in_a_predicate_is_not_tested
+    source = "x = 1\nif %s\n  x + 1\nelse\n  x + 2\nend\n"
+    assert_equal [1, nil, 1, nil, nil, nil], lines(format(source, "[x]"))
+    assert_equal [1, nil, 1, nil, nil, nil], lines(format(source, "[] || x"))
+    assert_equal [1, 1, 1, nil, nil, nil], silently { lines(format(source, '"#{x}"')) }
+    assert_equal [1, 1, 1, nil, 0, nil], lines(format(source, "[*x]"))
+  end
+
+  def test_if_and_unless_branches
+    expected = {
+      [:if, 2, 0, 6, 3] => { [:then, 3, 2, 3, 7] => 1, [:else, 5, 2, 5, 7] => 2 },
+      [:unless, 7, 0, 7, 10] => { [:else, 7, 0, 7, 10] => 3, [:then, 7, 0, 7, 1] => 0 },
+      [:if, 8, 0, 8, 9] => { [:then, 8, 4, 8, 5] => 3, [:else, 8, 8, 8, 9] => 0 },
+    }
+    assert_equal expected, branches(<<~RUBY)
+      [1, 2, 3].each do |n|
+      if n > 2
+        n + 1
+      else
+        n + 2
+      end
+      n unless n
+      n ? 1 : 2
+      end
+    RUBY
+  end
+
+  def test_elsif_and_empty_branches
+    expected = {
+      [:if, 2, 0, 5, 3] => { [:then, 2, 4, 2, 4] => 0, [:else, 3, 0, 5, 3] => 1 },
+      [:if, 3, 0, 5, 3] => { [:then, 3, 8, 3, 8] => 1, [:else, 4, 0, 5, 3] => 0 },
+      [:unless, 6, 0, 8, 3] => { [:else, 6, 0, 8, 3] => 1, [:then, 6, 0, 8, 3] => 0 },
+    }
+    assert_equal expected, branches("x = nil\nif x\nelsif !x\nelse\nend\nunless !x\nelse\nend\n")
+  end
+
+  def test_loop_branches
+    expected = {
+      [:while, 2, 0, 4, 3] => { [:body, 3, 2, 3, 8] => 3 },
+      [:until, 5, 0, 5, 19] => { [:body, 5, 0, 5, 6] => 3 },
+      [:while, 6, 0, 8, 15] => { [:body, 6, 0, 8, 3] => 1 },
+      [:until, 9, 0, 10, 3] => { [:body, 9, 0, 10, 3] => 0 },
+    }
+    assert_equal expected, branches(<<~RUBY)
+      i = 0
+      while i < 3
+        i += 1
+      end
+      i -= 1 until i == 0
+      begin
+        i += 1
+      end while i < 0
+      until i
+      end
+    RUBY
+  end
+
+  def test_case_branches
+    expected = {
+      [:case, 2, 0, 5, 3] => { [:when, 3, 12, 3, 13] => 0, [:when, 4, 0, 4, 6] => 1, [:else, 2, 0, 5, 3] => 0 },
+      [:case, 6, 0, 9, 3] => { [:when, 7, 13, 7, 14] => 0, [:else, 8, 5, 8, 6] => 1 },
+      [:case, 10, 0, 14, 3] => { [:in, 11, 10, 11, 11] => 0, [:in, 12, 0, 12, 13] => 1, [:else, 13, 0, 14, 3] => 0 },
+    }
+    assert_equal expected, branches(<<~RUBY)
+      x = 2
+      case x
+      when 1 then 3
+      when 2
+      end
+      case
+      when !x then 3
+      else 4
+      end
+      case x
+      in 1 then 3
+      in n if n > 1
+      else
+      end
+    RUBY
+  end
+
+  def test_a_pattern_that_does_not_match
+    Coverage.start(branches: true)
+    assert_raise(NoMatchingPatternError) { run_source("case 1\nin 2 then 3\nend\n") }
+    expected = { [:case, 1, 0, 3, 3] => { [:in, 2, 10, 2, 11] => 0, [:else, 1, 0, 3, 3] => 1 } }
+    assert_equal expected, without_ids(Coverage.result[@path][:branches])
+  end
+
+  def test_safe_navigation_branches
+    expected = {
+      [:"&.", 2, 0, 2, 6] => { [:then, 2, 0, 2, 6] => 0, [:else, 2, 0, 2, 6] => 1 },
+      [:"&.", 2, 0, 2, 14] => { [:then, 2, 0, 2, 14] => 0, [:else, 2, 0, 2, 14] => 1 },
+      [:"&.", 3, 0, 3, 18] => { [:then, 3, 0, 3, 18] => 1, [:else, 3, 0, 3, 18] => 0 },
+      [:"&.", 5, 0, 5, 12] => { [:then, 5, 0, 5, 12] => 0, [:else, 5, 0, 5, 12] => 1 },
+    }
+    # The block isn't part of the call, and an operator assignment isn't a branch.
+    assert_equal expected, branches(<<~RUBY)
+      x = nil
+      x&.foo&.bar(1)
+      [3]&.each_slice(1) { |n|
+        n }
+      x&.value = 1
+      x&.value ||= 1
+    RUBY
+  end
+
+  def test_columns_are_in_bytes
+    expected = { [:if, 1, 6, 1, 17] => { [:then, 1, 6, 1, 7] => 1, [:else, 1, 6, 1, 17] => 0 } }
+    assert_equal expected, branches("'é'; 1 if String\n")
+  end
+
+  def test_branches_are_in_the_order_they_are_compiled
+    source = <<~RUBY
+      begin
+        1 if String
+      rescue
+        2 if String
+      else
+        3 if String
+      ensure
+        4 if String
+      end
+      class (5 if String)::CoverageOrder < (6 if String; Object)
+        7 if String
+      end if false == String
+      while (8 if String)
+        break if String
+      end
+      Array((16 if false == String),
+        &(17 if false == String))
+    RUBY
+    assert_equal [8, 4, 2, 6, 10, 11, 10, 10, 13, 14, 13, 17, 16], branches(source).keys.map { |key| key[1] }
+  end
+
+  def test_the_order_of_branches_in_a_case
+    # What the conditions are compared with comes after every `when`.
+    assert_equal [2, 3, 4, 5, 6, 2, 7], branches(<<~RUBY).keys.map { |key| key[1] }
+      x = 2
+      case (x if String)
+      when (1 if String)
+        2 if String
+      when (3 if String)
+        4 if String
+      else 5 if String
+      end
+    RUBY
+    # Without it, each body comes before its conditions.
+    assert_equal [2, 4, 3, 6, 5], branches(<<~RUBY).keys.map { |key| key[1] }
+      x = nil
+      case
+      when (x if String)
+        2 if String
+      when (x if String)
+        4 if String
+      end
+    RUBY
+    # A pattern is compiled after the code it leads to.
+    assert_equal [2, 2, 4, 3, 5], branches(<<~RUBY).keys.map { |key| key[1] }
+      x = 2
+      case (x if String)
+      in ^((1 if String))
+        2 if String
+      else 3 if String
+      end
+    RUBY
+  end
+
+  def test_a_side_that_never_runs_still_branches
+    expected = { [:if, 2, 0, 2, 15] => { [:then, 2, 0, 2, 1] => 0, [:else, 2, 0, 2, 15] => 1 } }
+    assert_equal expected, branches("x = 1\n1 if false && x\n")
+  end
+
+  def test_constant_predicates_do_not_branch
+    assert_equal({}, silently { branches("x = 1\n1 if true\n1 unless (false)\n1 if [x]\n1 if \"\#{x}\"\n1 ? 2 : 3\n") })
+    # Nor is there anything in code that is left out.
+    assert_equal({}, branches("if false\n  1 if String\nend\n"))
+    assert_equal({}, branches("1 if String || true\n"))
+  end
+
+  def test_branches_in_defined
+    assert_equal 1, branches("x = nil\ny = defined?(x&.foo.bar)\n").size
+    assert_equal 0, branches("x = nil\ny = defined?(x&.foo)\n").size
+    assert_equal 0, branches("x = nil\ndefined?(x&.foo.bar)\ny = 1\n").size
+  end
+
+  def test_branches_keep_what_ran_before_an_exception
+    Coverage.start(branches: true)
+    assert_raise(RuntimeError) { run_source("raise if String\n") }
+    expected = { [:if, 1, 0, 1, 15] => { [:then, 1, 0, 1, 5] => 1, [:else, 1, 0, 1, 15] => 0 } }
+    assert_equal expected, without_ids(Coverage.result[@path][:branches])
+  end
+
+  def test_branches_in_eval
+    Coverage.start(branches: true, eval: true)
+    2.times { eval("1 if String\n", nil, "coverage_eval.rb", 1) }
+    eval("2 if String\n", nil, "coverage_eval.rb", 1)
+    eval("\n1 if String\n1 if String\n", nil, "coverage_early.rb", -1)
+    source = "1 if String\n"
+    eval(source)
+    result = Coverage.result
+    expected = {
+      [:if, 0, 1, 0, 1, 11] => { [:then, 1, 1, 0, 1, 1] => 2, [:else, 2, 1, 0, 1, 11] => 0 },
+      [:if, 3, 1, 0, 1, 11] => { [:then, 4, 1, 0, 1, 1] => 1, [:else, 5, 1, 0, 1, 11] => 0 },
+    }
+    assert_equal expected, result["coverage_eval.rb"][:branches]
+    assert_equal [1], result["coverage_early.rb"][:branches].keys.map { |key| key[2] }
+    assert_equal({}, result.find { |path, _| path.start_with?("(eval") }.last[:branches])
+  end
+
+  def test_clear_branches
+    Coverage.start(branches: true)
+    run_source("$coverage_proc = ->(x) { 1 if x }\n")
+    counts = -> { Coverage.result(stop: false, clear: true)[@path][:branches].values.first.values }
+    $coverage_proc.call(true)
+    assert_equal [1, 0], counts.call
+    $coverage_proc.call(nil)
+    assert_equal [0, 1], counts.call
+  ensure
+    $coverage_proc = nil
+  end
+
+  def test_branch_result_shape
+    Coverage.start(branches: true, lines: true)
+    run_source("1 if String\n")
+    counts = Coverage.result[@path]
+    assert_equal [:lines, :branches], counts.keys
+    key, arms = counts[:branches].first
+    assert_equal [:if, 0, 1, 0, 1, 11], key
+    assert key.frozen?
+    assert arms.keys.all?(&:frozen?)
+
+    Coverage.start(branches: true)
+    run_source("String.new\n")
+    assert_equal({ @path => { branches: {} } }, Coverage.result)
+  end
+
   def test_result_shape
     Coverage.start
     run_source("String.new\n")
@@ -342,6 +601,7 @@ class TestCoverage < ZRuby::TestCase
 
   def test_supported
     assert Coverage.supported?(:lines)
+    assert Coverage.supported?(:branches)
     assert Coverage.supported?(:eval)
     refute Coverage.supported?(:nonsense)
     assert_raise(TypeError) { Coverage.supported?("lines") }

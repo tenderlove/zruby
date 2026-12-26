@@ -28,6 +28,7 @@ const c = @import("prism_c");
 const primitive = @import("../primitive.zig");
 const coverage = @import("../coverage.zig");
 const line_coverage = @import("line_coverage.zig");
+const branch_coverage = @import("branch_coverage.zig");
 const source = @import("../source.zig");
 const encoding = @import("../encoding.zig");
 const regexp = @import("../regexp.zig");
@@ -76,6 +77,8 @@ pub const Compiler = struct {
 
     /// The counter for each statement `Coverage` counts, by Prism `node_id`.
     line_counters: std.AutoHashMapUnmanaged(u32, *coverage.Counter) = .empty,
+    /// The counter for each arm of what branches, by Prism `node_id`.
+    branch_counters: std.AutoHashMapUnmanaged(u32, []coverage.Counter) = .empty,
     coverage_enabled: bool = false,
 
     /// The file being compiled
@@ -207,7 +210,7 @@ pub const Compiler = struct {
         record_passes: bool = false,
         top_label: []const u8 = "<main>",
         command_line: CommandLine = .{},
-        /// Count lines for this runtime's `Coverage`, if it is set up.
+        /// Count lines and branches for this runtime's `Coverage`, if it is set up.
         coverage_for: ?*Runtime = null,
     };
 
@@ -270,7 +273,7 @@ pub const Compiler = struct {
         cc.command_line_loop = opts.command_line.loop or opts.command_line.print;
         if (opts.coverage_for) |rt| {
             cc.coverage_enabled = rt.shared.coverage.enabled.load(.acquire);
-            if (try rt.shared.coverage.fileFor(rt, path, newlineCount(parser.parser), .file)) |file| try cc.countLines(file, root_node);
+            if (try rt.shared.coverage.fileFor(rt, path, newlineCount(parser.parser), .file)) |file| try cc.addCounters(rt, file, code, root_node);
         }
 
         const res = cc.compile(&scope_node, null) catch |err| {
@@ -297,9 +300,9 @@ pub const Compiler = struct {
     /// first), whose locals it sees. A SyntaxError is raised, not returned.
     /// `through_binding`: the string's block takes the `Binding` as its argument, and
     /// makes itself the binding's innermost scope if it defines locals.
-    /// `count_lines`: `Coverage` lists every `eval` it is asked to, but as in CRuby has no
+    /// `counted`: `Coverage` lists every `eval` it is asked to, but as in CRuby has no
     /// counts for a plain one that isn't given a file.
-    pub fn compileEval(allocator: std.mem.Allocator, rt: *Runtime, code: []const u8, path: []const u8, line: i32, outer: []const EvalScope, through_binding: bool, count_lines: bool) !Value {
+    pub fn compileEval(allocator: std.mem.Allocator, rt: *Runtime, code: []const u8, path: []const u8, line: i32, outer: []const EvalScope, through_binding: bool, counted: bool) !Value {
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         const alloc = arena.allocator();
@@ -330,7 +333,7 @@ pub const Compiler = struct {
         cc.eval_binding = through_binding;
         cc.coverage_enabled = rt.shared.coverage.enabled.load(.acquire);
         if (try rt.shared.coverage.fileFor(rt, path, newlineCount(parser.parser) + line - 1, .eval)) |file| {
-            if (count_lines) try cc.countLines(file, root_node);
+            if (counted) try cc.addCounters(rt, file, code, root_node);
         }
 
         var parent: ?*Scope = null;
@@ -373,6 +376,11 @@ pub const Compiler = struct {
         return @as(i64, @intCast(c.pm_parser_line_offsets(parser).*.size)) - 1;
     }
 
+    fn addCounters(cc: *Compiler, rt: *Runtime, file: *coverage.File, code: []const u8, root: *const c.pm_node_t) !void {
+        if (file.modes.lines) try cc.countLines(file, root);
+        if (file.modes.branches) try cc.countBranches(rt, file, code, root);
+    }
+
     fn countLines(cc: *Compiler, file: *coverage.File, root: *const c.pm_node_t) !void {
         var lines = try line_coverage.find(cc.allocator, cc.parser, root);
         defer lines.deinit(cc.allocator);
@@ -382,10 +390,27 @@ pub const Compiler = struct {
         }
     }
 
-    fn countLine(scope: *Scope, counter: *coverage.Counter) !void {
-        const index = comptime primitive.indexOf(&primitive.table, "rb_coverage_line").?;
+    fn countBranches(cc: *Compiler, rt: *Runtime, file: *coverage.File, code: []const u8, root: *const c.pm_node_t) !void {
+        var arena = std.heap.ArenaAllocator.init(cc.allocator);
+        defer arena.deinit();
+        const source_hash = std.hash.Wyhash.hash(0, code);
+        for (try branch_coverage.find(arena.allocator(), cc.parser, root)) |site| {
+            const counters = try rt.shared.coverage.trackBranch(rt, file, source_hash, site) orelse continue;
+            try cc.branch_counters.put(cc.allocator, site.node_id, counters);
+        }
+    }
+
+    fn countHit(scope: *Scope, counter: *coverage.Counter) !void {
+        const index = comptime primitive.indexOf(&primitive.table, "rb_coverage_hit").?;
         const address = try scope.pushLoadi(@intFromPtr(counter));
-        _ = try scope.pushInvokeBuiltin(index, "rb_coverage_line", &.{address});
+        _ = try scope.pushInvokeBuiltin(index, "rb_coverage_hit", &.{address});
+    }
+
+    /// Counts an arm of `node`, if `Coverage` counts its branches. `index` is the arm's
+    /// place in `branch_coverage.Site`.
+    fn countArm(cc: *const Compiler, scope: *Scope, node: *const c.pm_node_t, index: usize) !void {
+        const counters = cc.branch_counters.get(node.*.node_id) orelse return;
+        try countHit(scope, &counters[index]);
     }
 
     /// The lines `Coverage` would count in `code`, for `Coverage.line_stub`.
@@ -486,6 +511,7 @@ pub const Compiler = struct {
         self.sym_procs.deinit(allocator);
         self.sym_procs_set.deinit(allocator);
         self.line_counters.deinit(allocator);
+        self.branch_counters.deinit(allocator);
         var finals = self.finals.keyIterator();
         while (finals.next()) |key| allocator.free(key.*);
         self.finals.deinit(allocator);
@@ -564,7 +590,7 @@ pub const Compiler = struct {
         const saved_origin = scope.current_origin;
         defer scope.current_origin = saved_origin;
         if (scope.origins != null) scope.current_origin = try cc.originOf(node);
-        if (cc.line_counters.get(node.*.node_id)) |counter| try countLine(scope, counter);
+        if (cc.line_counters.get(node.*.node_id)) |counter| try countHit(scope, counter);
 
         const opnd = switch (node.*.type) {
             c.PM_ALIAS_GLOBAL_VARIABLE_NODE => try cc.compileAliasGlobalVariableNode(scope, @ptrCast(@alignCast(node))),
@@ -1979,6 +2005,11 @@ pub const Compiler = struct {
 
     fn compileSafeNavCall(cc: *Compiler, scope: *Scope, node: *const c.pm_call_node_t, recv_op: *Insn, is_self_call: bool) !*Insn {
         const skip = try beginNilSkip(scope, recv_op);
+        const call = scope.currentBlock();
+        scope.setCurrentBlock(skip);
+        try cc.countArm(scope, @ptrCast(node), 1);
+        scope.setCurrentBlock(call);
+        try cc.countArm(scope, @ptrCast(node), 0);
         const called = try cc.compileCallWithReceiver(scope, node, .{ .value = recv_op }, is_self_call, null);
         return try cc.endNilSkip(scope, skip, called);
     }
@@ -4726,6 +4757,7 @@ pub const Compiler = struct {
         var phi_params: std.ArrayList(*Insn) = .empty;
         errdefer phi_params.deinit(cc.allocator);
 
+        try cc.countArm(scope, @ptrCast(node), arms.items.len);
         const else_val = if (node.*.else_clause) |els|
             try cc.compileNode(scope, @ptrCast(els))
         else
@@ -4735,9 +4767,10 @@ pub const Compiler = struct {
             try phi_params.append(cc.allocator, else_val);
         }
 
-        for (arms.items) |arm| {
+        for (arms.items, 0..) |arm, i| {
             try scope.sealBlock(arm.block);
             scope.setCurrentBlock(arm.block);
+            try cc.countArm(scope, @ptrCast(node), i);
 
             const val = if (arm.clause.*.statements) |stmt|
                 try cc.compileNode(scope, @ptrCast(stmt))
@@ -5121,10 +5154,11 @@ pub const Compiler = struct {
         const exit = try scope.newBlock();
         var reaches_exit = false;
 
-        for (clauses) |cl| {
+        for (clauses, 0..) |cl, i| {
             const in_node: *const c.pm_in_node_t = @ptrCast(@alignCast(cl));
             const next = try scope.newBlock();
             try cc.compileInClause(scope, in_node.*.pattern, subject, next, ctx);
+            try cc.countArm(scope, @ptrCast(node), i);
             const val = if (in_node.*.statements) |stmts| try cc.compileNode(scope, @ptrCast(stmts)) else try scope.pushLoadNil();
             if (!scope.currentBlock().isTerminated()) {
                 try scope.writeVariable(result, scope.currentBlock(), val);
@@ -5135,6 +5169,7 @@ pub const Compiler = struct {
             scope.setCurrentBlock(next);
         }
 
+        try cc.countArm(scope, @ptrCast(node), clauses.len);
         const else_val = if (node.*.else_clause) |els|
             try cc.compileNode(scope, @ptrCast(els))
         else blk: {
@@ -5214,6 +5249,7 @@ pub const Compiler = struct {
 
         // Compile the true branch and get a return value
         scope.setCurrentBlock(then_entry);
+        try cc.countArm(scope, @ptrCast(node), 0);
         const truthy = if (node.*.statements) |then|
             try cc.compileNode(scope, @ptrCast(then))
         else
@@ -5230,6 +5266,7 @@ pub const Compiler = struct {
 
         // Compile the false branch and get a return value
         scope.setCurrentBlock(else_entry);
+        try cc.countArm(scope, @ptrCast(node), 1);
         const falsy = if (node.*.subsequent) |sub|
             try cc.compileNode(scope, @ptrCast(sub))
         else
@@ -5754,6 +5791,7 @@ pub const Compiler = struct {
 
         // Body arm (predicate falsey). `statements` is null for an empty body.
         scope.setCurrentBlock(body_entry);
+        try cc.countArm(scope, @ptrCast(node), 1);
         const body_val = if (node.*.statements) |stmts|
             try cc.compileNode(scope, @ptrCast(stmts))
         else
@@ -5763,6 +5801,7 @@ pub const Compiler = struct {
 
         // Else arm (predicate truthy).
         scope.setCurrentBlock(else_entry);
+        try cc.countArm(scope, @ptrCast(node), 0);
         const else_val = if (node.*.else_clause) |els|
             try cc.compileNode(scope, @ptrCast(els))
         else
@@ -7753,11 +7792,11 @@ pub const Compiler = struct {
     const LoopSense = enum { while_true, until_true };
 
     fn compileWhileNode(cc: *Compiler, scope: *Scope, node: *const c.pm_while_node_t) !*Insn {
-        return try cc.compileLoop(scope, node.*.predicate, node.*.statements, node.*.base.flags, .while_true);
+        return try cc.compileLoop(scope, @ptrCast(node), node.*.predicate, node.*.statements, node.*.base.flags, .while_true);
     }
 
     fn compileUntilNode(cc: *Compiler, scope: *Scope, node: *const c.pm_until_node_t) !*Insn {
-        return try cc.compileLoop(scope, node.*.predicate, node.*.statements, node.*.base.flags, .until_true);
+        return try cc.compileLoop(scope, @ptrCast(node), node.*.predicate, node.*.statements, node.*.base.flags, .until_true);
     }
 
     fn reloadCapturedForBackEdge(_: *Compiler, scope: *Scope) !void {
@@ -7771,6 +7810,7 @@ pub const Compiler = struct {
     fn compileLoop(
         cc: *Compiler,
         scope: *Scope,
+        node: *const c.pm_node_t,
         predicate_node: [*c]c.pm_node_t,
         statements: [*c]c.pm_statements_node_t,
         flags: c.pm_node_flags_t,
@@ -7800,6 +7840,7 @@ pub const Compiler = struct {
             try scope.writeVariable(break_var, scope.currentBlock(), try scope.pushLoadNil());
             try scope.pushJump(body);
             scope.setCurrentBlock(body);
+            try cc.countArm(scope, node, 0);
 
             if (statements) |stmt| {
                 _ = try cc.compileNode(scope, @ptrCast(stmt));
@@ -7837,6 +7878,7 @@ pub const Compiler = struct {
 
             // Compile the loop body
             scope.setCurrentBlock(body);
+            try cc.countArm(scope, node, 0);
             if (statements) |stmt| {
                 _ = try cc.compileNode(scope, @ptrCast(stmt));
             }

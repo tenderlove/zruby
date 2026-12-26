@@ -1,40 +1,43 @@
 # frozen_string_literal: true
 
-# Counts how often each line of the files loaded after `setup` runs. The counting itself is
-# compiled into those files: see `src/coverage.zig`.
+# Counts how often each line and branch of the files loaded after `setup` runs. The
+# counting itself is compiled into those files: see `src/coverage.zig`.
 module Coverage
   @state = :idle
   @legacy = false
   @lines = false
+  @branches = false
 
-  # `branches`, `methods` and `oneshot_lines` are accepted but measure nothing yet.
+  # `methods` and `oneshot_lines` are accepted but measure nothing yet.
   #: (Symbol) -> bool
   def self.supported? mode
     raise TypeError, "wrong argument type #{mode.class} (expected Symbol)" unless Symbol === mode
-    mode == :lines || mode == :eval
+    mode == :lines || mode == :branches || mode == :eval
   end
 
   #: (?untyped) -> nil
   def self.setup opt = (omitted = true)
     raise "coverage measurement is already setup" unless @state == :idle
 
-    lines = evals = false
+    lines = branches = evals = false
     # With nothing asked for, `result` has just the lines of each file.
     legacy = omitted
     if opt == :all
-      lines = evals = true
+      lines = branches = evals = true
     elsif !omitted
       opt = Primitive.coerce_to(opt, :hash)
       lines = opt[:lines]
+      branches = opt[:branches]
       evals = opt[:eval]
       raise "cannot enable lines and oneshot_lines simultaneously" if lines && opt[:oneshot_lines]
-      legacy = !(lines || evals || opt[:branches] || opt[:methods] || opt[:oneshot_lines])
+      legacy = !(lines || branches || evals || opt[:methods] || opt[:oneshot_lines])
     end
     lines = true if legacy
 
     @legacy = legacy
     @lines = lines
-    Primitive.rb_coverage_setup(lines, evals)
+    @branches = branches
+    Primitive.rb_coverage_setup(lines, branches, evals)
     @state = :suspended
     nil
   end
@@ -66,7 +69,16 @@ module Coverage
   def self.peek_result
     raise "coverage measurement is not enabled" if @state == :idle
     result = Primitive.rb_coverage_lines
-    result.transform_values! { |lines| @lines ? { lines: lines } : {} } unless @legacy
+    unless @legacy
+      # Read last, so that it has every file that `result` does.
+      branches = Primitive.rb_coverage_branches if @branches
+      result.each do |path, lines|
+        counts = {}
+        counts[:lines] = lines if @lines
+        counts[:branches] = branches[path] if branches
+        result[path] = counts
+      end
+    end
     result.freeze
   end
 
