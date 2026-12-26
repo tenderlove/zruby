@@ -100,6 +100,7 @@ const RRange = @import("../../range.zig").RRange;
 const RException = @import("../../exception.zig").RException;
 const ArrayBuffer = @import("../../array.zig").ArrayBuffer;
 const RISeq = @import("../../iseq.zig").RISeq;
+const IvarCache = @import("../../iseq.zig").IvarCache;
 const CatchEntry = @import("../../iseq.zig").CatchEntry;
 const CallInfo = @import("../../iseq.zig").CallInfo;
 const RCallInfo = @import("../../iseq.zig").RCallInfo;
@@ -4277,16 +4278,23 @@ pub const VM = struct {
             },
             .strivar => {
                 const x: SetIvar = @bitCast(v.words[pc]);
-                self.ec.sp = sp;
-                // The write can warn, which reports this line.
-                if (!publish) self.ec.pc = pc;
-                const wrote = regs[x.recv].writeIvar(self.rt, v.iseq.symbolIds()[x.sym], regs[x.src]);
-                if (!publish) self.ec.pc = ExecutionContext.no_pc;
-                wrote catch |err| {
-                    try self.intoHandler(err, cursor, entry_sp);
-                    continue :vm v.step(publish, pc);
-                };
-                v.reload();
+                const recv = regs[x.recv];
+                const val = regs[x.src];
+                if (!tryWriteIvarCached(self.rt, v.iseq, recv, val, x.ic)) {
+                    const name = v.iseq.symbolIds()[x.sym];
+                    const pre = prepareIvarWriteCache(self.rt, recv, name, x.ic);
+                    self.ec.sp = sp;
+                    // The write can warn, which reports this line.
+                    if (!publish) self.ec.pc = pc;
+                    const wrote = recv.writeIvar(self.rt, name, val);
+                    if (!publish) self.ec.pc = ExecutionContext.no_pc;
+                    wrote catch |err| {
+                        try self.intoHandler(err, cursor, entry_sp);
+                        continue :vm v.step(publish, pc);
+                    };
+                    v.reload();
+                    if (pre.can_cache) finishIvarWriteCache(self.rt, v.iseq, regs[x.recv], v.iseq.symbolIds()[x.sym], x.ic, pre);
+                }
                 pc += 1;
                 continue :vm v.step(publish, pc);
             },
@@ -4296,11 +4304,10 @@ pub const VM = struct {
                 // can move under it, and an unset name is nil rather than raising. Only
                 // another Ractor's class can raise, which publishes `sp` first.
                 const recv = regs[x.recv];
-                const name = v.iseq.symbolIds()[x.sym];
-                const val = recv.readIvarInternal(self.rt, name);
+                const val = readIvarCached(self.rt, v.iseq, recv, x.sym, x.ic);
                 regs[x.dst] = if (!self.rt.ivarReadNeedsCheck(recv, val)) val else blk: {
                     self.ec.sp = sp;
-                    break :blk self.rt.checkIvarRead(recv, name, val) catch |err| {
+                    break :blk self.rt.checkIvarRead(recv, v.iseq.symbolIds()[x.sym], val) catch |err| {
                         try self.intoHandler(err, cursor, entry_sp);
                         continue :vm v.step(publish, pc);
                     };
@@ -4316,27 +4323,33 @@ pub const VM = struct {
                 continue :vm v.step(publish, pc);
             },
             .strselfivar => {
-                const x: SetGlobal = @bitCast(v.words[pc]);
-                self.ec.sp = sp;
-                if (!publish) self.ec.pc = pc;
-                const wrote = self.ec.stack[fp + frame_self].writeIvar(self.rt, v.iseq.symbolIds()[x.sym], regs[x.src]);
-                if (!publish) self.ec.pc = ExecutionContext.no_pc;
-                wrote catch |err| {
-                    try self.intoHandler(err, cursor, entry_sp);
-                    continue :vm v.step(publish, pc);
-                };
-                v.reload();
+                const x: SetSelfIvar = @bitCast(v.words[pc]);
+                const recv = self.ec.stack[fp + frame_self];
+                const val = regs[x.src];
+                if (!tryWriteIvarCached(self.rt, v.iseq, recv, val, x.ic)) {
+                    const name = v.iseq.symbolIds()[x.sym];
+                    const pre = prepareIvarWriteCache(self.rt, recv, name, x.ic);
+                    self.ec.sp = sp;
+                    if (!publish) self.ec.pc = pc;
+                    const wrote = recv.writeIvar(self.rt, name, val);
+                    if (!publish) self.ec.pc = ExecutionContext.no_pc;
+                    wrote catch |err| {
+                        try self.intoHandler(err, cursor, entry_sp);
+                        continue :vm v.step(publish, pc);
+                    };
+                    v.reload();
+                    if (pre.can_cache) finishIvarWriteCache(self.rt, v.iseq, self.ec.stack[fp + frame_self], v.iseq.symbolIds()[x.sym], x.ic, pre);
+                }
                 pc += 1;
                 continue :vm v.step(publish, pc);
             },
             .ldrselfivar => {
-                const x: GetGlobal = @bitCast(v.words[pc]);
+                const x: GetSelfIvar = @bitCast(v.words[pc]);
                 const recv = self.ec.stack[fp + frame_self];
-                const name = v.iseq.symbolIds()[x.sym];
-                const val = recv.readIvarInternal(self.rt, name);
+                const val = readIvarCached(self.rt, v.iseq, recv, x.sym, x.ic);
                 regs[x.dst] = if (!self.rt.ivarReadNeedsCheck(recv, val)) val else blk: {
                     self.ec.sp = sp;
-                    break :blk self.rt.checkIvarRead(recv, name, val) catch |err| {
+                    break :blk self.rt.checkIvarRead(recv, v.iseq.symbolIds()[x.sym], val) catch |err| {
                         try self.intoHandler(err, cursor, entry_sp);
                         continue :vm v.step(publish, pc);
                     };
@@ -4869,6 +4882,112 @@ const Views = struct {
     }
 };
 
+inline fn readIvarCached(rt: *const Runtime, iseq: *RISeq, recv: Value, sym: u16, ic_idx: u16) Value {
+    if (!recv.isHeapObject()) return Value.qnil;
+    const h = recv.header();
+    const word = h.shape();
+    if (ic_idx != no_ic) {
+        const cache = &iseq.ivarCaches()[ic_idx];
+        if (cache.lookup(word.guard(.read))) |entry| {
+            return switch (entry.kind) {
+                .present => @atomicLoad(Value, &h.fieldsBase()[entry.index], .monotonic),
+                .absent => Value.qnil,
+                else => unreachable,
+            };
+        }
+        return readIvarMiss(rt, cache, h, word, iseq.symbolIds()[sym]);
+    }
+    return recv.readIvarInternal(rt, iseq.symbolIds()[sym]);
+}
+
+noinline fn readIvarMiss(rt: *const Runtime, cache: *IvarCache, h: *object.ObjectHeader, word: shape_mod.ShapeWord, name: SymbolId) Value {
+    if (word.complex) return h.complexGet(name) orelse Value.qnil;
+    if (rt.shared.shapes.indexOf(word.id, name)) |index| {
+        cache.install(.{
+            .shape_id = word.id,
+            .dest_shape_id = word.id,
+            .index = index,
+            .kind = .present,
+        });
+        return @atomicLoad(Value, &h.fieldsBase()[index], .monotonic);
+    }
+    cache.install(.{
+        .shape_id = word.id,
+        .dest_shape_id = word.id,
+        .index = 0,
+        .kind = .absent,
+    });
+    return Value.qnil;
+}
+
+const PreWriteIvarCache = struct {
+    can_cache: bool = false,
+    shape_id: shape_mod.ShapeId = .root,
+    slot: ?u8 = null,
+};
+
+inline fn tryWriteIvarCached(rt: *Runtime, iseq: *RISeq, recv: Value, val: Value, ic_idx: u16) bool {
+    if (!recv.isHeapObject() or ic_idx == no_ic) return false;
+    if (object.isMarkedShareable(recv) or recv.isClass() or recv.isModule()) return false;
+    const h = recv.header();
+    const word = h.shape();
+    const cache = &iseq.ivarCaches()[ic_idx];
+    const entry = cache.lookup(word.guard(.write)) orelse return false;
+    switch (entry.kind) {
+        .present => {
+            rt.heap.publishRef(h.fieldsOwner(), &h.fieldsBase()[entry.index], val);
+            return true;
+        },
+        .transition => {
+            if (entry.index >= word.capacity) return false;
+            rt.heap.publishRef(h.fieldsOwner(), &h.fieldsBase()[entry.index], val);
+            h.setShape(word.withId(entry.dest_shape_id));
+            return true;
+        },
+        else => unreachable,
+    }
+}
+
+noinline fn prepareIvarWriteCache(rt: *const Runtime, recv: Value, name: SymbolId, ic_idx: u16) PreWriteIvarCache {
+    if (!recv.isHeapObject() or ic_idx == no_ic) return .{};
+    if (object.isMarkedShareable(recv) or recv.isClass() or recv.isModule()) return .{};
+    const h = recv.header();
+    const word = h.shape();
+    if (word.frozen or word.complex or word.layout == .none) return .{};
+    if ((recv.isArray() or recv.isHash()) and h.hasBoundType(rt)) return .{};
+    const found = rt.shared.shapes.lookup(word.id, name);
+    if (found.decl != null) return .{};
+    return .{
+        .can_cache = true,
+        .shape_id = word.id,
+        .slot = found.slot,
+    };
+}
+
+noinline fn finishIvarWriteCache(rt: *const Runtime, iseq: *RISeq, recv: Value, name: SymbolId, ic_idx: u16, pre: PreWriteIvarCache) void {
+    const h = recv.header();
+    const post = h.shape();
+    if (post.complex or post.frozen) return;
+    const cache = &iseq.ivarCaches()[ic_idx];
+    if (pre.slot) |slot| {
+        cache.install(.{
+            .shape_id = pre.shape_id,
+            .dest_shape_id = pre.shape_id,
+            .index = slot,
+            .kind = .present,
+        });
+    } else if (post.id != pre.shape_id) {
+        if (rt.shared.shapes.indexOf(post.id, name)) |index| {
+            cache.install(.{
+                .shape_id = pre.shape_id,
+                .dest_shape_id = post.id,
+                .index = index,
+                .kind = .transition,
+            });
+        }
+    }
+}
+
 /// One `u64` per instruction. The pools those words index into live in the
 /// `RISeq` cell they are encoded next to.
 ///
@@ -5155,10 +5274,13 @@ pub const Hget = bitpack struct(u64) { op: Op, recv: u8, key: u8, _pad: u24 = 0,
 /// `cget`/`cset`. `ci` and `saved` sit where `Call` has them, so the fallback runs
 /// the `call` handler on this same word.
 pub const Index = bitpack struct(u64) { op: Op, ci: u16, recv: u8, key: u8, value: u8 = 0, saved: u16 = 0 };
-pub const SetIvar = bitpack struct(u64) { op: Op, recv: u8, src: u8, sym: u16, _pad: u24 = 0 };
+pub const SetIvar = bitpack struct(u64) { op: Op, recv: u8, src: u8, sym: u16, ic: u16 = 0, _pad: u8 = 0 };
 /// `sym` indexes the symbol pool, the same as `SetIvar`: `Value.readIvarInternal` looks the
 /// name up in the shape tree.
-pub const GetIvar = bitpack struct(u64) { op: Op, dst: u8, recv: u8, sym: u16, _pad: u24 = 0 };
+pub const GetIvar = bitpack struct(u64) { op: Op, dst: u8, recv: u8, sym: u16, ic: u16 = 0, _pad: u8 = 0 };
+pub const SetSelfIvar = bitpack struct(u64) { op: Op, src: u8, sym: u16, ic: u16 = 0, _pad: u16 = 0 };
+pub const GetSelfIvar = bitpack struct(u64) { op: Op, dst: u8, sym: u16, ic: u16 = 0, _pad: u16 = 0 };
+pub const no_ic = std.math.maxInt(u16);
 /// `index` selects the native fn from `primitive.table`; `argc` counts `self`.
 /// No symbol-pool entry — the index is the resolution.
 pub const InvokeBuiltin = bitpack struct(u64) { op: Op, argc: u8, index: u16, _pad: u16 = 0, saved: u16 = 0 };
@@ -5253,8 +5375,8 @@ pub const Encoded = union(Op) {
     ldrivar: GetIvar,
     ldrboundtype: BoundTypeLoad,
     ldrselfboundtype: BoundTypeLoad,
-    strselfivar: SetGlobal,
-    ldrselfivar: GetGlobal,
+    strselfivar: SetSelfIvar,
+    ldrselfivar: GetSelfIvar,
     strclsivar: SetIvar,
     ldrclsivar: GetIvar,
     invokebuiltin: InvokeBuiltin,
@@ -5449,8 +5571,16 @@ const Pools = struct {
     const_index: std.HashMapUnmanaged(lir.Immediate, u16, lir.Immediate.HashContext, std.hash_map.default_max_load_percentage) = .empty,
     symbols: std.ArrayList([]const u8) = .empty,
     call_infos: std.ArrayList(CallInfoEntry) = .empty,
+    ivar_cache_len: u32 = 0,
 
     const Pair = struct { class: []const u8, name: []const u8, simple: ?u8, final: bool, k: u16 };
+
+    fn nextIvarCache(self: *Pools) u16 {
+        if (self.ivar_cache_len >= no_ic) return no_ic;
+        const idx: u16 = @intCast(self.ivar_cache_len);
+        self.ivar_cache_len += 1;
+        return idx;
+    }
 
     fn init(mem: std.mem.Allocator) Pools {
         return .{ .mem = mem };
@@ -5698,22 +5828,26 @@ const Pools = struct {
                 .recv = try p.reg(x.recv),
                 .src = try p.reg(x.src),
                 .sym = try p.symbolIndex(x.name),
+                .ic = p.nextIvarCache(),
             }),
             .ldrivar => |x| @bitCast(GetIvar{
                 .op = .ldrivar,
                 .dst = try p.reg(x.dst),
                 .recv = try p.reg(x.recv),
                 .sym = try p.symbolIndex(x.name),
+                .ic = p.nextIvarCache(),
             }),
-            .strselfivar => |x| @bitCast(SetGlobal{
+            .strselfivar => |x| @bitCast(SetSelfIvar{
                 .op = .strselfivar,
                 .src = try p.reg(x.src),
                 .sym = try p.symbolIndex(x.name),
+                .ic = p.nextIvarCache(),
             }),
-            .ldrselfivar => |x| @bitCast(GetGlobal{
+            .ldrselfivar => |x| @bitCast(GetSelfIvar{
                 .op = .ldrselfivar,
                 .dst = try p.reg(x.dst),
                 .sym = try p.symbolIndex(x.name),
+                .ic = p.nextIvarCache(),
             }),
             .strclsivar => |x| @bitCast(SetIvar{
                 .op = .strclsivar,
@@ -6260,6 +6394,9 @@ pub fn encodeAssembly(alloc: std.mem.Allocator, spec: Assembly) !EncodedISeq {
         .node_program = reg.node_program,
     };
 
+    var meta = spec.meta;
+    meta.ivar_cache_len = pools.ivar_cache_len;
+
     return .{
         .name = try alloc.dupe(u8, spec.name),
         .words = words,
@@ -6276,7 +6413,7 @@ pub fn encodeAssembly(alloc: std.mem.Allocator, spec: Assembly) !EncodedISeq {
         .reassigned = try dupeStrings(alloc, spec.reassigned),
         .sym_procs = try dupeStrings(alloc, spec.sym_procs),
         .origins = owned_origins,
-        .meta = spec.meta,
+        .meta = meta,
     };
 }
 
@@ -6435,6 +6572,7 @@ fn loadISeqOnce(mem: std.mem.Allocator, rt: *Runtime, encoded: EncodedISeq) !Val
             .block_level = encoded.meta.block_level,
             .leaf = encoded.meta.leaf,
             .leaf_val = encoded.meta.leaf_val,
+            .ivar_cache_len = encoded.meta.ivar_cache_len,
         },
         rt.cISeq,
     );
@@ -7084,11 +7222,11 @@ test "every opcode round-trips its own fields" {
         },
         .{
             .insn = .{ .strselfivar = .{ .name = "sym", .src = 4 } },
-            .want = .{ .strselfivar = .{ .op = .strselfivar, .src = 4, .sym = 0 } },
+            .want = .{ .strselfivar = .{ .op = .strselfivar, .src = 4, .sym = 0, .ic = 0 } },
         },
         .{
             .insn = .{ .ldrselfivar = .{ .dst = 3, .name = "sym" } },
-            .want = .{ .ldrselfivar = .{ .op = .ldrselfivar, .dst = 3, .sym = 0 } },
+            .want = .{ .ldrselfivar = .{ .op = .ldrselfivar, .dst = 3, .sym = 0, .ic = 1 } },
         },
         .{
             .insn = .{ .ldrimm = .{ .dst = 5, .val = .{ .imm = .qtrue } } },
