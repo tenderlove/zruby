@@ -148,6 +148,11 @@ static inline int rb_tolower(int c) { return rb_isupper(c) ? (c | 0x20) : c; }
 #endif
 #define TOUPPER rb_toupper
 #define TOLOWER rb_tolower
+int st_locale_insensitive_strcasecmp(const char *s1, const char *s2);
+int st_locale_insensitive_strncasecmp(const char *s1, const char *s2, size_t n);
+#define STRCASECMP(s1, s2) (st_locale_insensitive_strcasecmp((s1), (s2)))
+#define STRNCASECMP(s1, s2, n) (st_locale_insensitive_strncasecmp((s1), (s2), (n)))
+#define STRTOUL(str, endptr, base) (strtoul((str), (endptr), (base)))
 
 /* Special constants matching ZRuby's Value tags, except false: C sees it as 0,
    so `if (v)` on a returned VALUE tests truthiness the way extensions expect. */
@@ -254,6 +259,7 @@ enum ruby_value_type {
 int rb_type(VALUE obj);
 void rb_check_type(VALUE obj, int t);
 #define BUILTIN_TYPE(x) rb_type(x)
+#define RB_BUILTIN_TYPE(x) rb_type(x)
 #define TYPE(x) rb_type(x)
 #define RB_TYPE_P(obj, t) ( \
     ((t) == RUBY_T_FIXNUM) ? RB_FIXNUM_P(obj) : \
@@ -533,6 +539,7 @@ static inline long rb_array_len(VALUE ary) { return RARRAY_LEN(ary); }
 #define RARRAY_LENINT(a) ((int)RARRAY_LEN(a))
 #define RARRAY_CONST_PTR(a) rb_rarray_const_ptr(a)
 #define RARRAY_AREF(a, i) rb_ary_entry((a), (i))
+#define RARRAY_ASET(a, i, v) rb_ary_store((a), (i), (v))
 
 /* String creation & manipulation */
 VALUE rb_str_new(const char *ptr, long len);
@@ -541,6 +548,7 @@ VALUE rb_str_new_cstr(const char *ptr);
 VALUE rb_interned_str(const char *ptr, long len);
 VALUE rb_interned_str_cstr(const char *ptr);
 #define rb_str_new_literal(str) rb_str_new((str), (long)sizeof(str) - 1)
+#define rb_strlen_lit(str) (sizeof(str "") - 1)
 VALUE rb_usascii_str_new(const char *ptr, long len);
 VALUE rb_usascii_str_new_cstr(const char *ptr);
 #define rb_usascii_str_new2 rb_usascii_str_new_cstr
@@ -565,6 +573,11 @@ VALUE rb_str_append(VALUE str, VALUE str2);
 VALUE rb_str_concat(VALUE str, VALUE str2);
 VALUE rb_str_plus(VALUE str1, VALUE str2);
 VALUE rb_str_dup(VALUE str);
+VALUE rb_str_new_shared(VALUE str);
+VALUE rb_str_tmp_new(long len);
+VALUE rb_str_replace(VALUE str, VALUE other);
+double rb_cstr_to_dbl(const char *p, int badcheck);
+double rb_str_to_dbl(VALUE str, int badcheck);
 VALUE rb_str_freeze(VALUE str);
 VALUE rb_str_new_frozen(VALUE str);
 #define rb_str_new4 rb_str_new_frozen
@@ -694,6 +707,9 @@ int rb_const_defined_at(VALUE klass, ID id);
 #define RB_PASS_KEYWORDS        0x01
 #define RB_PASS_EMPTY_KEYWORDS  0x02
 #define RB_PASS_CALLED_KEYWORDS 0x03
+#define RB_SCAN_ARGS_PASS_CALLED_KEYWORDS 0
+#define RB_SCAN_ARGS_KEYWORDS 1
+#define RB_SCAN_ARGS_LAST_HASH_KEYWORDS 3
 
 int rb_scan_args(int argc, const VALUE *argv, const char *fmt, ...);
 int rb_scan_args_kw(int kw_splat, int argc, const VALUE *argv, const char *fmt, ...);
@@ -750,6 +766,18 @@ VALUE rb_block_call(VALUE obj, ID mid, int argc, const VALUE *argv, rb_block_cal
 size_t rb_absint_size(VALUE val, int *nlz_bits_ret);
 int rb_integer_pack(VALUE val, void *words, size_t numwords, size_t wordsize, size_t nails, int flags);
 VALUE rb_cstr_to_inum(const char *str, int base, int badcheck);
+VALUE rb_str_to_inum(VALUE str, int base, int badcheck);
+int rb_cmpint(VALUE val, VALUE a, VALUE b);
+VALUE rb_str_format(int argc, const VALUE *argv, VALUE fmt);
+VALUE rb_hash(VALUE obj);
+VALUE rb_ary_freeze(VALUE ary);
+VALUE rb_marshal_load(VALUE port);
+VALUE rb_marshal_dump(VALUE obj, VALUE port);
+void rb_copy_generic_ivar(VALUE clone, VALUE obj);
+ID rb_check_id(volatile VALUE *namep);
+VALUE rb_ary_resize(VALUE ary, long len);
+VALUE rb_const_remove(VALUE mod, ID id);
+VALUE rb_str_to_interned_str(VALUE str);
 st_index_t rb_memhash(const void *ptr, long len);
 st_index_t rb_hash_start(st_index_t h);
 st_index_t rb_hash_uint(st_index_t h, st_index_t i);
@@ -766,6 +794,19 @@ VALUE rb_block_proc(void);
 VALUE rb_obj_is_proc(VALUE obj);
 int rb_proc_arity(VALUE proc);
 VALUE rb_proc_call(VALUE proc, VALUE args);
+VALUE rb_proc_call_with_block(VALUE proc, int argc, const VALUE *argv, VALUE passed_proc);
+VALUE rb_obj_hide(VALUE obj);
+VALUE rb_obj_reveal(VALUE obj, VALUE klass);
+VALUE rb_io_write(VALUE io, VALUE str);
+VALUE rb_io_flush(VALUE io);
+int ruby_stack_check(void);
+NORETURN(void ruby_malloc_size_overflow(size_t x, size_t y));
+VALUE rb_struct_aref(VALUE st, VALUE idx);
+VALUE rb_struct_aset(VALUE st, VALUE idx, VALUE val);
+VALUE zruby_rstruct_get(VALUE st, long idx);
+VALUE zruby_rstruct_set(VALUE st, long idx, VALUE val);
+#define RSTRUCT_GET(st, idx) zruby_rstruct_get((st), (long)(idx))
+#define RSTRUCT_SET(st, idx, v) zruby_rstruct_set((st), (long)(idx), (v))
 VALUE rb_yield(VALUE val);
 VALUE rb_yield_values(int n, ...);
 VALUE rb_yield_values2(int n, const VALUE *argv);
@@ -909,6 +950,8 @@ extern VALUE rb_cRegexp;
 extern VALUE rb_cRange;
 extern VALUE rb_cStruct;
 extern VALUE rb_cIO;
+extern VALUE rb_cFile;
+extern VALUE rb_stdin, rb_stdout, rb_stderr;
 extern VALUE rb_cTime;
 extern VALUE rb_cRational;
 extern VALUE rb_cComplex;
@@ -944,6 +987,7 @@ extern VALUE rb_eSystemCallError;
 extern VALUE rb_eEncodingError;
 extern VALUE rb_eEncCompatError;
 extern VALUE rb_eNoMemError;
+extern VALUE rb_eSysStackError;
 
 #ifdef __cplusplus
 }

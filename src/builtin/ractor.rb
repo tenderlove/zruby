@@ -211,7 +211,8 @@ class Ractor
   # @frozen
   #: (untyped, ?copy: bool) -> untyped
   def self.make_shareable obj, copy: false
-    raise NotImplementedError, "Ractor.make_shareable(copy: true) is not supported yet" if copy
+    # A copy is what a send hands the receiving Ractor; that copy is then made shareable.
+    obj = Primitive.rb_ractor_copy(obj) if copy
     while (step = Primitive.rb_ractor_make_shareable(obj))
       kind, o = step
       raise Ractor::Error, "can not make shareable object for #{o.inspect}" if kind == :unshareable

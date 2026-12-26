@@ -596,6 +596,46 @@ extern void rb_gv_set(void);
 extern void rb_lastline_get(void);
 extern void rb_lastline_set(void);
 extern void rb_backref_get(void);
+extern void rb_reg_nth_match(void);
+extern void rb_match_busy(void);
+extern void rb_cmpint(void);
+extern void rb_str_format(void);
+extern void rb_str_to_inum(void);
+extern void rb_hash(void);
+extern void rb_ary_freeze(void);
+extern void rb_enc_str_asciicompat_p(void);
+extern void rb_marshal_load(void);
+extern void rb_marshal_dump(void);
+extern void rb_copy_generic_ivar(void);
+extern void rb_io_close(void);
+extern void rb_io_gets(void);
+extern void rb_const_remove(void);
+extern void rb_str_to_interned_str(void);
+extern VALUE rb_cFile, rb_stdin, rb_stdout, rb_stderr;
+extern void rb_io_path(void);
+extern void rb_io_closed_p(void);
+extern void rb_io_open_descriptor(void);
+extern void rb_io_get_write_io(void);
+extern void rb_io_getbyte(void);
+extern void rb_io_read_pending(void);
+extern void rb_check_id(void);
+extern void rb_ary_resize(void);
+extern void rb_proc_call_with_block(void);
+extern void rb_obj_hide(void);
+extern void rb_obj_reveal(void);
+extern void rb_io_flush(void);
+extern void rb_str_new_shared(void);
+extern void rb_str_tmp_new(void);
+extern void rb_str_replace(void);
+extern void rb_cstr_to_dbl(void);
+extern void rb_str_to_dbl(void);
+extern void rb_enc_strlen(void);
+extern void ruby_stack_check(void);
+extern void ruby_malloc_size_overflow(void);
+extern void rb_struct_aref(void);
+extern void rb_struct_aset(void);
+extern void zruby_rstruct_get(void);
+extern void zruby_rstruct_set(void);
 extern void rb_backref_set(void);
 extern void rb_exc_new(void);
 extern void rb_exc_new_cstr(void);
@@ -733,6 +773,7 @@ extern void rb_thread_local_aref(void);
 extern void rb_thread_local_aset(void);
 extern void rb_path_to_class(void);
 extern VALUE rb_eNoMemError;
+extern VALUE rb_eSysStackError;
 extern void rb_obj_clone(void);
 extern void rb_obj_call_init(void);
 extern void zruby_io_get_open_file(void);
@@ -960,6 +1001,41 @@ void ruby_vm_at_exit(zruby_vm_exit_hook *func) {
         zruby_vm_exit_hook_capa = capa;
     }
     zruby_vm_exit_hooks[zruby_vm_exit_hook_count++] = func;
+}
+
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+
+/* `open(2)` with close-on-exec set. */
+int rb_cloexec_open(const char *pathname, int flags, mode_t mode) {
+    return open(pathname, flags | O_CLOEXEC, mode);
+}
+
+/* ZRuby doesn't track the highest descriptor. */
+void rb_update_max_fd(int fd) { (void)fd; }
+#include <sys/time.h>
+
+/* `RB_WAITFD_*` bits ready on `fd` within `tv` (forever when NULL), 0 on timeout. */
+int rb_wait_for_single_fd(int fd, int events, struct timeval *tv) {
+    struct pollfd p = { .fd = fd, .events = 0 };
+    if (events & 1) p.events |= POLLIN;
+    if (events & 2) p.events |= POLLPRI;
+    if (events & 4) p.events |= POLLOUT;
+    /* Rounded up, so a sub-millisecond wait doesn't become a non-blocking poll, and
+       capped where the milliseconds no longer fit an int. */
+    int ms = -1;
+    if (tv) {
+        long long t = (long long)tv->tv_sec * 1000 + (tv->tv_usec + 999) / 1000;
+        ms = t < 0 ? 0 : t > INT_MAX ? INT_MAX : (int)t;
+    }
+    int n = poll(&p, 1, ms);
+    if (n <= 0) return n;
+    int got = 0;
+    if (p.revents & (POLLIN | POLLHUP | POLLERR)) got |= events & 1;
+    if (p.revents & POLLPRI) got |= events & 2;
+    if (p.revents & (POLLOUT | POLLERR)) got |= events & 4;
+    return got;
 }
 
 __attribute__((used)) void * const zruby_keep_symbols[] = {
@@ -1404,4 +1480,51 @@ __attribute__((used)) void * const zruby_keep_symbols[] = {
     (void *)&rb_mWaitReadable,
     (void *)&rb_mWaitWritable,
     (void *)&ruby_verbose,
+    (void *)rb_reg_nth_match,
+    (void *)rb_match_busy,
+    (void *)rb_cmpint,
+    (void *)rb_str_format,
+    (void *)rb_str_to_inum,
+    (void *)rb_hash,
+    (void *)rb_ary_freeze,
+    (void *)rb_enc_str_asciicompat_p,
+    (void *)rb_marshal_load,
+    (void *)rb_marshal_dump,
+    (void *)rb_copy_generic_ivar,
+    (void *)rb_io_close,
+    (void *)rb_io_gets,
+    (void *)rb_const_remove,
+    (void *)rb_str_to_interned_str,
+    (void *)rb_cloexec_open,
+    (void *)rb_update_max_fd,
+    (void *)&rb_cFile,
+    (void *)&rb_stdin,
+    (void *)&rb_stdout,
+    (void *)&rb_stderr,
+    (void *)rb_io_path,
+    (void *)rb_io_closed_p,
+    (void *)rb_io_open_descriptor,
+    (void *)rb_io_get_write_io,
+    (void *)rb_io_getbyte,
+    (void *)rb_io_read_pending,
+    (void *)rb_check_id,
+    (void *)rb_ary_resize,
+    (void *)rb_wait_for_single_fd,
+    (void *)rb_proc_call_with_block,
+    (void *)rb_obj_hide,
+    (void *)rb_obj_reveal,
+    (void *)rb_io_flush,
+    (void *)rb_str_new_shared,
+    (void *)rb_str_tmp_new,
+    (void *)rb_str_replace,
+    (void *)rb_cstr_to_dbl,
+    (void *)rb_str_to_dbl,
+    (void *)rb_enc_strlen,
+    (void *)ruby_stack_check,
+    (void *)ruby_malloc_size_overflow,
+    (void *)rb_struct_aref,
+    (void *)rb_struct_aset,
+    (void *)zruby_rstruct_get,
+    (void *)zruby_rstruct_set,
+    (void *)&rb_eSysStackError,
 };

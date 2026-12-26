@@ -51,6 +51,23 @@ void rb_eof_error(void);
 rb_io_t *zruby_io_get_open_file(VALUE io);
 #define GetOpenFile(obj, fptr) ((fptr) = zruby_io_get_open_file(obj))
 int rb_io_descriptor(VALUE io);
+VALUE rb_io_path(VALUE io);
+VALUE rb_io_closed_p(VALUE io);
+VALUE rb_io_open_descriptor(VALUE klass, int descriptor, int fmode, VALUE path, VALUE timeout, void *encoding);
+VALUE rb_io_get_write_io(VALUE io);
+VALUE rb_io_getbyte(VALUE io);
+VALUE rb_io_flush(VALUE io);
+int rb_io_read_pending(rb_io_t *fptr);
+VALUE rb_io_close(VALUE io);
+VALUE rb_io_gets(VALUE io);
+int rb_cloexec_open(const char *pathname, int flags, mode_t mode);
+void rb_update_max_fd(int fd);
+
+#define RB_WAITFD_IN  0x001
+#define RB_WAITFD_PRI 0x002
+#define RB_WAITFD_OUT 0x004
+struct timeval;
+int rb_wait_for_single_fd(int fd, int events, struct timeval *tv);
 void rb_io_check_readable(rb_io_t *fptr);
 void rb_io_check_writable(rb_io_t *fptr);
 void rb_io_set_nonblock(rb_io_t *fptr);

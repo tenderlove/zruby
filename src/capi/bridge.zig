@@ -195,6 +195,10 @@ pub export var rb_cRegexp: usize = 0;
 pub export var rb_cRange: usize = 0;
 pub export var rb_cStruct: usize = 0;
 pub export var rb_cIO: usize = 0;
+pub export var rb_cFile: usize = 0;
+pub export var rb_stdin: usize = 0;
+pub export var rb_stdout: usize = 0;
+pub export var rb_stderr: usize = 0;
 pub export var rb_cTime: usize = 0;
 pub export var rb_cRational: usize = 0;
 pub export var rb_cComplex: usize = 0;
@@ -229,6 +233,7 @@ pub export var rb_eSystemCallError: usize = 0;
 pub export var rb_eEncodingError: usize = 0;
 pub export var rb_eEncCompatError: usize = 0;
 pub export var rb_eNoMemError: usize = 0;
+pub export var rb_eSysStackError: usize = 0;
 
 pub export var rb_rs: usize = Value.qnil.raw();
 pub export var rb_default_rs: usize = Value.qnil.raw();
@@ -275,6 +280,10 @@ pub fn initGlobals(rt: *Runtime) !void {
     rb_cRange = try makeGlobal(rt, rt.cRange);
     rb_cStruct = try makeGlobal(rt, topConst(rt, "Struct", rt.cObject));
     rb_cIO = try makeGlobal(rt, rt.cIO);
+    rb_cFile = try makeGlobal(rt, topConst(rt, "File", rt.cIO));
+    rb_stdin = try makeGlobal(rt, topConst(rt, "STDIN", Value.qnil));
+    rb_stdout = try makeGlobal(rt, topConst(rt, "STDOUT", Value.qnil));
+    rb_stderr = try makeGlobal(rt, topConst(rt, "STDERR", Value.qnil));
     rb_cTime = try makeGlobal(rt, topConst(rt, "Time", rt.cObject));
     rb_cEncoding = try makeGlobal(rt, rt.cEncoding);
 
@@ -308,6 +317,7 @@ pub fn initGlobals(rt: *Runtime) !void {
     rb_eEncodingError = try makeGlobal(rt, rt.eEncodingError);
     rb_eEncCompatError = try makeGlobal(rt, rt.eCompatibilityError);
     rb_eNoMemError = try makeGlobal(rt, topConst(rt, "NoMemoryError", rt.cException));
+    rb_eSysStackError = try makeGlobal(rt, rt.eSystemStackError);
 
     const scope = rt.newScope();
     defer scope.release();
@@ -2398,7 +2408,7 @@ pub export fn rb_Float(c_val: usize) callconv(.c) usize {
 
 pub export fn rb_str2inum(c_str: usize, base: c_int) callconv(.c) usize {
     const rt = getActiveRuntime();
-    return toC(rt, unwrap(rt, rt.callRuby(toVal(rt, c_str), "to_i", &.{Value.fromInt(if (base == 0) 10 else base)})));
+    return toC(rt, unwrap(rt, rt.callRuby(toVal(rt, c_str), "to_i", &.{Value.fromInt(base)})));
 }
 
 pub export fn rb_cstr2inum(str: [*:0]const u8, base: c_int) callconv(.c) usize {
@@ -3676,6 +3686,66 @@ pub export fn rb_io_descriptor(c_io: usize) callconv(.c) c_int {
     return requireOpenIO(rt, c_io).fd;
 }
 
+/// `io.path`
+pub export fn rb_io_path(c_io: usize) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    return toC(rt, unwrap(rt, rt.callRuby(toVal(rt, c_io), "path", &.{})));
+}
+
+/// `io.closed?`
+pub export fn rb_io_closed_p(c_io: usize) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    return toC(rt, unwrap(rt, rt.callRuby(toVal(rt, c_io), "closed?", &.{})));
+}
+
+/// `klass.for_fd(fd, mode)`, made sync for `FMODE_SYNC`. ZRuby's IO keeps no path
+/// for a descriptor, and the timeout and encoding are ignored.
+pub export fn rb_io_open_descriptor(c_klass: usize, fd: c_int, fmode: c_int, _: usize, _: usize, _: ?*anyopaque) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    const scope = rt.newScope();
+    defer scope.release();
+    const append = fmode & 0x40 != 0;
+    const mode: []const u8 = switch (fmode & 3) {
+        1 => "r",
+        2 => if (append) "a" else "w",
+        else => if (append) "a+" else "r+",
+    };
+    const mode_str = scope.holdRef(unwrap(rt, rt.newString(mode)));
+    const io = scope.holdRef(unwrap(rt, rt.callRuby(toVal(rt, c_klass), "for_fd", &.{ Value.fromInt(fd), mode_str.get() })));
+    if (fmode & 8 != 0) _ = unwrap(rt, rt.callRuby(io.get(), "sync=", &.{Value.qtrue}));
+    return toC(rt, io.get());
+}
+
+/// `io.close`
+pub export fn rb_io_close(c_io: usize) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    return toC(rt, unwrap(rt, rt.callRuby(toVal(rt, c_io), "close", &.{})));
+}
+
+/// `io.gets`
+pub export fn rb_io_gets(c_io: usize) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    return toC(rt, unwrap(rt, rt.callRuby(toVal(rt, c_io), "gets", &.{})));
+}
+
+/// ZRuby has no duplex IO, so an IO writes to itself.
+pub export fn rb_io_get_write_io(c_io: usize) callconv(.c) usize {
+    return c_io;
+}
+
+/// `io.getbyte`
+pub export fn rb_io_getbyte(c_io: usize) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    return toC(rt, unwrap(rt, rt.callRuby(toVal(rt, c_io), "getbyte", &.{})));
+}
+
+/// Whether bytes already read sit unconsumed in `fptr`'s IO: ZRuby buffers only `ungetc`.
+pub export fn rb_io_read_pending(fptr: *RIO.CRbIoT) callconv(.c) c_int {
+    const rt = getActiveRuntime();
+    const rio = requireOpenIO(rt, fptr.self);
+    return if (rio.pushback.isString() and rio.pushback.cast(RString).len > 0) 1 else 0;
+}
+
 pub export fn rb_io_check_readable(fptr: *RIO.CRbIoT) callconv(.c) void {
     const rt = getActiveRuntime();
     const rio = requireOpenIO(rt, fptr.self);
@@ -4043,6 +4113,260 @@ pub export fn rb_reg_new(src: [*]const u8, len: c_long, opts: c_int) callconv(.c
 pub export fn rb_reg_match(c_re: usize, c_str: usize) callconv(.c) usize {
     const rt = getActiveRuntime();
     return toC(rt, unwrap(rt, rt.callRuby(toVal(rt, c_re), "=~", &.{toVal(rt, c_str)})));
+}
+
+/// `match[nth]`, or nil without a match.
+pub export fn rb_reg_nth_match(nth: c_int, c_match: usize) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    const match = toVal(rt, c_match);
+    if (match.isNil()) return Value.qnil.raw();
+    return toC(rt, unwrap(rt, rt.callRuby(match, "[]", &.{Value.fromInt(nth)})));
+}
+
+/// A MatchData is never reused out from under C, so there's nothing to mark.
+pub export fn rb_match_busy(_: usize) callconv(.c) void {}
+
+/// The sign of a `<=>` result as -1, 0 or 1, raising when `a` and `b` don't compare.
+pub export fn rb_cmpint(c_val: usize, c_a: usize, c_b: usize) callconv(.c) c_int {
+    const rt = getActiveRuntime();
+    const res = unwrap(rt, @import("../compar.zig").builtinCmpint(rt, toVal(rt, c_val), toVal(rt, c_a), toVal(rt, c_b)));
+    return @intCast(res.toInt());
+}
+
+/// `format(fmt, *argv)`
+pub export fn rb_str_format(argc: c_int, argv: ?[*]const usize, c_fmt: usize) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    const scope = rt.newScope();
+    defer scope.release();
+    const n: usize = @intCast(argc);
+    const args = scope.holdRef(unwrap(rt, RArray.init(rt, n + 1, rt.cArray)));
+    unwrapVoid(rt, args.get().cast(RArray).push(rt, toVal(rt, c_fmt)));
+    for (0..n) |i| unwrapVoid(rt, args.get().cast(RArray).push(rt, toVal(rt, argv.?[i])));
+    return toC(rt, unwrap(rt, rt.callRuby(rt.mKernel, "format", args.get().cast(RArray).slice())));
+}
+
+/// `str.to_i(base)`, or `Integer(str, base)` when `badcheck` is set.
+pub export fn rb_str_to_inum(c_str: usize, base: c_int, badcheck: c_int) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    const str = toVal(rt, c_str);
+    if (badcheck != 0)
+        return toC(rt, unwrap(rt, rt.callRuby(rt.mKernel, "Integer", &.{ str, Value.fromInt(base) })));
+    return toC(rt, unwrap(rt, rt.callRuby(str, "to_i", &.{Value.fromInt(base)})));
+}
+
+/// `obj.hash`
+pub export fn rb_hash(c_obj: usize) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    return toC(rt, unwrap(rt, rt.callRuby(toVal(rt, c_obj), "hash", &.{})));
+}
+
+pub export fn rb_ary_freeze(c_ary: usize) callconv(.c) usize {
+    return rb_obj_freeze(c_ary);
+}
+
+pub export fn rb_enc_str_asciicompat_p(c_str: usize) callconv(.c) c_int {
+    return rb_enc_asciicompat(rb_enc_get(c_str));
+}
+
+/// `Marshal.load(port)`
+pub export fn rb_marshal_load(c_port: usize) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    const marshal = unwrap(rt, rt.callRuby(rt.cObject, "const_get", &.{Value.fromSymbolId(unwrapIntern(rt, "Marshal"))}));
+    return toC(rt, unwrap(rt, rt.callRuby(marshal, "load", &.{toVal(rt, c_port)})));
+}
+
+/// `Marshal.dump(obj)`
+pub export fn rb_marshal_dump(c_obj: usize, c_port: usize) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    const marshal = unwrap(rt, rt.callRuby(rt.cObject, "const_get", &.{Value.fromSymbolId(unwrapIntern(rt, "Marshal"))}));
+    const port = toVal(rt, c_port);
+    const args: []const Value = if (port.isNil()) &.{toVal(rt, c_obj)} else &.{ toVal(rt, c_obj), port };
+    return toC(rt, unwrap(rt, rt.callRuby(marshal, "dump", args)));
+}
+
+/// `proc.call(*argv, &passed_proc)`
+pub export fn rb_proc_call_with_block(c_proc: usize, argc: c_int, argv: ?[*]const usize, c_passed: usize) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    const scope = rt.newScope();
+    defer scope.release();
+    const proc = scope.holdRef(toVal(rt, c_proc));
+    checkProc(rt, proc.get());
+    const blk = scope.holdRef(toVal(rt, c_passed));
+    return toC(rt, unwrap(rt, dispatchCArgs(rt, unwrapIntern(rt, "call"), proc.get(), cArgs(argc, argv), blk.get())));
+}
+
+/// ZRuby has no hidden objects; the object stays as it is.
+pub export fn rb_obj_hide(c_obj: usize) callconv(.c) usize {
+    return c_obj;
+}
+
+pub export fn rb_obj_reveal(c_obj: usize, _: usize) callconv(.c) usize {
+    return c_obj;
+}
+
+pub export fn rb_io_flush(c_io: usize) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    return toC(rt, unwrap(rt, rt.callRuby(toVal(rt, c_io), "flush", &.{})));
+}
+
+pub export fn rb_str_new_shared(c_str: usize) callconv(.c) usize {
+    return rb_str_dup(c_str);
+}
+
+/// A binary string of `len` unset bytes.
+pub export fn rb_str_tmp_new(len: c_long) callconv(.c) usize {
+    return rb_str_new(null, len);
+}
+
+/// `str.replace(other)`
+pub export fn rb_str_replace(c_str: usize, c_other: usize) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    syncStringRead(rt, c_other);
+    return toC(rt, unwrap(rt, rt.callRuby(toVal(rt, c_str), "replace", &.{toVal(rt, c_other)})));
+}
+
+/// `Float(str)`, or `str.to_f` without `badcheck`.
+pub export fn rb_cstr_to_dbl(ptr: [*:0]const u8, badcheck: c_int) callconv(.c) f64 {
+    const rt = getActiveRuntime();
+    const str = unwrap(rt, rt.newString(std.mem.span(ptr)));
+    const f = if (badcheck != 0)
+        unwrap(rt, rt.callRuby(rt.mKernel, "Float", &.{str}))
+    else
+        unwrap(rt, rt.callRuby(str, "to_f", &.{}));
+    return f.floatValue();
+}
+
+pub export fn rb_str_to_dbl(c_str: usize, badcheck: c_int) callconv(.c) f64 {
+    const rt = getActiveRuntime();
+    const str = toVal(rt, c_str);
+    const f = if (badcheck != 0)
+        unwrap(rt, rt.callRuby(rt.mKernel, "Float", &.{str}))
+    else
+        unwrap(rt, rt.callRuby(str, "to_f", &.{}));
+    return f.floatValue();
+}
+
+/// The number of characters in `p...e`, a broken byte counting as one.
+pub export fn rb_enc_strlen(p: [*]const u8, e: [*]const u8, enc: ?*const anyopaque) callconv(.c) c_long {
+    var n: c_long = 0;
+    var at = p;
+    while (@intFromPtr(at) < @intFromPtr(e)) : (n += 1) at += @intCast(rb_enc_mbclen(at, e, enc));
+    return n;
+}
+
+/// The VM checks its own stack depth, so C never has to.
+pub export fn ruby_stack_check() callconv(.c) c_int {
+    return 0;
+}
+
+pub export fn ruby_malloc_size_overflow(x: usize, y: usize) callconv(.c) noreturn {
+    const rt = getActiveRuntime();
+    raiseErr(rt, rt.raisef(rt.eArgumentError, "malloc: possible integer overflow ({d}*{d})", .{ x, y }));
+}
+
+/// `st[idx]`
+pub export fn rb_struct_aref(c_st: usize, c_idx: usize) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    const idx = toVal(rt, c_idx);
+    if (idx.isFixnum()) return zruby_rstruct_get(c_st, @intCast(idx.toInt()));
+    return toC(rt, unwrap(rt, rt.callRuby(toVal(rt, c_st), "[]", &.{idx})));
+}
+
+/// `st[idx] = val`
+pub export fn rb_struct_aset(c_st: usize, c_idx: usize, c_val: usize) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    const idx = toVal(rt, c_idx);
+    if (idx.isFixnum()) return zruby_rstruct_set(c_st, @intCast(idx.toInt()), c_val);
+    return toC(rt, unwrap(rt, rt.callRuby(toVal(rt, c_st), "[]=", &.{ idx, toVal(rt, c_val) })));
+}
+
+/// The slot of struct `c_st` that `idx` names, counting from the end when negative.
+fn structSlot(rt: *Runtime, st: Value, idx: c_long) usize {
+    const struct_mod = @import("../struct.zig");
+    if (!st.isLayout(.struct_)) raiseErr(rt, rt.raisef(rt.eTypeError, "{s} is not a struct", .{rt.nameOfClassOf(st)}));
+    const n: c_long = @intCast(st.cast(struct_mod.RStruct).values().len);
+    const at = if (idx < 0) idx + n else idx;
+    if (at < 0 or at >= n) raiseErr(rt, rt.raisef(rt.eIndexError, "offset {d} too large for struct(size:{d})", .{ idx, n }));
+    return @intCast(at);
+}
+
+/// `RSTRUCT_GET`: reads the slot itself, whatever `[]` a subclass defines.
+pub export fn zruby_rstruct_get(c_st: usize, idx: c_long) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    const st = toVal(rt, c_st);
+    return toC(rt, unwrap(rt, @import("../struct.zig").aref(rt, st, structSlot(rt, st, idx))));
+}
+
+/// `RSTRUCT_SET`: writes the slot itself, whatever `[]=` a subclass defines.
+pub export fn zruby_rstruct_set(c_st: usize, idx: c_long, c_val: usize) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    const st = toVal(rt, c_st);
+    return toC(rt, unwrap(rt, @import("../struct.zig").aset(rt, st, structSlot(rt, st, idx), toVal(rt, c_val))));
+}
+
+/// The ID for a Symbol or String name if one already exists, else 0. A name that
+/// isn't either is converted with `to_str`, and the String is written back to `namep`.
+pub export fn rb_check_id(namep: *usize) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    const name = toVal(rt, namep.*);
+    if (name.isSymbol()) return symIdToCId(rt, name.toSymbolId());
+    if (!name.isString()) {
+        const str = rb_check_string_type(namep.*);
+        if (toVal(rt, str).isNil()) raiseErr(rt, rt.raisef(rt.eTypeError, "{s} is not a symbol nor a string", .{rt.nameOfClassOf(name)}));
+        namep.* = str;
+    }
+    syncStringRead(rt, namep.*);
+    const id = rt.shared.symbols.lookup(toVal(rt, namep.*).cast(RString).slice()) orelse return 0;
+    return symIdToCId(rt, id);
+}
+
+/// `mod.send(:remove_const, id)`
+pub export fn rb_const_remove(c_mod: usize, id: usize) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    const sym = Value.fromSymbolId(cIdToSymId(rt, id));
+    return toC(rt, unwrap(rt, rt.callRuby(toVal(rt, c_mod), "remove_const", &.{sym})));
+}
+
+/// `-str`: the frozen, deduplicated copy.
+pub export fn rb_str_to_interned_str(c_str: usize) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    syncStringRead(rt, c_str);
+    return toC(rt, unwrap(rt, rt.callRuby(toVal(rt, c_str), "-@", &.{})));
+}
+
+/// Truncates `ary` to `len` elements, or pads it with nil up to `len`.
+pub export fn rb_ary_resize(c_ary: usize, len: c_long) callconv(.c) usize {
+    const rt = getActiveRuntime();
+    if (len < 0) raiseErr(rt, rt.raiseWith(rt.eArgumentError, "negative array size"));
+    const ary = toVal(rt, c_ary);
+    if (ary.isFrozen()) raiseErr(rt, rt.raiseFrozen(ary));
+    const want: usize = @intCast(len);
+    const cur = ary.cast(RArray).len();
+    if (want < cur) {
+        _ = unwrap(rt, RArray.builtinArySetLen(rt, ary, Value.fromInt(len)));
+    } else {
+        const scope = rt.newScope();
+        defer scope.release();
+        const held = scope.holdRef(ary);
+        for (cur..want) |_| unwrapVoid(rt, held.get().cast(RArray).push(rt, Value.qnil));
+    }
+    return c_ary;
+}
+
+/// Copies `obj`'s instance variables onto `clone`.
+pub export fn rb_copy_generic_ivar(c_clone: usize, c_obj: usize) callconv(.c) void {
+    const rt = getActiveRuntime();
+    const scope = rt.newScope();
+    defer scope.release();
+    const clone = scope.holdRef(toVal(rt, c_clone));
+    const obj = scope.holdRef(toVal(rt, c_obj));
+    const names = scope.holdRef(unwrap(rt, rt.callRuby(obj.get(), "instance_variables", &.{})));
+    var i: usize = 0;
+    while (i < names.get().cast(RArray).len()) : (i += 1) {
+        const name = names.get().cast(RArray).slice()[i];
+        const val = unwrap(rt, rt.callRuby(obj.get(), "instance_variable_get", &.{name}));
+        _ = unwrap(rt, rt.callRuby(clone.get(), "instance_variable_set", &.{ name, val }));
+    }
 }
 
 pub export fn rb_ary_includes(c_ary: usize, c_val: usize) callconv(.c) usize {

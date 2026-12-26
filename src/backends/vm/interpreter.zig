@@ -4477,17 +4477,23 @@ pub const VM = struct {
 
     /// Invoke a block/`Proc` from native code
     pub fn callBlock(self: *VM, blk: Value, args: []const Value) RtError!Value {
+        return self.callBlockWithBlock(blk, args, .qnil);
+    }
+
+    /// `callBlock`, handing the block `passed` as its own `&block`.
+    pub fn callBlockWithBlock(self: *VM, blk: Value, args: []const Value, passed: Value) RtError!Value {
         const c_dirty = self.ec.c_dirty_strings.items.len != 0;
         if (c_dirty) self.rt.shared.c_handles.syncDirty(self.ec.c_dirty_strings.items);
         defer if (c_dirty) self.rt.shared.c_handles.refreshDirty(self.ec.c_dirty_strings.items);
         const b = blk.cast(RBlock);
-        const fast: ?Value = switch (args.len) {
+        // The fast blocks' call passes no block, so a passed one takes the general path.
+        const fast: ?Value = if (!passed.isNil()) null else switch (args.len) {
             1 => symbolFastBlock(self.rt, b, 1),
             2 => symbolFastBlock(self.rt, b, 2),
             else => null,
         };
         const target = fast orelse blk;
-        return self.callISeqMethodWithBlock(target, target.cast(RBlock).self, args, .qnil);
+        return self.callISeqMethodWithBlock(target, target.cast(RBlock).self, args, passed);
     }
 
     pub fn callISeqMethodWithBlock(self: *VM, method: Value, recv: Value, args: []const Value, blk: Value) RtError!Value {

@@ -3402,7 +3402,7 @@ pub const Runtime = struct {
             .struct_aset => return struct_mod.aset(self, recv, def.structIndex(), args[0]),
             .block_call => {
                 const vm = self.vm;
-                return vm.callBlock(recv, args);
+                return vm.callBlockWithBlock(recv, args, blk);
             },
             // `send`/`__send__` reached re-entrantly (native → funcall/dispatch). Args are
             // contiguous here, so delegation is a plain slice — no window/spill re-pack.
