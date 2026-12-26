@@ -4939,8 +4939,10 @@ inline fn tryWriteIvarCached(rt: *Runtime, iseq: *RISeq, recv: Value, val: Value
             return true;
         },
         .transition => {
-            if (entry.index >= word.capacity) return false;
-            rt.heap.publishRef(h.fieldsOwner(), &h.fieldsBase()[entry.index], val);
+            if (word.layout == .none) return false;
+            const fields = h.fieldsBase();
+            if (entry.index >= fields.len) return false;
+            rt.heap.publishRef(h.fieldsOwner(), &fields[entry.index], val);
             h.setShape(word.withId(entry.dest_shape_id));
             return true;
         },
