@@ -197,7 +197,11 @@ pub fn locEnd(loc: c.pm_location_t) u32 {
 
 /// The line `offset` is on, counting from the parse's first line.
 pub fn lineAt(parser: *const c.pm_parser_t, offset: u32) i32 {
-    return c.pm_line_offset_list_line_column(c.pm_parser_line_offsets(parser), offset, c.pm_parser_start_line(parser)).line;
+    return lineColumnAt(parser, offset).line;
+}
+
+pub fn lineColumnAt(parser: *const c.pm_parser_t, offset: u32) c.pm_line_column_t {
+    return c.pm_line_offset_list_line_column(c.pm_parser_line_offsets(parser), offset, c.pm_parser_start_line(parser));
 }
 
 pub fn constant(parser: *const c.pm_parser_t, id: c.pm_constant_id_t) []const u8 {

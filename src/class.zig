@@ -1845,7 +1845,7 @@ pub const RClass = extern struct {
             if (body.kind == .zsuper) {
                 try rt.defineEntry(sclass.get(), id, .zsuper, .public);
             } else {
-                try rt.defineEntry(sclass.get(), id, .{ .existing = .{ .def = found_entry.cast(RMethod).def } }, .public);
+                try rt.defineEntry(sclass.get(), id, .{ .existing = .{ .def = found_entry.cast(RMethod).def, .module_alias = found_entry.cast(RMethod).module_alias } }, .public);
             }
         }
 

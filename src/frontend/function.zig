@@ -13,6 +13,7 @@ const source = @import("../source.zig");
 const heap_ssa = @import("heap_ssa.zig");
 const type_lattice = @import("type_lattice.zig");
 const TypeSet = type_lattice.TypeSet;
+const MethodSite = @import("../coverage.zig").MethodSite;
 const dominators = @import("dominators.zig");
 const primitive = @import("../primitive.zig");
 const Value = @import("../value.zig").Value;
@@ -295,6 +296,8 @@ pub const Function = struct {
     /// What the entry guard on `self` says, kept for the ISeq: guards are dropped
     /// before lowering.
     self_types: TypeSet = .bottom,
+    /// See `RISeq.method_site`.
+    method_site: ?*const MethodSite = null,
     /// What `self` is known to be: the type of a call's absent receiver.
     self_guard: TypeSet = .top,
     /// This method's declared keyword-parameter names, sorted by name. Borrowed from

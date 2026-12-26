@@ -17,7 +17,15 @@ const std = @import("std");
 const c = @import("prism_c");
 const prism = @import("prism.zig");
 
-const Node = c.pm_node_t;
+const condition = @import("condition.zig");
+const as = condition.as;
+const opt = condition.opt;
+const nodesOf = condition.nodesOf;
+const hasFlag = condition.hasFlag;
+const isPure = condition.isPure;
+const onlyValue = condition.onlyValue;
+
+const Node = condition.Node;
 
 pub const Lines = struct {
     /// The line each counting statement counts, by Prism `node_id`.
@@ -29,76 +37,13 @@ pub const Lines = struct {
 };
 
 pub fn find(mem: std.mem.Allocator, parser: *const c.pm_parser_t, root: *const Node) error{OutOfMemory}!Lines {
-    var walker: Walker = .{ .mem = mem, .parser = parser, .frozen_strings = asksForFrozenStrings(parser) };
+    var walker: Walker = .{ .mem = mem, .parser = parser, .condition = .init(parser) };
     defer walker.owners.deinit(mem);
     errdefer walker.lines.deinit(mem);
     var last_line: i32 = 0;
     walker.visit(root, false, &last_line);
     if (walker.oom) return error.OutOfMemory;
     return walker.lines;
-}
-
-fn as(comptime T: type, node: *const Node) *const T {
-    return @ptrCast(@alignCast(node));
-}
-
-fn opt(ptr: anytype) ?*const Node {
-    return @ptrCast(@alignCast(ptr));
-}
-
-fn nodesOf(list: *const c.pm_node_list_t) []const *const Node {
-    if (list.size == 0) return &.{};
-    return @ptrCast(list.nodes[0..list.size]);
-}
-
-fn hasFlag(node: *const Node, flag: anytype) bool {
-    return node.flags & @as(c.pm_node_flags_t, @intCast(flag)) != 0;
-}
-
-/// Emits nothing when its value is unused.
-fn isPure(node: *const Node) bool {
-    return switch (node.type) {
-        c.PM_LOCAL_VARIABLE_READ_NODE,
-        c.PM_IT_LOCAL_VARIABLE_READ_NODE,
-        c.PM_INSTANCE_VARIABLE_READ_NODE,
-        c.PM_CLASS_VARIABLE_READ_NODE,
-        c.PM_SELF_NODE,
-        c.PM_NIL_NODE,
-        c.PM_TRUE_NODE,
-        c.PM_FALSE_NODE,
-        c.PM_INTEGER_NODE,
-        c.PM_FLOAT_NODE,
-        c.PM_RATIONAL_NODE,
-        c.PM_IMAGINARY_NODE,
-        c.PM_STRING_NODE,
-        c.PM_SYMBOL_NODE,
-        c.PM_REGULAR_EXPRESSION_NODE,
-        c.PM_SOURCE_FILE_NODE,
-        c.PM_SOURCE_LINE_NODE,
-        c.PM_SOURCE_ENCODING_NODE,
-        c.PM_DEFINED_NODE,
-        => true,
-        c.PM_ARRAY_NODE => for (nodesOf(&as(c.pm_array_node_t, node).elements)) |e| {
-            if (!isPure(e)) break false;
-        } else true,
-        c.PM_PARENTHESES_NODE => if (opt(as(c.pm_parentheses_node_t, node).body)) |body| isPure(body) else true,
-        c.PM_STATEMENTS_NODE => for (nodesOf(&as(c.pm_statements_node_t, node).body)) |s| {
-            if (!isPure(s)) break false;
-        } else true,
-        else => false,
-    };
-}
-
-fn asksForFrozenStrings(parser: *const c.pm_parser_t) bool {
-    var comment = c.pm_parser_magic_comments_first(parser);
-    while (comment) |m| : (comment = c.pm_magic_comment_next(m)) {
-        const key = prism.text(parser, c.pm_magic_comment_key(m));
-        if (key.len != "frozen_string_literal".len) continue;
-        for (key, "frozen_string_literal") |a, b| {
-            if (std.ascii.toLower(a) != b and !(a == '-' and b == '_')) break;
-        } else return std.ascii.eqlIgnoreCase(prism.text(parser, c.pm_magic_comment_value(m)), "true");
-    }
-    return false;
 }
 
 /// `x = x`, which CRuby leaves out.
@@ -109,24 +54,6 @@ fn isSelfAssignment(node: *const Node) bool {
     if (value.type != c.PM_LOCAL_VARIABLE_READ_NODE) return false;
     const read = as(c.pm_local_variable_read_node_t, value);
     return read.name == write.name and read.depth == write.depth;
-}
-
-/// The value of parentheses or a `begin` that does nothing else.
-fn onlyValue(node: *const Node) ?*const Node {
-    switch (node.type) {
-        c.PM_PARENTHESES_NODE => return opt(as(c.pm_parentheses_node_t, node).body),
-        c.PM_BEGIN_NODE => {
-            const n = as(c.pm_begin_node_t, node);
-            if (n.rescue_clause != null or n.else_clause != null or n.ensure_clause != null) return null;
-            return opt(n.statements);
-        },
-        c.PM_STATEMENTS_NODE => {
-            const body = nodesOf(&as(c.pm_statements_node_t, node).body);
-            for (body[0 .. body.len - 1]) |s| if (!isPure(s)) return null;
-            return body[body.len - 1];
-        },
-        else => return null,
-    }
 }
 
 fn isNilValue(node: *const Node) bool {
@@ -144,9 +71,7 @@ const Walker = struct {
     /// Whether this is in a condition that CRuby removes, which counts no lines but those of
     /// the blocks and lambdas in it.
     never_runs: bool = false,
-    /// Whether the file asks for frozen strings, which can then be part of a constant.
-    /// ZRuby freezes them either way, but the counted lines should not depend on that.
-    frozen_strings: bool,
+    condition: condition.Condition,
 
     fn lineOf(self: *Walker, node: *const Node) i32 {
         return prism.lineAt(self.parser, node.location.start);
@@ -267,7 +192,7 @@ const Walker = struct {
 
     /// `exit` is the value that ends a loop, or null for an `if` or `unless`.
     fn visitPredicate(self: *Walker, node: *const Node, exit: ?bool, last_line: *i32) void {
-        if (hasFlag(node, c.PM_NODE_FLAG_NEWLINE) and self.constantTruth(node) == null)
+        if (hasFlag(node, c.PM_NODE_FLAG_NEWLINE) and self.condition.constantTruth(node) == null)
             self.countFirst(node, self.firstOfPredicate(node, node), last_line);
         var loop: Loop = .{};
         self.visitCondition(
@@ -288,10 +213,11 @@ const Walker = struct {
             c.PM_AND_NODE => .{ as(c.pm_and_node_t, node).left, as(c.pm_and_node_t, node).right, false },
             c.PM_OR_NODE => .{ as(c.pm_or_node_t, node).left, as(c.pm_or_node_t, node).right, true },
             else => {
-                const truth = self.constantTruth(node);
-                if (truth == null) self.visit(node, false, last_line);
+                const has_code = self.condition.constantTruth(node) == null;
+                const truth = self.condition.testedTruth(node);
+                if (has_code) self.visit(node, false, last_line);
                 if (loop) |l| if (!l.is_skipped) {
-                    if (truth == null) l.has_code = true;
+                    if (has_code) l.has_code = true;
                     if ((truth != false and exits.if_true) or (truth != true and exits.if_false)) l.has_exit = true;
                 };
                 return;
@@ -307,7 +233,7 @@ const Walker = struct {
         defer if (loop) |l| {
             l.is_skipped = is_skipped;
         };
-        if (self.staticTruth(left) == ends) {
+        if (self.condition.staticTruth(left) == ends) {
             if (loop) |l| l.is_skipped = true;
             if (if (loop) |l| l.has_code and l.has_exit else true) self.never_runs = true;
         }
@@ -318,85 +244,20 @@ const Walker = struct {
     /// it then removes along with the branch. The one for a true predicate comes first.
     fn visitBranches(self: *Walker, node: *const Node, predicate: *const Node, if_true: ?*const Node, if_false: ?*const Node, unused: bool, last_line: *i32) void {
         for ([_]?*const Node{ if_true, if_false }, [_]bool{ true, false }) |branch, truth| {
-            if (!self.jumpsTo(predicate, truth)) continue;
+            if (!self.condition.jumpsTo(predicate, truth)) continue;
             const never_runs = self.never_runs;
             defer self.never_runs = never_runs;
-            if (self.staticTruth(predicate) == !truth) self.never_runs = true;
+            if (self.condition.staticTruth(predicate) == !truth) self.never_runs = true;
             if (branch) |b| {
                 self.visit(b, unused, last_line);
-            } else if (self.constantTruth(predicate) == truth) self.moveMissingValue(node, last_line.*);
+            } else if (self.condition.constantTruth(predicate) == truth) self.moveMissingValue(node, last_line.*);
         }
-    }
-
-    fn jumpsTo(self: *const Walker, predicate: *const Node, truth: bool) bool {
-        const left: *const Node, const right: *const Node, const ends = switch (predicate.type) {
-            c.PM_AND_NODE => .{ as(c.pm_and_node_t, predicate).left, as(c.pm_and_node_t, predicate).right, false },
-            c.PM_OR_NODE => .{ as(c.pm_or_node_t, predicate).left, as(c.pm_or_node_t, predicate).right, true },
-            else => return (self.constantTruth(predicate) orelse return true) == truth,
-        };
-        return self.jumpsTo(right, truth) or (truth == ends and self.jumpsTo(left, truth));
     }
 
     /// CRuby makes the nil for a missing branch on the line that it compiled last.
     fn moveMissingValue(self: *Walker, node: *const Node, line: i32) void {
         const owner = self.owners.get(node) orelse return;
         if (self.lines.by_node.getPtr(owner)) |counted| counted.* = line;
-    }
-
-    /// Which way a predicate that CRuby makes no instructions for goes, or null if it makes some.
-    fn constantTruth(self: *const Walker, node: *const Node) ?bool {
-        return switch (node.type) {
-            c.PM_NIL_NODE => false,
-            // Only tested directly: anywhere else, these make a new object.
-            c.PM_STRING_NODE, c.PM_LAMBDA_NODE => true,
-            c.PM_AND_NODE => {
-                const n = as(c.pm_and_node_t, node);
-                return if (self.constantTruth(n.left) orelse return null) self.constantTruth(n.right) else false;
-            },
-            c.PM_OR_NODE => {
-                const n = as(c.pm_or_node_t, node);
-                return if (self.constantTruth(n.left) orelse return null) true else self.constantTruth(n.right);
-            },
-            else => self.constantValueTruth(node),
-        };
-    }
-
-    /// The same for a predicate that is compiled as a value, as in parentheses. CRuby tests
-    /// `(nil)` when it runs, but not `(false)` or `(1)`.
-    fn constantValueTruth(self: *const Walker, node: *const Node) ?bool {
-        return switch (node.type) {
-            c.PM_FALSE_NODE => false,
-            c.PM_TRUE_NODE,
-            c.PM_INTEGER_NODE,
-            c.PM_FLOAT_NODE,
-            c.PM_RATIONAL_NODE,
-            c.PM_IMAGINARY_NODE,
-            c.PM_SYMBOL_NODE,
-            c.PM_SOURCE_LINE_NODE,
-            c.PM_SOURCE_ENCODING_NODE,
-            => true,
-            c.PM_STRING_NODE => if (self.frozen_strings) true else null,
-            else => self.constantValueTruth(onlyValue(node) orelse return null),
-        };
-    }
-
-    /// Whether a predicate always goes one way, though its left side may still run.
-    fn staticTruth(self: *const Walker, node: *const Node) ?bool {
-        return self.constantTruth(node) orelse switch (node.type) {
-            c.PM_AND_NODE => {
-                const n = as(c.pm_and_node_t, node);
-                const left = self.staticTruth(n.left);
-                const right = self.staticTruth(n.right);
-                return if (left == false or right == false) false else if (left == true) right else null;
-            },
-            c.PM_OR_NODE => {
-                const n = as(c.pm_or_node_t, node);
-                const left = self.staticTruth(n.left);
-                const right = self.staticTruth(n.right);
-                return if (left == true or right == true) true else if (left == false) right else null;
-            },
-            else => null,
-        };
     }
 
     /// Only the values in a pattern are evaluated, so a guard counts through one or not
@@ -475,9 +336,9 @@ const Walker = struct {
         const left: *const Node, const right: *const Node, const skipped = switch (node.type) {
             c.PM_AND_NODE => .{ as(c.pm_and_node_t, node).left, as(c.pm_and_node_t, node).right, true },
             c.PM_OR_NODE => .{ as(c.pm_or_node_t, node).left, as(c.pm_or_node_t, node).right, false },
-            else => return self.firstOf(node, otherwise),
+            else => return self.firstEvaluated(node, condition.isDiscarded(node)) orelse otherwise,
         };
-        const is_skipped = self.constantTruth(left) == skipped or (!skipped and isNilValue(left));
+        const is_skipped = self.condition.constantTruth(left) == skipped or (!skipped and isNilValue(left));
         return self.firstOfPredicate(if (is_skipped) right else left, otherwise);
     }
 
@@ -514,13 +375,13 @@ const Walker = struct {
             },
             c.PM_IF_NODE => {
                 const n = as(c.pm_if_node_t, node);
-                const truth = self.constantTruth(n.predicate) orelse return self.firstOfPredicate(n.predicate, node);
+                const truth = self.condition.constantTruth(n.predicate) orelse return self.firstOfPredicate(n.predicate, node);
                 const branch = if (truth) opt(n.statements) else opt(n.subsequent);
                 return self.firstEvaluated(branch orelse return if (unused) null else node, unused);
             },
             c.PM_UNLESS_NODE => {
                 const n = as(c.pm_unless_node_t, node);
-                const truth = self.constantTruth(n.predicate) orelse return self.firstOfPredicate(n.predicate, node);
+                const truth = self.condition.constantTruth(n.predicate) orelse return self.firstOfPredicate(n.predicate, node);
                 const branch = if (truth) opt(n.else_clause) else opt(n.statements);
                 return self.firstEvaluated(branch orelse return if (unused) null else node, unused);
             },
@@ -535,7 +396,7 @@ const Walker = struct {
             c.PM_AND_NODE => return self.firstOf(as(c.pm_and_node_t, node).left, node),
             c.PM_OR_NODE => {
                 const n = as(c.pm_or_node_t, node);
-                return self.firstOf(if (self.constantTruth(n.left) == false) n.right else n.left, node);
+                return self.firstOf(if (self.condition.constantTruth(n.left) == false) n.right else n.left, node);
             },
             c.PM_RESCUE_MODIFIER_NODE => return self.firstOf(as(c.pm_rescue_modifier_node_t, node).expression, node),
             c.PM_SPLAT_NODE => return self.firstOf(opt(as(c.pm_splat_node_t, node).expression), node),
@@ -643,7 +504,7 @@ const Walker = struct {
     /// Whether CRuby makes `node` when it compiles, not when it runs.
     fn isConstant(self: *const Walker, node: *const Node) bool {
         if (!hasFlag(node, c.PM_NODE_FLAG_STATIC_LITERAL)) return false;
-        if (self.frozen_strings) return true;
+        if (self.condition.frozen_strings) return true;
         return switch (node.type) {
             c.PM_STRING_NODE, c.PM_INTERPOLATED_STRING_NODE => false,
             c.PM_ARRAY_NODE => self.allConstant(&as(c.pm_array_node_t, node).elements),

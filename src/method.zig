@@ -18,6 +18,7 @@ const IdTable = @import("id_table.zig").IdTable;
 
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
+const coverage = @import("coverage.zig");
 const Error = runtime.Error;
 
 /// A method *body*: either a native (Zig) function or a compiled `RISeq`, plus its
@@ -359,6 +360,10 @@ pub const RMethod = struct {
     visibility: Visibility,
     builtin: bool, // whether or not this is a "builtin" method
     lock: Lock = .none,
+    /// An alias of a module's method, which `Coverage` counts as that method.
+    module_alias: bool = false,
+    /// How often this was called, if `Coverage` has counted it. See `Coverage.recordOf`.
+    calls: ?*coverage.Method = null,
 
     pub fn prepareFields(self: *RMethod, rt: *Runtime) Error!void {
         try self.header.prepareSpilledFields(rt);
@@ -398,7 +403,11 @@ pub const RMethod = struct {
     /// because the copy is a fresh user class/module (stdlib `Delegator` calls
     /// `Kernel.dup` and `undef_method`s copied methods on it).
     pub fn clone(self: *const RMethod, rt: *Runtime, new_owner: Value) error{OutOfMemory}!Value {
-        return init(rt, self.def, new_owner, self.name, self.visibility, false);
+        const module_alias = self.module_alias;
+        const copy = try init(rt, self.def, new_owner, self.name, self.visibility, false);
+        copy.cast(RMethod).module_alias = module_alias;
+        try rt.shared.coverage.methodDefined(rt, copy.cast(RMethod));
+        return copy;
     }
 
     pub fn body(self: *const RMethod) *RMethodDef {

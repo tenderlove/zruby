@@ -161,6 +161,7 @@ const Lifter = struct {
         scope.sealed = iseq.sealed;
         scope.lock = iseq.lock;
         scope.is_method = iseq.is_method;
+        scope.method_site = iseq.method_site;
         scope.qualify_owner = iseq.qualify_owner;
         scope.block_level = iseq.block_level;
         try restoreLocals(scope, rt, iseq);

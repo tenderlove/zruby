@@ -2199,7 +2199,7 @@ pub const Runtime = struct {
         ivar_access: struct { kind: RMethodDef.Kind, ivar: SymbolId },
         struct_access: struct { kind: RMethodDef.Kind, index: u32 },
         zsuper,
-        existing: struct { def: Value, lock: Lock = .none },
+        existing: struct { def: Value, lock: Lock = .none, module_alias: bool = false },
     };
 
     /// Build a body and the entry that names it, and install the entry on `class`.
@@ -2253,7 +2253,10 @@ pub const Runtime = struct {
         // change's entry only points at the method above.
         if (cls.get().cast(RClass).final and spec != .zsuper and !self.relaxed) entry.get().cast(RMethod).lock = .final;
 
+        if (spec == .existing) entry.get().cast(RMethod).module_alias = spec.existing.module_alias;
+
         try self.methodTableSet(cls.get(), id, entry.get());
+        try self.shared.coverage.methodDefined(self, entry.get().cast(RMethod));
 
         // A final method can't land above something that already overrides it.
         const made = entry.get().cast(RMethod);
@@ -2690,7 +2693,11 @@ pub const Runtime = struct {
         return self.defineEntry(
             class,
             alias_id,
-            .{ .existing = .{ .def = orig.cast(RMethod).def, .lock = effective } },
+            .{ .existing = .{
+                .def = orig.cast(RMethod).def,
+                .lock = effective,
+                .module_alias = orig.cast(RMethod).module_alias or orig.cast(RMethod).owner.isModule(),
+            } },
             visi orelse orig.cast(RMethod).visibility,
         );
     }
@@ -3500,6 +3507,8 @@ pub const Runtime = struct {
             const cls = scope.holdRef(class);
             const fresh = try RMethod.init(self, old.ptr().def, cls.get(), id, visi, old.ptr().builtin);
             fresh.cast(RMethod).lock = old.ptr().lock;
+            fresh.cast(RMethod).module_alias = old.ptr().module_alias;
+            try self.shared.coverage.methodDefined(self, fresh.cast(RMethod));
             return self.methodTableSet(cls.get(), id, fresh);
         }
         try self.defineEntry(class, id, .zsuper, visi);

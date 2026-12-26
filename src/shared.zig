@@ -159,6 +159,7 @@ pub const Shared = struct {
         self.forEachValueField(ctx, visit);
         self.symbols.forEachRoot(ctx, visit);
         self.sym_fast.forEachRoot(ctx, visit);
+        self.coverage.forEachRoot(ctx, visit);
         self.c_handles.forEachRoot(ctx, visit, if (is_compact_forward) null else self.gc);
     }
 
