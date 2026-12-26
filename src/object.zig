@@ -1623,13 +1623,23 @@ pub fn hashToFixnum(h: u64) Value {
     return Value.fromInt(if (signed > 0) signed & Value.FIXNUM_MAX else signed | Value.FIXNUM_MIN);
 }
 
+/// Seed a combined hash from `word` (Array#hash, Struct#hash, ...), and the C API's
+/// `rb_hash_start`.
+pub fn hashStart(word: u64) u64 {
+    return memHash(std.mem.asBytes(&word));
+}
+
+/// Fold `word` into the combined hash `h`, and the C API's `rb_hash_uint`.
+pub fn hashUint(h: u64, word: u64) u64 {
+    return mix64(h ^ mix64(word));
+}
+
 pub fn builtinHashStart(rt: *Runtime, n: Value) Error!Value {
-    const word = try hashWord(rt, n);
-    return hashToFixnum(memHash(std.mem.asBytes(&word)));
+    return hashToFixnum(hashStart(try hashWord(rt, n)));
 }
 
 pub fn builtinHashUint(rt: *Runtime, h: Value, n: Value) Error!Value {
-    return hashToFixnum(mix64(try hashWord(rt, h) ^ mix64(try hashWord(rt, n))));
+    return hashToFixnum(hashUint(try hashWord(rt, h), try hashWord(rt, n)));
 }
 
 fn hashWord(rt: *Runtime, n: Value) Error!u64 {

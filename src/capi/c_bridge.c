@@ -696,6 +696,10 @@ extern void rb_iv_get(void);
 extern void rb_iv_set(void);
 extern void rb_long2int(void);
 extern void rb_memhash(void);
+extern void rb_hash_start(void);
+extern void rb_hash_uint(void);
+extern void rb_hash_uint32(void);
+extern void rb_hash_end(void);
 extern void rb_obj_dup(void);
 extern void rb_out_of_int(void);
 extern void rb_path2class(void);
@@ -1355,6 +1359,10 @@ __attribute__((used)) void * const zruby_keep_symbols[] = {
     (void *)rb_iv_set,
     (void *)rb_long2int,
     (void *)rb_memhash,
+    (void *)rb_hash_start,
+    (void *)rb_hash_uint,
+    (void *)rb_hash_uint32,
+    (void *)rb_hash_end,
     (void *)rb_obj_dup,
     (void *)rb_out_of_int,
     (void *)rb_path2class,
