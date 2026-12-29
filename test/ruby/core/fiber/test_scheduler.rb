@@ -1,5 +1,6 @@
 require_relative "../../helper"
 require "socket"
+require "stringio"
 require "tempfile"
 
 # A small scheduler: one thread, `IO.select` and a list of what's ready.
@@ -491,6 +492,82 @@ class TestFiberScheduler < ZRuby::TestCase
       Fiber.schedule { writer.syswrite("x") rescue errors << $!.class }
     end
     assert_equal [Errno::EBADF, Errno::EINVAL], errors
+  end
+
+  # Ruby 4.1 leaves it to the scheduler what to make of that.
+  def test_a_timeout_that_is_not_a_number
+    results = []
+    scheduled do
+      Fiber.schedule { results << Queue.new.pop(timeout: Float::NAN) }
+      Fiber.schedule { results << SizedQueue.new(1).push(1).push(2, timeout: Float::NAN) }
+    end
+    assert_equal [nil, nil], results
+  end
+
+  class ThreadWithFinish < Thread
+    def finish = raise("not for you")
+  end
+
+  def test_joining_a_thread_whose_class_has_a_finish_method
+    value = nil
+    scheduled do
+      thread = ThreadWithFinish.new { sleep 0.001; 5 }
+      Fiber.schedule { value = thread.value }
+    end
+    assert_equal 5, value
+  end
+
+  # The thread that ends is the one that calls `unblock`, so the error is its own.
+  def test_an_error_when_a_thread_wakes_its_joining_fiber
+    failing = Class.new(EventLoop) do
+      def unblock(*) = raise("cannot unblock")
+      # The fiber stays blocked, so running to the end would take forever.
+      def scheduler_close = nil
+    end
+    ending = nil
+    waiting = Queue.new
+    stderr, $stderr = $stderr, StringIO.new
+    ending = Thread.new { waiting.pop }
+    joining = Thread.new do
+      Fiber.set_scheduler(failing.new)
+      Fiber.schedule { ending.join }
+      waiting << 1
+      sleep
+    end
+    error = assert_raise(RuntimeError) { ending.value }
+    assert_equal "cannot unblock", error.message
+    assert_match(/terminated with exception.*cannot unblock/m, $stderr.string)
+    joining.report_on_exception = false
+    joining.kill
+  ensure
+    $stderr = stderr
+  end
+
+  def test_an_integer_as_the_host
+    with_resolver = Class.new(EventLoop) { def address_resolve(name) = raise("not a name") }
+    addresses = nil
+    scheduled(with_resolver) do
+      Fiber.schedule { addresses = Addrinfo.getaddrinfo(0x7f000001, 80, nil, :STREAM).map(&:ip_address) }
+    end
+    assert_equal ["127.0.0.1"], addresses
+  end
+
+  def test_closing_an_io_whose_hook_fails
+    failing = Class.new(EventLoop) { def io_close(fd) = raise("hook") }
+    message = closed = nil
+    scheduled(failing) do
+      Fiber.schedule do
+        reader, writer = IO.pipe
+        begin
+          reader.close
+        rescue RuntimeError => e
+          message = e.message
+        end
+        closed = reader.closed?
+        writer.close rescue nil
+      end
+    end
+    assert_equal ["hook", true], [message, closed]
   end
 
   def test_a_forked_child_has_no_scheduler

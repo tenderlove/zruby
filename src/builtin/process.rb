@@ -360,8 +360,9 @@ module Process
   def self.waitall
     result = []
     begin
-      while true
-        result << wait2
+      # Nil is what a fiber scheduler can say, and then there is nothing to go on for.
+      while (waited = wait2)
+        result << waited
       end
     rescue Errno::ECHILD
     end

@@ -496,7 +496,7 @@ class Thread
   # The last thing a thread does: its joining fibers can go on.
   # @frozen
   #: () -> void
-  def finish
+  def __finish
     waiting = Primitive.rb_thread_joining(self, false)
     Primitive.send(Fiber, :unblock, self, waiting, nil) unless waiting.nil?
   end

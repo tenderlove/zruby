@@ -643,7 +643,7 @@ pub export fn rb_fl_unset_raw(c_obj: usize, flags: usize) callconv(.c) void {
     const shifted = flags >> 12;
     switch (hdr.bits.layout) {
         .data => hdr.bits.payload.data.user_flags &= ~@as(u15, @truncate(shifted)),
-        .string => hdr.bits.payload.string.user_flags &= ~@as(u4, @truncate(shifted)),
+        .string => hdr.bits.payload.string.user_flags &= ~@as(u5, @truncate(shifted)),
         else => {},
     }
 }

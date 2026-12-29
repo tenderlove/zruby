@@ -1365,15 +1365,19 @@ class IO
     __interrupt_scheduled(scheduled) unless scheduled.nil? || scheduled.empty?
     scheduler = Fiber.current_scheduler
     closed_by_hook = false
-    if !scheduler.nil? && !closed? && Primitive.rb_respond_to(scheduler, :io_close)
-      begin
-        Primitive.rb_builtin_io_flush(self)
-      ensure
-        closed_by_hook = scheduler.io_close(fileno) ? true : false
+    begin
+      if !scheduler.nil? && !closed? && Primitive.rb_respond_to(scheduler, :io_close)
+        begin
+          Primitive.rb_builtin_io_flush(self)
+        ensure
+          closed_by_hook = scheduler.io_close(fileno) ? true : false
+        end
       end
+    ensure
+      # Even if the flush or the hook raises.
+      res = Primitive.rb_builtin_io_close(self, closed_by_hook)
+      $? = Process::Status.new(res[0], res[1]) if res
     end
-    res = Primitive.rb_builtin_io_close(self, closed_by_hook)
-    $? = Process::Status.new(res[0], res[1]) if res
     nil
   end
 

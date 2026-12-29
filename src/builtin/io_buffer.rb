@@ -31,7 +31,7 @@ class IO
 
     LITTLE_ENDIAN = 4
     BIG_ENDIAN = 8
-    HOST_ENDIAN = LITTLE_ENDIAN
+    HOST_ENDIAN = [1].pack("S") == [1].pack("v") ? LITTLE_ENDIAN : BIG_ENDIAN
     NETWORK_ENDIAN = BIG_ENDIAN
 
     # @frozen

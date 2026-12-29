@@ -555,7 +555,7 @@ pub const ObjectHeader = extern struct {
         layout: Layout,
         /// Bit 0 `hash_from_address`, bit 1 `has_hash_field` (see `identityHash`), bit 2
         /// `shareable_flag`, bit 3 `fstring_flag`, bit 4 `has_finalizer_flag`, bit 5
-        /// `exact_builtin_flag`, bit 6 `shared_buffer_flag`.
+        /// `exact_builtin_flag`, bit 6 `shared_buffer_flag`, bit 7 `locked_flag`.
         flags: u8 = 0,
         payload: Payload = .{ .raw = 0 },
         shape: ShapeWord = .{ .id = .root, .layout = .none },
@@ -569,7 +569,7 @@ pub const ObjectHeader = extern struct {
 
     pub const Payload = bitpack union {
         raw: u16,
-        string: bitpack struct(u16) { encoding: encoding.Enc, coderange: CodeRange = .unknown, evacuated: u1 = 0, locked: bool = false, user_flags: u4 = 0 },
+        string: bitpack struct(u16) { encoding: encoding.Enc, coderange: CodeRange = .unknown, evacuated: u1 = 0, user_flags: u5 = 0 },
         fields: bitpack struct(u16) { cap: u8, _rest: u8 = 0 },
         /// `enc` is what the compiled pattern was built for, which `prepare` can
         /// change; the source string keeps the literal's own encoding.
@@ -1738,6 +1738,21 @@ pub fn setSharedBuffer(v: Value, shared: bool) void {
         _ = @atomicRmw(u8, flagsByte(v), .Or, shared_buffer_flag, .monotonic);
     } else {
         _ = @atomicRmw(u8, flagsByte(v), .And, ~shared_buffer_flag, .monotonic);
+    }
+}
+
+/// A String that nothing may modify for now. See `RString.lock`.
+const locked_flag: u8 = 1 << 7;
+
+pub fn isLocked(v: Value) bool {
+    return @atomicLoad(u8, flagsByte(v), .monotonic) & locked_flag != 0;
+}
+
+pub fn setLocked(v: Value, locked: bool) void {
+    if (locked) {
+        _ = @atomicRmw(u8, flagsByte(v), .Or, locked_flag, .monotonic);
+    } else {
+        _ = @atomicRmw(u8, flagsByte(v), .And, ~locked_flag, .monotonic);
     }
 }
 

@@ -1670,7 +1670,8 @@ class Socket < BasicSocket
   def self.resolve recv, host, service, family, socktype, protocol, flags, strict
     scheduler = Fiber.current_scheduler
     numeric = Socket::AI_NUMERICHOST
-    if scheduler.nil? || host.nil? || host.empty? || (flags || 0) & numeric != 0 || !Primitive.rb_respond_to(scheduler, :address_resolve)
+    host = Primitive.coerce_to(host, :str) unless scheduler.nil? || host.nil? || Integer === host
+    if scheduler.nil? || host.nil? || Integer === host || host.empty? || (flags || 0) & numeric != 0 || !Primitive.rb_respond_to(scheduler, :address_resolve)
       return Primitive.rb_socket_getaddrinfo(recv, host, service, family, socktype, protocol, flags, strict)
     end
     flags = (flags || 0) | numeric

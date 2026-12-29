@@ -29,7 +29,7 @@ pub const RString = extern struct {
     /// Raises unless the string can be changed now. Every change to its bytes asks first.
     pub fn checkModify(rt: *Runtime, v: Value) Error!void {
         if (v.isFrozen()) return rt.raiseFrozen(v);
-        if (v.cast(RString).header.bits.payload.string.locked) {
+        if (object.isLocked(v)) {
             return rt.raiseWith(rt.eRuntimeError, "can't modify string; temporarily locked");
         }
     }
@@ -47,15 +47,13 @@ pub const RString = extern struct {
 
     /// `rb_str_locktmp`: nothing can change the string until `unlock`.
     pub fn lock(rt: *Runtime, v: Value) Error!void {
-        const bits = &v.cast(RString).header.bits.payload.string;
-        if (bits.locked) return rt.raiseWith(rt.eRuntimeError, "temporal locking already locked string");
-        bits.locked = true;
+        if (object.isLocked(v)) return rt.raiseWith(rt.eRuntimeError, "temporal locking already locked string");
+        object.setLocked(v, true);
     }
 
     pub fn unlock(rt: *Runtime, v: Value) Error!void {
-        const bits = &v.cast(RString).header.bits.payload.string;
-        if (!bits.locked) return rt.raiseWith(rt.eRuntimeError, "temporal unlocking already unlocked string");
-        bits.locked = false;
+        if (!object.isLocked(v)) return rt.raiseWith(rt.eRuntimeError, "temporal unlocking already unlocked string");
+        object.setLocked(v, false);
     }
 
     /// The out-of-line byte buffer of an evacuated string: an ordinary embedded

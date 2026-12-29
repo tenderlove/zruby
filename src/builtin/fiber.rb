@@ -230,6 +230,7 @@ class Fiber
   #: (untyped, untyped, Hash, Numeric?) { () -> bool } -> bool
   def self.block_on scheduler, blocker, waiting, timeout
     fiber = Fiber.current
+    timeout = 0 if Float === timeout && timeout.nan?
     limit = timeout.nil? ? nil : Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout
     done = false
     begin

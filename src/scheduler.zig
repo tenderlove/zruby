@@ -602,6 +602,16 @@ pub const Scheduler = struct {
         self.yieldToSched();
     }
 
+    /// What `report_on_exception` and `abort_on_exception` ask for when a thread ends with an error.
+    fn reportEscaped(rt: *Runtime, ts: *ThreadState) void {
+        const escaped = ts.rthread.cast(RThread).escaped orelse return;
+        if (escaped != error.RubyException) return;
+        const exc = ts.rthread.cast(RThread).exception;
+        if (rt.unwrapFatal(exc) != exc) return;
+        const id = rt.intern("handle_unhandled_exception") catch return;
+        _ = rt.dispatch(id, ts.rthread, &.{exc}) catch {};
+    }
+
     /// The entry a spawned thread's coroutine starts at: run its block, record the
     /// outcome, wake any joiners, and hand control back to the scheduler for good.
     fn threadEntry(_: *coroutine.Context, self_ctx: *coroutine.Context) callconv(.c) noreturn {
@@ -637,21 +647,15 @@ pub const Scheduler = struct {
                 }
             } else |_| {}
         }
-        if (ts != sched.main) if (ts.rthread.cast(RThread).escaped) |esc| if (esc == error.RubyException) {
-            if (rt.intern("handle_unhandled_exception")) |id| {
-                const exc = ts.rthread.cast(RThread).exception;
-                if (rt.unwrapFatal(exc) == exc) {
-                    _ = rt.dispatch(id, ts.rthread, &.{exc}) catch {};
-                }
-            } else |_| {}
-        };
-        if (rt.intern("finish")) |id| {
+        if (ts != sched.main) reportEscaped(rt, ts);
+        if (rt.intern("__finish")) |id| {
             _ = rt.dispatch(id, ts.rthread, &.{}) catch |e| {
                 // Its joining threads get to see that a scheduler couldn't be told.
                 ts.rthread.cast(RThread).escaped = e;
                 if (e == error.RubyException) {
                     rt.heap.writeRef(ts.rthread, &ts.rthread.cast(RThread).exception, rt.ec().errinfo);
                 }
+                if (ts != sched.main) reportEscaped(rt, ts);
             };
         } else |_| {}
         ts.uninterruptible = was_uninterruptible;
