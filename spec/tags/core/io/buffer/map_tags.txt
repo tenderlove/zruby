@@ -1,2 +1,0 @@
-fails(IO.popen child goes on after its block):IO::Buffer.map is shareable across processes
-fails(IO.popen child goes on after its block):IO::Buffer.map with flags argument when PRIVATE is specified is not shared across processes
