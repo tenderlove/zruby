@@ -414,6 +414,7 @@ pub const REncoding = struct {
         if (recv.isFrozen()) {
             return rt.raiseFrozen(recv);
         }
+        try RString.checkModify(rt, recv);
         const scope = rt.newScope();
         defer scope.release();
         const held = scope.holdRef(recv);

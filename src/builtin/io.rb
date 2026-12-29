@@ -62,18 +62,27 @@ class IO
   # @frozen
   #: (?Array[untyped]?, ?Array[untyped]?, ?Array[untyped]?, ?(Integer | Float | nil)) -> [Array[IO], Array[IO], Array[IO]]?
   def self.select reads, writes = nil, excepts = nil, timeout = nil
+    scheduler = Fiber.current_scheduler
+    if !scheduler.nil? && Primitive.rb_respond_to(scheduler, :io_select)
+      return scheduler.io_select(reads, writes, excepts, timeout)
+    end
     Primitive.rb_builtin_io_select(reads, writes, excepts, timeout)
   end
 
   # @frozen
   #: (?(Integer | Float | nil)) -> (IO | bool | nil)
   def wait_readable timeout = nil
+    unless Fiber.current_scheduler.nil?
+      return true if __read_pending?
+      return __scheduled_wait(READABLE, timeout) ? self : nil
+    end
     Primitive.rb_builtin_io_wait(self, false, timeout)
   end
 
   # @frozen
   #: (?(Integer | Float | nil)) -> IO?
   def wait_writable timeout = nil
+    return __scheduled_wait(WRITABLE, timeout) ? self : nil unless Fiber.current_scheduler.nil?
     Primitive.rb_builtin_io_wait(self, true, timeout)
   end
 
@@ -81,6 +90,7 @@ class IO
   #: (?(Integer | Float | nil)) -> (IO | bool | nil)
   def wait_priority timeout = nil
     return true if __read_pending?
+    return __scheduled_wait(PRIORITY, timeout) ? self : nil unless Fiber.current_scheduler.nil?
     ready = IO.select(nil, nil, [self], timeout)
     return nil if ready.nil?
     ready[2].empty? ? false : self
@@ -354,6 +364,11 @@ class IO
       return_io = true
     end
     return(return_io ? true : READABLE) if events & READABLE != 0 && __read_pending?
+    unless Fiber.current_scheduler.nil?
+      ready = __scheduled_wait(events, timeout)
+      return nil unless ready
+      return(return_io ? self : ready)
+    end
     ready = IO.select(
       events & READABLE == 0 ? nil : [self],
       events & WRITABLE == 0 ? nil : [self],
@@ -364,6 +379,81 @@ class IO
     mask = (ready[0].empty? ? 0 : READABLE) | (ready[1].empty? ? 0 : WRITABLE) | (ready[2].empty? ? 0 : PRIORITY)
     return false if mask & events == 0
     return_io ? self : mask
+  end
+
+  # Runs the block, which calls a hook of the fiber scheduler that waits for this IO.
+  # Closing the IO meanwhile raises an IOError in the fiber.
+  # @frozen
+  #: (untyped) { () -> untyped } -> untyped
+  def __scheduled scheduler
+    waiting = Primitive.rb_getiv(self, :__scheduled__)
+    if waiting.nil?
+      waiting = {}.compare_by_identity
+      Primitive.rb_setiv(self, :__scheduled__, waiting)
+    end
+    target = Fiber.__send__(:const_get, :InterruptTarget).new(Fiber.current)
+    waiting[target] = scheduler
+    begin
+      yield
+    ensure
+      waiting.delete(target)
+      Primitive.send(target, :invalidate)
+    end
+  end
+
+  # @frozen
+  #: (Hash) -> void
+  def __interrupt_scheduled waiting
+    error = IOError.new("stream closed in another thread")
+    until waiting.empty?
+      target, scheduler = waiting.shift
+      Primitive.send(target, :interrupt, error)
+      Thread.handle_interrupt(Exception => :never) { scheduler.fiber_interrupt(target, error) }
+    end
+  end
+
+  # Has the current fiber scheduler wait for `events`. What it returns: the events that
+  # came, or something false after `timeout`.
+  # @frozen
+  #: (Integer, untyped) -> untyped
+  def __scheduled_wait events, timeout
+    scheduler = Fiber.current_scheduler
+    raise IOError, "closed stream" if closed?
+    ready = __scheduled(scheduler) { scheduler.io_wait(self, events, timeout) }
+    raise IOError, "stream closed in another thread" if closed?
+    ready
+  end
+
+  # Reads through the current fiber scheduler: a String, empty at the end of the file, or
+  # a negative errno, or nil when the scheduler leaves reading to us.
+  # @frozen
+  #: (Integer, Integer?) -> (String | Integer | nil)
+  def __scheduled_read length, from
+    scheduler = Fiber.current_scheduler
+    return nil unless Primitive.rb_respond_to(scheduler, from.nil? ? :io_read : :io_pread)
+    Primitive.send(IO::Buffer, :with_memory, length) do |buffer|
+      count = __scheduled(scheduler) do
+        from.nil? ? scheduler.io_read(self, buffer, 0, length) : scheduler.io_pread(self, buffer, from, 0, length)
+      end
+      count = Primitive.coerce_to(count, :long)
+      count < 0 ? count : buffer.get_string(0, count)
+    end
+  end
+
+  # Writes through the current fiber scheduler: how many bytes, or a negative errno, or nil
+  # when the scheduler leaves writing to us.
+  # @frozen
+  #: (String, Integer?) -> Integer?
+  def __scheduled_write string, from
+    scheduler = Fiber.current_scheduler
+    return nil unless Primitive.rb_respond_to(scheduler, from.nil? ? :io_write : :io_pwrite)
+    Primitive.send(IO::Buffer, :with_string, string) do |buffer|
+      count = __scheduled(scheduler) do
+        length = string.bytesize
+        from.nil? ? scheduler.io_write(self, buffer, 0, length) : scheduler.io_pwrite(self, buffer, from, 0, length)
+      end
+      Primitive.coerce_to(count, :long)
+    end
   end
 
   # The wait primitive returns true, rather than the IO, only for buffered input.
@@ -1271,7 +1361,18 @@ class IO
   # @frozen
   #: () -> nil
   def close
-    res = Primitive.rb_builtin_io_close(self)
+    scheduled = Primitive.rb_getiv(self, :__scheduled__)
+    __interrupt_scheduled(scheduled) unless scheduled.nil? || scheduled.empty?
+    scheduler = Fiber.current_scheduler
+    closed_by_hook = false
+    if !scheduler.nil? && !closed? && Primitive.rb_respond_to(scheduler, :io_close)
+      begin
+        Primitive.rb_builtin_io_flush(self)
+      ensure
+        closed_by_hook = scheduler.io_close(fileno) ? true : false
+      end
+    end
+    res = Primitive.rb_builtin_io_close(self, closed_by_hook)
     $? = Process::Status.new(res[0], res[1]) if res
     nil
   end

@@ -185,22 +185,157 @@ class Fiber
     Fiber.current.blocking? ? nil : scheduler
   end
 
+  # Replacing a scheduler closes it, which runs its fibers to the end. A thread that
+  # ends does the same.
   # @frozen
   #: (untyped) -> untyped
   def self.set_scheduler scheduler
-    prev = Primitive.rb_getiv(Thread.current, :__fiber_scheduler__)
-    if scheduler.nil?
-      Primitive.rb_setiv(Thread.current, :__fiber_scheduler__, nil)
-      prev.close if !prev.nil? && prev.respond_to?(:close)
-      return nil
+    unless scheduler.nil?
+      [:block, :unblock, :kernel_sleep, :io_wait, :fiber_interrupt].each do |m|
+        ::Kernel.raise ArgumentError, "Scheduler must implement ##{m}" unless Primitive.rb_respond_to(scheduler, m)
+      end
     end
-    [:block, :unblock, :kernel_sleep, :io_wait].each do |m|
-      ::Kernel.raise ArgumentError, "Scheduler must implement ##{m}" unless scheduler.respond_to?(m)
+    thread = Thread.current
+    old = Primitive.rb_getiv(thread, :__fiber_scheduler__)
+    unless old.nil?
+      begin
+        if Primitive.rb_respond_to(old, :scheduler_close)
+          old.scheduler_close
+        elsif Primitive.rb_respond_to(old, :close)
+          old.close
+        end
+      ensure
+        Primitive.rb_setiv(thread, :__fiber_scheduler__, nil)
+        Primitive.rb_fiber_scheduled(false)
+      end
     end
-    ::Kernel.raise ArgumentError, "Scheduler already set" unless prev.nil?
-    Primitive.rb_setiv(Thread.current, :__fiber_scheduler__, scheduler)
+    Primitive.rb_setiv(thread, :__fiber_scheduler__, scheduler)
+    Primitive.rb_fiber_scheduled(!scheduler.nil?)
     scheduler
   end
+
+  # Runs the block in a new non-blocking fiber made by the scheduler.
+  # @frozen
+  #: (*untyped, **untyped) ?{ (*untyped) -> untyped } -> untyped
+  def self.schedule(...)
+    current = scheduler
+    ::Kernel.raise RuntimeError, "No scheduler is available!" if current.nil?
+    current.fiber(...)
+  end
+
+  # Has `scheduler` run other fibers until the block returns true. False when `timeout`
+  # seconds pass first. `waiting` holds the fibers that wait for `blocker`, each with its
+  # scheduler, for `unblock` to find.
+  # @frozen
+  #: (untyped, untyped, Hash, Numeric?) { () -> bool } -> bool
+  def self.block_on scheduler, blocker, waiting, timeout
+    fiber = Fiber.current
+    limit = timeout.nil? ? nil : Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout
+    done = false
+    begin
+      loop do
+        # Before the check, so what makes it true from here on finds this fiber.
+        waiting[fiber] = scheduler
+        break if yield
+        unless limit.nil?
+          timeout = limit - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          if timeout <= 0
+            done = true
+            return false
+          end
+        end
+        scheduler.block(blocker, timeout)
+      end
+      done = true
+    ensure
+      # Woken, but not there to use it.
+      unblock(blocker, waiting, 1) if waiting.delete(fiber).nil? && !done
+    end
+  end
+
+  # Makes up to `count` fibers of `waiting` runnable, or all of them when it's nil.
+  # @frozen
+  #: (untyped, Hash?, Integer?) -> void
+  def self.unblock blocker, waiting, count
+    return if waiting.nil? || waiting.empty?
+    count = waiting.size if count.nil?
+    # An interrupt in the middle of `unblock` could leave the fiber blocked for good.
+    Thread.handle_interrupt(Exception => :never) do
+      while count > 0 && !waiting.empty?
+        fiber, scheduler = waiting.shift
+        scheduler.unblock(blocker, fiber)
+        count -= 1
+      end
+    end
+  end
+
+  # What ends the main program does for its scheduler: an error is only reported.
+  # @frozen
+  #: () -> void
+  def self.finish_scheduler
+    set_scheduler(nil)
+  rescue Exception => e
+    $stderr.write(e.full_message)
+  end
+
+  # In a forked child, where the scheduler's other fibers don't exist any more. The one
+  # that called `fork` goes on, and blocks like any other.
+  # @frozen
+  #: () -> void
+  def self.forget_scheduler
+    Primitive.rb_setiv(Thread.current, :__fiber_scheduler__, nil)
+    Primitive.rb_fiber_scheduled(false)
+    fiber = Fiber.current
+    Primitive.send(fiber, :blocking_depth=, 1) unless fiber.blocking?
+  end
+
+  private_class_method :block_on, :unblock, :finish_scheduler, :forget_scheduler
+
+  # Stands for a fiber that waits for an IO which is being closed, and is no longer good
+  # for anything once that wait is over.
+  class InterruptTarget
+    # @frozen
+    #: (Fiber?) -> void
+    def initialize fiber
+      @fiber = fiber
+      @exception = nil
+    end
+
+    # @frozen
+    #: () -> bool
+    def alive?
+      fiber = @fiber
+      !fiber.nil? && fiber.alive?
+    end
+
+    # @frozen
+    #: (*untyped) -> untyped
+    def raise *args
+      @fiber&.raise(*args)
+    end
+
+    # @frozen
+    #: () -> untyped
+    def transfer
+      @fiber.raise(@exception) if alive?
+    end
+
+    private
+
+    # @frozen
+    #: (Exception?) -> void
+    def interrupt exception
+      @exception = exception
+    end
+
+    # @frozen
+    #: () -> void
+    def invalidate
+      @fiber = nil
+      @exception = nil
+    end
+  end
+  private_constant :InterruptTarget
 
   # @frozen
   #: () -> String

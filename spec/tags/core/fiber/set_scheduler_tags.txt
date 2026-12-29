@@ -1,2 +1,3 @@
-fails:Fiber.scheduler returns the scheduler after setting it
-fails:Fiber.scheduler can remove the scheduler
+fails(before-ruby-4.1):Fiber.scheduler returns the scheduler after setting it
+fails(before-ruby-4.1):Fiber.scheduler can remove the scheduler
+fails(before-ruby-4.1):Fiber.scheduler can set and get the scheduler

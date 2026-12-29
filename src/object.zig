@@ -569,7 +569,7 @@ pub const ObjectHeader = extern struct {
 
     pub const Payload = bitpack union {
         raw: u16,
-        string: bitpack struct(u16) { encoding: encoding.Enc, coderange: CodeRange = .unknown, evacuated: u1 = 0, user_flags: u5 = 0 },
+        string: bitpack struct(u16) { encoding: encoding.Enc, coderange: CodeRange = .unknown, evacuated: u1 = 0, locked: bool = false, user_flags: u4 = 0 },
         fields: bitpack struct(u16) { cap: u8, _rest: u8 = 0 },
         /// `enc` is what the compiled pattern was built for, which `prepare` can
         /// change; the source string keeps the literal's own encoding.
@@ -2096,6 +2096,7 @@ fn forEachReferenceEx(
             if (th.fields.isHeapObject()) visit(ctx, &th.fields);
             if (th.result.isHeapObject()) visit(ctx, &th.result);
             if (th.exception.isHeapObject()) visit(ctx, &th.exception);
+            if (th.joining.isHeapObject()) visit(ctx, &th.joining);
             if (th.root_fiber.isHeapObject()) visit(ctx, &th.root_fiber);
         },
         .fiber => RFiber.forEachReference(v, ctx, visit, barrier_only),

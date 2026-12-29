@@ -315,7 +315,7 @@ pub fn builtinIoEofP(rt: *Runtime, recv: Value) Error!Value {
             .INTR => try rt.checkInterruptsBlocking(),
             .AGAIN => try parkIo(rt, rio, .read, "IO wait failed"),
             .NOTSOCK => {
-                if (isBlockingFd(rio.fd)) {
+                if (isIndirect(rt, rio.fd)) {
                     const rn = (try readFdBlocking(rt, io_h, &b)) orelse continue;
                     if (rn == 0) return Value.qtrue;
                     try pushPushbackByte(rt, io_h, b[0]);
@@ -440,14 +440,14 @@ pub fn builtinIoWrite(rt: *Runtime, recv: Value, str: Value) Error!Value {
         const bytes = str_h.ptr().slice();
         if (off >= bytes.len) break;
 
-        if (rio.regular or isBlockingFd(rio.fd)) {
+        if (rio.regular or isIndirect(rt, rio.fd)) {
             var scratch: [65536]u8 = undefined;
             const chunk_len = @min(bytes.len - off, scratch.len);
             @memcpy(scratch[0..chunk_len], bytes[off..][0..chunk_len]);
             const n = if (!rio.regular)
                 (try writeFdBlocking(rt, io_h, scratch[0..chunk_len])) orelse continue
             else
-                try writeBlocking(rt, rio.fd, scratch[0..chunk_len]);
+                try writeRegular(rt, io_h, scratch[0..chunk_len]);
             off += n;
             continue;
         }
@@ -639,10 +639,10 @@ pub fn builtinIoCopyStream(rt: *Runtime, _: Value, src_val: Value, dst_val: Valu
 
         var n: usize = 0;
         if (src.regular) {
-            n = try preadBlocking(rt, src.fd, buf[0..want], src_off);
+            n = if (src_off) |off| try preadBlocking(rt, src.fd, buf[0..want], off) else try readRegular(rt, src_h, buf[0..want]);
             if (n == 0) break;
             if (src_off) |*off| off.* += @intCast(n);
-        } else if (isBlockingFd(src.fd)) {
+        } else if (isIndirect(rt, src.fd)) {
             n = (try readFdBlocking(rt, src_h, buf[0..want])) orelse continue;
             if (n == 0) break;
         } else {
@@ -667,8 +667,8 @@ pub fn builtinIoCopyStream(rt: *Runtime, _: Value, src_val: Value, dst_val: Valu
             const dst = dst_h.ptr();
             if (dst.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
             if (dst.regular) {
-                written += try writeBlocking(rt, dst.fd, buf[written..n]);
-            } else if (isBlockingFd(dst.fd)) {
+                written += try writeRegular(rt, dst_h, buf[written..n]);
+            } else if (isIndirect(rt, dst.fd)) {
                 written += (try writeFdBlocking(rt, dst_h, buf[written..n])) orelse continue;
             } else {
                 const wrote = writeOnce(dst.fd, buf[written..n]) catch
@@ -774,12 +774,12 @@ pub fn builtinIoRead(rt: *Runtime, recv: Value, len_arg: Value, outbuf_arg: Valu
         }
 
         if (rio.regular) {
-            const n = try readBlocking(rt, rio.fd, buf[len..cap]);
+            const n = try readRegular(rt, io_h, buf[len..cap]);
             if (n == 0) break;
             len += n;
             continue;
         }
-        if (isBlockingFd(rio.fd)) {
+        if (isIndirect(rt, rio.fd)) {
             waited = true;
             const n = (try readFdBlocking(rt, io_h, buf[len..cap])) orelse continue;
             if (n == 0) break;
@@ -859,7 +859,7 @@ pub fn builtinIoGets(rt: *Runtime, recv: Value, sep_val: Value, limit_val: Value
     const onig_enc = if (ext_idx == .utf_8) encoding.onig.encodingFor(.utf_8) else null;
     var char_pos: usize = 0;
 
-    var fd_blocking = !io_h.ptr().regular and isBlockingFd(io_h.ptr().fd);
+    var fd_blocking = !io_h.ptr().regular and isIndirect(rt, io_h.ptr().fd);
     while (true) {
         if (limit) |lim| if (buf.items.len >= lim) {
             if (onig_enc == null or buf.items.len >= lim + 16) break;
@@ -885,7 +885,7 @@ pub fn builtinIoGets(rt: *Runtime, recv: Value, sep_val: Value, limit_val: Value
             byte[0] = b;
             break :blk 1;
         } else if (rio.regular) blk: {
-            break :blk try readBlocking(rt, rio.fd, &byte);
+            break :blk try readRegular(rt, io_h, &byte);
         } else if (fd_blocking) blk: {
             const r = try readFdBlocking(rt, io_h, &byte);
             if (r == null) fd_blocking = false;
@@ -917,7 +917,7 @@ pub fn builtinIoGets(rt: *Runtime, recv: Value, sep_val: Value, limit_val: Value
             try parkIo(rt, io_h.ptr(), .read, "IO read failed");
             try rt.checkInterruptsBlocking();
             // Another thread may have run `nonblock=` while this one was parked.
-            fd_blocking = !io_h.ptr().regular and isBlockingFd(io_h.ptr().fd);
+            fd_blocking = !io_h.ptr().regular and isIndirect(rt, io_h.ptr().fd);
         }
     }
     if (buf.items.len == 0) return Value.qnil;
@@ -1011,7 +1011,7 @@ pub fn builtinIoReadNonblock(rt: *Runtime, recv: Value, len_arg: Value, outbuf_a
             }
             if (pb_count < maxlen) {
                 if (cur_io.regular) {
-                    pb_count += readBlocking(rt, cur_io.fd, buf[pb_count..maxlen]) catch 0;
+                    pb_count += readRegular(rt, io_h, buf[pb_count..maxlen]) catch 0;
                 } else if (!isBlockingFd(cur_io.fd)) {
                     const n = std.c.read(cur_io.fd, buf[pb_count..].ptr, maxlen - pb_count);
                     if (n > 0) pb_count += @intCast(n);
@@ -1021,9 +1021,9 @@ pub fn builtinIoReadNonblock(rt: *Runtime, recv: Value, len_arg: Value, outbuf_a
             if (out_h) |oh| return writeOutbuf(rt, oh, slice);
             return rt.newStringIn(slice, .ascii_8bit);
         }
-        if (blocking and (cur_io.regular or isBlockingFd(cur_io.fd))) {
+        if (blocking and (cur_io.regular or isIndirect(rt, cur_io.fd))) {
             const got: usize = if (cur_io.regular)
-                try readBlocking(rt, cur_io.fd, buf)
+                try readRegular(rt, io_h, buf)
             else
                 (readFdBlocking(rt, io_h, buf) catch |err| {
                     if (out_h) |oh| try RString.setLen(rt, oh.get(), 0);
@@ -1159,11 +1159,11 @@ pub fn builtinIoWriteNonblock(rt: *Runtime, recv: Value, str: Value, exception_a
         if (cur_io.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
         if (!cur_io.writable) return rt.raiseWith(rt.eIOError, "not opened for writing");
         const bytes = str_h.ptr().slice();
-        if (blocking and (cur_io.regular or isBlockingFd(cur_io.fd))) {
+        if (blocking and (cur_io.regular or isIndirect(rt, cur_io.fd))) {
             const wrote = if (!cur_io.regular)
                 (try writeFdBlocking(rt, io_h, bytes)) orelse continue
             else
-                try writeBlocking(rt, cur_io.fd, bytes);
+                try writeRegular(rt, io_h, bytes);
             return Value.fromInt(@intCast(wrote));
         }
         const n: isize = blk: {
@@ -1229,7 +1229,8 @@ pub fn builtinIoPread(rt: *Runtime, recv: Value, len_arg: Value, offset_arg: Val
 
     const buf = try rt.mem.alloc(u8, maxlen);
     defer rt.mem.free(buf);
-    const got = try preadBlocking(rt, io_h.ptr().fd, buf, offset);
+    const got = try scheduledTransput(rt, io_h.get(), buf, offset, false) orelse
+        try preadBlocking(rt, io_h.ptr().fd, buf, offset);
     if (got == 0) {
         const RClass = @import("class.zig").RClass;
         const id_eof = try rt.intern("EOFError");
@@ -1258,6 +1259,11 @@ pub fn builtinIoPwrite(rt: *Runtime, recv: Value, str_arg: Value, offset_arg: Va
     defer scope.release();
     const io_h = scope.hold(RIO, recv);
     const str_h = scope.hold(RString, str_arg);
+    if (rt.scheduler.current.fiber_scheduled) {
+        const staged = try rt.mem.dupe(u8, str_h.ptr().slice());
+        defer rt.mem.free(staged);
+        if (try scheduledTransput(rt, io_h.get(), staged, offset, true)) |n| return Value.fromInt(@intCast(n));
+    }
     const wrote = try pwriteBlocking(rt, io_h.ptr().fd, str_h.ptr().slice(), offset);
     return Value.fromInt(@intCast(wrote));
 }
@@ -1329,7 +1335,85 @@ pub fn parkSocket(rt: *Runtime, rio: *const RIO, wants: Wants, comptime fail_msg
     });
 }
 
+/// Whether the current fiber leaves waiting to a fiber scheduler.
+fn isScheduled(rt: *Runtime) Error!bool {
+    if (!rt.scheduler.current.fiber_scheduled) return false;
+    return !(try rt.callRuby(rt.cFiber, "current_scheduler", &.{})).isNil();
+}
+
+/// One read or write by the fiber scheduler's own hook. Null when there is no hook for it,
+/// and otherwise the number of bytes, which is 0 at the end of the file.
+fn scheduledTransput(rt: *Runtime, io_arg: Value, bytes: []u8, from: ?i64, write: bool) Error!?usize {
+    if (!try isScheduled(rt)) return null;
+    const scope = rt.newScope();
+    defer scope.release();
+    const io_h = scope.hold(RIO, io_arg);
+    const from_v = if (from) |n| Value.fromInt(n) else Value.qnil;
+    const string = scope.holdRef(if (write) try rt.newStringIn(bytes, .ascii_8bit) else Value.qnil);
+    while (true) {
+        // Reading a line takes one byte at a time. Those behind it wait in `pushback`.
+        const ahead = !write and from == null and bytes.len == 1 and !io_h.ptr().regular;
+        const want = if (ahead) 8192 else bytes.len;
+        const result = if (write)
+            try rt.callRuby(io_h.get(), "__scheduled_write", &.{ string.get(), from_v })
+        else
+            try rt.callRuby(io_h.get(), "__scheduled_read", &.{ Value.fromInt(@intCast(want)), from_v });
+        if (result.isNil()) return null;
+        if (result.isString()) {
+            const got = result.cast(RString).slice();
+            const n = @min(got.len, bytes.len);
+            @memcpy(bytes[0..n], got[0..n]);
+            if (got.len > n) {
+                // Copied first, since making the String can move the one these are in.
+                const behind = try rt.mem.dupe(u8, got[n..]);
+                defer rt.mem.free(behind);
+                std.mem.reverse(u8, behind);
+                const rest = try rt.newStringIn(behind, .ascii_8bit);
+                rt.heap.writeRef(io_h.get(), &io_h.ptr().pushback, rest);
+            }
+            return n;
+        }
+        const n = result.toInt();
+        if (n >= 0) return @min(@as(usize, @intCast(n)), bytes.len);
+        const e: std.c.E = @fromBackingInt(@intCast(-n));
+        switch (e) {
+            .INTR => {},
+            .AGAIN => try parkIo(rt, io_h.ptr(), if (write) .write else .read, "IO wait failed"),
+            else => return errno.raise(rt, e, null, null),
+        }
+        try rt.checkInterruptsBlocking();
+        if (io_h.ptr().fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    }
+}
+
+/// Whether a read or write goes through `readFdBlocking` or `writeFdBlocking`.
+fn isIndirect(rt: *Runtime, fd: i32) bool {
+    return rt.scheduler.current.fiber_scheduled or isBlockingFd(fd);
+}
+
 fn parkWithTimeout(rt: *Runtime, rio: *const RIO, wants: Wants, comptime fail_msg: []const u8, timeout_msg: []const u8) Error!void {
+    if (rt.scheduler.current.fiber_scheduled) {
+        const scope = rt.newScope();
+        defer scope.release();
+        const io_h = scope.hold(RIO, Value.fromHeapPtr(@constCast(rio)));
+        if (try isScheduled(rt)) {
+            const events: i64 = if (wants == .read) 1 else 4;
+            const timeout = try rt.callRuby(io_h.get(), "timeout", &.{});
+            const ready = try rt.callRuby(io_h.get(), "__scheduled_wait", &.{ Value.fromInt(events), timeout });
+            if (ready == Value.qfalse) return raiseIoConstError(rt, "TimeoutError", switch (wants) {
+                .read => "Timed out waiting for IO to become readable!",
+                .write => "Timed out waiting for IO to become writable!",
+            });
+            // No event came, so what couldn't be done still can't be.
+            if (ready.isNil() or ready == Value.fromInt(0)) return errno.raise(rt, .AGAIN, null, null);
+            return;
+        }
+        return parkNative(rt, io_h.ptr(), wants, fail_msg, timeout_msg);
+    }
+    return parkNative(rt, rio, wants, fail_msg, timeout_msg);
+}
+
+fn parkNative(rt: *Runtime, rio: *const RIO, wants: Wants, comptime fail_msg: []const u8, timeout_msg: []const u8) Error!void {
     if (rio.timeout_ns) |ns| {
         if (ns == 0) return raiseIoConstError(rt, "TimeoutError", timeout_msg);
     }
@@ -1342,7 +1426,10 @@ fn parkWithTimeout(rt: *Runtime, rio: *const RIO, wants: Wants, comptime fail_ms
 /// When a blocking fd has `IO#timeout` set, wait for readiness before dispatching
 /// to the worker pool so the timeout is still enforced.
 pub fn waitBeforeBlocking(rt: *Runtime, rio: *const RIO, wants: Wants, comptime fail_msg: []const u8, comptime socket: bool) Error!void {
-    const ns = rio.timeout_ns orelse return;
+    const ns = rio.timeout_ns orelse blk: {
+        if (!rt.scheduler.current.fiber_scheduled) return;
+        break :blk std.math.maxInt(u64);
+    };
     var pfd = [_]std.posix.pollfd{.{
         .fd = rio.fd,
         .events = if (wants == .read) std.posix.POLL.IN else std.posix.POLL.OUT,
@@ -1670,7 +1757,7 @@ fn flushPending(rt: *Runtime, io_h: anytype) Error!void {
         const b = rio.wbuf orelse return;
         const bytes = b.pending();
         if (bytes.len == 0) return;
-        if (isBlockingFd(rio.fd)) {
+        if (isIndirect(rt, rio.fd)) {
             const n = (try writeFdBlocking(rt, io_h, bytes[0..@min(bytes.len, 65536)])) orelse continue;
             if (io_h.ptr().wbuf) |now| now.consume(n);
             continue;
@@ -1687,7 +1774,17 @@ fn flushPending(rt: *Runtime, io_h: anytype) Error!void {
     }
 }
 
+/// `Primitive.rb_builtin_io_close(io, closed)`: `closed` when a fiber scheduler has
+/// already closed the descriptor.
+pub fn primIoClose(rt: *Runtime, recv: Value, closed: Value) Error!Value {
+    return closeIo(rt, recv, closed.isTruthy());
+}
+
 pub fn builtinIoClose(rt: *Runtime, recv: Value) Error!Value {
+    return closeIo(rt, recv, false);
+}
+
+fn closeIo(rt: *Runtime, recv: Value, fd_closed: bool) Error!Value {
     const scope = rt.newScope();
     defer scope.release();
     const io_h = scope.hold(RIO, recv);
@@ -1705,7 +1802,7 @@ pub fn builtinIoClose(rt: *Runtime, recv: Value) Error!Value {
     // Disarm and wake parked waiters before closing `fd` so backend deletes
     // (especially Linux epoll on dup'd fds) execute while `fd` is still open.
     if (fd >= 0) rt.scheduler.wakeFd(fd);
-    if (io_h.ptr().autoclose) {
+    if (io_h.ptr().autoclose and !fd_closed) {
         io_h.ptr().closeFd();
     } else {
         io_h.ptr().fd = -1;
@@ -2058,8 +2155,8 @@ fn readOneByte(rt: *Runtime, io_h: anytype) Error!?u8 {
             byte[0] = b;
             break :blk 1;
         } else if (rio.regular) blk: {
-            break :blk try readBlocking(rt, rio.fd, &byte);
-        } else if (isBlockingFd(rio.fd)) blk: {
+            break :blk try readRegular(rt, io_h, &byte);
+        } else if (isIndirect(rt, rio.fd)) blk: {
             break :blk try readFdBlocking(rt, io_h, &byte);
         } else readOnceIo(rio, &byte) catch
             return errno.raise(rt, errno.last(), "read(2)", null);
@@ -2609,6 +2706,47 @@ pub fn syscallBlocking(rt: *Runtime, comptime f: anytype, args: std.meta.ArgsTup
     }
 }
 
+/// One `read` or `write` for `IO::Buffer`, at the position `at` unless it's null. Returns
+/// the number of bytes, or the errno as a negative number. `bytes` must stay put.
+pub fn transputOnce(rt: *Runtime, io_arg: Value, bytes: []u8, at: ?i64, write: bool) Error!i64 {
+    const scope = rt.newScope();
+    defer scope.release();
+    const io_h = scope.hold(RIO, io_arg);
+    const rio = io_h.ptr();
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    // A regular file's position is one that this process keeps track of.
+    const tracked = at == null and rio.regular and !(write and rio.append);
+    const from = if (tracked) (try builtinIoPos(rt, io_arg)).toInt() + @as(i64, @intCast(pushbackLen(rio))) else at;
+    const fd = io_h.ptr().fd;
+
+    const result: SyscallResult = if (from) |offset|
+        if (write)
+            try syscallBlocking(rt, std.c.pwrite, .{ fd, bytes.ptr, bytes.len, offset })
+        else
+            try syscallBlocking(rt, std.c.pread, .{ fd, bytes.ptr, bytes.len, offset })
+    else if (rio.regular or isBlockingFd(fd))
+        if (write)
+            try syscallBlocking(rt, std.c.write, .{ fd, bytes.ptr, bytes.len })
+        else
+            try syscallBlocking(rt, std.c.read, .{ fd, bytes.ptr, bytes.len })
+    else while (true) {
+        const rc = if (write) std.c.write(fd, bytes.ptr, bytes.len) else std.c.read(fd, bytes.ptr, bytes.len);
+        const err = std.c.errno(rc);
+        if (err != .INTR) break .{ .rc = rc, .err = err };
+        try rt.checkInterruptsBlocking();
+    };
+    if (result.err != .SUCCESS) return -@as(i64, @backingInt(result.err));
+    if (tracked) {
+        // Input that was read ahead stays where it is.
+        const pushback = scope.holdRef(io_h.ptr().pushback);
+        const flags = io_h.ptr().buf_flags;
+        _ = try seekCommon(rt, io_h.get(), Value.fromInt(from.? + result.rc), Value.fromInt(std.c.SEEK.SET), false);
+        rt.heap.writeRef(io_h.get(), &io_h.ptr().pushback, pushback.get());
+        io_h.ptr().buf_flags = flags;
+    }
+    return result.rc;
+}
+
 const PreadJob = struct {
     job: Job = .{ .run = run },
     fd: i32,
@@ -2641,6 +2779,25 @@ const PreadJob = struct {
 
 fn readBlocking(rt: *Runtime, fd: i32, buf: []u8) Error!usize {
     return preadBlocking(rt, fd, buf, null);
+}
+
+/// Reads a regular file at its position.
+fn readRegular(rt: *Runtime, io_h: anytype, buf: []u8) Error!usize {
+    if (rt.scheduler.current.fiber_scheduled) {
+        if (try scheduledTransput(rt, io_h.get(), buf, null, false)) |n| return n;
+    }
+    return readBlocking(rt, io_h.ptr().fd, buf);
+}
+
+/// Writes to a regular file at its position, or at its end when it's opened for appending.
+fn writeRegular(rt: *Runtime, io_h: anytype, buf: []const u8) Error!usize {
+    if (rt.scheduler.current.fiber_scheduled) {
+        const staged = try rt.mem.dupe(u8, buf);
+        defer rt.mem.free(staged);
+        if (try scheduledTransput(rt, io_h.get(), staged, null, true)) |n| return n;
+        return writeBlocking(rt, io_h.ptr().fd, staged);
+    }
+    return writeBlocking(rt, io_h.ptr().fd, buf);
 }
 
 fn preadBlocking(rt: *Runtime, fd: i32, buf: []u8, offset: ?i64) Error!usize {
@@ -2716,7 +2873,30 @@ const ReadFdJob = struct {
     }
 };
 
+/// One read of a nonblocking descriptor for a fiber that has a scheduler. Null after a wait.
+fn readOrPark(rt: *Runtime, io_h: anytype, buf: []u8) Error!?usize {
+    switch (readOnceErrno(io_h.ptr().fd, buf)) {
+        .ok => |n| return n,
+        .again => {
+            try rt.checkThreadInterrupt(true);
+            try parkIo(rt, io_h.ptr(), .read, "IO read failed");
+        },
+        .intr => {},
+        .err => |e| {
+            if (popenResetIsEof(io_h.ptr(), e)) return 0;
+            return errno.raise(rt, e, "read(2)", null);
+        },
+    }
+    try rt.checkInterruptsBlocking();
+    return null;
+}
+
 fn readFdBlocking(rt: *Runtime, io_h: anytype, buf: []u8) Error!?usize {
+    if (rt.scheduler.current.fiber_scheduled) {
+        if (try scheduledTransput(rt, io_h.get(), buf, null, false)) |n| return n;
+        if (io_h.ptr().fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+        if (!isBlockingFd(io_h.ptr().fd)) return readOrPark(rt, io_h, buf);
+    }
     try waitBeforeBlocking(rt, io_h.ptr(), .read, "IO read failed", false);
     while (true) {
         const rio = io_h.ptr();
@@ -2738,6 +2918,20 @@ fn readFdBlocking(rt: *Runtime, io_h: anytype, buf: []u8) Error!?usize {
 fn writeFdBlocking(rt: *Runtime, io_h: anytype, buf: []const u8) Error!?usize {
     const staged = try rt.mem.dupe(u8, buf);
     defer rt.mem.free(staged);
+    if (rt.scheduler.current.fiber_scheduled) {
+        if (try scheduledTransput(rt, io_h.get(), staged, null, true)) |n| return n;
+        if (io_h.ptr().fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+        if (!isBlockingFd(io_h.ptr().fd)) switch (writeOnceErrno(io_h.ptr().fd, staged)) {
+            .ok => |n| return n,
+            .again => {
+                try rt.checkThreadInterrupt(true);
+                try parkIo(rt, io_h.ptr(), .write, "IO write failed");
+                try rt.checkInterruptsBlocking();
+                return null;
+            },
+            .err => |e| return errno.raise(rt, e, null, null),
+        };
+    }
     try waitBeforeBlocking(rt, io_h.ptr(), .write, "IO write failed", false);
     while (true) {
         const rio = io_h.ptr();

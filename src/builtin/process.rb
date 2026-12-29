@@ -258,6 +258,7 @@ module Process
     # say) sees every fork.
     pid = Process._fork
     if pid == 0
+      Primitive.send(Fiber, :forget_scheduler)
       if block
         begin
           block.call
@@ -307,11 +308,10 @@ module Process
   def self.wait pid = -1, flags = 0
     pid = Primitive.coerce_to(pid, :long)
     flags = Primitive.coerce_to(flags, :long)
-    pair = Primitive.rb_process_waitpid(pid, flags)
-    return nil if pair.nil?
-    status = Process::Status.new(pair[0], pair[1])
+    status = wait_for(pid, flags)
+    return nil if status.nil?
     $? = status
-    pair[0]
+    status.pid
   end
 
   # @frozen
@@ -325,12 +325,28 @@ module Process
   def self.wait2 pid = -1, flags = 0
     pid = Primitive.coerce_to(pid, :long)
     flags = Primitive.coerce_to(flags, :long)
-    pair = Primitive.rb_process_waitpid(pid, flags)
-    return nil if pair.nil?
-    status = Process::Status.new(pair[0], pair[1])
+    status = wait_for(pid, flags)
+    return nil if status.nil?
     $? = status
-    [pair[0], status]
+    [status.pid, status]
   end
+
+  # @frozen
+  #: (Integer, Integer) -> Process::Status?
+  def self.wait_for pid, flags
+    if flags & WNOHANG == 0
+      scheduler = Fiber.current_scheduler
+      if !scheduler.nil? && Primitive.rb_respond_to(scheduler, :process_wait)
+        status = scheduler.process_wait(pid, flags)
+        return status if status.nil? || Process::Status === status
+        name = status == true || status == false ? status.inspect : status.class
+        raise TypeError, "wrong argument type #{name} (expected Process::Status)"
+      end
+    end
+    pair = Primitive.rb_process_waitpid(pid, flags)
+    pair.nil? ? nil : Process::Status.new(pair[0], pair[1])
+  end
+  private_class_method :wait_for
 
   # @frozen
   #: (?Integer, ?Integer) -> [Integer, Process::Status]?

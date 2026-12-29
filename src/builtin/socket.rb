@@ -1664,6 +1664,32 @@ class Socket < BasicSocket
     Primitive.rb_socket_gethostname self
   end
 
+  # Looks up `host`, through the current fiber scheduler if it can and `host` is a name.
+  # @frozen
+  #: (untyped, String?, String?, Integer?, Integer?, Integer?, Integer?, bool) -> Array
+  def self.resolve recv, host, service, family, socktype, protocol, flags, strict
+    scheduler = Fiber.current_scheduler
+    numeric = Socket::AI_NUMERICHOST
+    if scheduler.nil? || host.nil? || host.empty? || (flags || 0) & numeric != 0 || !Primitive.rb_respond_to(scheduler, :address_resolve)
+      return Primitive.rb_socket_getaddrinfo(recv, host, service, family, socktype, protocol, flags, strict)
+    end
+    flags = (flags || 0) | numeric
+    begin
+      return Primitive.rb_socket_getaddrinfo(recv, host, service, family, socktype, protocol, flags, strict)
+    rescue SocketError => e
+      not_found = e
+    end
+    entries = []
+    (scheduler.address_resolve(host) || []).each do |address|
+      entries.concat(Primitive.rb_socket_getaddrinfo(recv, address, service, family, socktype, protocol, flags, strict))
+    rescue SocketError
+      # Of another family, say. The others may do.
+    end
+    raise not_found if entries.empty?
+    entries
+  end
+  private_class_method :resolve
+
   # @frozen
   #: (untyped, untyped, ?untyped, ?untyped, ?untyped, ?untyped, ?untyped) -> Array[Array[untyped]]
   def self.getaddrinfo host, service, family = nil, socktype = nil, protocol = nil, flags = nil, reverse_lookup = nil
@@ -1676,7 +1702,7 @@ class Socket < BasicSocket
     fl = flags.nil? ? nil : Primitive.coerce_to(flags, :int)
     norev = lookup.norevlookup_arg(reverse_lookup, BasicSocket.do_not_reverse_lookup)
 
-    entries = Primitive.rb_socket_getaddrinfo(self, h, s, fam, stype, proto, fl, false)
+    entries = Primitive.send(Socket, :resolve, self, h, s, fam, stype, proto, fl, false)
     entries.map do |entry|
       af, st, pr, sa, canonname = entry
       ip, port_s = Primitive.rb_socket_getnameinfo(sa, Socket::NI_NUMERICHOST | Socket::NI_NUMERICSERV)
@@ -1728,7 +1754,7 @@ class Socket < BasicSocket
       lookup = Socket.__send__(:const_get, :ConstLookup)
       fam = af.nil? ? Socket::PF_UNSPEC : lookup.family_arg(af)
       stype = (fl & Socket::NI_DGRAM) != 0 ? Socket::SOCK_DGRAM : Socket::SOCK_STREAM
-      entries = Primitive.rb_socket_getaddrinfo(self, lookup.coerce_host(host), lookup.coerce_service(port), fam, stype, 0, ai_flags, false)
+      entries = Primitive.send(Socket, :resolve, self, lookup.coerce_host(host), lookup.coerce_service(port), fam, stype, 0, ai_flags, false)
       first = Primitive.rb_socket_getnameinfo(entries[0][3], fl)
       i = 1
       while i < entries.length
@@ -2190,7 +2216,7 @@ class Addrinfo
     proto = protocol.nil? ? nil : Primitive.coerce_to(protocol, :int)
     fl = flags.nil? ? nil : Primitive.coerce_to(flags, :int)
 
-    entries = Primitive.rb_socket_getaddrinfo(self, node, serv, fam, stype, proto, fl, false)
+    entries = Primitive.send(Socket, :resolve, self, node, serv, fam, stype, proto, fl, false)
     first_sa = entries.empty? ? nil : entries[0][3]
     iname = make_inspectname(node, serv, first_sa)
     entries.map do |entry|
@@ -2209,7 +2235,7 @@ class Addrinfo
   def self.ip host
     lookup = Socket.__send__(:const_get, :ConstLookup)
     h = lookup.coerce_host(host)
-    entries = Primitive.rb_socket_getaddrinfo(self, h, nil, Socket::PF_UNSPEC, 0, 0, 0, false)
+    entries = Primitive.send(Socket, :resolve, self, h, nil, Socket::PF_UNSPEC, 0, 0, 0, false)
     entry = entries[0]
     iname = make_inspectname(h, nil, entry[3])
     from_parts(entry[3], entry[0], 0, 0, entry[4], iname)
@@ -2221,7 +2247,7 @@ class Addrinfo
     lookup = Socket.__send__(:const_get, :ConstLookup)
     h = lookup.coerce_host(host)
     p = lookup.coerce_service(port)
-    entries = Primitive.rb_socket_getaddrinfo(self, h, p, Socket::PF_UNSPEC, Socket::SOCK_STREAM, Socket::IPPROTO_TCP, 0, false)
+    entries = Primitive.send(Socket, :resolve, self, h, p, Socket::PF_UNSPEC, Socket::SOCK_STREAM, Socket::IPPROTO_TCP, 0, false)
     entry = entries[0]
     iname = make_inspectname(h, p, entry[3])
     from_parts(entry[3], entry[0], entry[1], entry[2], entry[4], iname)
@@ -2233,7 +2259,7 @@ class Addrinfo
     lookup = Socket.__send__(:const_get, :ConstLookup)
     h = lookup.coerce_host(host)
     p = lookup.coerce_service(port)
-    entries = Primitive.rb_socket_getaddrinfo(self, h, p, Socket::PF_UNSPEC, Socket::SOCK_DGRAM, Socket::IPPROTO_UDP, 0, false)
+    entries = Primitive.send(Socket, :resolve, self, h, p, Socket::PF_UNSPEC, Socket::SOCK_DGRAM, Socket::IPPROTO_UDP, 0, false)
     entry = entries[0]
     iname = make_inspectname(h, p, entry[3])
     from_parts(entry[3], entry[0], entry[1], entry[2], entry[4], iname)
@@ -2274,7 +2300,7 @@ class Addrinfo
         numericnode = Primitive.coerce_to(ary[3], :str)
         pf = i_pfamily != 0 ? i_pfamily : af
         flags = Socket::AI_NUMERICHOST | Socket::AI_NUMERICSERV
-        entries = Primitive.rb_socket_getaddrinfo(Addrinfo, numericnode, service, pf, i_socktype, i_protocol, flags, true)
+        entries = Primitive.send(Socket, :resolve, Addrinfo, numericnode, service, pf, i_socktype, i_protocol, flags, true)
         entry = entries[0]
         iname = (numericnode == nodename) ? nil : Addrinfo.__send__(:make_inspectname, nodename, service, entry[3])
         init_raw(entry[3], pf, i_socktype, i_protocol, entry[4], iname)
@@ -2743,7 +2769,7 @@ class Addrinfo
     else
       pair = Array === sa_v ? sa_v : sa_v.to_ary
       flags = Socket::AI_NUMERICHOST | Socket::AI_NUMERICSERV
-      entries = Primitive.rb_socket_getaddrinfo(Addrinfo, pair[0], pair[1], pf, st, pr, flags, true)
+      entries = Primitive.send(Socket, :resolve, Addrinfo, pair[0], pair[1], pf, st, pr, flags, true)
       entries[0][3]
     end
 

@@ -26,6 +26,38 @@ pub const RString = extern struct {
         return self.header.bits.payload.string.evacuated == 1;
     }
 
+    /// Raises unless the string can be changed now. Every change to its bytes asks first.
+    pub fn checkModify(rt: *Runtime, v: Value) Error!void {
+        if (v.isFrozen()) return rt.raiseFrozen(v);
+        if (v.cast(RString).header.bits.payload.string.locked) {
+            return rt.raiseWith(rt.eRuntimeError, "can't modify string; temporarily locked");
+        }
+    }
+
+    /// `String#freeze`
+    fn strFreeze(rt: *Runtime, recv: Value) Error!Value {
+        if (recv.isFrozen()) return recv;
+        try checkModify(rt, recv);
+        const scope = rt.newScope();
+        defer scope.release();
+        const held = scope.holdRef(recv);
+        try @import("object.zig").freeze(rt, recv);
+        return held.get();
+    }
+
+    /// `rb_str_locktmp`: nothing can change the string until `unlock`.
+    pub fn lock(rt: *Runtime, v: Value) Error!void {
+        const bits = &v.cast(RString).header.bits.payload.string;
+        if (bits.locked) return rt.raiseWith(rt.eRuntimeError, "temporal locking already locked string");
+        bits.locked = true;
+    }
+
+    pub fn unlock(rt: *Runtime, v: Value) Error!void {
+        const bits = &v.cast(RString).header.bits.payload.string;
+        if (!bits.locked) return rt.raiseWith(rt.eRuntimeError, "temporal unlocking already unlocked string");
+        bits.locked = false;
+    }
+
     /// The out-of-line byte buffer of an evacuated string: an ordinary embedded
     /// string parked in the `len` word. Only meaningful once `isEvacuated`.
     fn ext(self: *const RString) *RString {
@@ -217,7 +249,7 @@ pub const RString = extern struct {
     }
 
     fn strConcatBang(rt: *Runtime, recv: Value, other: Value) Error!Value {
-        if (recv.isFrozen()) return rt.raiseFrozen(recv);
+        try checkModify(rt, recv);
         if (!other.isString()) {
             return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(other)});
         }
@@ -273,12 +305,12 @@ pub const RString = extern struct {
     }
 
     pub fn modify(rt: *Runtime, recv: Value) Error!void {
-        if (recv.isFrozen()) return rt.raiseFrozen(recv);
+        try checkModify(rt, recv);
         recv.setCoderange(.unknown);
     }
 
     pub fn modifyExpand(rt: *Runtime, recv: Value, expand: usize) Error!void {
-        if (recv.isFrozen()) return rt.raiseFrozen(recv);
+        try checkModify(rt, recv);
         const scope = rt.newScope();
         defer scope.release();
         const held = scope.hold(RString, recv);
@@ -304,7 +336,7 @@ pub const RString = extern struct {
     }
 
     pub fn resize(rt: *Runtime, recv: Value, new_len: usize) Error!void {
-        if (recv.isFrozen()) return rt.raiseFrozen(recv);
+        try checkModify(rt, recv);
         const scope = rt.newScope();
         defer scope.release();
         const held = scope.hold(RString, recv);
@@ -324,7 +356,7 @@ pub const RString = extern struct {
     }
 
     pub fn setLen(rt: *Runtime, recv: Value, new_len: usize) Error!void {
-        if (recv.isFrozen()) return rt.raiseFrozen(recv);
+        try checkModify(rt, recv);
         const str = recv.cast(RString);
         if (new_len > str.capacity()) return rt.raiseWith(rt.eArgumentError, "string size too big");
         if (str.isEvacuated()) {
@@ -348,7 +380,7 @@ pub const RString = extern struct {
     /// Append `bytes` to `recv` as they are, keeping its encoding. `bytes` must not
     /// point into the Ruby heap: growing the buffer allocates.
     pub fn appendRaw(rt: *Runtime, recv: Value, bytes: []const u8) Error!void {
-        if (recv.isFrozen()) return rt.raiseFrozen(recv);
+        try checkModify(rt, recv);
         const scope = rt.newScope();
         defer scope.release();
         const held = scope.hold(RString, recv);
@@ -890,7 +922,7 @@ pub const RString = extern struct {
         return .qnil;
     }
 
-    const max_capa: usize = 1 << 30;
+    pub const max_capa: usize = 1 << 30;
 
     /// `Primitive.rb_str_new_capa(cap)`: an empty `String` whose inline buffer
     /// already has room for `cap` bytes.
@@ -905,7 +937,7 @@ pub const RString = extern struct {
     /// place, like CRuby's `rb_str_set_len`. `len` must be a character boundary no
     /// past the end. An embedded string keeps its `capa`, which is what sizes the cell.
     pub fn builtinStrSetLen(rt: *Runtime, recv: Value, len_arg: Value) Error!Value {
-        if (recv.isFrozen()) return rt.raiseFrozen(recv);
+        try checkModify(rt, recv);
         const len: usize = @intCast(len_arg.toInt());
         const str = recv.cast(RString);
         std.debug.assert(len <= str.byteLen());
@@ -988,6 +1020,7 @@ pub const RString = extern struct {
 
     pub fn initialize(rt: *Runtime) !void {
         try rt.defineAllocFunc(rt.cString, stringAlloc);
+        try rt.defineFrozenMethod(rt.cString, "freeze", strFreeze);
         try rt.defineFrozenMethod(rt.cString, "hash", strHash);
         try rt.defineFrozenMethod(rt.cString, "eql?", strEql);
         try rt.defineFrozenMethod(rt.cString, "==", strEq);
@@ -1453,7 +1486,7 @@ pub const RString = extern struct {
     }
 
     fn strSuccBang(rt: *Runtime, recv: Value) Error!Value {
-        if (recv.isFrozen()) return rt.raiseFrozen(recv);
+        try checkModify(rt, recv);
         const idx = recv.encodingIndex();
         const enc = encoding.onig.encodingFor(idx);
         var buf: std.ArrayList(u8) = .empty;
@@ -1646,7 +1679,7 @@ pub const RString = extern struct {
 
     fn caseMap(rt: *Runtime, recv: Value, op: encoding.onig.Op, args: []const Value, bang: bool) Error!Value {
         const opts = try caseOptions(rt, op, args);
-        if (bang and recv.isFrozen()) return rt.raiseFrozen(recv);
+        if (bang) try checkModify(rt, recv);
         const idx = recv.encodingIndex();
         // A string with no cased characters is the common case, so the mapper
         // reports whether it wrote anything different and we copy on no.

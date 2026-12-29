@@ -119,11 +119,14 @@ class Thread
   def join limit = nil
     ::Kernel.raise ThreadError, "Target thread must not be current thread" if equal?(Thread.current)
     ::Kernel.raise ThreadError, "Target thread must not be main thread" if equal?(Thread.main)
-    if limit.nil?
+    scheduler = Fiber.current_scheduler
+    if limit.nil? && scheduler.nil?
       Primitive.rb_thread_join(self, nil)
       return self
     end
-    Primitive.rb_thread_join(self, join_limit_ns(limit))
+    ns = join_limit_ns(limit)
+    return nil unless scheduler.nil? || join_in(scheduler, ns)
+    Primitive.rb_thread_join(self, ns)
     alive? ? nil : self
   end
 
@@ -476,6 +479,28 @@ class Thread
     end
   end
 
+  # Whether the thread is done, or about to be, before `ns` nanoseconds pass.
+  # @frozen
+  #: (untyped, Integer?) -> bool
+  def join_in scheduler, ns
+    waiting = Primitive.rb_thread_joining(self, nil)
+    return true if waiting == false || !alive?
+    timeout = ns.nil? ? nil : ns / 1_000_000_000.0
+    if waiting.nil?
+      waiting = {}.compare_by_identity
+      Primitive.rb_thread_joining(self, waiting)
+    end
+    Primitive.send(Fiber, :block_on, scheduler, self, waiting, timeout) { Primitive.rb_thread_joining(self, nil) == false }
+  end
+
+  # The last thing a thread does: its joining fibers can go on.
+  # @frozen
+  #: () -> void
+  def finish
+    waiting = Primitive.rb_thread_joining(self, false)
+    Primitive.send(Fiber, :unblock, self, waiting, nil) unless waiting.nil?
+  end
+
   # @frozen
   #: (Thread::Mutex) -> void
   def mutex_locked m
@@ -615,8 +640,11 @@ class Thread
       owner = @owner
       unless owner.equal?(nil)
         raise ThreadError, "deadlock; recursive locking" if owner.equal?(me)
-        # Another fiber of this thread can't run while this one waits.
-        if @thread.equal?(th)
+        scheduler = Fiber.current_scheduler
+        if !scheduler.nil?
+          wait_in(scheduler)
+        elsif @thread.equal?(th)
+          # Another fiber of this thread can't run while this one waits.
           raise ThreadError, "deadlock; lock already owned by another fiber belonging to the same thread"
         end
         # Nothing switches threads between the check and the claim.
@@ -686,7 +714,13 @@ class Thread
       ns = timeout.nil? ? nil : (timeout * 1_000_000_000).to_i
       woken = false
       begin
-        woken = Primitive.rb_thread_sleep(ns, true)
+        scheduler = Fiber.current_scheduler
+        if scheduler.nil?
+          woken = Primitive.rb_thread_sleep(ns, true)
+        else
+          scheduler.kernel_sleep(timeout)
+          woken = true
+        end
       ensure
         lock_uninterruptible
       end
@@ -702,6 +736,10 @@ class Thread
       me = Primitive.rb_fiber_current
       th = Thread.current
       begin
+        unless @owner.equal?(nil)
+          scheduler = Fiber.current_scheduler
+          wait_in(scheduler) unless scheduler.nil?
+        end
         Primitive.rb_thread_park(@key, false) until @owner.equal?(nil)
         @owner = me
         @thread = th
@@ -713,11 +751,20 @@ class Thread
     end
 
     # @frozen
+    #: (untyped) -> void
+    def wait_in scheduler
+      waiting = (@fibers ||= {}.compare_by_identity)
+      Primitive.send(Fiber, :block_on, scheduler, self, waiting, nil) { @owner.equal?(nil) }
+    end
+
+    # Wakes a thread and a fiber if both wait. The one that comes second waits again.
+    # @frozen
     #: () -> void
     def release
       @owner = nil
       @thread = nil
       Primitive.rb_thread_wake(@key, 1)
+      Primitive.send(Fiber, :unblock, self, @fibers, 1) unless @fibers.nil?
     end
   end
 
@@ -733,11 +780,18 @@ class Thread
     # @frozen
     #: (untyped, ?Numeric?) -> untyped
     def wait mutex, timeout = nil
-      (@waiters ||= []) << Thread.current
+      scheduler = Fiber.current_scheduler
+      if scheduler.nil?
+        waiter = Thread.current
+      else
+        waiter = {}.compare_by_identity
+        waiter[Fiber.current] = scheduler
+      end
+      (@waiters ||= []) << waiter
       begin
         mutex.sleep(timeout)
       ensure
-        @waiters.delete(Thread.current)
+        @waiters.delete_if { |other| other.equal?(waiter) }
       end
     end
 
@@ -746,7 +800,7 @@ class Thread
     def signal
       if (w = @waiters)
         while (t = w.shift)
-          break if Primitive.rb_thread_wakeup(t)
+          break if wake(t)
         end
       end
       self
@@ -757,7 +811,7 @@ class Thread
     def broadcast
       if (w = @waiters)
         while (t = w.shift)
-          Primitive.rb_thread_wakeup(t)
+          wake(t)
         end
       end
       self
@@ -766,6 +820,19 @@ class Thread
     #: () -> bot
     def marshal_dump
       raise TypeError, "can't dump #{self.class}"
+    end
+
+    private
+
+    # Whether there was something to wake. `waiter` is a Thread, or a fiber's entry as
+    # `Fiber.unblock` takes it.
+    # @frozen
+    #: (untyped) -> bool
+    def wake waiter
+      return Primitive.rb_thread_wakeup(waiter) if Thread === waiter
+      return false unless waiter.keys[0].alive?
+      Primitive.send(Fiber, :unblock, self, waiter, nil)
+      true
     end
   end
 
@@ -799,7 +866,7 @@ class Thread
       check_initialized
       raise ClosedQueueError, "queue closed" if @closed
       @items << object
-      Primitive.rb_thread_wake(@wait_key, 1)
+      wake_popping(1)
       self
     end
     alias enq push
@@ -815,6 +882,11 @@ class Thread
         return nil if timeout == 0
       end
       deadline = timeout_deadline_ns(timeout)
+      if @items.empty? && !@closed && !(scheduler = Fiber.current_scheduler).nil?
+        waiting = (@popping ||= {}.compare_by_identity)
+        ready = Primitive.send(Fiber, :block_on, scheduler, self, waiting, deadline && timeout.to_f) { !@items.empty? || @closed }
+        return nil unless ready
+      end
       while @items.empty?
         return nil if @closed
         break unless Primitive.rb_thread_park(@wait_key, deadline)
@@ -830,7 +902,7 @@ class Thread
       check_initialized
       unless @closed
         @closed = true
-        Primitive.rb_thread_wake(@wait_key, nil)
+        wake_popping(nil)
       end
       self
     end
@@ -869,7 +941,7 @@ class Thread
     #: () -> Integer
     def num_waiting
       check_initialized
-      Primitive.rb_thread_wake(@wait_key, 0)
+      Primitive.rb_thread_wake(@wait_key, 0) + (@popping.nil? ? 0 : @popping.size)
     end
 
     #: () -> bot
@@ -884,6 +956,14 @@ class Thread
     end
 
     private
+
+    # Wakes threads as well as fibers. Those that find the queue empty wait again.
+    # @frozen
+    #: (Integer?) -> void
+    def wake_popping count
+      Primitive.rb_thread_wake(@wait_key, count)
+      Primitive.send(Fiber, :unblock, self, @popping, count) unless @popping.nil?
+    end
 
     # @frozen
     #: () -> void
@@ -936,7 +1016,7 @@ class Thread
       raise ArgumentError, "queue size must be positive" if n <= 0
       diff = n - @max
       @max = n
-      Primitive.rb_thread_wake(@push_key, diff) if diff > 0
+      wake_pushing(diff) if diff > 0
       max
     end
 
@@ -950,13 +1030,18 @@ class Thread
         return nil if timeout == 0
       end
       deadline = timeout_deadline_ns(timeout)
+      if @items.size >= @max && !@closed && !(scheduler = Fiber.current_scheduler).nil?
+        waiting = (@pushing ||= {}.compare_by_identity)
+        ready = Primitive.send(Fiber, :block_on, scheduler, self, waiting, deadline && timeout.to_f) { @items.size < @max || @closed }
+        return nil unless ready
+      end
       while @items.size >= @max
         raise ClosedQueueError, "queue closed" if @closed
         return nil unless Primitive.rb_thread_park(@push_key, deadline)
       end
       raise ClosedQueueError, "queue closed" if @closed
       @items << object
-      Primitive.rb_thread_wake(@wait_key, 1)
+      wake_popping(1)
       self
     end
     alias enq push
@@ -966,7 +1051,7 @@ class Thread
     #: (?boolish, ?timeout: Numeric?) -> untyped
     def pop non_block = false, timeout: nil
       val = super(non_block, timeout: timeout)
-      Primitive.rb_thread_wake(@push_key, 1) if @items.size < @max
+      wake_pushing(1) if @items.size < @max
       val
     end
     alias deq pop
@@ -978,8 +1063,8 @@ class Thread
       check_initialized
       unless @closed
         @closed = true
-        Primitive.rb_thread_wake(@wait_key, nil)
-        Primitive.rb_thread_wake(@push_key, nil)
+        wake_popping(nil)
+        wake_pushing(nil)
       end
       self
     end
@@ -989,7 +1074,7 @@ class Thread
     def clear
       check_initialized
       @items.clear
-      Primitive.rb_thread_wake(@push_key, nil)
+      wake_pushing(nil)
       self
     end
 
@@ -997,7 +1082,16 @@ class Thread
     #: () -> Integer
     def num_waiting
       check_initialized
-      Primitive.rb_thread_wake(@wait_key, 0) + Primitive.rb_thread_wake(@push_key, 0)
+      super + Primitive.rb_thread_wake(@push_key, 0) + (@pushing.nil? ? 0 : @pushing.size)
+    end
+
+    private
+
+    # @frozen
+    #: (Integer?) -> void
+    def wake_pushing count
+      Primitive.rb_thread_wake(@push_key, count)
+      Primitive.send(Fiber, :unblock, self, @pushing, count) unless @pushing.nil?
     end
   end
 

@@ -23,6 +23,7 @@ class String
   #   def =~: (untyped) -> untyped
   #   def match: (Regexp | string, ?int) ?{ (MatchData) -> untyped } -> untyped
   #   def match?: (Regexp | string, ?int) -> bool
+  #   def freeze: () -> self
   #   def encoding: () -> Encoding
   #   def force_encoding: (encoding) -> self
   #   def valid_encoding?: () -> bool
