@@ -1790,7 +1790,7 @@ fn closeIo(rt: *Runtime, recv: Value, fd_closed: bool) Error!Value {
     const io_h = scope.hold(RIO, recv);
     _ = try castIO(rt, recv);
     var flush_err: ?Error = null;
-    if (io_h.ptr().fd >= 0) flushPending(rt, io_h) catch |err| {
+    if (!fd_closed and io_h.ptr().fd >= 0) flushPending(rt, io_h) catch |err| {
         flush_err = err;
     };
     if (io_h.ptr().wbuf) |b| {

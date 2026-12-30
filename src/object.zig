@@ -1748,12 +1748,13 @@ pub fn isLocked(v: Value) bool {
     return @atomicLoad(u8, flagsByte(v), .monotonic) & locked_flag != 0;
 }
 
-pub fn setLocked(v: Value, locked: bool) void {
-    if (locked) {
-        _ = @atomicRmw(u8, flagsByte(v), .Or, locked_flag, .monotonic);
-    } else {
-        _ = @atomicRmw(u8, flagsByte(v), .And, ~locked_flag, .monotonic);
-    }
+/// Returns whether it was locked before.
+pub fn setLocked(v: Value, locked: bool) bool {
+    const old = if (locked)
+        @atomicRmw(u8, flagsByte(v), .Or, locked_flag, .acquire)
+    else
+        @atomicRmw(u8, flagsByte(v), .And, ~locked_flag, .release);
+    return old & locked_flag != 0;
 }
 
 /// Its own byte, so setting a flag can't clobber a shape another Ractor is storing.

@@ -47,13 +47,11 @@ pub const RString = extern struct {
 
     /// `rb_str_locktmp`: nothing can change the string until `unlock`.
     pub fn lock(rt: *Runtime, v: Value) Error!void {
-        if (object.isLocked(v)) return rt.raiseWith(rt.eRuntimeError, "temporal locking already locked string");
-        object.setLocked(v, true);
+        if (object.setLocked(v, true)) return rt.raiseWith(rt.eRuntimeError, "temporal locking already locked string");
     }
 
     pub fn unlock(rt: *Runtime, v: Value) Error!void {
-        if (!object.isLocked(v)) return rt.raiseWith(rt.eRuntimeError, "temporal unlocking already unlocked string");
-        object.setLocked(v, false);
+        if (!object.setLocked(v, false)) return rt.raiseWith(rt.eRuntimeError, "temporal unlocking already unlocked string");
     }
 
     /// The out-of-line byte buffer of an evacuated string: an ordinary embedded
