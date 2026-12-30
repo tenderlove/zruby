@@ -50,6 +50,8 @@ pub const RIO = struct {
     pushback: Value = Value.qnil,
     /// Made by the first write with `sync = false`.
     wbuf: ?*WriteBuffer = null,
+    /// Whether fibers wait through their scheduler for `wbuf` to be written out.
+    flush_awaited: bool = false,
     c_fptr: ?*CRbIoT = null,
 
     pub const BUF_READ: u8 = 1 << 0;
@@ -1737,19 +1739,32 @@ fn flushPending(rt: *Runtime, io_h: anytype) Error!void {
         const b = io_h.ptr().wbuf orelse return;
         if (b.pending().len == 0) return;
         const writer = b.writer orelse break;
-        // A trap handler interrupted this thread's own write, which goes on after it.
+        // A trap handler interrupted this fiber's own write, which goes on after it.
+        if (writer == me and b.writer_fiber == me.fiber) return;
+        // Parking would stop the scheduler's other fibers too, and one may have to read this.
+        if (try isScheduled(rt)) {
+            io_h.ptr().flush_awaited = true;
+            _ = try rt.callRuby(io_h.get(), "__scheduled_flush_wait", &.{});
+            if (io_h.ptr().fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+            continue;
+        }
+        // Nothing this thread could wait for here: the fiber that writes is its own.
         if (writer == me) return;
         try rt.checkThreadInterrupt(true);
         rt.scheduler.parkOnKey(b.key, null);
         try rt.checkInterruptsBlocking();
     }
     const key = io_h.ptr().wbuf.?.key;
+    const fiber = me.fiber;
     io_h.ptr().wbuf.?.writer = me;
+    io_h.ptr().wbuf.?.writer_fiber = fiber;
     defer {
-        if (io_h.ptr().wbuf) |b| if (b.writer == me) {
+        if (io_h.ptr().wbuf) |b| if (b.writer == me and b.writer_fiber == fiber) {
             b.writer = null;
+            b.writer_fiber = null;
         };
         _ = rt.scheduler.wakeKey(key, std.math.maxInt(usize));
+        if (io_h.ptr().flush_awaited) wakeFlushWaiters(rt, io_h);
     }
     while (true) {
         const rio = io_h.ptr();
@@ -1772,6 +1787,36 @@ fn flushPending(rt: *Runtime, io_h: anytype) Error!void {
             .err => |e| return errno.raise(rt, e, null, null),
         }
     }
+}
+
+/// Makes the fibers in `__scheduled_flush_wait` runnable.
+fn wakeFlushWaiters(rt: *Runtime, io_h: anytype) void {
+    const scope = rt.newScope();
+    defer scope.release();
+    const errinfo = scope.holdRef(rt.ec().errinfo);
+    io_h.ptr().flush_awaited = false;
+    _ = rt.callRuby(io_h.get(), "__scheduled_flush_done", &.{}) catch {};
+    rt.ec().errinfo = errinfo.get();
+}
+
+/// `Primitive.rb_builtin_io_flushing_p(io)`: whether a fiber or thread is writing out what
+/// `sync = false` held back.
+pub fn builtinIoFlushingP(rt: *Runtime, recv: Value) Error!Value {
+    const b = (try castIO(rt, recv)).wbuf orelse return Value.qfalse;
+    return Value.fromBool(b.writer != null);
+}
+
+/// `Primitive.rb_builtin_io_drop_flush(io)`: forgets what another fiber of this thread was
+/// writing out when closing the IO interrupted it.
+pub fn builtinIoDropFlush(rt: *Runtime, recv: Value) Error!Value {
+    const rio = try castIO(rt, recv);
+    const b = rio.wbuf orelse return Value.qnil;
+    const me = rt.scheduler.current;
+    if (b.writer == me and b.writer_fiber != me.fiber) {
+        rio.wbuf = null;
+        b.destroy();
+    }
+    return Value.qnil;
 }
 
 /// `Primitive.rb_builtin_io_close(io, closed)`: `closed` when a fiber scheduler has

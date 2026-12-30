@@ -570,6 +570,62 @@ class TestFiberScheduler < ZRuby::TestCase
     assert_equal ["hook", true], [message, closed]
   end
 
+  # The pipe is too small for the first flush, which only ends once the last fiber reads.
+  def flush_twice first
+    reader, writer = IO.pipe
+    writer.sync = false
+    output = +""
+    seen = []
+    scheduled do
+      first.call do
+        writer.write "a" * 200_000
+        writer.flush
+        seen << :first
+      end
+      sleep 0.05
+      Fiber.schedule do
+        writer.write "b"
+        writer.flush
+        seen << :second
+      end
+      Fiber.schedule { output << reader.readpartial(4096) while output.size < 200_001 }
+    end
+    [seen, output == "a" * 200_000 + "b"]
+  ensure
+    reader.close
+    writer.close
+  end
+
+  def test_flushing_while_another_fiber_does
+    assert_equal [%i[first second], true], flush_twice(Fiber.method(:schedule))
+  end
+
+  def test_flushing_while_another_thread_does
+    assert_equal [%i[first second], true], flush_twice(Thread.method(:new))
+  end
+
+  # Nothing reads, so waiting for the rest to be written would take forever.
+  def test_closing_while_another_fiber_flushes
+    reader, writer = IO.pipe
+    writer.sync = false
+    seen = []
+    scheduled do
+      Fiber.schedule do
+        writer.write "a" * 200_000
+        writer.flush
+      rescue IOError => e
+        seen << e.message
+      end
+      Fiber.schedule do
+        writer.close
+        seen << writer.closed?
+      end
+    end
+    assert_equal [true, "stream closed in another thread"], seen.sort_by(&:to_s).reverse
+  ensure
+    reader.close
+  end
+
   def test_a_forked_child_has_no_scheduler
     reader, writer = IO.pipe
     scheduled do

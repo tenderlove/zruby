@@ -7,6 +7,7 @@ const std = @import("std");
 const Runtime = @import("runtime.zig").Runtime;
 const isBlockingFd = @import("io.zig").isBlockingFd;
 const ThreadState = @import("thread.zig").ThreadState;
+const FiberState = @import("fiber.zig").FiberState;
 
 const allocator = std.heap.c_allocator;
 
@@ -20,6 +21,8 @@ pub const WriteBuffer = struct {
     tty: bool,
     /// The thread that's writing it out. The others wait on `key`, to keep the order.
     writer: ?*ThreadState = null,
+    /// Which of its fibers. Another one of a fiber scheduler can get here meanwhile.
+    writer_fiber: ?*FiberState = null,
     key: u64,
     prev: ?*WriteBuffer = null,
     next: ?*WriteBuffer = null,

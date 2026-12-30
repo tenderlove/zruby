@@ -456,6 +456,25 @@ class IO
     end
   end
 
+  # Waits for whoever is writing out what `sync = false` held back, while the current
+  # fiber scheduler runs other fibers.
+  # @frozen
+  #: () -> void
+  def __scheduled_flush_wait
+    waiting = Primitive.rb_getiv(self, :__flushing__)
+    if waiting.nil?
+      waiting = {}.compare_by_identity
+      Primitive.rb_setiv(self, :__flushing__, waiting)
+    end
+    Primitive.send(Fiber, :block_on, Fiber.current_scheduler, self, waiting, nil) { !Primitive.rb_builtin_io_flushing_p(self) }
+  end
+
+  # @frozen
+  #: () -> void
+  def __scheduled_flush_done
+    Primitive.send(Fiber, :unblock, self, Primitive.rb_getiv(self, :__flushing__), nil)
+  end
+
   # The wait primitive returns true, rather than the IO, only for buffered input.
   # @frozen
   #: () -> bool
@@ -1362,7 +1381,10 @@ class IO
   #: () -> nil
   def close
     scheduled = Primitive.rb_getiv(self, :__scheduled__)
-    __interrupt_scheduled(scheduled) unless scheduled.nil? || scheduled.empty?
+    unless scheduled.nil? || scheduled.empty?
+      __interrupt_scheduled(scheduled)
+      Primitive.rb_builtin_io_drop_flush(self)
+    end
     scheduler = Fiber.current_scheduler
     closed_by_hook = false
     begin
