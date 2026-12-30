@@ -773,7 +773,7 @@ const Type = enum {
 
 fn typeArgument(rt: *Runtime, v: Value) Error!Type {
     if (!v.isSymbol()) return rt.raisef(rt.eTypeError, "wrong argument type {s} (expected Symbol)", .{rt.nameOfClassOf(v)});
-    return std.meta.stringToEnum(Type, rt.shared.symbols.nameOf(v.toSymbolId())) orelse
+    return std.meta.stringToEnum(Type, rt.symName(v)) orelse
         rt.raiseWith(rt.eArgumentError, "Invalid type name!");
 }
 

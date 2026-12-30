@@ -6,6 +6,13 @@ class TestIOBuffer < ZRuby::TestCase
     assert_equal message, assert_raise(klass, &block).message
   end
 
+  def test_a_type_that_is_a_symbol_made_at_run_time
+    buffer = IO::Buffer.new(16)
+    name = ["not", "a", "type"].join("_").to_sym
+    assert_message(ArgumentError, "Invalid type name!") { buffer.get_value(name, 0) }
+    assert_equal 0, buffer.get_value(["U", "8"].join.to_sym, 0)
+  end
+
   def test_kinds_of_buffers
     buffer = IO::Buffer.new(16)
     assert_equal [IO::Buffer::Storage, IO::Buffer::Slice], [buffer.class, buffer.slice(1, 2).class]
