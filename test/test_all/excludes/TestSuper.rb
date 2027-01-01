@@ -1,0 +1,8 @@
+exclude :test_define_method, "[ruby-core:N]."
+exclude :test_super_in_instance_eval, "Exception(TypeError) with message matches to /Sub\\u{30af 30e9 30b9}/."
+exclude :test_super_in_instance_eval_in_module, "Exception(TypeError) with message matches to /Sub\\u{30af 30e9 30b9}/."
+exclude :test_super_in_instance_eval_with_define_method, "Exception(TypeError) with message matches to /Sub\\u{30af 30e9 30b9}/."
+exclude :test_super_in_keyword_default, "pid exit 1"
+exclude :test_super_in_keyword_default_forwarding, "assert_separately failed with error message"
+exclude :test_super_in_module_unbound_method, "[ruby-core:N] [Bug #9721]."
+exclude :test_super_in_orphan_block_with_instance_eval, "Exception(TypeError) with message matches to /Sub\\u{30af 30e9 30b9}/."

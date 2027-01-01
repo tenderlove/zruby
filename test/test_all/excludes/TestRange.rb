@@ -1,0 +1,8 @@
+exclude :test_beg_len, "TypeError: no implicit conversion of Object into Integer"
+exclude :test_bsearch_for_bignum, "RangeError: bignum too big to convert into 'long'"
+exclude :test_duckrange, "TypeError: no implicit conversion of TestRange::DuckRange into Integer"
+exclude :test_each, "TypeError: can't iterate from Object"
+exclude :test_last_with_redefine_each, "pid exit 0."
+exclude :test_range_bsearch_for_floats, ""
+exclude :test_range_numeric_string, "<[\"9\", \"10\"]> expected but was"
+exclude :test_uninitialized_range, "Exception raised:"

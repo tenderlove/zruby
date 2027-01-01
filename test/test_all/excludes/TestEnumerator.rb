@@ -1,0 +1,8 @@
+exclude :test_each_arg, "<nil> expected but was"
+exclude :test_generator, "[FrozenError] exception expected, not #<ArgumentError: wrong number of arguments (given 1, expect..."
+exclude :test_inspect, "<\"#<Enumerator: 0..10:each_with_object(a: 1)>\"> expected but was"
+exclude :test_lazy_chain, "hangs"
+exclude :test_lazy_chain_under_gc_compact_stress, "hangs"
+exclude :test_size_for_cycle, "RangeError: bignum too big to convert into 'long'"
+exclude :test_stopiteration_rescue, "Expected \"<internal:enumerator>:210:in 'Enumerator#next_values'\" to include \"test_enumerator.rb:2..."
+exclude :test_yielder, "LocalJumpError expected but nothing was raised."

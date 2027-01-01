@@ -1,0 +1,8 @@
+exclude :test_conv_error, "ArgumentError: exponent is too large"
+exclude :test_conv_string, "ArgumentError: invalid value for convert(): \"3.0r\""
+exclude :test_gcd_no_memory_leak, "NoMethodError: undefined method 'split' for nil"
+exclude :test_marshal, "[TypeError] exception expected, not #<ZeroDivisionError: divided by 0>."
+exclude :test_marshal_compatibility, "TypeError expected but nothing was raised."
+exclude :test_parse, "\"3.0r/2.4R\".to_r."
+exclude :test_power_of_0, "Expected 0.0 to be an instance of Rational, not Float."
+exclude :test_ratsub, "Expected 1 to be an instance of RationalSub, not Integer."

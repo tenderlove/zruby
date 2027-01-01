@@ -1,0 +1,6 @@
+exclude :test_Integer, "[ruby-core:N]."
+exclude :test_ceil, "hangs"
+exclude :test_downto, "<[1, 0, -1]> expected but was"
+exclude :test_floor, "hangs"
+exclude :test_upto, "<[1, 2, 3]> expected but was"
+exclude :test_upto_comparator_returns_nil, "Exception(ArgumentError) with message matches to /comparator returned nil/."

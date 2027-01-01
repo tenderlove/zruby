@@ -131,6 +131,16 @@ $ zig build btest -Doptimize=ReleaseSafe
 Assertions listed in `test/btest/known_failures.txt` are skipped, so the step fails only on a new failure.
 `zig build btest -- --all` also runs the known failures and lists the ones that pass now, and `-- --record` rewrites the list.
 
+So do the core tests from CRuby's `test-all`, a file at a time:
+
+```
+$ zig build test-all -Doptimize=ReleaseSafe
+$ zig build test-all -Doptimize=ReleaseSafe -- test/cruby/test/ruby/test_struct.rb
+```
+
+Tests that are known to fail are excluded by the files in `test/test_all/excludes`, one per test class, and `test/test_all/unsupported_files.txt` lists the files that can't be loaded yet.
+`-- --all` runs the excluded tests too and lists the ones that pass now, and `-- --record` rewrites the lists. Both take files as well.
+
 Ruby specs (`spec/ruby`, run via `spec/mspec`) can be run individually or as the full CI suite:
 
 ```

@@ -1,0 +1,6 @@
+exclude :test_flat_map_non_array, "<42> expected but was"
+exclude :test_inspect, "<\"#<Enumerator::Lazy: #<Enumerator::Lazy: #<Enumerator::Lazy: #<Enumerator::Lazy: #<Enumerator::L..."
+exclude :test_lazy_to_enum_lazy_methods, "<[nil, 4]> expected but was"
+exclude :test_require_block, "[ArgumentError] exception expected, not #<NoMethodError: undefined method 'tap_each' for an insta..."
+exclude :test_tap_each, "NoMethodError: undefined method 'tap_each' for an instance of Enumerator::Lazy"
+exclude :test_tap_each_is_not_intrusive, "NoMethodError: undefined method 'tap_each' for an instance of Enumerator::Lazy"

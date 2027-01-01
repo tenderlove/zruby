@@ -1209,6 +1209,17 @@ pub fn build(b: *std.Build) void {
     const btest_step = b.step("btest", "Run CRuby's bootstrap tests against zruby");
     btest_step.dependOn(&btest_cmd.step);
 
+    // CRuby's own tests (test/cruby/test/ruby), run by CRuby's test runner inside zruby.
+    // Tests that are known to fail are excluded; see tool/test_all/main.rb. Like btest,
+    // it runs zig-out/bin/zruby, and a custom --prefix needs `-- --zruby=<path>`.
+    const test_all_cmd = b.addSystemCommand(&.{"ruby"});
+    test_all_cmd.addFileArg(b.path("tool/test_all/main.rb"));
+    test_all_cmd.addPassthruArgs();
+    test_all_cmd.stdio = .inherit;
+    test_all_cmd.step.dependOn(b.getInstallStep());
+    const test_all_step = b.step("test-all", "Run CRuby's test-all tests against zruby");
+    test_all_step.dependOn(&test_all_cmd.step);
+
     // Run ruby/spec via mspec against zruby. Pass paths or mspec flags after `--`,
     // e.g. `zig build spec -Doptimize=ReleaseSafe -- spec/ruby/language/and_spec.rb`.
     const spec_cmd = b.addSystemCommand(&.{ "env", "ZRUBY_RELAXED=1", "RUBY_FLAGS=run" });

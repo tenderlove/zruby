@@ -1,0 +1,6 @@
+exclude :test_Float, "Expected Infinity to not be infinite?."
+exclude :test_aliased_quo_recursion, "NameError expected but nothing was raised."
+exclude :test_ceil_with_precision, "hangs"
+exclude :test_floor_with_precision, "hangs"
+exclude :test_num2dbl, "TypeError expected but nothing was raised."
+exclude :test_round_half_invalid, "Exception(Encoding::CompatibilityError) with message matches to /ASCII incompatible/."

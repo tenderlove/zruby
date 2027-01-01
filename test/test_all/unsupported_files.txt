@@ -1,0 +1,14 @@
+# Test files that zruby can't load. Regenerate with `zig build test-all -- --record`,
+# see tool/test_all/main.rb.
+test_arity.rb ./test/cruby/test/ruby/test_arity.rb:23:8: unimplemented: post parameters past the argument-regis...
+test_array.rb pack directive 'p' is not implemented (NotImplementedError)
+test_defined.rb ./test/cruby/test/ruby/test_defined.rb:172:31: unimplemented: node PM_SPLAT_NODE (NotImplementedE...
+test_env.rb a String is UTF-8 or ASCII-8BIT; convert UTF-16LE bytes with encode("UTF-8", "UTF-16LE") (Argumen...
+test_m17n_comb.rb a String is UTF-8 or ASCII-8BIT; convert EUC-JP bytes with encode("UTF-8", "EUC-JP") (ArgumentError)
+test_marshal.rb a String is UTF-8 or ASCII-8BIT; convert ISO-8859-1 bytes with encode("UTF-8", "ISO-8859-1") (Arg...
+test_proc_syntax_tree.rb undefined method 'to_a' for an instance of RubyVM::InstructionSequence (NoMethodError)
+test_process.rb uninitialized constant Process::UID (NameError)
+test_refinement.rb undefined method 'used_modules' for class Module (NoMethodError)
+test_regexp.rb invalid character property name {foobarbazqux}: /^\u3042{0}\p{foobarbazqux}$/ (RegexpError)
+test_rubyoptions.rb undefined method 'split' for nil (NoMethodError)
+test_set.rb uninitialized constant Set::CoreSet (NameError)

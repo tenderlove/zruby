@@ -1,0 +1,7 @@
+exclude :test_ascii_incomat_inspect, "<\":\\\"abc\\\"\"> expected but was"
+exclude :test_match_method, "ArgumentError: wrong number of arguments (given 3, expected 1..2)"
+exclude :test_symbol_encoding, "ArgumentError: a String is UTF-8 or ASCII-8BIT; convert ISO-8859-15 bytes with encode(\"UTF-8\", \"I..."
+exclude :test_symbol_fstr_memory_leak, "NoMethodError: undefined method 'split' for nil"
+exclude :test_to_proc_iseq, "[ruby-core:N] [Bug #N]."
+exclude :test_to_proc_new_proc, "pid exit 1"
+exclude :test_to_proc_yield, "pid exit 1"

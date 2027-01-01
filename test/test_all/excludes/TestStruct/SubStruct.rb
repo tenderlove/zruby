@@ -1,0 +1,7 @@
+exclude :test_aref, "Exception(IndexError) with message matches to /offset N\\b/."
+exclude :test_aset, "Exception(IndexError) with message matches to /offset N\\b/."
+exclude :test_larger_than_largest_pool, "NameError: uninitialized constant GC::INTERNAL_CONSTANTS"
+exclude :test_named_structs_are_not_rooted, "NoMethodError: undefined method 'split' for nil"
+exclude :test_nonascii, "NameError: identifier Résumé needs to be constant"
+exclude :test_parameters, "<[[:req, :_]]> expected but was"
+exclude :test_values_at_range_with_len_max_end, "NoMethodError: undefined method '*' for nil"

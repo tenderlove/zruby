@@ -1,0 +1,8 @@
+exclude :test_getlocal_dont_share_eigenclass, "FrozenError: can't modify frozen Time: TIME"
+exclude :test_init_copy, "[TypeError] exception expected, not #<FrozenError: can't modify frozen Time: TIME UTC>."
+exclude :test_localtime_gmtime, "Expected TIME UTC to not be gmt?."
+exclude :test_marshal_ivar, "FrozenError: can't modify frozen Time: TIME N/N -0800"
+exclude :test_new_from_string, "ArgumentError: no time information"
+exclude :test_reinitialize, "[ruby-core:N] [Bug #8099]."
+exclude :test_utc_or_local, "TypeError: can't convert String into an exact number"
+exclude :test_xmlschema_encode, "TypeError: no implicit conversion of Float into Integer"
