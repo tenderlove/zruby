@@ -258,6 +258,27 @@ module RubyVM
       nil
     end
 
+    #: () -> nil
+    def self.autoload_did_you_mean
+      Object.autoload(:DidYouMean, "did_you_mean")
+      nil
+    end
+
+    # Loads did_you_mean for the first error displayed. Returns whether that gave
+    # `exc` a `detailed_message` in place of `Exception`'s.
+    #: (Exception) -> bool
+    def self.load_did_you_mean exc
+      return false unless Object.autoload?(:DidYouMean)
+      find = ::Kernel.instance_method(:method)
+      plain = find.bind_call(exc, :detailed_message).owner.equal?(Exception)
+      begin
+        Object.const_get(:DidYouMean)
+      rescue Exception
+        return false
+      end
+      plain && !find.bind_call(exc, :detailed_message).owner.equal?(Exception)
+    end
+
     #: () -> bool
     def self.load_rubygems
       return false unless @lazy_gems

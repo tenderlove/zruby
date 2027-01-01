@@ -175,15 +175,28 @@ fn messageOf(rt: *Runtime, err: Value) Value {
     return if (text.isString()) text else Value.qnil;
 }
 
+/// What `detailed_message` returns, as a String. Nil if it raises.
+fn detailedMessageOf(rt: *Runtime, err: Value) Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const saved = scope.holdRef(rt.ec().errinfo);
+    defer rt.ec().errinfo = saved.get();
+    const held = scope.holdRef(err);
+    const exception = rt.lookupConstant("Exception") orelse return Value.qnil;
+    const msg = rt.callRuby(exception, "uncaught_message", &.{held.get()}) catch return Value.qnil;
+    return if (msg.isString()) msg else Value.qnil;
+}
+
 /// Report an exception that reached the top of the program: CRuby's
 /// `path: message (Class)`, minus the line and frame a backtrace would supply.
 ///
-/// Runs the exception's `message`, which can be the program's own.
+/// Runs the exception's `detailed_message`, which can be the program's own.
 pub fn showUncaught(w: *std.Io.Writer, rt: *Runtime, uncaught: Value, path: []const u8) !void {
     const scope = rt.newScope();
     defer scope.release();
     const held = scope.holdRef(uncaught);
-    const msg = messageOf(rt, uncaught);
+    const detailed = detailedMessageOf(rt, held.get());
+    const msg = if (detailed.isNil()) messageOf(rt, held.get()) else detailed;
     // Nothing allocates from here on.
     const exc = held.get();
     const syms = &rt.shared.symbols;
@@ -204,7 +217,11 @@ pub fn showUncaught(w: *std.Io.Writer, rt: *Runtime, uncaught: Value, path: []co
     } else if (!(msg.isString() and locatedIn(msg.cast(RString).slice(), path))) {
         try w.print("{s}: ", .{path});
     }
-    if (msg.isString() and msg.cast(RString).slice().len == 0) {
+    if (!detailed.isNil()) {
+        const text = msg.cast(RString).slice();
+        try w.writeAll(text);
+        if (!std.mem.endsWith(u8, text, "\n")) try w.writeByte('\n');
+    } else if (msg.isString() and msg.cast(RString).slice().len == 0) {
         // Only an empty RuntimeError gets a stock message; anything else shows its class.
         if (std.mem.eql(u8, name, "RuntimeError")) {
             try w.writeAll("unhandled exception\n");
