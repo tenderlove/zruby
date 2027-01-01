@@ -9,15 +9,20 @@ class Exception
   class << self
     private
 
-    # What `Thread#raise` and `Fiber#raise` deliver for `args`: `Kernel#raise`'s
+    # What `Thread#raise` and `Fiber#raise` deliver for these arguments: `Kernel#raise`'s
     # rules, except that no arguments is a fresh RuntimeError.
     # @frozen
-    #: (Array) -> Exception
-    def from_raise_args args
+    #: (Array, Hash) -> Exception
+    def from_raise_args args, kwargs
+      has_cause = kwargs.key?(:cause)
+      cause = kwargs.delete(:cause)
+      args << kwargs unless kwargs.empty?
+      ::Kernel.raise ArgumentError, "only cause is given with no arguments" if has_cause && args.empty?
+
       exc = if args.empty?
         RuntimeError.new("")
-      elsif args.size == 1 && args[0].is_a?(String)
-        RuntimeError.new(args[0])
+      elsif args.size == 1 && (str = String.try_convert(args[0]))
+        RuntimeError.new(str)
       elsif args.size <= 3 && Primitive.rb_respond_to(args[0], :exception)
         args.size == 1 ? args[0].exception : args[0].exception(args[1])
       elsif args.size > 3
@@ -27,6 +32,8 @@ class Exception
       end
       ::Kernel.raise TypeError, "exception object expected" unless exc.is_a?(Exception)
       exc.set_backtrace(args[2]) if args.size == 3
+      exc = exc.dup if exc.frozen?
+      Primitive.rb_exc_set_cause(exc, has_cause, cause)
       exc
     end
 

@@ -218,6 +218,39 @@ pub const RException = struct {
         return err;
     }
 
+    /// Whether `exc` is `start` or anywhere in its chain of causes.
+    fn isCausedBy(rt: *Runtime, start: Value, exc: Value) bool {
+        var c = start;
+        while (c.isHeapObject() and rt.isExceptionInstance(c) and !isInternalException(rt, c)) {
+            if (c == exc) return true;
+            c = c.cast(RException).cause;
+        }
+        return false;
+    }
+
+    /// `Primitive.rb_exc_set_cause(exc, has_cause, cause)`: the cause of an exception
+    /// raised in another Thread or Fiber: `cause`, or without one, `$!` here. Unlike
+    /// `raise`, it replaces a cause that `exc` already has.
+    pub fn primSetCause(rt: *Runtime, exc: Value, has_cause: Value, cause_in: Value) Error!Value {
+        var cause = cause_in;
+        if (!has_cause.isTruthy()) {
+            cause = visibleErrinfo(rt);
+            // CRuby makes the two cause each other, and then loops over them forever.
+            if (isCausedBy(rt, cause, exc)) cause = .qnil;
+        } else if (!cause.isNil()) {
+            if (!rt.isExceptionInstance(cause) or isInternalException(rt, cause)) {
+                return rt.raiseWith(rt.eTypeError, "exception object expected");
+            }
+            if (cause == exc) {
+                cause = .qnil;
+            } else if (isCausedBy(rt, cause, exc)) {
+                return rt.raiseWith(rt.eArgumentError, "circular causes");
+            }
+        }
+        rt.heap.writeRef(exc, &exc.cast(RException).cause, cause);
+        return .qnil;
+    }
+
     pub fn setupCause(rt: *Runtime, exc: Value, explicit_cause: Value, is_bare_reraise: bool) Error!void {
         if (!rt.isExceptionInstance(exc) or isInternalException(rt, exc)) return;
         var cause = explicit_cause;
@@ -236,17 +269,7 @@ pub const RException = struct {
             }
         }
 
-        if (!cause.isNil() and cause != Value.qundef and cause != exc) {
-            var c = cause;
-            while (c.isHeapObject() and rt.isExceptionInstance(c) and !isInternalException(rt, c)) {
-                if (c == exc) {
-                    return rt.raiseWith(rt.eArgumentError, "circular causes");
-                }
-                const next = c.cast(RException).cause;
-                if (next == Value.qundef or next.isNil()) break;
-                c = next;
-            }
-        }
+        if (cause != exc and isCausedBy(rt, cause, exc)) return rt.raiseWith(rt.eArgumentError, "circular causes");
 
         if (!cause.isNil() and cause != Value.qundef and cause != exc) {
             rt.heap.writeRef(exc, &exc.cast(RException).cause, cause);

@@ -84,9 +84,9 @@ class Fiber
   end
 
   # @frozen
-  #: (*untyped) -> untyped
-  def raise *args
-    Primitive.rb_fiber_raise(self, Primitive.send(Exception, :from_raise_args, args))
+  #: (*untyped, **untyped) -> untyped
+  def raise *args, **kwargs
+    Primitive.rb_fiber_raise(self, Primitive.send(Exception, :from_raise_args, args, kwargs))
   end
 
   # Unwinds the fiber, running its `ensure`s. A thread's running root fiber ends

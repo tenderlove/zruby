@@ -178,9 +178,10 @@ class Thread
   # thread that already ended. Inside Thread a bare `raise` is this method, so the
   # other methods here call `::Kernel.raise`.
   # @frozen
-  #: (*untyped) -> nil
-  def raise *args
-    Primitive.rb_thread_raise(self, Primitive.send(Exception, :from_raise_args, args))
+  #: (*untyped, **untyped) -> nil
+  def raise *args, **kwargs
+    return unless alive?
+    Primitive.rb_thread_raise(self, Primitive.send(Exception, :from_raise_args, args, kwargs))
   end
 
   # "run" or "sleep" while alive; false once finished, nil if an exception ended it.

@@ -387,6 +387,7 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_class_superclass", classSuperclass, .top).leaf(),
     Builtin.of("rb_class_alloc", @import("class.zig").RClass.classAllocate, .top).leaf(),
     Builtin.of("rb_new_load_error", @import("exception.zig").RException.newLoadErrorPrimitive, .top),
+    Builtin.of("rb_exc_set_cause", @import("exception.zig").RException.primSetCause, .initOne(.nil)),
     Builtin.of("rb_raise_exc", @import("exception.zig").RException.primRaiseExc, .top),
     Builtin.of("rb_exc_backtrace_locations", @import("exception.zig").RException.primBacktraceLocationsRaw, .initMany(&.{ .array, .nil })),
     Builtin.of("rb_exc_stored_message", @import("exception.zig").RException.primStoredMessage, .top).leaf(),
