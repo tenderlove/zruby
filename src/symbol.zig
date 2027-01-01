@@ -109,11 +109,12 @@ pub const SymbolId = enum(u32) {
 
     // Where a module keeps its autoloads
     __autoload__,
+    __members__,
 
     // Virtual globals (no slot in `shared.global_variables`)
     // Last, so only the first needs a value: it carries the global kind, and the
     // rest count up from it. The number is how many names come before.
-    @"$!" = global_kind_bits | 31,
+    @"$!" = global_kind_bits | 32,
     @"$@",
     @"$~",
     @"$&",

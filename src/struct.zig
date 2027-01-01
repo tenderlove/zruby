@@ -41,16 +41,22 @@ pub const RStruct = struct {
     }
 };
 
-/// The members of the nearest class above `class` that `Struct.new` made.
-pub fn membersOf(rt: *Runtime, class: Value) ?Value {
-    const id = rt.isInterned("__members__") orelse return null;
+const Root = struct { class: Value, members: Value };
+
+/// The nearest class above `class`, itself included, that `Struct.new` made.
+fn rootOf(rt: *Runtime, class: Value) ?Root {
     var k = class;
     while (k.isHeapObject()) : (k = k.cast(RClass).getSuper()) {
         if (k.isIClass()) continue;
-        const m = k.readIvarInternal(rt, id);
-        if (m.isArray()) return m;
+        const m = k.readIvarInternal(rt, .__members__);
+        if (m.isArray()) return .{ .class = k, .members = m };
     }
     return null;
+}
+
+/// The members of the nearest class above `class` that `Struct.new` made.
+pub fn membersOf(rt: *Runtime, class: Value) ?Value {
+    return if (rootOf(rt, class)) |root| root.members else null;
 }
 
 /// What a `.struct_aref` method returns.
@@ -109,6 +115,24 @@ pub fn primAref(rt: *Runtime, recv: Value, i: Value) Error!Value {
 /// `Primitive.rb_struct_aset(s, i, v)`, for an `i` the caller has bounds-checked.
 pub fn primAset(rt: *Runtime, recv: Value, i: Value, value: Value) Error!Value {
     return aset(rt, recv, @intCast(i.toInt()), value);
+}
+
+/// `Primitive.rb_struct_fill(s, values)`: set every member, the ones past the end of
+/// `values` to nil. This can't raise, so the caller has checked that `s` is a struct that
+/// isn't frozen, and that there aren't too many values.
+pub fn primFill(rt: *Runtime, recv: Value, values: Value) Error!Value {
+    std.debug.assert(recv.isLayout(.struct_));
+    const given = values.cast(RArray).slice();
+    for (recv.cast(RStruct).values(), 0..) |*slot, i| {
+        rt.heap.writeRef(recv, slot, if (i < given.len) given[i] else Value.qnil);
+    }
+    return Value.qnil;
+}
+
+/// `Primitive.rb_struct_root(klass)`: the nearest class in `klass`'s ancestry that
+/// `Struct.new` made, or nil.
+pub fn primRoot(rt: *Runtime, klass: Value) Error!Value {
+    return if (rootOf(rt, klass)) |root| root.class else Value.qnil;
 }
 
 /// `Primitive.rb_struct_size(s)`

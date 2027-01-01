@@ -379,6 +379,8 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_struct_define", @import("struct.zig").primDefine, .initOne(.nil)),
     Builtin.of("rb_struct_aref", @import("struct.zig").primAref, .top),
     Builtin.of("rb_struct_aset", @import("struct.zig").primAset, .top),
+    Builtin.of("rb_struct_fill", @import("struct.zig").primFill, .initOne(.nil)).leaf(),
+    Builtin.of("rb_struct_root", @import("struct.zig").primRoot, .top).leaf(),
     Builtin.of("rb_struct_size", @import("struct.zig").primSize, .initOne(.fixnum)),
     Builtin.of("rb_range_init", @import("range.zig").RRange.primRangeInit, .top).leaf(),
     Builtin.of("rb_method_klass", methodKlass, .top),

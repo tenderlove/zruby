@@ -13,17 +13,6 @@ class Struct
 
     private
 
-    # The nearest class in `klass`'s ancestry that `Struct.new` made, or nil.
-    # @frozen
-    #: (Class) -> Class?
-    def struct_root klass
-      until klass.nil?
-        return klass unless Primitive.rb_getiv(klass, :__members__).nil?
-        klass = klass.superclass
-      end
-      nil
-    end
-
     # @frozen
     #: (Class, *untyped, **untyped) ?{ (Class) -> untyped } -> Class
     def define parent, *args, **kw, &blk
@@ -75,11 +64,11 @@ class Struct
         alias [] new
 
         def members
-          [].concat(Primitive.rb_getiv(Primitive.send(Struct, :struct_root, self), :__members__))
+          [].concat(Primitive.rb_getiv(Primitive.rb_struct_root(self), :__members__))
         end
 
         def keyword_init?
-          Primitive.rb_getiv(Primitive.send(Struct, :struct_root, self), :__keyword_init__)
+          Primitive.rb_getiv(Primitive.rb_struct_root(self), :__keyword_init__)
         end
 
         def inspect
@@ -98,30 +87,24 @@ class Struct
   #: (*untyped, **untyped) -> nil
   def initialize *args, **kw
     Primitive.rb_check_frozen(self)
-    members = struct_members
     len = Primitive.rb_struct_size(self)
 
     keyword_given = !kw.empty?
     args << kw if keyword_given
 
-    keyword_init = Primitive.rb_getiv(Primitive.send(Struct, :struct_root, self.class), :__keyword_init__)
+    keyword_init = Primitive.rb_getiv(Primitive.rb_struct_root(self.class), :__keyword_init__)
     by_keyword = if args.empty?
       false
-    elsif keyword_init == true
+    elsif keyword_init
       raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0)" if args.size > 1 || !args[0].is_a?(Hash)
       true
-    elsif keyword_init == false
-      false
     else
-      args.size == 1 && args[0].is_a?(Hash) && keyword_given
+      keyword_given && keyword_init.nil? && args.size == 1
     end
 
     if by_keyword
-      i = 0
-      until i >= len
-        Primitive.rb_struct_aset(self, i, nil)
-        i = i.saturating_succ
-      end
+      Primitive.rb_struct_fill(self, [])
+      members = struct_members
       unknown = []
       args[0].each do |key, value|
         i = members.index(key.is_a?(String) ? key.to_sym : key)
@@ -134,11 +117,7 @@ class Struct
       raise ArgumentError, "unknown keywords: #{unknown.join(", ")}" unless unknown.empty?
     else
       raise ArgumentError, "struct size differs" if args.size > len
-      i = 0
-      until i >= len
-        Primitive.rb_struct_aset(self, i, args[i])
-        i = i.saturating_succ
-      end
+      Primitive.rb_struct_fill(self, args)
     end
     nil
   end
@@ -376,7 +355,7 @@ class Struct
   # @frozen
   #: () -> Array[Symbol]
   def struct_members
-    Primitive.rb_getiv(Primitive.send(Struct, :struct_root, self.class), :__members__)
+    Primitive.rb_getiv(Primitive.rb_struct_root(self.class), :__members__)
   end
 
   # @frozen
