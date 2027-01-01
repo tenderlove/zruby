@@ -405,12 +405,11 @@ class Thread
     end
     if report_on_exception
       bt = exc.backtrace
-      msg = exc.message.to_s
-      first_line, rest = msg.split("\n", 2)
+      msg = Primitive.send(Exception, :uncaught_message, exc)
       out = +"#{inspect} terminated with exception (report_on_exception is true):\n"
       out << "#{bt[0]}: " if bt && !bt.empty?
-      out << "#{first_line} (#{exc.class})\n"
-      out << "#{rest}\n" if rest
+      out << msg
+      out << "\n" unless msg.end_with?("\n")
       if bt && bt.size > 1
         i = 1
         while i < bt.size

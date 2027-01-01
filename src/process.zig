@@ -390,10 +390,18 @@ pub const Process = struct {
     }
 
     pub fn enableLazyGems(self: *Process) !void {
+        return self.callFeatureLoader("enable_gems");
+    }
+
+    pub fn autoloadDidYouMean(self: *Process) !void {
+        return self.callFeatureLoader("autoload_did_you_mean");
+    }
+
+    fn callFeatureLoader(self: *Process, name: []const u8) !void {
         const rt = self.runtime();
         const fl_id = try rt.intern("FeatureLoader");
         const fl = rt.mRubyVM.cast(@import("class.zig").RClass).constGet(fl_id).?;
-        _ = try rt.callRuby(fl, "enable_gems", &.{});
+        _ = try rt.callRuby(fl, name, &.{});
     }
 
     pub fn expectISeqRaises(self: *Process, class: Value, code: Value) !*RException {

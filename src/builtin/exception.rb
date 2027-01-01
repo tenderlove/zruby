@@ -54,6 +54,13 @@ class Exception
       end
       opts[:highlight] ? "\e[1;4m#{exc.class}\e[m" : exc.class.to_s
     end
+
+    # What an uncaught `exc` prints after its position.
+    # @frozen
+    #: (Exception) -> String
+    def uncaught_message exc
+      message_for(exc, {highlight: false})
+    end
   end
 
   # Whether `full_message` highlights by default.
@@ -84,7 +91,11 @@ class Exception
   # The first line of `message` gets the class name; under `highlight:` each line
   # is bold and the class name underlined.
   #: (?highlight: bool?, **untyped) -> String
-  def detailed_message highlight: nil, **_opts
+  def detailed_message highlight: (default = true; nil), **opts
+    if ::RubyVM::FeatureLoader.load_did_you_mean(self)
+      opts[:highlight] = highlight unless default
+      return Primitive.send(self, :detailed_message, **opts)
+    end
     unless nil.equal?(highlight) || true.equal?(highlight) || false.equal?(highlight)
       ::Kernel.raise ArgumentError, "expected true or false as highlight: #{highlight.inspect}"
     end

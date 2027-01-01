@@ -202,7 +202,7 @@ class TestProcessForkExit < ZRuby::TestCase
       assert_equal 1, status.exitstatus
     end
     out, = run_child { raise Class.new(StandardError) { def message = "over" } }
-    assert out.include?(": over ("), out
+    assert out.include?(": over\n"), out
     out, = run_child { raise Class.new(StandardError) { def message = raise("no") } }
     assert out.include?("#<Class:"), out
   end
