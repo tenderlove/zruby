@@ -609,11 +609,17 @@ const Dumper = struct {
             try collectShapeIvars(self.rt, obj.get(), &ivars, false);
             const bt = scope.holdRef(try RException.excBacktrace(self.rt, obj.get()));
             const msg = scope.holdRef(obj.get().cast(RException).message);
-            try self.writeLong(@intCast(2 + ivars.items.len));
+            const cause = scope.holdRef(obj.get().cast(RException).cause);
+            const has_cause = cause.get() != Value.qundef and !cause.get().isNil();
+            try self.writeLong(@intCast(2 + @as(usize, @intFromBool(has_cause)) + ivars.items.len));
             try self.writeSymbol(try self.rt.intern("mesg"));
             try self.writeObject(msg.get(), limit);
             try self.writeSymbol(try self.rt.intern("bt"));
             try self.writeObject(bt.get(), limit);
+            if (has_cause) {
+                try self.writeSymbol(try self.rt.intern("cause"));
+                try self.writeObject(cause.get(), limit);
+            }
             try self.writeIvarList(obj, ivars.items, limit);
             return;
         } else if (obj.get().isLayout(.struct_)) {
@@ -961,6 +967,7 @@ const Loader = struct {
         const id_excl = try self.rt.intern("excl");
         const id_mesg = try self.rt.intern("mesg");
         const id_bt = try self.rt.intern("bt");
+        const id_cause = try self.rt.intern("cause");
         const id_at_hash = try self.rt.intern("@hash");
 
         while (len > 0) : (len -= 1) {
@@ -1007,6 +1014,9 @@ const Loader = struct {
                 self.rt.heap.writeRef(obj.get(), &obj.get().cast(RException).message, val.get());
             } else if (obj.get().isLayout(.exception) and sym == id_bt) {
                 self.rt.heap.writeRef(obj.get(), &obj.get().cast(RException).backtrace, val.get());
+            } else if (obj.get().isLayout(.exception) and sym == id_cause) {
+                if (val.get() == obj.get()) return self.rt.raiseWith(self.rt.eArgumentError, "circular causes");
+                try RException.setupCause(self.rt, obj.get(), val.get(), false);
             } else {
                 try obj.get().writeIvar(self.rt, sym, val.get());
             }

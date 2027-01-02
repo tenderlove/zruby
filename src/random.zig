@@ -12,7 +12,7 @@ const DataType = @import("data.zig").DataType;
 /// MT19937, matching CRuby's `missing/mt19937.c` so a seed gives the same
 /// sequence on both.
 pub const MT = struct {
-    const N = 624;
+    pub const N = 624;
     const M = 397;
 
     state: [N]u32 = undefined,
@@ -409,6 +409,20 @@ pub fn builtinRandomState(rt: *Runtime, rng: Value) Error!Value {
 /// `Primitive.rb_random_left(rng)` -> how many draws are left before the next twist.
 pub fn builtinRandomLeft(rt: *Runtime, rng: Value) Error!Value {
     return Value.fromInt((try resolve(rt, rng)).mt.left);
+}
+
+/// `Primitive.rb_random_restore(rng, state, left, seed)` -> `rng`, in the position
+/// `rb_random_state` and `rb_random_left` gave. `left` is in `1..624`.
+pub fn builtinRandomRestore(rt: *Runtime, rng: Value, state: Value, left: Value, seed: Value) Error!Value {
+    const words = try absWords(rt, state);
+    defer rt.mem.free(words);
+    const r = try resolve(rt, rng);
+    const n = @min(words.len, MT.N);
+    @memcpy(r.mt.state[0..n], words[0..n]);
+    @memset(r.mt.state[n..], 0);
+    r.mt.left = @intCast(left.toInt());
+    r.setSeed(rt, seed);
+    return rng;
 }
 
 const testing = std.testing;

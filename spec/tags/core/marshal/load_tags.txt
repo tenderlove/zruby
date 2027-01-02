@@ -1,4 +1,3 @@
-fails:Marshal.load loads a Random
 fails:Marshal.load when called on objects with custom _dump methods loads the String in multibyte encoding
 fails:Marshal.load for a Hash preserves compare_by_identity behaviour for a Hash subclass
 fails:Marshal.load for a Symbol loads an encoded Symbol

@@ -612,6 +612,7 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_random_copy", @import("random.zig").builtinRandomCopy, .top),
     Builtin.of("rb_random_state", @import("random.zig").builtinRandomState, .top),
     Builtin.of("rb_random_left", @import("random.zig").builtinRandomLeft, .initOne(.fixnum)),
+    Builtin.of("rb_random_restore", @import("random.zig").builtinRandomRestore, .top),
     Builtin.of("rb_random_bytes", @import("random.zig").builtinRandomBytes, .initOne(.string)),
     Builtin.of("rb_catch_push", catchPush, .top),
     Builtin.of("rb_catch_pop", catchPop, .initOne(.nil)),

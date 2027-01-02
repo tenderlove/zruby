@@ -1,4 +1,3 @@
-fails:Marshal.dump Random returns a binary string
 fails:Marshal.dump raises a TypeError if dumping a Mutex instance
 fails:Marshal.dump when passed a StringIO should raise an error
 fails:Marshal.dump with a Class dumps a class with multibyte characters in name
@@ -26,7 +25,6 @@ fails:Marshal.dump with a Time dumps a Time subclass with multibyte characters i
 fails:Marshal.dump with a Time dumps the zone and the offset
 fails:Marshal.dump with a Time dumps the zone, but not the offset if zone is UTC
 fails:Marshal.dump with a Time uses object links for objects repeatedly dumped
-fails:Marshal.dump with an Exception dumps the cause for the exception
 fails:Marshal.dump with an Object raises TypeError if an Object extends an anonymous module
 fails:Marshal.dump with an object responding to #_dump Core library classes with #_dump returning a String with instance variables indexes instance variables and then a Time object itself
 fails:Marshal.dump with an object responding to #_dump dumps the String in multibyte encoding

@@ -342,6 +342,27 @@ class Random
   def left
     Primitive.rb_random_left(self)
   end
+
+  # @frozen
+  #: () -> Array[Integer]
+  def marshal_dump
+    # First, because it seeds a generator that hasn't been.
+    seed = Primitive.rb_random_seed(self)
+    [Primitive.rb_random_state(self), Primitive.rb_random_left(self), seed]
+  end
+
+  # @frozen
+  #: (untyped) -> self
+  def marshal_load dump
+    Primitive.rb_check_frozen(self)
+    raise TypeError, "wrong argument type #{dump.nil? ? "nil" : dump.class} (expected Array)" unless dump.is_a?(Array)
+    raise ArgumentError, "wrong dump data" unless dump.size.between?(1, 3)
+    state = Random.__send__(:to_seed, dump[0])
+    left = dump.size > 1 ? Random.__send__(:to_seed, dump[1]) : 1
+    seed = dump.size > 2 ? Random.__send__(:to_seed, dump[2]) : 0
+    raise ArgumentError, "wrong value" unless left.between?(1, 624)
+    Primitive.rb_random_restore(self, state, left, seed)
+  end
 end
 
 module Kernel
