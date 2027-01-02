@@ -1,10 +1,8 @@
 fails:Marshal.load loads a Random
 fails:Marshal.load when called on objects with custom _dump methods loads the String in multibyte encoding
-fails:Marshal.load for a Hash preserves compare_by_identity behaviour for a Hash subclass
 fails:Marshal.load for a Symbol loads an encoded Symbol
 fails:Marshal.load for a Symbol loads a binary encoded Symbol
 fails:Marshal.load for a String loads a String in another encoding
-fails:Marshal.load for an Object raises ArgumentError if the object from an 'o' stream is not dumpable as 'o' type user class
 fails:Marshal.load for a Regexp raises FrozenError when regexp has instance variables
 fails:Marshal.load for a Regexp loads a Regexp subclass instance variables
 fails:Marshal.load for a Regexp loads a Regexp subclass instance variables when it is extended with a module

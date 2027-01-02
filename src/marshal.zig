@@ -105,6 +105,47 @@ fn isSubclassOf(sub: Value, sup: Value) bool {
     return false;
 }
 
+/// Classes written in Ruby here whose instances CRuby keeps in C, where Marshal can't
+/// reach them. Their instances, and those of their subclasses, can't be dumped without
+/// a `marshal_dump` or `_dump`, nor loaded as plain objects.
+const opaque_classes: std.StaticStringMap(void) = .initComptime(.{
+    .{"Binding"},
+    .{"Enumerator"},
+    .{"Enumerator::ArithmeticSequence"},
+    .{"Enumerator::Chain"},
+    .{"Enumerator::Generator"},
+    .{"Enumerator::Product"},
+    .{"Enumerator::Yielder"},
+    .{"File::Stat"},
+    .{"StringIO"},
+    .{"StringScanner"},
+    .{"Thread::Backtrace::Location"},
+    .{"Thread::ConditionVariable"},
+    .{"Thread::Monitor"},
+    .{"Thread::Mutex"},
+    .{"Thread::Queue"},
+    .{"ThreadGroup"},
+    .{"Time"},
+    .{"TracePoint"},
+    .{"ZRuby::OpenSSL::Cipher"},
+    .{"ZRuby::OpenSSL::HMAC"},
+});
+
+fn isOpaque(klass: Value) bool {
+    var cur = klass;
+    while (cur.isHeapObject()) : (cur = cur.cast(RClass).getSuper()) {
+        if (!cur.isClass()) continue;
+        const path = cur.cast(RClass).classpath;
+        if (path.isString() and opaque_classes.has(path.cast(RString).slice())) return true;
+    }
+    return false;
+}
+
+/// Whether `v` is an object in CRuby, with its instance variables in its `o` dump.
+fn dumpsAsObject(v: Value) bool {
+    return v.isLayout(.object) or v.isLayout(.exception) or v.isLayout(.range);
+}
+
 const Dumper = struct {
     rt: *Runtime,
     buf: std.ArrayList(u8) = .empty,
@@ -235,11 +276,30 @@ const Dumper = struct {
         while (klass.isHeapObject() and klass.isLayout(.iclass)) {
             const origin = klass.resolveIClass();
             if (origin.isModule()) {
+                if (!origin.cast(RClass).classpath.isString()) {
+                    var nbuf: [128]u8 = undefined;
+                    return self.rt.raisef(self.rt.eTypeError, "can't dump anonymous class {s}", .{origin.cast(RClass).class2name(&nbuf)});
+                }
                 const path = try self.class2path(origin);
                 try self.writeByte(TYPE_EXTENDED);
                 try self.writeUnique(path);
             }
             klass = klass.cast(RClass).getSuper();
+        }
+    }
+
+    fn writeClassName(self: *Dumper, klass: Value) Error!void {
+        const path = try self.class2path(klass);
+        const is_utf8 = for (path) |b| {
+            if (b >= 0x80) break true;
+        } else false;
+        if (is_utf8) try self.writeByte(TYPE_IVAR);
+        try self.writeByte(if (klass.isModule()) TYPE_MODULE else TYPE_CLASS);
+        try self.writeBytes(path);
+        if (is_utf8) {
+            try self.writeLong(1);
+            try self.writeSymbol(try self.rt.intern("E"));
+            try self.writeByte(TYPE_TRUE);
         }
     }
 
@@ -303,6 +363,10 @@ const Dumper = struct {
         try self.writeLong(@intCast(total));
         try self.writeEncoding(enc_val, limit);
         try self.writeIvarList(owner, ivars, limit);
+    }
+
+    fn raiseNoDump(self: *Dumper, obj: Value) Error {
+        return self.rt.raisef(self.rt.eTypeError, "no _dump_data is defined for class {s}", .{self.rt.nameOfClassOf(obj)});
     }
 
     fn registerObj(self: *Dumper, v: Value) !void {
@@ -416,9 +480,10 @@ const Dumper = struct {
             return;
         }
 
-        // TODO: Fix this if statement lol
-        if (obj.get().isLayout(.io) or obj.get().isLayout(.method) or obj.get().isLayout(.bound_method) or obj.get().isLayout(.block) or obj.get().isLayout(.thread) or obj.get().isLayout(.fiber) or obj.get().isLayout(.match_data) or self.rt.realClassOf(obj.get()) == self.rt.cSourceRange) {
-            return self.rt.raisef(self.rt.eTypeError, "no _dump_data is defined for class {s}", .{self.rt.nameOfClassOf(obj.get())});
+        switch (obj.get().header().bits.layout) {
+            .io, .match_data => return self.rt.raisef(self.rt.eTypeError, "can't dump {s}", .{self.rt.nameOfClassOf(obj.get())}),
+            .method, .bound_method, .block, .thread, .fiber => return self.raiseNoDump(obj.get()),
+            else => if (self.rt.realClassOf(obj.get()) == self.rt.cSourceRange) return self.raiseNoDump(obj.get()),
         }
 
         const id_marshal_dump = try self.rt.intern("marshal_dump");
@@ -442,14 +507,15 @@ const Dumper = struct {
             const v_enc = scope.holdRef(try self.encodingValue(v.get()));
             const has_str_iv = str_ivars.items.len > 0 or !v_enc.get().isNil();
 
+            // Without any on the String, the object's own are dumped, but only where its
+            // layout is a builtin's: `_dump` is how a plain object chooses what to keep.
             var obj_ivars: std.ArrayList(SymbolId) = .empty;
             defer obj_ivars.deinit(self.rt.mem);
-            if (!has_str_iv) {
-                try collectShapeIvars(self.rt, obj.get(), &obj_ivars, false);
-            }
+            const has_obj_iv = !has_str_iv and !dumpsAsObject(obj.get());
+            if (has_obj_iv) try collectShapeIvars(self.rt, obj.get(), &obj_ivars, false);
             const active_ivars = if (has_str_iv) str_ivars.items else obj_ivars.items;
-            const enc_val = if (has_str_iv) v_enc.get() else Value.qnil;
-            const has_iv = has_str_iv or obj_ivars.items.len > 0;
+            const enc_val = if (has_str_iv) v_enc.get() else if (has_obj_iv) try self.encodingValue(obj.get()) else Value.qnil;
+            const has_iv = active_ivars.len > 0 or !enc_val.isNil();
 
             if (has_iv) try self.writeByte(TYPE_IVAR);
             try self.writeClass(TYPE_USERDEF, obj.get(), false);
@@ -465,7 +531,7 @@ const Dumper = struct {
 
         var ivars: std.ArrayList(SymbolId) = .empty;
         defer ivars.deinit(self.rt.mem);
-        const is_plain_obj = obj.get().isLayout(.object) or obj.get().isLayout(.exception) or obj.get().isLayout(.range) or obj.get().isLayout(.set);
+        const is_plain_obj = dumpsAsObject(obj.get()) or obj.get().isLayout(.set);
         if (!is_plain_obj and !obj.get().isClass() and !obj.get().isModule()) {
             try collectShapeIvars(self.rt, obj.get(), &ivars, false);
         }
@@ -478,17 +544,11 @@ const Dumper = struct {
             if (obj.get().cast(RClass).attached != Value.absent) {
                 return self.rt.raiseWith(self.rt.eTypeError, "singleton class can't be dumped");
             }
-            try self.writeByte(TYPE_CLASS);
-            const path = try self.class2path(obj.get());
-            try self.writeBytes(path);
-            return;
+            return self.writeClassName(obj.get());
         }
 
         if (obj.get().isModule()) {
-            try self.writeByte(TYPE_MODULE);
-            const path = try self.class2path(obj.get());
-            try self.writeBytes(path);
-            return;
+            return self.writeClassName(obj.get());
         }
 
         if (obj.get().isString()) {
@@ -515,10 +575,11 @@ const Dumper = struct {
         } else if (obj.get().isHash()) {
             const h = obj.get().cast(RHash);
             try self.writeUclass(obj.get(), self.rt.cHash);
-            if (h.by_identity and self.rt.realClassOf(obj.get()) == self.rt.cHash) {
+            if (h.by_identity) {
                 try self.writeByte(TYPE_UCLASS);
                 try self.writeUnique("Hash");
             }
+            if (h.has_default_proc) return self.rt.raiseWith(self.rt.eTypeError, "can't dump hash with default proc");
             const has_def = !h.ifnone.isNil();
             try self.writeByte(if (has_def) TYPE_HASH_DEF else TYPE_HASH);
             try self.writeLong(@intCast(h.size()));
@@ -627,14 +688,14 @@ const Dumper = struct {
                 try self.writeSymbolVal(members.get().cast(RArray).slice()[i]);
                 try self.writeObject(obj.get().cast(RStruct).values()[i], limit);
             }
-        } else if (obj.get().isLayout(.object)) {
+        } else if (obj.get().isLayout(.object) and !isOpaque(obj.get().header().class)) {
             try self.writeClass(TYPE_OBJECT, obj.get(), true);
             try collectShapeIvars(self.rt, obj.get(), &ivars, false);
             try self.writeLong(@intCast(ivars.items.len));
             try self.writeIvarList(obj, ivars.items, limit);
             return;
         } else {
-            return self.rt.raisef(self.rt.eTypeError, "can't dump {s}", .{self.rt.nameOfClassOf(obj.get())});
+            return self.raiseNoDump(obj.get());
         }
 
         if (has_iv) {
@@ -1072,7 +1133,16 @@ const Loader = struct {
                 const path = try self.readUnique();
                 const klass = scope.holdRef(try self.path2classOnly(path));
                 const idx = try self.prepareEntry();
-                const next_c = try self.readByte();
+                var next_c = try self.readByte();
+                var by_id = klass.get() == self.rt.cHash;
+                // A subclass of Hash that compares by identity: its name, then Hash's.
+                if (next_c == TYPE_UCLASS and isSubclassOf(klass.get(), self.rt.cHash)) {
+                    by_id = try self.path2classOnly(try self.readUnique()) == self.rt.cHash;
+                    next_c = try self.readByte();
+                    if (!by_id or (next_c != TYPE_HASH and next_c != TYPE_HASH_DEF)) {
+                        return self.rt.raiseWith(self.rt.eArgumentError, "dump format error (user class)");
+                    }
+                }
                 const v = scope.holdRef(switch (next_c) {
                     TYPE_STRING => blk: {
                         if (!isSubclassOf(klass.get(), self.rt.cString)) {
@@ -1098,7 +1168,6 @@ const Loader = struct {
                         if (!isSubclassOf(klass.get(), self.rt.cHash)) {
                             return self.rt.raiseWith(self.rt.eArgumentError, "dump format error (user class)");
                         }
-                        const by_id = klass.get() == self.rt.cHash;
                         break :blk try self.readHash(klass.get(), next_c == TYPE_HASH_DEF, by_id, idx, ivp, extmod, partial);
                     },
                     else => return self.rt.raiseWith(self.rt.eArgumentError, "dump format error (user class)"),
@@ -1198,6 +1267,12 @@ const Loader = struct {
                 const path = try self.readUnique();
                 const klass = scope.holdRef(try self.path2classOnly(path));
                 const v = scope.holdRef(try self.allocByKlass(klass.get()));
+                const plain = switch (v.get().header().bits.layout) {
+                    .object => !isOpaque(klass.get()),
+                    .exception, .range, .set => true,
+                    else => false,
+                };
+                if (!plain) return self.rt.raiseWith(self.rt.eArgumentError, "dump format error");
                 _ = try self.storeEntry(idx, v.get());
                 var has_enc = false;
                 try self.readIvars(v.get(), &has_enc);
