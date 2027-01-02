@@ -4550,6 +4550,10 @@ pub const Runtime = struct {
         const initial_errinfo = outer_scope.holdRef(self.ec().errinfo);
         defer self.ec().errinfo = initial_errinfo.get();
 
+        if (self.scheduler.current.fiber_scheduled) {
+            _ = self.callRuby(self.cFiber, "finish_scheduler", &.{}) catch {};
+            self.ec().errinfo = initial_errinfo.get();
+        }
         // `trap("EXIT")` runs first, once.
         const trap_exit = self.trapHandler(0);
         if (!trap_exit.isNil()) {

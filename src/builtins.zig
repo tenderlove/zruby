@@ -81,6 +81,7 @@ pub const lazy_features = [_]Feature{
     .{ .name = "pathname", .file = "<internal:pathname>", .source = @embedFile("builtin/pathname.rb") },
     .{ .name = "socket", .file = "<internal:socket>", .source = @embedFile("builtin/socket.rb") },
     .{ .name = "fcntl", .file = "<internal:fcntl>", .source = @embedFile("builtin/fcntl.rb") },
+    .{ .name = "io_buffer", .file = "<internal:io_buffer>", .source = @embedFile("builtin/io_buffer.rb") },
     .{ .name = "coverage", .file = "<internal:coverage>", .source = @embedFile("builtin/coverage.rb") },
     .{ .name = "marshal", .file = "<internal:marshal>", .source = @embedFile("builtin/marshal.rb") },
     .{ .name = "zruby/profiler", .file = "<internal:zruby/profiler>", .source = @embedFile("builtin/zruby/profiler.rb") },

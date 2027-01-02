@@ -602,6 +602,16 @@ pub const Scheduler = struct {
         self.yieldToSched();
     }
 
+    /// What `report_on_exception` and `abort_on_exception` ask for when a thread ends with an error.
+    fn reportEscaped(rt: *Runtime, ts: *ThreadState) void {
+        const escaped = ts.rthread.cast(RThread).escaped orelse return;
+        if (escaped != error.RubyException) return;
+        const exc = ts.rthread.cast(RThread).exception;
+        if (rt.unwrapFatal(exc) != exc) return;
+        const id = rt.intern("handle_unhandled_exception") catch return;
+        _ = rt.dispatch(id, ts.rthread, &.{exc}) catch {};
+    }
+
     /// The entry a spawned thread's coroutine starts at: run its block, record the
     /// outcome, wake any joiners, and hand control back to the scheduler for good.
     fn threadEntry(_: *coroutine.Context, self_ctx: *coroutine.Context) callconv(.c) noreturn {
@@ -637,14 +647,17 @@ pub const Scheduler = struct {
                 }
             } else |_| {}
         }
-        if (ts != sched.main) if (ts.rthread.cast(RThread).escaped) |esc| if (esc == error.RubyException) {
-            if (rt.intern("handle_unhandled_exception")) |id| {
-                const exc = ts.rthread.cast(RThread).exception;
-                if (rt.unwrapFatal(exc) == exc) {
-                    _ = rt.dispatch(id, ts.rthread, &.{exc}) catch {};
+        if (ts != sched.main) reportEscaped(rt, ts);
+        if (rt.intern("__finish")) |id| {
+            _ = rt.dispatch(id, ts.rthread, &.{}) catch |e| {
+                // Its joining threads get to see that a scheduler couldn't be told.
+                ts.rthread.cast(RThread).escaped = e;
+                if (e == error.RubyException) {
+                    rt.heap.writeRef(ts.rthread, &ts.rthread.cast(RThread).exception, rt.ec().errinfo);
                 }
-            } else |_| {}
-        };
+                if (ts != sched.main) reportEscaped(rt, ts);
+            };
+        } else |_| {}
         ts.uninterruptible = was_uninterruptible;
         // A non-main thread that called `Process.fork` became the child's main thread.
         // Its block returning ends the child process rather than reaping `sched.main`.
@@ -665,17 +678,33 @@ pub const Scheduler = struct {
     /// A thread killed or sent an exception before it first ran never starts its body.
     fn runBody(rt: *Runtime, ts: *ThreadState) Error!Value {
         try rt.checkThreadInterrupt(false);
-        if (rt.trace_events == 0) return callBody(rt, ts);
+        if (rt.trace_events == 0) return runScheduled(rt, ts);
 
         const scope = rt.newScope();
         defer scope.release();
         try rt.vm.traceThread(.thread_begin);
-        const result = callBody(rt, ts) catch |err| {
+        const result = runScheduled(rt, ts) catch |err| {
             try rt.vm.traceThread(.thread_end);
             return err;
         };
         const held = scope.holdRef(result);
         try rt.vm.traceThread(.thread_end);
+        return held.get();
+    }
+
+    /// The body, and then the fibers its scheduler still has.
+    fn runScheduled(rt: *Runtime, ts: *ThreadState) Error!Value {
+        const result = callBody(rt, ts);
+        if (!ts.fiber_scheduled) return result;
+
+        // The other fibers finish first. An error here replaces the thread's own.
+        const scope = rt.newScope();
+        defer scope.release();
+        const held = scope.holdRef(result catch Value.qnil);
+        const errinfo = scope.holdRef(rt.ec().errinfo);
+        _ = try rt.callRuby(rt.cFiber, "set_scheduler", &.{Value.qnil});
+        rt.ec().errinfo = errinfo.get();
+        _ = try result;
         return held.get();
     }
 

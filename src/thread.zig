@@ -31,6 +31,9 @@ pub const RThread = struct {
     done: bool = false,
     result: Value = Value.qnil,
     exception: Value = Value.qnil,
+    /// The fibers that wait in a scheduler for this thread to end, as `Fiber.block_on` keeps
+    /// them, or false once it's ending. Not an ivar, since a Thread can be frozen.
+    joining: Value = Value.qnil,
     escaped: ?Error = null,
     root_fiber: Value = Value.qnil,
 
@@ -384,6 +387,21 @@ pub const RThread = struct {
         return !std.mem.startsWith(u8, rt.id2name(path), "<internal:");
     }
 
+    /// `Primitive.rb_thread_joining(thread, value)`: sets `joining` unless `value` is nil, and
+    /// returns what it was.
+    pub fn joiningPrimitive(rt: *Runtime, recv: Value, value: Value) Error!Value {
+        const th = try castThread(rt, recv);
+        const old = th.joining;
+        if (!value.isNil()) rt.heap.writeRef(recv, &th.joining, value);
+        return old;
+    }
+
+    /// `Primitive.rb_fiber_scheduled(bool)`: whether this thread has a fiber scheduler.
+    pub fn fiberScheduledPrimitive(rt: *Runtime, scheduled: Value) Error!Value {
+        rt.scheduler.current.fiber_scheduled = scheduled.isTruthy();
+        return Value.qnil;
+    }
+
     /// `Primitive.rb_thread_wait_key`: a fresh key for `rb_thread_park`/`rb_thread_wake`.
     pub fn waitKeyPrimitive(rt: *Runtime) Error!Value {
         return Value.fromInt(@intCast(rt.scheduler.newWaitKey()));
@@ -497,6 +515,9 @@ pub const ThreadState = struct {
     /// What `Thread.new` was given for `body`: an Array and a Hash.
     args: Value = Value.absent,
     kwargs: Value = Value.absent,
+
+    /// Whether `Fiber.scheduler` isn't nil, so that nothing else has to ask Ruby.
+    fiber_scheduled: bool = false,
 
     status: Status = .runnable,
     serial: u32 = 0,

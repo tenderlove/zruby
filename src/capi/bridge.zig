@@ -1923,8 +1923,14 @@ pub export fn rb_str_intern(c_str: usize) callconv(.c) usize {
     return toC(rt, unwrap(rt, rt.callRuby(str, "to_sym", &.{})));
 }
 
-pub export fn rb_str_locktmp(_: usize) callconv(.c) void {}
-pub export fn rb_str_unlocktmp(_: usize) callconv(.c) void {}
+pub export fn rb_str_locktmp(c_str: usize) callconv(.c) void {
+    const rt = getActiveRuntime();
+    unwrapVoid(rt, RString.lock(rt, toVal(rt, c_str)));
+}
+pub export fn rb_str_unlocktmp(c_str: usize) callconv(.c) void {
+    const rt = getActiveRuntime();
+    unwrapVoid(rt, RString.unlock(rt, toVal(rt, c_str)));
+}
 
 pub export fn rb_rstring_ptr(c_val: usize) callconv(.c) ?[*]u8 {
     const rt = getActiveRuntime();

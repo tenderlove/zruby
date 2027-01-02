@@ -406,6 +406,7 @@ Primitive.rb_autoload(Object, :UNIXSocket, socket_idx)
 Primitive.rb_autoload(Object, :UNIXServer, socket_idx)
 Primitive.rb_autoload(Object, :Socket, socket_idx)
 Primitive.rb_autoload(Object, :Addrinfo, socket_idx)
+Primitive.rb_autoload(IO, :Buffer, Primitive.rb_lazy_builtin_index(:io_buffer))
 Primitive.rb_autoload(Object, :Fcntl, Primitive.rb_lazy_builtin_index(:fcntl))
 
 module ZRuby

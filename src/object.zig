@@ -555,7 +555,7 @@ pub const ObjectHeader = extern struct {
         layout: Layout,
         /// Bit 0 `hash_from_address`, bit 1 `has_hash_field` (see `identityHash`), bit 2
         /// `shareable_flag`, bit 3 `fstring_flag`, bit 4 `has_finalizer_flag`, bit 5
-        /// `exact_builtin_flag`, bit 6 `shared_buffer_flag`.
+        /// `exact_builtin_flag`, bit 6 `shared_buffer_flag`, bit 7 `locked_flag`.
         flags: u8 = 0,
         payload: Payload = .{ .raw = 0 },
         shape: ShapeWord = .{ .id = .root, .layout = .none },
@@ -1741,6 +1741,22 @@ pub fn setSharedBuffer(v: Value, shared: bool) void {
     }
 }
 
+/// A String that nothing may modify for now. See `RString.lock`.
+const locked_flag: u8 = 1 << 7;
+
+pub fn isLocked(v: Value) bool {
+    return @atomicLoad(u8, flagsByte(v), .monotonic) & locked_flag != 0;
+}
+
+/// Returns whether it was locked before.
+pub fn setLocked(v: Value, locked: bool) bool {
+    const old = if (locked)
+        @atomicRmw(u8, flagsByte(v), .Or, locked_flag, .acquire)
+    else
+        @atomicRmw(u8, flagsByte(v), .And, ~locked_flag, .release);
+    return old & locked_flag != 0;
+}
+
 /// Its own byte, so setting a flag can't clobber a shape another Ractor is storing.
 fn flagsByte(v: Value) *u8 {
     return @ptrCast(@as([*]u8, @ptrCast(&v.header().bits)) + @bitOffsetOf(ObjectHeader.Bits, "flags") / 8);
@@ -2096,6 +2112,7 @@ fn forEachReferenceEx(
             if (th.fields.isHeapObject()) visit(ctx, &th.fields);
             if (th.result.isHeapObject()) visit(ctx, &th.result);
             if (th.exception.isHeapObject()) visit(ctx, &th.exception);
+            if (th.joining.isHeapObject()) visit(ctx, &th.joining);
             if (th.root_fiber.isHeapObject()) visit(ctx, &th.root_fiber);
         },
         .fiber => RFiber.forEachReference(v, ctx, visit, barrier_only),
