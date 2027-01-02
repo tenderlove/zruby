@@ -21,16 +21,7 @@ class File < IO
       fd = Primitive.coerce_to(path, :long)
       mode = "r" if mode.nil?
       mode = Primitive.coerce_to(mode, :str) unless Primitive.rb_builtin_is_fixnum(mode)
-      autoclose = opts.fetch(:autoclose, true)
-      Primitive.rb_builtin_io_for_fd(self, fd, mode, autoclose, -1)
-      begin
-        Primitive.rb_builtin_io_apply_open_opts(self, mode, opts)
-        path_opt = opts[:path]
-        Primitive.rb_setiv(self, :path, Primitive.coerce_to(path_opt, :str).dup.freeze) unless path_opt.nil?
-      rescue Exception
-        Primitive.rb_builtin_io_set_autoclose(self, false)
-        raise
-      end
+      IO.__send__(:__open_fd, self, fd, mode, opts)
     else
       path = File.path(path)
       mode = "r" if mode.nil?

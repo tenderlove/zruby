@@ -40,17 +40,7 @@ class IO
     warn "warning: IO::new() does not take block; use IO::open() instead" if block_given?
     fd = Primitive.coerce_to(fd, :long)
     mode = IO.__send__(:__coerce_fd_mode, mode, mode_omitted, opts)
-    autoclose = opts.fetch(:autoclose, true)
-    Primitive.rb_builtin_io_for_fd(self, fd, mode, autoclose, -1)
-    begin
-      Primitive.rb_builtin_io_apply_open_opts(self, mode, opts)
-      path_opt = opts[:path]
-      Primitive.rb_setiv(self, :path, Primitive.coerce_to(path_opt, :str).dup.freeze) unless path_opt.nil?
-    rescue Exception
-      Primitive.rb_builtin_io_set_autoclose(self, false)
-      raise
-    end
-    self
+    IO.__send__(:__open_fd, self, fd, mode, opts)
   end
 
   # @frozen
@@ -540,19 +530,30 @@ class IO
   end
   private_class_method :__coerce_fd_mode
 
+  # Opens `fd` as `io`, or as a new instance if that's a class. If an option is wrong,
+  # `fd` still belongs to the caller, so it isn't closed.
+  # @frozen
+  #: (IO | singleton(IO), Integer, String | Integer | nil, Hash[Symbol, untyped]) -> IO
+  def self.__open_fd io, fd, mode, opts
+    io = Primitive.rb_builtin_io_for_fd(io, fd, mode, opts.fetch(:autoclose, true), -1)
+    begin
+      Primitive.rb_builtin_io_apply_open_opts(io, mode, opts)
+      path = opts[:path]
+      Primitive.rb_setiv(io, :path, Primitive.coerce_to(path, :str).dup.freeze) unless path.nil?
+    rescue Exception
+      Primitive.rb_builtin_io_set_autoclose(io, false)
+      raise
+    end
+    io
+  end
+  private_class_method :__open_fd
+
   # @frozen
   #: (Integer, ?(String | Integer | nil), **untyped) -> IO
   def self.for_fd fd, mode = (mode_omitted = true; nil), **opts
     fd = Primitive.coerce_to(fd, :long)
     mode = __coerce_fd_mode(mode, mode_omitted, opts)
-    autoclose = opts.fetch(:autoclose, true)
-    io = Primitive.rb_builtin_io_for_fd(self, fd, mode, autoclose, -1)
-    begin
-      Primitive.rb_builtin_io_apply_open_opts(io, mode, opts)
-    rescue Exception
-      Primitive.rb_builtin_io_set_autoclose(io, false)
-      raise
-    end
+    __open_fd(self, fd, mode, opts)
   end
 
   # @frozen
